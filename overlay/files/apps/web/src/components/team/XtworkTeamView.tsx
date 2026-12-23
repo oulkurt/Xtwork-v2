@@ -63,6 +63,11 @@ import {
 } from "react";
 import { cn } from "~/lib/utils";
 import { isElectron } from "../../env";
+import {
+  notifyScrollProviderUpdated,
+  registerScrollProvider,
+  type ScrollLandmarkItem,
+} from "../xtwork/xtworkScrollbars";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { Button } from "../ui/button";
 import { KubaiHeroIcon } from "../ui/KubaiHeroIcon";
@@ -1330,6 +1335,50 @@ export function XtworkTeamView({
     highlightedMessageId,
   ]);
 
+  useEffect(() => {
+    const scroller = messageListRef.current;
+    if (!scroller) return;
+    return registerScrollProvider(scroller, {
+      getLandmarks: (): readonly ScrollLandmarkItem[] => {
+        if (activeMessages.length < 3) return [];
+        const scrollerRect = scroller.getBoundingClientRect();
+        const baseTop = scroller.scrollTop - scrollerRect.top;
+        const totalHeight = Math.max(1, scroller.scrollHeight);
+        const items: ScrollLandmarkItem[] = [];
+        const byId = new Map<string, TeamMessage>();
+        for (const msg of activeMessages) byId.set(msg.id, msg);
+        const nodes = scroller.querySelectorAll<HTMLElement>("[data-team-message-id]");
+        for (let i = 0; i < nodes.length; i += 1) {
+          const node = nodes[i]!;
+          const id = node.dataset.teamMessageId;
+          if (!id) continue;
+          const msg = byId.get(id);
+          if (!msg || msg.role === "assistant") continue;
+          const pos = Math.max(0, node.getBoundingClientRect().top + baseTop);
+          const nextMsg = activeMessages[activeMessages.indexOf(msg) + 1];
+          const primary = `${msg.author.name}: ${msg.text}`.replace(/\s+/g, " ").trim();
+          const secondary =
+            nextMsg && nextMsg.role === "assistant"
+              ? nextMsg.text.replace(/\s+/g, " ").trim()
+              : "";
+          items.push({
+            id: `team-msg-${msg.id}`,
+            ratio: Math.max(0, Math.min(1, pos / totalHeight)),
+            position: pos,
+            primary,
+            secondary,
+            targetTop: Math.max(0, pos - 24),
+          });
+        }
+        return items;
+      },
+    });
+  }, [activeMessages]);
+
+  useEffect(() => {
+    notifyScrollProviderUpdated(messageListRef.current);
+  }, [activeMessages, activeChannelId]);
+
   const handleMessageScroll = useCallback(() => {
     const container = messageListRef.current;
     if (!container) return;
@@ -2588,6 +2637,7 @@ export function XtworkTeamView({
                   return (
                     <button
                       aria-current={selected ? "true" : undefined}
+                      data-xtwork-scroll-group={`#${channel.name}`}
                       className={cn(
                         "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
                         selected
@@ -2720,8 +2770,14 @@ export function XtworkTeamView({
               </div>
             </div>
           ) : (
-            <div className="xtwork-team-scroll min-h-0 flex-1 overflow-y-auto p-2 @[720px]:p-3">
-              <div className="mb-2 flex items-center justify-between px-2 py-1">
+            <div
+              className="xtwork-team-scroll min-h-0 flex-1 overflow-y-auto p-2 @[720px]:p-3"
+              data-xtwork-scroll-groups="auto"
+            >
+              <div
+                className="mb-2 flex items-center justify-between px-2 py-1"
+                data-xtwork-scroll-group="频道"
+              >
                 <span className="text-[11px] font-medium tracking-wide text-muted-foreground">
                   频道
                 </span>
@@ -2786,6 +2842,7 @@ export function XtworkTeamView({
                   return (
                     <button
                       aria-current={selected ? "true" : undefined}
+                      data-xtwork-scroll-group={`#${channel.name}`}
                       className={cn(
                         "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-2 text-left text-[13px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
                         selected

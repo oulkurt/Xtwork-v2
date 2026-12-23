@@ -301,8 +301,7 @@
     flex-shrink: 0;
   }
   .filter-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .filters { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; min-width: 0; }
-  .filters::-webkit-scrollbar { display: none; }
+  .filters { display: flex; gap: 2px; overflow-x: auto; min-width: 0; }
   .filters button {
     white-space: nowrap;
     padding: 3px 6.5px;
@@ -2003,6 +2002,7 @@
       ...visible.map((item) => {
         const li = document.createElement("li");
         li.className = `task-row${item.done ? " done" : ""}${state.selectedIds.has(item.id) ? " selected" : ""}`;
+        li.setAttribute("data-xtwork-scroll-group", (item.group && String(item.group).trim()) || (item.done ? "已完成" : "待办"));
         li.draggable = state.inlineEditId !== item.id;
         li.dataset.taskId = item.id;
 

@@ -3,6 +3,8 @@ import { toKindScopedComposerContextId } from "@t3tools/shared/composerContextRe
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { useDelayedBusy } from "../xtwork/useDelayedBusy";
+import xtworkScrollbarsCssRaw from "../xtwork/xtworkScrollbars.css?raw";
+import xtworkScrollbarsCoreRaw from "../xtwork/xtworkScrollbarsCore.mjs?raw";
 import {
   callPluginView,
   dispatchPluginInsertContext,
@@ -21,6 +23,37 @@ import { openAssignTaskDialog } from "../leader/leaderDirectoryStore";
 import { leaderRequest, type LeaderTaskListResponse } from "../leader/leaderTypes";
 
 const CHANNEL = "xtwork:plugin-view";
+const BUNDLED_SCROLLBAR_PLUGIN_IDS = new Set(["todo", "calendar", "obsidian"]);
+const SAFE_PLUGIN_SCROLLBAR_CSS = xtworkScrollbarsCssRaw.replace(/<\/style/gi, "<\\/style");
+const SAFE_PLUGIN_SCROLLBAR_JS = xtworkScrollbarsCoreRaw
+  .replaceAll("export function ", "function ")
+  .replace(/<\/script/gi, "<\\/script");
+
+export function withBundledPluginScrollbars(rawHtml: string, pluginId: string): string {
+  if (!BUNDLED_SCROLLBAR_PLUGIN_IDS.has(pluginId)) return rawHtml;
+  const styleBlock = `<style id="xtwork-scrollbars-css">\n${SAFE_PLUGIN_SCROLLBAR_CSS}\n</style>`;
+  const scriptBlock = `<script id="xtwork-scrollbars-js">\n(() => {\n${SAFE_PLUGIN_SCROLLBAR_JS}\ninstallXtworkScrollbars(document);\n})();\n</script>`;
+  let next = rawHtml;
+  const headClose = next.search(/<\/head>/i);
+  if (headClose !== -1) {
+    next = `${next.slice(0, headClose)}${styleBlock}\n${next.slice(headClose)}`;
+  } else {
+    const styleClose = next.search(/<\/style>/i);
+    if (styleClose !== -1) {
+      const insertAt = styleClose + "</style>".length;
+      next = `${next.slice(0, insertAt)}\n${styleBlock}${next.slice(insertAt)}`;
+    } else {
+      next = `${styleBlock}\n${next}`;
+    }
+  }
+  const bodyClose = next.search(/<\/body>/i);
+  if (bodyClose !== -1) {
+    next = `${next.slice(0, bodyClose)}${scriptBlock}\n${next.slice(bodyClose)}`;
+  } else {
+    next = `${next}\n${scriptBlock}`;
+  }
+  return next;
+}
 
 export interface PluginHostThemeTokens {
   readonly background?: string;
@@ -425,7 +458,7 @@ export function PluginViewFrame({
       ref={iframeRef}
       title={title}
       sandbox="allow-scripts allow-forms"
-      srcDoc={withInitialHostTheme(html)}
+      srcDoc={withBundledPluginScrollbars(withInitialHostTheme(html), pluginId)}
       className={cn(
         "min-h-0 w-full flex-1 border-0",
         pointerEventsDisabled && "pointer-events-none",

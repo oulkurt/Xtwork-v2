@@ -1123,6 +1123,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
           <div
             className="xtwork-feedback-scroll rounded-xl border border-border/75 bg-card max-xl:min-h-[240px] xl:min-h-0 xl:flex-1 xl:overflow-y-auto"
             data-testid="feedback-list-view"
+            data-xtwork-scroll-groups="auto"
           >
             <div className="divide-y divide-border/60">
               {filteredItems.map((item) => {
@@ -1133,6 +1134,7 @@ export function XtworkFeedbackBoard({ initialIntent }: XtworkFeedbackBoardProps)
                   <div
                     className="flex cursor-pointer flex-wrap items-center gap-3 px-4 py-3 text-xs hover:bg-muted/35"
                     data-testid={`feedback-list-row-${item.number}`}
+                    data-xtwork-scroll-group={FEEDBACK_STATUS_LABELS[item.status]}
                     key={item.number}
                     onClick={() => setSelectedItemNumber(item.number)}
                   >

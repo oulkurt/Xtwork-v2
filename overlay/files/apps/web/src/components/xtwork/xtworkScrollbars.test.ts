@@ -7,6 +7,13 @@ import {
   resolveActiveLandmarkIndex,
   smoothThumbLength,
 } from "./xtworkScrollbars";
+import {
+  findTextOccurrenceSnippet,
+  resolveVirtualizedGroupLabel,
+  resolveVirtualizedRowRatio,
+  resolveVirtualizedRowTop,
+} from "./xtworkScrollSmartHelpers";
+import { withBundledPluginScrollbars } from "../plugins/PluginViewFrame";
 
 describe("xtworkScrollbars core calculations", () => {
   it("clamps thumb length between 32px and 40% and prevents negative travel on short tracks", () => {
@@ -112,5 +119,42 @@ describe("xtworkScrollbars core calculations", () => {
     expect(snippet.before).toBe("…before the target phrase ");
     expect(snippet.after.endsWith("…")).toBe(true);
     expect(snippet.after).not.toContain("notes.");
+  });
+
+  it("samples virtualized group labels at thumb center content coordinate and resolves row positions", () => {
+    const rows = [
+      { kind: "label", label: "甲" },
+      { kind: "label", label: "乙" },
+      { kind: "label", label: "丙" },
+      { kind: "label", label: "丁" },
+    ];
+    const positions = new Map([
+      [0, 0],
+      [1, 250],
+      [2, 500],
+      [3, 750],
+    ]);
+    const state = { scroll: 412.5, scrollLength: 1000, positions };
+    expect(
+      resolveVirtualizedGroupLabel(rows, state, (row) => row.label, 514.9),
+    ).toBe("丙");
+    expect(resolveVirtualizedRowTop(state, 2, rows.length, 1000)).toBe(500);
+    expect(resolveVirtualizedRowRatio(state, 2, rows.length, 0)).toBeCloseTo(0.5, 4);
+
+    const occ = findTextOccurrenceSnippet("第一处海棠在前面，第二处海棠在很宽的表格右侧列里", "海棠", 1);
+    expect(occ.match).toBe("海棠");
+    expect(occ.before).toContain("第二处");
+  });
+
+  it("injects single-source scrollbars only into bundled todo, calendar, and obsidian plugin srcDoc", () => {
+    const sample = "<!doctype html><html><style>body{}</style><body><div>hi</div></body></html>";
+    for (const id of ["todo", "calendar", "obsidian"]) {
+      const out = withBundledPluginScrollbars(sample, id);
+      expect(out).toContain('id="xtwork-scrollbars-css"');
+      expect(out).toContain('id="xtwork-scrollbars-js"');
+      expect(out).toContain("installXtworkScrollbars(document)");
+      expect(out).not.toMatch(/<\/script[\s\S]*<\/script>[\s\S]*<\/script>/i);
+    }
+    expect(withBundledPluginScrollbars(sample, "third-party")).toBe(sample);
   });
 });

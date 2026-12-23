@@ -1,0 +1,337 @@
+import "~/index.css";
+import "./xtworkScrollbars.css";
+import { afterEach, expect, it } from "vite-plus/test";
+import { render } from "../../../test/render";
+import { closeThreadFind, openThreadFind, setThreadFindQuery } from "../chat/threadFindStore";
+import { useThreadFind } from "../chat/useThreadFind";
+import { ScrollArea } from "../ui/scroll-area";
+import {
+  installXtworkScrollbars,
+  measureScrollbarMode,
+  registerScrollProvider,
+} from "./xtworkScrollbars";
+import { revealRangeHorizontally } from "./xtworkScrollSmartHelpers";
+
+let disposeScrollbars: (() => void) | null = null;
+
+afterEach(() => {
+  closeThreadFind();
+  disposeScrollbars?.();
+  disposeScrollbars = null;
+});
+
+function waitFrames(count = 4): Promise<void> {
+  return new Promise((resolve) => {
+    let remaining = count;
+    const tick = () => {
+      remaining -= 1;
+      if (remaining <= 0) resolve();
+      else requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+}
+
+it("preserves right-edge button clicks, samples group pill at thumb center, handles dynamic growth, and stops idle frames", async () => {
+  let edgeClicks = 0;
+
+  await using screen = await render(
+    <div style={{ padding: 24, display: "flex", gap: 24 }}>
+      <div
+        id="long-box"
+        tabIndex={0}
+        style={{ position: "relative", width: 270, height: 200, overflow: "auto" }}
+      >
+        <button
+          id="edge-btn"
+          type="button"
+          onClick={() => {
+            edgeClicks += 1;
+          }}
+          style={{ position: "absolute", right: 0, top: 90, width: 26, height: 36 }}
+        >
+          边
+        </button>
+        <div data-xtwork-scroll-group="甲" style={{ height: 250 }}>甲</div>
+        <div data-xtwork-scroll-group="乙" style={{ height: 250 }}>乙</div>
+        <div data-xtwork-scroll-group="丙" style={{ height: 250 }}>丙</div>
+        <div data-xtwork-scroll-group="丁" style={{ height: 250 }}>丁</div>
+      </div>
+
+      <div id="dyn-box" style={{ width: 270, height: 200, overflow: "auto" }}>
+        <div id="dyn-text">短文</div>
+      </div>
+
+      <textarea id="edit-box" style={{ width: 270, height: 200, overflow: "auto" }} />
+
+      <div
+        id="native-box"
+        data-xtwork-scroll="native"
+        style={{ width: 270, height: 200, overflow: "auto" }}
+      >
+        <div style={{ height: 600 }}>原生</div>
+      </div>
+    </div>,
+    { router: false },
+  );
+
+  disposeScrollbars = installXtworkScrollbars(document, { forceMode: "classic" });
+  await waitFrames(8);
+
+  const longBox = screen.container.querySelector<HTMLElement>("#long-box")!;
+  const edgeBtn = screen.container.querySelector<HTMLButtonElement>("#edge-btn")!;
+  const rect = longBox.getBoundingClientRect();
+
+  const hitAt4px = document.elementFromPoint(rect.right - 4, rect.top + 107);
+  expect(hitAt4px).toBe(edgeBtn);
+  edgeBtn.dispatchEvent(
+    new PointerEvent("pointerdown", {
+      button: 0,
+      buttons: 1,
+      bubbles: true,
+      cancelable: true,
+      pointerId: 11,
+      clientX: rect.right - 4,
+      clientY: rect.top + 107,
+      pointerType: "mouse",
+    }),
+  );
+  edgeBtn.click();
+  expect(edgeClicks).toBe(1);
+
+  const dragStartTarget = document.elementFromPoint(rect.right - 6, rect.top + 22)!;
+  dragStartTarget.dispatchEvent(
+    new PointerEvent("pointerdown", {
+      button: 0,
+      buttons: 1,
+      bubbles: true,
+      cancelable: true,
+      pointerId: 12,
+      clientX: rect.right - 6,
+      clientY: rect.top + 22,
+      pointerType: "mouse",
+    }),
+  );
+  window.dispatchEvent(
+    new PointerEvent("pointermove", {
+      button: 0,
+      buttons: 1,
+      bubbles: true,
+      pointerId: 12,
+      clientX: rect.right - 6,
+      clientY: rect.top + 102,
+      pointerType: "mouse",
+    }),
+  );
+  await waitFrames(3);
+
+  const pill = document.querySelector<HTMLElement>(".xtwork-sb-pill")!;
+  expect(pill.getAttribute("data-open")).toBe("true");
+  expect(longBox.scrollTop).toBeGreaterThan(380);
+  expect(pill.textContent).toBe("丙");
+
+  window.dispatchEvent(
+    new PointerEvent("pointerup", {
+      button: 0,
+      buttons: 0,
+      bubbles: true,
+      pointerId: 12,
+      clientX: rect.right - 6,
+      clientY: rect.top + 102,
+      pointerType: "mouse",
+    }),
+  );
+  await waitFrames(3);
+  expect(pill.getAttribute("data-open")).toBe("false");
+
+  const dynBox = screen.container.querySelector<HTMLElement>("#dyn-box")!;
+  const dynText = screen.container.querySelector<HTMLElement>("#dyn-text")!;
+  dynText.firstChild!.nodeValue = "长文\n".repeat(120);
+  dynText.style.whiteSpace = "pre-line";
+
+  const editBox = screen.container.querySelector<HTMLTextAreaElement>("#edit-box")!;
+  editBox.value = "输入行\n".repeat(80);
+  editBox.dispatchEvent(new Event("input", { bubbles: true }));
+  await waitFrames(12);
+
+  expect(dynBox.getAttribute("data-xtwork-scroll")).toBe("managed");
+  expect(dynBox.offsetWidth - dynBox.clientWidth).toBe(0);
+  expect(editBox.getAttribute("data-xtwork-scroll")).toBe("managed");
+  expect(editBox.offsetWidth - editBox.clientWidth).toBe(0);
+
+  const nativeBox = screen.container.querySelector<HTMLElement>("#native-box")!;
+  expect(nativeBox.getAttribute("data-xtwork-scroll")).toBe("native");
+  expect(["classic", "overlay"]).toContain(measureScrollbarMode(document));
+
+  await waitFrames(15);
+  let idleFrames = 0;
+  const origRaf = window.requestAnimationFrame.bind(window);
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+    idleFrames += 1;
+    return origRaf(cb);
+  }) as typeof window.requestAnimationFrame;
+  await new Promise((r) => setTimeout(r, 120));
+  window.requestAnimationFrame = origRaf;
+  expect(idleFrames).toBe(0);
+});
+
+it("pins sticky horizontal bar above bottom inset, syncs search ticks, reveals horizontal matches, and supports landmarks", async () => {
+  let selectedTick = -1;
+  let selectedLandmark = -1;
+
+  await using screen = await render(
+    <div
+      id="vert-scroller"
+      data-xtwork-bottom-inset="100"
+      style={{ width: 520, height: 420, overflowY: "auto", position: "relative" }}
+    >
+      <div style={{ height: 120 }}>顶部对话轮次</div>
+      <ScrollArea id="wide-area" style={{ width: 480 }}>
+        <table style={{ width: 1480, borderCollapse: "collapse" }}>
+          <tbody>
+            {Array.from({ length: 24 }, (_, row) => (
+              <tr key={row} style={{ height: 34 }}>
+                <td style={{ width: 1180 }}>单元格 {row}</td>
+                <td id={row === 3 ? "target-cell" : undefined} style={{ width: 300 }}>
+                  {row === 3 ? "右侧表格中的海棠关键词" : "尾列"}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </ScrollArea>
+      <div style={{ height: 320 }}>底部内容</div>
+    </div>,
+    { router: false },
+  );
+
+  disposeScrollbars = installXtworkScrollbars(document, { forceMode: "classic" });
+  const vert = screen.container.querySelector<HTMLElement>("#vert-scroller")!;
+  const unregister = registerScrollProvider(vert, {
+    getSearchTicks: () => [
+      {
+        id: "m0",
+        ratio: 0.35,
+        active: true,
+        before: "右侧表格中的",
+        match: "海棠",
+        after: "关键词",
+        targetTop: 180,
+      },
+    ],
+    onSelectSearchTick: (_tick, idx) => {
+      selectedTick = idx;
+    },
+    getLandmarks: () => [
+      { id: "l0", ratio: 0.1, position: 0, primary: "第一轮问题", secondary: "第一轮回答" },
+      { id: "l1", ratio: 0.6, position: 600, primary: "第二轮问题", secondary: "第二轮回答" },
+    ],
+    onSelectLandmark: (_lm, idx) => {
+      selectedLandmark = idx;
+    },
+  });
+
+  await waitFrames(8);
+
+  const xTracks = Array.from(document.querySelectorAll<HTMLElement>('.xtwork-sb-track[data-axis="x"]'));
+  const stickyTrack = xTracks.find((el) => el.getAttribute("data-sticky") === "true");
+  expect(stickyTrack).toBeTruthy();
+  const vertRect = vert.getBoundingClientRect();
+  const stickyRect = stickyTrack!.getBoundingClientRect();
+  expect(stickyRect.bottom).toBeLessThanOrEqual(vertRect.bottom - 100);
+
+  const targetCell = screen.container.querySelector<HTMLElement>("#target-cell")!;
+  const range = document.createRange();
+  range.selectNodeContents(targetCell.firstChild!);
+  revealRangeHorizontally(range, vert);
+  const wideViewport = screen.container.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+  expect(wideViewport.scrollLeft).toBeGreaterThan(500);
+
+  const tickEl = document.querySelector<HTMLElement>(".xtwork-sb-tick")!;
+  const tickRect = tickEl.getBoundingClientRect();
+  window.dispatchEvent(
+    new PointerEvent("pointermove", {
+      bubbles: true,
+      clientX: tickRect.left + 4,
+      clientY: tickRect.top + 2,
+      pointerType: "mouse",
+    }),
+  );
+  await waitFrames(3);
+  const card = document.querySelector<HTMLElement>(".xtwork-sb-card")!;
+  expect(card.getAttribute("data-open")).toBe("true");
+  expect(card.querySelector(".xtwork-sb-mark")?.textContent).toBe("海棠");
+
+  vert.dispatchEvent(
+    new PointerEvent("pointerdown", {
+      button: 0,
+      buttons: 1,
+      bubbles: true,
+      cancelable: true,
+      pointerId: 21,
+      clientX: tickRect.left + 4,
+      clientY: tickRect.top + 2,
+      pointerType: "mouse",
+    }),
+  );
+  expect(selectedTick).toBe(0);
+
+  const lmEl = document.querySelectorAll<HTMLElement>(".xtwork-sb-landmark")[1]!;
+  const lmRect = lmEl.getBoundingClientRect();
+  vert.dispatchEvent(
+    new PointerEvent("pointerdown", {
+      button: 0,
+      buttons: 1,
+      bubbles: true,
+      cancelable: true,
+      pointerId: 22,
+      clientX: lmRect.left + 2,
+      clientY: lmRect.top + 1,
+      pointerType: "mouse",
+    }),
+  );
+  expect(selectedLandmark).toBe(1);
+
+  unregister();
+});
+
+it("keeps useThreadFind timelineProps stable across closed, empty, and open states without render loops", async () => {
+  const thread = { environmentId: "env-1" as never, threadId: "thread-1" as never };
+  const threadKey = "env-1:thread-1";
+  let renderCount = 0;
+  let lastTimeline: ReturnType<typeof useThreadFind>["timelineProps"] | null = null;
+
+  function FindProbe({ tick }: { tick: number }) {
+    renderCount += 1;
+    const find = useThreadFind({ thread, enabled: true });
+    lastTimeline = find.timelineProps;
+    return (
+      <div data-testid="find-probe" data-tick={tick} data-open={String(find.barProps.open)}>
+        {find.timelineProps.findNavigation.length}
+      </div>
+    );
+  }
+
+  await using screen = await render(<FindProbe tick={0} />, { router: false });
+  await waitFrames(3);
+  expect(renderCount).toBeLessThan(6);
+  const closedNavRef = lastTimeline!.findNavigation;
+  const closedSelectRef = lastTimeline!.onSelectFindMatchIndex;
+  expect(closedNavRef).toEqual([]);
+
+  await screen.rerender(<FindProbe tick={1} />);
+  await waitFrames(2);
+  expect(lastTimeline!.findNavigation).toBe(closedNavRef);
+  expect(lastTimeline!.onSelectFindMatchIndex).toBe(closedSelectRef);
+
+  openThreadFind(threadKey);
+  setThreadFindQuery(threadKey, "海棠");
+  await waitFrames(4);
+  expect(renderCount).toBeLessThan(15);
+  expect(screen.container.querySelector('[data-testid="find-probe"]')?.getAttribute("data-open")).toBe("true");
+
+  closeThreadFind();
+  await waitFrames(3);
+  expect(lastTimeline!.findNavigation).toBe(closedNavRef);
+  expect(screen.container.querySelector('[data-testid="find-probe"]')?.getAttribute("data-open")).toBe("false");
+});

@@ -22,6 +22,14 @@ import { Input } from "../ui/input";
 import { toastManager } from "../ui/toast";
 import { handleRovingKeyDown } from "../xtwork/useRovingTabIndex";
 import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
+import {
+  extractWordBoundarySnippet,
+  notifyScrollProviderUpdated,
+  registerScrollProvider,
+  smoothScrollElementTo,
+  type ScrollLandmarkItem,
+  type ScrollSearchTick,
+} from "../xtwork/xtworkScrollbars";
 import "../xtwork/xtworkMotion.css";
 import {
   Compartment,
@@ -83,6 +91,36 @@ export interface VaultLiveMarkdownEditorProps {
 const PASTED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const EMPTY_CONTINUATION_LINE_RE = /^[ \t]*(?:[-*+][ \t]+\[[ xX]\][ \t]*|[-*+][ \t]+|[0-9]+\.[ \t]+|>[ \t]*)$/;
 
+function extractMarkdownHeadings(docValue: string): ReadonlyArray<{ from: number; title: string }> {
+  const headings: Array<{ from: number; title: string }> = [];
+  let offset = 0;
+  let inFence = false;
+  let fenceChar = "";
+  const lines = docValue.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const ch = fenceMatch[1]![0]!;
+      if (!inFence) {
+        inFence = true;
+        fenceChar = ch;
+      } else if (fenceChar === ch) {
+        inFence = false;
+        fenceChar = "";
+      }
+    } else if (!inFence) {
+      const headingMatch = line.match(/^(#{1,6})[ \t]+(.+?)[ \t]*#*$/);
+      if (headingMatch) {
+        const title = headingMatch[2]!.replace(/\s+/g, " ").trim();
+        if (title) headings.push({ from: offset, title });
+      }
+    }
+    offset += line.length + 1;
+  }
+  return headings;
+}
+
 function detectLineSeparator(docValue: string): "\r\n" | "\n" {
   return docValue.includes("\r\n") ? "\r\n" : "\n";
 }
@@ -107,6 +145,7 @@ export const VaultLiveMarkdownEditor = forwardRef<
   const [selectionQuote, setSelectionQuote] = useState("");
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
   const viewRef = useRef<EditorView | null>(null);
@@ -438,12 +477,17 @@ export const VaultLiveMarkdownEditor = forwardRef<
     });
   }, [clampedFindIndex, findMatches, findOpen, noteRelativePath]);
 
-  const jumpToMatch = useCallback(
-    (delta: number) => {
+  const markdownHeadings = useMemo(
+    () => extractMarkdownHeadings(normalizedDocForFind),
+    [normalizedDocForFind],
+  );
+
+  const jumpToMatchIndex = useCallback(
+    (nextIdx: number, smoothToReadingBand: boolean) => {
       if (findMatches.length === 0) return;
-      const nextIdx = (clampedFindIndex + delta + findMatches.length) % findMatches.length;
-      setFindIndex(nextIdx);
-      const range = findMatches[nextIdx]!;
+      const clamped = ((nextIdx % findMatches.length) + findMatches.length) % findMatches.length;
+      setFindIndex(clamped);
+      const range = findMatches[clamped]!;
       const view = viewRef.current;
       if (!view) return;
       const maxLen = view.state.doc.length;
@@ -452,13 +496,117 @@ export const VaultLiveMarkdownEditor = forwardRef<
       view.dispatch({
         selection: EditorSelection.range(from, to),
         effects: [
-          setVaultFindEffect.of({ matches: findMatches, activeIndex: nextIdx }),
-          EditorView.scrollIntoView(from, { y: "center" }),
+          setVaultFindEffect.of({ matches: findMatches, activeIndex: clamped }),
+          ...(smoothToReadingBand ? [] : [EditorView.scrollIntoView(from, { y: "center" })]),
         ],
       });
+      if (smoothToReadingBand && scrollContainerRef.current) {
+        const scroller = scrollContainerRef.current;
+        const block = view.lineBlockAt(from);
+        const hostOffset = hostRef.current ? hostRef.current.offsetTop : 0;
+        const targetTop = hostOffset + block.top - scroller.clientHeight * 0.35;
+        smoothScrollElementTo(scroller, "y", targetTop, 420);
+      }
     },
-    [clampedFindIndex, findMatches],
+    [findMatches],
   );
+
+  const jumpToMatch = useCallback(
+    (delta: number) => {
+      jumpToMatchIndex(clampedFindIndex + delta, false);
+    },
+    [clampedFindIndex, jumpToMatchIndex],
+  );
+
+  const scrollProviderStateRef = useRef({
+    findOpen,
+    findQuery,
+    findMatches,
+    clampedFindIndex,
+    normalizedDocForFind,
+    markdownHeadings,
+    jumpToMatchIndex,
+  });
+  scrollProviderStateRef.current = {
+    findOpen,
+    findQuery,
+    findMatches,
+    clampedFindIndex,
+    normalizedDocForFind,
+    markdownHeadings,
+    jumpToMatchIndex,
+  };
+
+  useEffect(() => {
+    const scroller = scrollContainerRef.current;
+    if (!scroller) return;
+    return registerScrollProvider(scroller, {
+      getSearchTicks: (): readonly ScrollSearchTick[] => {
+        const current = scrollProviderStateRef.current;
+        if (!current.findOpen || !current.findQuery || current.findMatches.length === 0) {
+          return [];
+        }
+        const view = viewRef.current;
+        const docLen = Math.max(1, current.normalizedDocForFind.length);
+        const totalHeight = Math.max(1, scroller.scrollHeight);
+        const hostOffset = hostRef.current ? hostRef.current.offsetTop : 0;
+        return current.findMatches.map((range, idx) => {
+          let ratio = range.from / docLen;
+          let targetTop = ratio * Math.max(0, totalHeight - scroller.clientHeight);
+          if (view && range.from <= view.state.doc.length) {
+            const block = view.lineBlockAt(range.from);
+            const pos = hostOffset + block.top;
+            ratio = Math.max(0, Math.min(1, pos / totalHeight));
+            targetTop = pos - scroller.clientHeight * 0.35;
+          }
+          const snippet = extractWordBoundarySnippet(
+            current.normalizedDocForFind,
+            range.from,
+            range.to,
+            30,
+            44,
+          );
+          return {
+            id: `vault-match-${idx}-${range.from}`,
+            ratio,
+            active: idx === current.clampedFindIndex,
+            before: snippet.before,
+            match: snippet.match,
+            after: snippet.after,
+            targetTop,
+          };
+        });
+      },
+      onSelectSearchTick: (_tick, index) => {
+        scrollProviderStateRef.current.jumpToMatchIndex(index, true);
+      },
+      getLandmarks: (): readonly ScrollLandmarkItem[] => {
+        const current = scrollProviderStateRef.current;
+        if (current.markdownHeadings.length < 2) return [];
+        const view = viewRef.current;
+        const docLen = Math.max(1, current.normalizedDocForFind.length);
+        const totalHeight = Math.max(1, scroller.scrollHeight);
+        const hostOffset = hostRef.current ? hostRef.current.offsetTop : 0;
+        return current.markdownHeadings.map((heading, idx) => {
+          let pos = (heading.from / docLen) * totalHeight;
+          if (view && heading.from <= view.state.doc.length) {
+            pos = hostOffset + view.lineBlockAt(heading.from).top;
+          }
+          return {
+            id: `vault-heading-${idx}-${heading.from}`,
+            ratio: Math.max(0, Math.min(1, pos / totalHeight)),
+            position: pos,
+            primary: heading.title,
+            targetTop: Math.max(0, pos - 24),
+          };
+        });
+      },
+    });
+  }, []);
+
+  useEffect(() => {
+    notifyScrollProviderUpdated(scrollContainerRef.current);
+  }, [clampedFindIndex, editMode, findMatches, findOpen, findQuery, markdownHeadings]);
 
   return (
     <div
@@ -640,6 +788,7 @@ export const VaultLiveMarkdownEditor = forwardRef<
         ) : null}
 
         <div
+          ref={scrollContainerRef}
           className="min-h-0 flex-1 overflow-y-auto px-6 py-4"
           onMouseDown={(event) => {
             if (event.target === event.currentTarget) {
