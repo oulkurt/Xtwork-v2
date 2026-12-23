@@ -578,7 +578,12 @@ it("keeps thumb drag responsive under 220 dense search ticks, preserves flex-col
       <textarea
         id="select-textarea"
         defaultValue={"选中测试文本\n".repeat(60)}
-        style={{ width: 240, height: 140, overflowY: "auto" }}
+        style={{ width: 240, height: 140, padding: "4px 8px", overflowY: "auto" }}
+      />
+      <textarea
+        id="tight-textarea"
+        defaultValue={"紧凑文本框\n".repeat(60)}
+        style={{ width: 200, height: 120, padding: "4px 4px", overflowY: "auto" }}
       />
       <div
         id="rtl-box"
@@ -676,20 +681,38 @@ it("keeps thumb drag responsive under 220 dense search ticks, preserves flex-col
 
   const textarea = screen.container.querySelector<HTMLTextAreaElement>("#select-textarea")!;
   const taRect = textarea.getBoundingClientRect();
-  const edge8pxDown = new PointerEvent("pointerdown", {
+  for (const offset of [9, 11, 13]) {
+    const edgeDown = new PointerEvent("pointerdown", {
+      button: 0,
+      buttons: 1,
+      detail: 1,
+      bubbles: true,
+      cancelable: true,
+      pointerId: 40 + offset,
+      clientX: taRect.right - offset,
+      clientY: taRect.top + 80,
+      pointerType: "mouse",
+    });
+    textarea.dispatchEvent(edgeDown);
+    expect(edgeDown.defaultPrevented).toBe(false);
+    expect(textarea.scrollTop).toBe(0);
+  }
+
+  const tightTextarea = screen.container.querySelector<HTMLTextAreaElement>("#tight-textarea")!;
+  const tightRect = tightTextarea.getBoundingClientRect();
+  const tightDown = new PointerEvent("pointerdown", {
     button: 0,
     buttons: 1,
     detail: 1,
     bubbles: true,
     cancelable: true,
-    pointerId: 40,
-    clientX: taRect.right - 8,
-    clientY: taRect.top + 80,
+    pointerId: 59,
+    clientX: tightRect.right - 6,
+    clientY: tightRect.top + 30,
     pointerType: "mouse",
   });
-  textarea.dispatchEvent(edge8pxDown);
-  expect(edge8pxDown.defaultPrevented).toBe(false);
-  expect(textarea.scrollTop).toBe(0);
+  tightTextarea.dispatchEvent(tightDown);
+  expect(tightDown.defaultPrevented).toBe(false);
 
   const dblDown = new PointerEvent("pointerdown", {
     button: 0,

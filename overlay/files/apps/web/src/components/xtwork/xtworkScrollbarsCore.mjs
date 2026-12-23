@@ -988,7 +988,12 @@ export function installXtworkScrollbars(doc = document, options = {}) {
 
       const yRect = ctrl.lastYTrackRect;
       const isTextControl = ctrl.el.tagName === "TEXTAREA" || ctrl.el.isContentEditable;
-      const yHitLeft = isTextControl ? yRect?.right - 6 : yRect?.left - 2;
+      let yHitLeft = yRect ? yRect.left - 2 : 0;
+      if (yRect && isTextControl) {
+        const padRight = Number.parseFloat(win.getComputedStyle(ctrl.el).paddingRight) || 0;
+        const textRightEdge = (ctrl.lastRect?.right ?? yRect.right + EDGE_INSET) - padRight;
+        yHitLeft = Math.max(yRect.right - 5, textRightEdge);
+      }
       if (yRect && ctrl.lastY?.needed && clientX >= yHitLeft && clientX <= yRect.right + EDGE_INSET && clientY >= yRect.top && clientY <= yRect.bottom) {
         const pos = clientY - yRect.top;
         if (pos >= ctrl.lastY.offset - 4 && pos <= ctrl.lastY.offset + ctrl.lastY.renderedLength + 4) {
