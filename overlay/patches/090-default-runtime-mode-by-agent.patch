@@ -1,39 +1,190 @@
+diff --git a/apps/mobile/src/features/threads/new-task-flow-provider.tsx b/apps/mobile/src/features/threads/new-task-flow-provider.tsx
+index 44d306c0..3264b49b 100644
+--- a/apps/mobile/src/features/threads/new-task-flow-provider.tsx
++++ b/apps/mobile/src/features/threads/new-task-flow-provider.tsx
+@@ -429,11 +429,6 @@ export function NewTaskFlowProvider(
+     isGitRepo && (draftStartFromOrigin ?? projectSettings.settings.newWorktreesStartFromOrigin);
+   const defaultRuntimeMode = projectSettings.settings.defaultRuntimeMode;
+   const managedPolicy = selectedEnvironmentServerConfig?.managedPolicy;
+-  const runtimeMode = resolveNewThreadRuntimeMode(
+-    selectedProjectDraft.runtimeMode,
+-    defaultRuntimeMode,
+-    managedPolicy,
+-  );
+ 
+   // Antigravity keeps unavailable selections so sign-out or a catalog change
+   // cannot switch the user's model.
+@@ -492,6 +487,12 @@ export function NewTaskFlowProvider(
+     selectedEnvironmentServerConfig?.providers.find(
+       (provider) => provider.instanceId === selectedModel?.instanceId,
+     ) ?? null;
++  const runtimeMode = resolveNewThreadRuntimeMode(
++    selectedProjectDraft.runtimeMode,
++    defaultRuntimeMode,
++    managedPolicy,
++    selectedProviderStatus,
++  );
+   const setSelectedModelKey = (
+     key: string | null,
+     options?: ReadonlyArray<ProviderOptionSelection>,
+@@ -761,6 +762,10 @@ export function NewTaskFlowProvider(
+     ) {
+       return null;
+     }
++    const draftProviderStatus =
++      selectedEnvironmentServerConfig?.providers.find(
++        (provider) => provider.instanceId === draftModelSelection.instanceId,
++      ) ?? null;
+     const workspaceSelection = resolveWorkspaceSelection(draft.workspaceSelection);
+     const mode = workspaceSelection.mode;
+     return {
+@@ -776,6 +781,7 @@ export function NewTaskFlowProvider(
+         draft.runtimeMode,
+         defaultRuntimeMode,
+         managedPolicy,
++        draftProviderStatus,
+       ),
+       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+       creation: {
 diff --git a/apps/mobile/src/features/threads/thread-settings-options.ts b/apps/mobile/src/features/threads/thread-settings-options.ts
-index 49a1dd84..0d65eea6 100644
+index 49a1dd84..6bdf69f0 100644
 --- a/apps/mobile/src/features/threads/thread-settings-options.ts
 +++ b/apps/mobile/src/features/threads/thread-settings-options.ts
-@@ -67,12 +67,13 @@ export function withManagedRuntimeModeLimits(
+@@ -1,5 +1,10 @@
+ import { managedRuntimeModeDenial } from "@t3tools/client-runtime/contract-labels";
+-import type { ManagedPolicySummary, RuntimeMode } from "@t3tools/contracts";
++import {
++  resolveDefaultRuntimeModeForAgent,
++  type ManagedPolicySummary,
++  type RuntimeMode,
++  type ServerProvider,
++} from "@t3tools/contracts";
+ import { msg } from "gt-react-native";
+ 
+ import { m, type MessageResolver } from "../../i18n/messages";
+@@ -67,12 +72,36 @@ export function withManagedRuntimeModeLimits(
   */
  export function resolveNewThreadRuntimeMode(
    draftMode: RuntimeMode | undefined,
 -  defaultMode: RuntimeMode,
 +  defaultMode: RuntimeMode | null,
    policy: ManagedPolicySummary | undefined,
++  provider?: Pick<
++    ServerProvider,
++    "instanceId" | "driver" | "isBuiltInAssistant" | "supportedRuntimeModes"
++  > | null,
  ): RuntimeMode {
-+  const fallback = defaultMode ?? "auto";
-   return draftMode !== undefined && managedRuntimeModeDenial(policy, draftMode) === undefined
-     ? draftMode
+-  return draftMode !== undefined && managedRuntimeModeDenial(policy, draftMode) === undefined
+-    ? draftMode
 -    : defaultMode;
-+    : fallback;
++  const fallback = resolveDefaultRuntimeModeForAgent({
++    configuredDefault: defaultMode,
++    instanceId: provider?.instanceId ?? null,
++    driver: provider?.driver ?? null,
++    isBuiltInAssistant: provider?.isBuiltInAssistant,
++    supportedRuntimeModes: provider?.supportedRuntimeModes,
++    maxRuntimeMode: policy?.limits?.maxRuntimeMode,
++  });
++  if (draftMode === undefined || managedRuntimeModeDenial(policy, draftMode) !== undefined) {
++    return fallback;
++  }
++  const supported = provider?.supportedRuntimeModes;
++  if (supported && supported.length > 0 && !supported.includes(draftMode)) {
++    return resolveDefaultRuntimeModeForAgent({
++      configuredDefault: draftMode,
++      instanceId: provider.instanceId,
++      driver: provider.driver,
++      isBuiltInAssistant: provider.isBuiltInAssistant,
++      supportedRuntimeModes: supported,
++      maxRuntimeMode: policy?.limits?.maxRuntimeMode,
++    });
++  }
++  return draftMode;
  }
  
  export function compatibleRuntimeModeForChoices(
 diff --git a/apps/server/src/mcp/toolkits/project/handlers.ts b/apps/server/src/mcp/toolkits/project/handlers.ts
-index 86e3350b..cb71decf 100644
+index 86e3350b..ca3d0189 100644
 --- a/apps/server/src/mcp/toolkits/project/handlers.ts
 +++ b/apps/server/src/mcp/toolkits/project/handlers.ts
-@@ -328,7 +328,10 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
+@@ -1,10 +1,13 @@
+ import {
+   CommandId,
++  isBuiltInXtworkAssistant,
++  isRuntimeModeAbove,
+   MessageId,
+   ThreadId,
+   OrchestratorMcpFailure,
+   type OrchestrationV2ThreadLaunchWorkspaceStrategy,
+   ProjectId,
++  type RuntimeMode,
+   T3_PROJECT_FILE_NAME,
+ } from "@t3tools/contracts";
+ import * as Digest from "effect/crypto/Digest";
+@@ -253,11 +256,14 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
+           if (provider !== undefined)
+             yield* OrchestrationMcp.requireAdvertisedModel(provider, model);
+         }
+-        const projectSettings =
++        const serverSettingsService =
+           replaying || project === undefined
+             ? undefined
+-            : yield* ServerSettings.ServerSettingsService.pipe(
+-                Effect.flatMap((settings) => settings.getSettings),
++            : yield* ServerSettings.ServerSettingsService;
++        const projectSettings =
++          serverSettingsService === undefined || project === undefined
++            ? undefined
++            : yield* serverSettingsService.getSettings.pipe(
+                 Effect.mapError(unavailable),
+                 Effect.map(
+                   (settings) => resolveProjectSettings(settings, projectId, project).settings,
+@@ -326,19 +332,36 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
+             message:
+               "Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models.",
            });
-         let startedRuntimeMode =
-           projectDefaults !== undefined && input.runtimeMode === undefined
+-        let startedRuntimeMode =
+-          projectDefaults !== undefined && input.runtimeMode === undefined
 -            ? yield* resolveRuntimeMode(runtimeMode, projectDefaults.defaultRuntimeMode).pipe(
-+            ? yield* resolveRuntimeMode(
-+                runtimeMode,
-+                projectDefaults.defaultRuntimeMode ?? undefined,
-+              ).pipe(
-                 Effect.orElseSucceed(() => runtimeMode),
-               )
+-                Effect.orElseSucceed(() => runtimeMode),
+-              )
++        const providers = replaying
++          ? undefined
++          : yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
++        const targetProvider = providers?.find(
++          (provider) => provider.instanceId === modelSelection.instanceId,
++        );
++        const orgCeiling = serverSettingsService?.managedPolicy?.limits?.maxRuntimeMode;
++        const effectiveCeiling =
++          orgCeiling !== undefined && isRuntimeModeAbove(runtimeMode, orgCeiling)
++            ? orgCeiling
              : runtimeMode;
++        let startedRuntimeMode = runtimeMode;
++        if (projectDefaults !== undefined && input.runtimeMode === undefined) {
++          const desiredDefault: RuntimeMode =
++            projectDefaults.defaultRuntimeMode ??
++            (isBuiltInXtworkAssistant(
++              modelSelection.instanceId,
++              targetProvider?.driver ?? null,
++              targetProvider?.isBuiltInAssistant,
++            )
++              ? "full-access"
++              : "auto");
++          startedRuntimeMode = isRuntimeModeAbove(desiredDefault, effectiveCeiling)
++            ? effectiveCeiling
++            : desiredDefault;
++        }
+         if (!replaying) {
+-          const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
+           startedRuntimeMode = yield* resolveRuntimeMode(startedRuntimeMode, input.runtimeMode, {
+             modelSelection,
+-            supportedRuntimeModes: providers.find(
+-              (provider) => provider.instanceId === modelSelection.instanceId,
+-            )?.supportedRuntimeModes,
++            supportedRuntimeModes: targetProvider?.supportedRuntimeModes,
+           });
+         }
+         const result = yield* ThreadMessageIntake.launchThread({
 diff --git a/apps/server/src/orchestration-v2/DispatchModeLimit.ts b/apps/server/src/orchestration-v2/DispatchModeLimit.ts
 index 62780634..ce925664 100644
 --- a/apps/server/src/orchestration-v2/DispatchModeLimit.ts
@@ -117,8 +268,137 @@ index 0f873698..419f727d 100644
                return isRuntimeModeAbove(mode, ceiling) ? ceiling : mode;
              }),
            );
+diff --git a/apps/server/src/provider/ProviderInstanceRegistry.ts b/apps/server/src/provider/ProviderInstanceRegistry.ts
+index 9ab3f56a..c0d5add8 100644
+--- a/apps/server/src/provider/ProviderInstanceRegistry.ts
++++ b/apps/server/src/provider/ProviderInstanceRegistry.ts
+@@ -39,6 +39,10 @@ export class ProviderInstanceRegistry extends Context.Service<
+     ) => Effect.Effect<ProviderInstance | undefined>;
+     readonly listInstances: Effect.Effect<ReadonlyArray<ProviderInstance>>;
+     readonly listUnavailable: Effect.Effect<ReadonlyArray<ServerProvider>>;
++    readonly isBuiltInAssistant?: (
++      instanceId: ProviderInstanceId,
++      driver: ProviderDriverKind,
++    ) => boolean;
+     /** streamChanges subscribes on consumption; use subscribeChanges before forking to avoid missing the next publish. */
+     readonly streamChanges: Stream.Stream<void>;
+     readonly subscribeChanges: Effect.Effect<PubSub.Subscription<void>, never, Scope.Scope>;
+@@ -518,6 +522,10 @@ export const makeProviderInstanceRegistry = Effect.fn(
+   readonly configMap: ProviderInstanceConfigMap;
+   /** A reason to show instead of running a driver, such as an administrator's policy. */
+   readonly blockedReason?: BlockedReason | undefined;
++  readonly isBuiltInAssistant?: (
++    instanceId: ProviderInstanceId,
++    driver: ProviderDriverKind,
++  ) => boolean;
+ }): Effect.fn.Return<
+   {
+     readonly registry: ProviderInstanceRegistry["Service"];
+@@ -695,6 +703,9 @@ export const makeProviderInstanceRegistry = Effect.fn(
+     listUnavailable: Ref.get(unavailable).pipe(
+       Effect.map((map) => Array.from(map.values()) as ReadonlyArray<ServerProvider>),
+     ),
++    ...(input.isBuiltInAssistant !== undefined
++      ? { isBuiltInAssistant: input.isBuiltInAssistant }
++      : {}),
+     get streamChanges() {
+       return Stream.fromPubSub(changes);
+     },
+@@ -717,6 +728,10 @@ export const layer = <R>(input: {
+   readonly drivers: ReadonlyArray<AnyProviderDriver<R>>;
+   readonly configMap: ProviderInstanceConfigMap;
+   readonly blockedReason?: BlockedReason | undefined;
++  readonly isBuiltInAssistant?: (
++    instanceId: ProviderInstanceId,
++    driver: ProviderDriverKind,
++  ) => boolean;
+ }): Layer.Layer<
+   ProviderInstanceRegistry | ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
+   never,
+diff --git a/apps/server/src/provider/ProviderInstanceRegistryHydration.ts b/apps/server/src/provider/ProviderInstanceRegistryHydration.ts
+index 4b8bab39..618fba64 100644
+--- a/apps/server/src/provider/ProviderInstanceRegistryHydration.ts
++++ b/apps/server/src/provider/ProviderInstanceRegistryHydration.ts
+@@ -225,6 +225,10 @@ export const layer: Layer.Layer<
+       configMap: initialConfigMap,
+       blockedReason: (driver) =>
+         ManagedProviders.disallowedDriverReason(serverSettings.managedPolicy, driver),
++      isBuiltInAssistant: (instanceId, driver) =>
++        serverSettings.bundledPi !== undefined &&
++        instanceId === PI_INSTANCE_ID &&
++        driver === PI_DRIVER,
+     }).pipe(
+       Layer.provide(ProviderOrchestrationAdapterInfrastructure.layer),
+       Layer.provide(acpRegistryLayer),
+diff --git a/apps/server/src/provider/ProviderRegistry.ts b/apps/server/src/provider/ProviderRegistry.ts
+index 8ed2c96e..537c693d 100644
+--- a/apps/server/src/provider/ProviderRegistry.ts
++++ b/apps/server/src/provider/ProviderRegistry.ts
+@@ -1,4 +1,5 @@
+ import {
++  BUILT_IN_XTWORK_PI_INSTANCE_ID,
+   defaultInstanceIdForDriver,
+   isProviderWorkspaceSnapshotCurrent,
+   isProviderWorkspaceSnapshotPending,
+@@ -31,6 +32,7 @@ import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderL
+ import * as ModelManifest from "./ModelManifest.ts";
+ import { applyProviderCompatibility } from "./providerCompatibility.ts";
+ import * as ServerConfig from "../config.ts";
++import * as ServerSettings from "../serverSettings.ts";
+ import { refreshWindowsPath } from "../os-jank.ts";
+ import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
+ import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
+@@ -489,14 +491,36 @@ export const layer = Layer.effect(
+       ),
+     );
+     const initialManifest = yield* manifestService.current;
++    const serverSettingsOption = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
++    const isBuiltInAssistantSnapshot = (provider: ServerProvider): boolean =>
++      instanceRegistry.isBuiltInAssistant !== undefined
++        ? instanceRegistry.isBuiltInAssistant(provider.instanceId, provider.driver)
++        : Option.isSome(serverSettingsOption) &&
++          serverSettingsOption.value.bundledPi !== undefined &&
++          provider.instanceId === BUILT_IN_XTWORK_PI_INSTANCE_ID &&
++          provider.driver === "pi";
++    const stampBuiltInAssistant = (provider: ServerProvider): ServerProvider => {
++      if (isBuiltInAssistantSnapshot(provider)) {
++        return provider.isBuiltInAssistant === true
++          ? provider
++          : { ...provider, isBuiltInAssistant: true };
++      }
++      if (provider.isBuiltInAssistant === undefined) {
++        return provider;
++      }
++      const { isBuiltInAssistant: _isBuiltInAssistant, ...rest } = provider;
++      return rest;
++    };
+     const classifyCompatibility = (
+       provider: ServerProvider,
+       manifest: ModelManifest.ModelManifestData,
+     ) =>
+-      applyProviderCompatibility(
+-        provider,
+-        manifest.compatibility,
+-        ModelManifest.BUNDLED_MODEL_MANIFEST.compatibility,
++      stampBuiltInAssistant(
++        applyProviderCompatibility(
++          provider,
++          manifest.compatibility,
++          ModelManifest.BUNDLED_MODEL_MANIFEST.compatibility,
++        ),
+       );
+     const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>(
+       bootProviders.map((provider) => classifyCompatibility(provider, initialManifest)),
+@@ -531,6 +555,7 @@ export const layer = Layer.effect(
+       const {
+         workspaceSnapshots: _workspaceSnapshots,
+         workspaceRescannedAt: _workspaceRescannedAt,
++        isBuiltInAssistant: _isBuiltInAssistant,
+         ...machineProvider
+       } = provider;
+       yield* writeProviderStatusCache({ filePath, provider: machineProvider }).pipe(
 diff --git a/apps/server/src/scheduledTasks/ScheduledTaskService.ts b/apps/server/src/scheduledTasks/ScheduledTaskService.ts
-index 50df4491..795af911 100644
+index 50df4491..a57c1f45 100644
 --- a/apps/server/src/scheduledTasks/ScheduledTaskService.ts
 +++ b/apps/server/src/scheduledTasks/ScheduledTaskService.ts
 @@ -53,6 +53,10 @@ import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts
@@ -266,7 +546,7 @@ index 50df4491..795af911 100644
      const upsert: ScheduledTaskService["Service"]["upsert"] = Effect.fn(
        "ScheduledTaskService.upsert",
      )(function* (input) {
-@@ -1563,11 +1676,30 @@ export const layer = Layer.effect(
+@@ -1563,11 +1677,30 @@ export const layer = Layer.effect(
        // stored above the ceiling can be turned off before its mode is lowered. A task bound to a
        // thread runs in that thread's mode, which the orchestrator checks instead. Checked before
        // the save consumes a webhook secret.
@@ -297,7 +577,7 @@ index 50df4491..795af911 100644
        // Keep the existing next_run_at when the schedule itself is untouched:
        // editing a title or prompt must not postpone (or resurrect) a due
        // run — only schedule/enabled changes restart the clock.
-@@ -1662,10 +1794,10 @@ export const layer = Layer.effect(
+@@ -1662,10 +1795,10 @@ export const layer = Layer.effect(
          threadMode,
          workspaceStrategy,
          modelSelection: input.modelSelection,
@@ -311,7 +591,7 @@ index 50df4491..795af911 100644
          createdAt: existingTask?.createdAt ?? iso(now),
          updatedAt: iso(now),
          nextRunAt: scheduleUnchanged
-@@ -1710,6 +1842,18 @@ export const layer = Layer.effect(
+@@ -1710,6 +1843,18 @@ export const layer = Layer.effect(
        if (modeDenial !== undefined) {
          return yield* taskError(modeDenial, { taskId: input.id });
        }
@@ -331,16 +611,10 @@ index 50df4491..795af911 100644
        yield* requireFutureOnce(
          { enabled: input.enabled, schedule: existing.schedule },
 diff --git a/apps/server/src/serverRuntimeStartup.ts b/apps/server/src/serverRuntimeStartup.ts
-index 99961da4..13847aa5 100644
+index 99961da4..808393b9 100644
 --- a/apps/server/src/serverRuntimeStartup.ts
 +++ b/apps/server/src/serverRuntimeStartup.ts
-@@ -3,13 +3,16 @@ import {
-   DEFAULT_MODEL,
-   DEFAULT_PROVIDER_INTERACTION_MODE,
-   DEFAULT_SERVER_SETTINGS,
-+  isBuiltInXtworkAssistant,
-   isListedThreadLineage,
-   type ModelSelection,
+@@ -8,8 +8,10 @@ import {
    type Project,
    ProjectId,
    ProviderInstanceId,
@@ -351,7 +625,7 @@ index 99961da4..13847aa5 100644
  import { formatHostForUrl, isWildcardHost } from "@t3tools/shared/hostClassification";
  import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
  import * as Cause from "effect/Cause";
-@@ -294,17 +297,25 @@ const resolveAutoBootstrapWelcomeTargets = Effect.gen(function* () {
+@@ -294,17 +296,24 @@ const resolveAutoBootstrapWelcomeTargets = Effect.gen(function* () {
      if (existingThread === undefined) {
        const serverSettings = yield* ServerSettings.ServerSettingsService;
        const settings = yield* serverSettings.getSettings;
@@ -374,9 +648,8 @@ index 99961da4..13847aa5 100644
 +            configuredDefault: resolvedProjectSettings.defaultRuntimeMode,
 +            instanceId: modelSelection.instanceId,
 +            driver,
-+            supportedRuntimeModes: isBuiltInXtworkAssistant(modelSelection.instanceId, driver)
-+              ? PI_SUPPORTED_RUNTIME_MODES
-+              : undefined,
++            isBuiltInAssistant: serverSettings.bundledPi !== undefined,
++            supportedRuntimeModes: driver === "pi" ? PI_SUPPORTED_RUNTIME_MODES : undefined,
 +            maxRuntimeMode: serverSettings.managedPolicy?.limits?.maxRuntimeMode,
 +          }),
            workspaceStrategy: { type: "root" },
@@ -1579,7 +1852,7 @@ index 849ca0ec..47730a8d 100644
        resolveNewThreadModelSelectionOverride({
          projectDefaultSelection: projectDefaultModelSelection ?? null,
 diff --git a/packages/contracts/src/providerPolicy.ts b/packages/contracts/src/providerPolicy.ts
-index 1b94f43a..2f90a6d0 100644
+index 1b94f43a..6a57b77d 100644
 --- a/packages/contracts/src/providerPolicy.ts
 +++ b/packages/contracts/src/providerPolicy.ts
 @@ -30,6 +30,13 @@ export const RuntimeMode = Schema.Literals([
@@ -1596,25 +1869,32 @@ index 1b94f43a..2f90a6d0 100644
  
  const RUNTIME_MODE_RANK: Record<RuntimeMode, number> = {
    "approval-required": 0,
-@@ -42,6 +49,87 @@ const RUNTIME_MODE_RANK: Record<RuntimeMode, number> = {
+@@ -42,6 +49,96 @@ const RUNTIME_MODE_RANK: Record<RuntimeMode, number> = {
  export const isRuntimeModeAbove = (mode: RuntimeMode, ceiling: RuntimeMode | undefined): boolean =>
    ceiling !== undefined && RUNTIME_MODE_RANK[mode] > RUNTIME_MODE_RANK[ceiling];
  
 +export const isBuiltInXtworkAssistant = (
 +  instanceId: string | null | undefined,
 +  driver: string | null | undefined,
-+): boolean => instanceId === BUILT_IN_XTWORK_PI_INSTANCE_ID && driver === "pi";
++  isBuiltInAssistant?: boolean | null | undefined,
++): boolean =>
++  isBuiltInAssistant === true &&
++  instanceId === BUILT_IN_XTWORK_PI_INSTANCE_ID &&
++  driver === "pi";
 +
 +export function resolveDefaultRuntimeModeForAgent(input: {
 +  readonly configuredDefault: RuntimeMode | null | undefined;
 +  readonly instanceId: string | null | undefined;
 +  readonly driver: string | null | undefined;
++  readonly isBuiltInAssistant?: boolean | null | undefined;
 +  readonly supportedRuntimeModes?: ReadonlyArray<RuntimeMode> | undefined;
 +  readonly maxRuntimeMode?: RuntimeMode | undefined;
 +}): RuntimeMode {
 +  const desired: RuntimeMode =
 +    input.configuredDefault ??
-+    (isBuiltInXtworkAssistant(input.instanceId, input.driver) ? "full-access" : "auto");
++    (isBuiltInXtworkAssistant(input.instanceId, input.driver, input.isBuiltInAssistant)
++      ? "full-access"
++      : "auto");
 +  const upperBound: RuntimeMode =
 +    input.maxRuntimeMode !== undefined && isRuntimeModeAbove(desired, input.maxRuntimeMode)
 +      ? input.maxRuntimeMode
@@ -1640,6 +1920,7 @@ index 1b94f43a..2f90a6d0 100644
 +  targets: ReadonlyArray<{
 +    readonly instanceId: string | null | undefined;
 +    readonly driver: string | null | undefined;
++    readonly isBuiltInAssistant?: boolean | null | undefined;
 +    readonly supportedRuntimeModes?: ReadonlyArray<RuntimeMode> | undefined;
 +  }>,
 +  options: {
@@ -1654,6 +1935,7 @@ index 1b94f43a..2f90a6d0 100644
 +      configuredDefault: options.configuredDefault,
 +      instanceId: target.instanceId,
 +      driver: target.driver,
++      isBuiltInAssistant: target.isBuiltInAssistant,
 +      supportedRuntimeModes: target.supportedRuntimeModes,
 +      maxRuntimeMode: options.maxRuntimeMode,
 +    });
@@ -1684,6 +1966,18 @@ index 1b94f43a..2f90a6d0 100644
  export const ProviderInteractionMode = Schema.Literals(["default", "plan"]);
  export type ProviderInteractionMode = typeof ProviderInteractionMode.Type;
  export const DEFAULT_PROVIDER_INTERACTION_MODE: ProviderInteractionMode = "default";
+diff --git a/packages/contracts/src/server.ts b/packages/contracts/src/server.ts
+index 9d751fec..a53abe20 100644
+--- a/packages/contracts/src/server.ts
++++ b/packages/contracts/src/server.ts
+@@ -223,6 +223,7 @@ export const ServerProvider = Schema.Struct({
+   // Only instanceId is stable enough for provider routing.
+   instanceId: ProviderInstanceId,
+   driver: ProviderDriverKind,
++  isBuiltInAssistant: Schema.optional(Schema.Boolean),
+   displayName: Schema.optional(TrimmedNonEmptyString),
+   accentColor: Schema.optional(TrimmedNonEmptyString),
+   // Validate driver-supplied remote icons against the driver's trusted origin.
 diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
 index cbeaa784..0c3e7431 100644
 --- a/packages/contracts/src/settings.ts

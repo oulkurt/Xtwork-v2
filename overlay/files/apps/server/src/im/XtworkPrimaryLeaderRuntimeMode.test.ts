@@ -38,6 +38,7 @@ interface DispatchedCreate {
 function makeProvider(overrides: {
   readonly instanceId: string;
   readonly driver: string;
+  readonly isBuiltInAssistant?: boolean;
   readonly enabled?: boolean;
   readonly installed?: boolean;
   readonly availability?: "available" | "unavailable" | undefined;
@@ -51,6 +52,9 @@ function makeProvider(overrides: {
     instanceId: ProviderInstanceId.make(overrides.instanceId),
     driver: ProviderDriverKind.make(overrides.driver),
     provider: ProviderDriverKind.make(overrides.driver),
+    ...(overrides.isBuiltInAssistant !== undefined
+      ? { isBuiltInAssistant: overrides.isBuiltInAssistant }
+      : {}),
     displayName: overrides.instanceId,
     enabled: overrides.enabled ?? true,
     installed: overrides.installed ?? true,
@@ -78,6 +82,7 @@ async function withPrimaryLeaderHarness(
   options: {
     readonly settings?: Partial<ServerSettings>;
     readonly omitServerSettings?: boolean;
+    readonly hasBundledPi?: boolean;
     readonly settingsFailure?: string;
     readonly maxRuntimeMode?: RuntimeMode;
     readonly providers?: ReadonlyArray<ServerProvider>;
@@ -146,6 +151,7 @@ async function withPrimaryLeaderHarness(
           }),
         };
         const fakeServerSettings = {
+          bundledPi: options.hasBundledPi === false ? undefined : ({} as never),
           getSettings: options.settingsFailure
             ? Effect.fail(imError(options.settingsFailure))
             : Effect.succeed(effectiveSettings),
@@ -231,6 +237,7 @@ describe("primary local navigator runtimeMode defaults and fail-closed boundarie
           makeProvider({
             instanceId: PI_INSTANCE_ID,
             driver: PI_DRIVER,
+            isBuiltInAssistant: true,
             supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
           }),
         ],
@@ -301,6 +308,7 @@ describe("primary local navigator runtimeMode defaults and fail-closed boundarie
           makeProvider({
             instanceId: PI_INSTANCE_ID,
             driver: PI_DRIVER,
+            isBuiltInAssistant: true,
             supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
             models: [{ slug: "default", name: "Default" }],
           }),
@@ -331,6 +339,7 @@ describe("primary local navigator runtimeMode defaults and fail-closed boundarie
           makeProvider({
             instanceId: PI_INSTANCE_ID,
             driver: PI_DRIVER,
+            isBuiltInAssistant: true,
             enabled: true,
             installed: true,
             omitAvailability: true,
@@ -480,6 +489,47 @@ describe("primary local navigator runtimeMode defaults and fail-closed boundarie
         expect(createdThreads[0]?.runtimeMode).toBe("approval-required");
       },
     );
+
+    await withPrimaryLeaderHarness(
+      {
+        hasBundledPi: false,
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+            models: [{ slug: "xtwork/standard", name: "Standard" }],
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const res = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-imported-ext-xtworkpi",
+          name: "小瞳",
+        });
+        expect(res.status).toBe(200);
+        expect(createdThreads[0]?.runtimeMode).toBe("approval-required");
+      },
+    );
+
+    await withPrimaryLeaderHarness(
+      {
+        hasBundledPi: false,
+        settings: {
+          providerInstances: {
+            [PI_INSTANCE_ID]: { driver: PI_DRIVER, enabled: true },
+          },
+        },
+      },
+      async ({ callApi, createdThreads }) => {
+        const res = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-imported-ext-xtworkpi-settings-only",
+          name: "小瞳",
+        });
+        expect(res.status).toBe(200);
+        expect(createdThreads[0]?.runtimeMode).toBe("approval-required");
+      },
+    );
   });
 
   it("enforces org ceilings, project explicit defaults, invalid modelSelection 400, and fail-closed on read errors", async () => {
@@ -491,6 +541,7 @@ describe("primary local navigator runtimeMode defaults and fail-closed boundarie
           makeProvider({
             instanceId: PI_INSTANCE_ID,
             driver: PI_DRIVER,
+            isBuiltInAssistant: true,
             supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
           }),
         ],

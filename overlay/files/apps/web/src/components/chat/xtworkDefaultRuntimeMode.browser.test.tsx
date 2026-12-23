@@ -49,6 +49,7 @@ const KIRO_MODES: ReadonlyArray<RuntimeMode> = ["approval-required", "full-acces
 function makeEntry(input: {
   readonly instanceId: string;
   readonly driverKind: string;
+  readonly isBuiltInAssistant?: boolean;
   readonly supportedRuntimeModes?: ReadonlyArray<RuntimeMode>;
   readonly modelSlug: string;
 }): ProviderInstanceEntry {
@@ -56,6 +57,9 @@ function makeEntry(input: {
     instanceId: ProviderInstanceId.make(input.instanceId),
     driver: ProviderDriverKind.make(input.driverKind),
     provider: ProviderDriverKind.make(input.driverKind),
+    ...(input.isBuiltInAssistant !== undefined
+      ? { isBuiltInAssistant: input.isBuiltInAssistant }
+      : {}),
     displayName: input.instanceId,
     enabled: true,
     installed: true,
@@ -187,6 +191,7 @@ describe("single-agent permissions menu and multi-model fanout defaults", () => 
     const piEntry = makeEntry({
       instanceId: "xtworkPi",
       driverKind: "pi",
+      isBuiltInAssistant: true,
       supportedRuntimeModes: PI_MODES,
       modelSlug: "xtwork/standard",
     });
@@ -365,6 +370,7 @@ describe("single-agent permissions menu and multi-model fanout defaults", () => 
     const piEntry = makeEntry({
       instanceId: "xtworkPi",
       driverKind: "pi",
+      isBuiltInAssistant: true,
       supportedRuntimeModes: PI_MODES,
       modelSlug: "xtwork/standard",
     });
@@ -409,6 +415,7 @@ describe("single-agent permissions menu and multi-model fanout defaults", () => 
           configuredDefault: null,
           instanceId: entry.instanceId,
           driver: entry.driverKind,
+          isBuiltInAssistant: entry.snapshot.isBuiltInAssistant,
           supportedRuntimeModes: entry.snapshot.supportedRuntimeModes,
         }),
       }));
@@ -416,6 +423,7 @@ describe("single-agent permissions menu and multi-model fanout defaults", () => 
         entries.map((entry) => ({
           instanceId: entry.instanceId,
           driver: entry.driverKind,
+          isBuiltInAssistant: entry.snapshot.isBuiltInAssistant,
           supportedRuntimeModes: entry.snapshot.supportedRuntimeModes,
         })),
         { configuredDefault: null },

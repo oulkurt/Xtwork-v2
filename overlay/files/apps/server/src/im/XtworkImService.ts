@@ -1602,8 +1602,10 @@ const resolvePrimaryLeaderLaunchDefaults = Effect.fnUntraced(function* (
     configuredDefault = leaderProjectDefault ?? scratchDefault;
   }
 
+  const hasBundledPi = service.serverSettings?.bundledPi !== undefined;
   let driver: string | null = null;
   let supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined;
+  let isBuiltInAssistant = false;
   const configuredInstance = settings.providerInstances[modelSelection.instanceId];
   if (
     configuredInstance !== undefined &&
@@ -1625,6 +1627,7 @@ const resolvePrimaryLeaderLaunchDefaults = Effect.fnUntraced(function* (
     }
     driver = providerSnapshot.driver;
     supportedRuntimeModes = providerSnapshot.supportedRuntimeModes;
+    isBuiltInAssistant = hasBundledPi && providerSnapshot.isBuiltInAssistant === true;
     if (modelSelection.instanceId === PI_INSTANCE_ID && driver !== PI_DRIVER) {
       return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
     }
@@ -1639,14 +1642,16 @@ const resolvePrimaryLeaderLaunchDefaults = Effect.fnUntraced(function* (
     if (modelSelection.instanceId === PI_INSTANCE_ID && driver !== PI_DRIVER) {
       return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
     }
+    isBuiltInAssistant = hasBundledPi;
     supportedRuntimeModes =
-      modelSelection.instanceId === PI_INSTANCE_ID ? PI_SUPPORTED_RUNTIME_MODES : undefined;
+      driver === PI_DRIVER ? PI_SUPPORTED_RUNTIME_MODES : undefined;
   }
 
   const runtimeMode = resolveDefaultRuntimeModeForAgent({
     configuredDefault,
     instanceId: modelSelection.instanceId,
     driver,
+    isBuiltInAssistant,
     supportedRuntimeModes,
     maxRuntimeMode: service.serverSettings?.managedPolicy?.limits?.maxRuntimeMode,
   });

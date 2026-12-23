@@ -26,15 +26,18 @@ describe("xtwork default runtime mode policy", () => {
     expect(decode({ defaultRuntimeMode: "full-access" }).defaultRuntimeMode).toBe("full-access");
   });
 
-  it("identifies only built-in xtworkPi with explicit pi driver as built-in assistant", () => {
-    expect(isBuiltInXtworkAssistant("xtworkPi", "pi")).toBe(true);
-    expect(isBuiltInXtworkAssistant("xtworkPi", null)).toBe(false);
-    expect(isBuiltInXtworkAssistant("xtworkPi", undefined)).toBe(false);
-    expect(isBuiltInXtworkAssistant("pi", "pi")).toBe(false);
-    expect(isBuiltInXtworkAssistant("pi-custom", "pi")).toBe(false);
-    expect(isBuiltInXtworkAssistant("xtworkPi", "codex")).toBe(false);
-    expect(isBuiltInXtworkAssistant("codex", "codex")).toBe(false);
-    expect(isBuiltInXtworkAssistant(null, "pi")).toBe(false);
+  it("identifies only host-verified built-in xtworkPi with explicit pi driver as built-in assistant", () => {
+    expect(isBuiltInXtworkAssistant("xtworkPi", "pi", true)).toBe(true);
+    expect(isBuiltInXtworkAssistant("xtworkPi", "pi")).toBe(false);
+    expect(isBuiltInXtworkAssistant("xtworkPi", "pi", false)).toBe(false);
+    expect(isBuiltInXtworkAssistant("xtworkPi", "pi", null)).toBe(false);
+    expect(isBuiltInXtworkAssistant("xtworkPi", null, true)).toBe(false);
+    expect(isBuiltInXtworkAssistant("xtworkPi", undefined, true)).toBe(false);
+    expect(isBuiltInXtworkAssistant("pi", "pi", true)).toBe(false);
+    expect(isBuiltInXtworkAssistant("pi-custom", "pi", true)).toBe(false);
+    expect(isBuiltInXtworkAssistant("xtworkPi", "codex", true)).toBe(false);
+    expect(isBuiltInXtworkAssistant("codex", "codex", true)).toBe(false);
+    expect(isBuiltInXtworkAssistant(null, "pi", true)).toBe(false);
   });
 
   it("resolves built-in xtworkPi to full-access, Codex/supported agents to auto, and others conservatively", () => {
@@ -43,9 +46,29 @@ describe("xtwork default runtime mode policy", () => {
         configuredDefault: null,
         instanceId: "xtworkPi",
         driver: "pi",
+        isBuiltInAssistant: true,
         supportedRuntimeModes: PI_MODES,
       }),
     ).toBe("full-access");
+
+    expect(
+      resolveDefaultRuntimeModeForAgent({
+        configuredDefault: null,
+        instanceId: "xtworkPi",
+        driver: "pi",
+        isBuiltInAssistant: false,
+        supportedRuntimeModes: PI_MODES,
+      }),
+    ).toBe("approval-required");
+
+    expect(
+      resolveDefaultRuntimeModeForAgent({
+        configuredDefault: null,
+        instanceId: "xtworkPi",
+        driver: "pi",
+        supportedRuntimeModes: PI_MODES,
+      }),
+    ).toBe("approval-required");
 
     expect(
       resolveDefaultRuntimeModeForAgent({
@@ -108,6 +131,7 @@ describe("xtwork default runtime mode policy", () => {
         configuredDefault: "approval-required",
         instanceId: "xtworkPi",
         driver: "pi",
+        isBuiltInAssistant: true,
         supportedRuntimeModes: PI_MODES,
       }),
     ).toBe("approval-required");
@@ -117,6 +141,7 @@ describe("xtwork default runtime mode policy", () => {
         configuredDefault: null,
         instanceId: "xtworkPi",
         driver: "pi",
+        isBuiltInAssistant: true,
         supportedRuntimeModes: PI_MODES,
         maxRuntimeMode: "auto",
       }),
@@ -127,6 +152,7 @@ describe("xtwork default runtime mode policy", () => {
         configuredDefault: null,
         instanceId: "xtworkPi",
         driver: "pi",
+        isBuiltInAssistant: true,
         supportedRuntimeModes: PI_MODES,
         maxRuntimeMode: "approval-required",
       }),
@@ -166,6 +192,7 @@ describe("xtwork default runtime mode policy", () => {
         configuredDefault: null,
         instanceId: "xtworkPi",
         driver: null,
+        isBuiltInAssistant: true,
         supportedRuntimeModes: PI_MODES,
       }),
     ).toBe("approval-required");
@@ -175,7 +202,12 @@ describe("xtwork default runtime mode policy", () => {
     expect(
       resolveFanoutPreviewRuntimeMode(
         [
-          { instanceId: "xtworkPi", driver: "pi", supportedRuntimeModes: PI_MODES },
+          {
+            instanceId: "xtworkPi",
+            driver: "pi",
+            isBuiltInAssistant: true,
+            supportedRuntimeModes: PI_MODES,
+          },
           { instanceId: "codex", driver: "codex" },
         ],
         { configuredDefault: null },
@@ -185,7 +217,27 @@ describe("xtwork default runtime mode policy", () => {
     expect(
       resolveFanoutPreviewRuntimeMode(
         [
-          { instanceId: "xtworkPi", driver: "pi", supportedRuntimeModes: PI_MODES },
+          {
+            instanceId: "xtworkPi",
+            driver: "pi",
+            isBuiltInAssistant: false,
+            supportedRuntimeModes: PI_MODES,
+          },
+          { instanceId: "codex", driver: "codex" },
+        ],
+        { configuredDefault: null },
+      ),
+    ).toBe("approval-required");
+
+    expect(
+      resolveFanoutPreviewRuntimeMode(
+        [
+          {
+            instanceId: "xtworkPi",
+            driver: "pi",
+            isBuiltInAssistant: true,
+            supportedRuntimeModes: PI_MODES,
+          },
           { instanceId: "codex", driver: "codex" },
           { instanceId: "kiro", driver: "kiro", supportedRuntimeModes: KIRO_MODES },
         ],
