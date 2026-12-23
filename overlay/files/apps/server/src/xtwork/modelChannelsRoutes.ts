@@ -138,6 +138,9 @@ function mapActionError(error: unknown): {
   if (message.includes("找不到模型渠道")) {
     return { status: 404, message, code: "CHANNEL_NOT_FOUND" };
   }
+  if (code === "COMPANY_ACCESS_REVOKE_FAILED") {
+    return { status: 500, message, code };
+  }
   if (message.includes("已保留当前") || message.includes("已中止并保留原状态")) {
     return { status: 500, message, code: "SECRET_DELETE_FAILED" };
   }
@@ -561,22 +564,45 @@ export const serveModelChannels = Effect.fnUntraced(function* (service: ModelCha
   if (action === "company/sync") {
     const selectDefault = body.selectDefault === true;
     return yield* tryPromiseAction(() => service.manager.syncCompanyModels(selectDefault)).pipe(
-      Effect.tap(() => service.reconcileNow()),
+      Effect.ensuring(service.reconcileNow()),
       Effect.match({
-        onSuccess: (result) => jsonResponse({ ...result, state: service.manager.getState() }),
+        onSuccess: (result) => {
+          const state = service.manager.getState();
+          const syncError =
+            result.state.error?.trim() ||
+            (result.state.phase !== "signed-in" || !state.companyAccess.eligible
+              ? "公司授权已失效，已退出登录。"
+              : null);
+          const ok =
+            syncError === null &&
+            result.state.phase === "signed-in" &&
+            state.companyAccess.eligible;
+          return jsonResponse({
+            ok,
+            ...(syncError ? { syncError } : {}),
+            models: result.models,
+            state,
+          });
+        },
         onFailure: (mapped) =>
-          errorResponse(mapped.message, mapped.status, mapped.code ? { code: mapped.code } : undefined),
+          errorResponse(mapped.message, mapped.status, {
+            ...(mapped.code ? { code: mapped.code } : {}),
+            state: service.manager.getState(),
+          }),
       }),
     );
   }
 
   if (action === "company/logout") {
     return yield* tryPromiseAction(() => service.manager.logoutCompany()).pipe(
-      Effect.tap(() => service.reconcileNow()),
+      Effect.ensuring(service.reconcileNow()),
       Effect.match({
         onSuccess: (state) => jsonResponse({ loggedOut: true, state }),
         onFailure: (mapped) =>
-          errorResponse(mapped.message, mapped.status, mapped.code ? { code: mapped.code } : undefined),
+          errorResponse(mapped.message, mapped.status, {
+            ...(mapped.code ? { code: mapped.code } : {}),
+            state: service.manager.getState(),
+          }),
       }),
     );
   }

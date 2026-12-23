@@ -6,6 +6,11 @@ import { render } from "../../../test/render";
 import { ProviderStatusBanner } from "../chat/ProviderStatusBanner";
 import { isXtworkZeroChannelStatus } from "../chat/XtworkZeroChannelBanner";
 import { SidebarProvider } from "../ui/sidebar";
+import { ToastProvider } from "../ui/toast";
+import {
+  resetModelChannelsStoreForTests,
+  syncCompanyModelsFromClient,
+} from "../xtwork/modelChannelsStore";
 import { SettingsSidebarNav } from "./SettingsSidebarNav";
 import {
   XtworkModelChannelsSettings,
@@ -32,6 +37,7 @@ vi.mock("../../hooks/useDeveloperFeatures", () => ({
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  resetModelChannelsStoreForTests();
 });
 
 const SAMPLE_CATALOG: ProviderCapabilitySpecView[] = [
@@ -1121,4 +1127,159 @@ it("hides company team channel and WeCom QR login for ordinary users and on load
   await expect.element(page.getByRole("button", { name: "企业微信扫码登录" })).not.toBeInTheDocument();
   expect(document.body.textContent ?? "").not.toMatch(/公司团队|企业微信|小瞳 Work 团队账号/);
   expect(requestedPaths.some((path) => path.startsWith("company/"))).toBe(false);
+});
+
+it("refreshes authoritative state with retryable logout on revoke write failure and reports 401/403 sync failure instead of success", async () => {
+  stubDesktopBridge();
+  const member = { subject: "u-err", name: "测试成员", userId: 7, username: "testmember" };
+  const teamChannel: RedactedChannelView = {
+    id: "xiaotong-work-team",
+    name: "小瞳 Work 团队模型",
+    provider: "company-team",
+    baseUrl: "https://llm-api.sci-it.com/v1",
+    enabled: true,
+    mixEnabled: true,
+    models: [{ id: "deepseek-flash", name: "DeepSeek Flash", enabled: true }],
+    hasCredentials: true,
+    isTeamChannel: true,
+    immutableFields: ["provider", "baseUrl", "apiKey"],
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  let currentState = makeBaseState({
+    companyAccess: { eligible: true, revision: 1 },
+    companyAuth: { revision: 2, phase: "signed-in", member },
+    channels: [teamChannel],
+    defaultModelSlug: "xiaotong-work-team/deepseek-flash",
+    enabledModelCount: 1,
+    zeroChannelState: false,
+  });
+  let logoutAttempts = 0;
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const path = new URL(url, "http://localhost").pathname.replace(/^\/api\/xtwork\/channels\//, "");
+      if (path === "state") {
+        return new Response(JSON.stringify(currentState), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "company/logout" && init?.method === "POST") {
+        logoutAttempts += 1;
+        if (logoutAttempts === 1) {
+          currentState = makeBaseState({
+            companyAccess: { eligible: true, revision: 1 },
+            companyAuth: {
+              revision: 3,
+              phase: "signed-out",
+              error: "已清除本机凭据，但未能保存退出状态，请重试退出。",
+            },
+            channels: [],
+            defaultModelSlug: null,
+            enabledModelCount: 0,
+            zeroChannelState: true,
+          });
+          return new Response(
+            JSON.stringify({
+              error: "已清除本机凭据，但未能保存退出状态，请重试退出。",
+              code: "COMPANY_ACCESS_REVOKE_FAILED",
+              state: currentState,
+            }),
+            { status: 500, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        currentState = makeBaseState({
+          companyAccess: { eligible: false, revision: 2 },
+          companyAuth: { revision: 4, phase: "signed-out" },
+          catalog: SAMPLE_CATALOG.filter((spec) => spec.category !== "company"),
+          channels: [],
+          defaultModelSlug: null,
+          enabledModelCount: 0,
+          zeroChannelState: true,
+        });
+        return new Response(JSON.stringify({ loggedOut: true, state: currentState }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "company/sync" && init?.method === "POST") {
+        currentState = makeBaseState({
+          companyAccess: { eligible: false, revision: 3 },
+          companyAuth: { revision: 5, phase: "signed-out" },
+          catalog: SAMPLE_CATALOG.filter((spec) => spec.category !== "company"),
+          channels: [],
+          defaultModelSlug: null,
+          enabledModelCount: 0,
+          zeroChannelState: true,
+        });
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            syncError: "公司登录已失效，请重新扫码登录。",
+            models: [],
+            state: currentState,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify(currentState), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }),
+  );
+
+  await page.viewport(1280, 900);
+  {
+    await using _screen = await render(
+      <ToastProvider>
+        <XtworkModelChannelsSettings />
+      </ToastProvider>,
+      { router: "/settings/channels" },
+    );
+
+    await expect.element(page.getByTestId("company-team-channel-card")).toBeVisible();
+    await page.getByRole("button", { name: "退出登录" }).click();
+    await page.getByRole("button", { name: "确认退出登录" }).click();
+
+    await expect.element(page.getByTestId("company-auth-error")).toHaveTextContent(
+      "已清除本机凭据，但未能保存退出状态，请重试退出。",
+    );
+    await expect.element(page.getByTestId("company-team-channel-card")).not.toBeInTheDocument();
+    await expect.element(page.getByTestId("company-retry-logout-btn")).toBeVisible();
+
+    await page.getByTestId("company-retry-logout-btn").click();
+    await expect.element(page.getByText("公司团队渠道")).not.toBeInTheDocument();
+    expect(logoutAttempts).toBe(2);
+  }
+
+  currentState = makeBaseState({
+    companyAccess: { eligible: true, revision: 2 },
+    companyAuth: { revision: 4, phase: "signed-in", member },
+    channels: [teamChannel],
+    defaultModelSlug: "xiaotong-work-team/deepseek-flash",
+    enabledModelCount: 1,
+    zeroChannelState: false,
+  });
+  {
+    await using _screen = await render(
+      <ToastProvider>
+        <XtworkModelChannelsSettings />
+      </ToastProvider>,
+      { router: "/settings/channels" },
+    );
+
+    await expect.element(page.getByTestId("company-team-channel-card")).toBeVisible();
+    await page.getByRole("button", { name: "同步模型" }).click();
+    await expect.element(page.getByText("公司团队渠道")).not.toBeInTheDocument();
+    await expect.element(page.getByText("公司登录已失效，请重新扫码登录。")).toBeVisible();
+    expect(document.body.textContent ?? "").not.toContain("已同步");
+  }
+
+  const clientOutcome = await syncCompanyModelsFromClient();
+  expect(clientOutcome.ok).toBe(false);
+  expect(clientOutcome.error).toBe("公司登录已失效，请重新扫码登录。");
 });

@@ -596,5 +596,108 @@ describe("evaluateModelReadiness", () => {
     } finally {
       resetModelChannelsStoreForTests();
     }
+
+    const remoteCompanyEntry = makeProviderEntry({
+      status: "ready",
+      models: [
+        makeModel("default", "小瞳 默认"),
+        makeModel("xiaotong-work-team/deepseek-flash", "DeepSeek Flash", "xiaotong-work-team"),
+      ],
+    });
+    const remoteCompanyReady = evaluateModelReadiness({
+      selectedProviderEntry: remoteCompanyEntry,
+      selectedModel: "xiaotong-work-team/deepseek-flash",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState({
+        companyAccess: { eligible: false, revision: 0 },
+        enabledModelCount: 0,
+        zeroChannelState: true,
+      }),
+      channelsLoaded: true,
+      isPrimaryDesktop: false,
+      lang: "zh",
+    });
+    expect(remoteCompanyReady.ready).toBe(true);
+    expect(remoteCompanyReady.kind).toBe("ready");
+
+    const localEligibleChannels = makeChannelsState({
+      companyAccess: { eligible: true, revision: 1 },
+      companyAuth: {
+        phase: "signed-in",
+        revision: 2,
+        member: { subject: "u1", userId: 1, name: "Mizu", username: "mizu" },
+      },
+      channels: [
+        {
+          id: "xiaotong-work-team",
+          name: "公司团队",
+          provider: "company-team",
+          baseUrl: "https://llm-api.sci-it.com/v1",
+          enabled: true,
+          hasCredentials: true,
+          isTeamChannel: true,
+          mixEnabled: true,
+          immutableFields: ["provider", "baseUrl", "apiKey"],
+          createdAt: 1,
+          updatedAt: 1,
+          models: [{ id: "deepseek-flash", name: "DeepSeek Flash", enabled: true }],
+        },
+      ],
+      defaultModelSlug: "xiaotong-work-team/deepseek-flash",
+      enabledModelCount: 1,
+      zeroChannelState: false,
+    });
+
+    const remoteWithoutCompanyBlocked = evaluateModelReadiness({
+      selectedProviderEntry: remoteReadyEntry,
+      selectedModel: "xiaotong-work-team/deepseek-flash",
+      providerCatalogKnown: true,
+      channelsState: localEligibleChannels,
+      channelsLoaded: true,
+      isPrimaryDesktop: false,
+      lang: "zh",
+    });
+    expect(remoteWithoutCompanyBlocked.ready).toBe(false);
+    expect(remoteWithoutCompanyBlocked.kind).toBe("selected-model-unavailable");
+    expect(remoteWithoutCompanyBlocked.action).toBe("pick-model");
+    expect(remoteWithoutCompanyBlocked.shortReason).not.toMatch(/企业微信|工牌|公司/);
+
+    const remoteCustomSpoofBlocked = evaluateModelReadiness({
+      selectedProviderEntry: makeProviderEntry({
+        status: "ready",
+        models: [
+          makeModel("default", "小瞳 默认"),
+          {
+            slug: "xiaotong-work-team/deepseek-flash",
+            name: "Spoofed",
+            isCustom: true,
+            capabilities: null,
+          },
+        ],
+      }),
+      selectedModel: "xiaotong-work-team/deepseek-flash",
+      providerCatalogKnown: true,
+      channelsState: localEligibleChannels,
+      channelsLoaded: true,
+      isPrimaryDesktop: false,
+      lang: "zh",
+    });
+    expect(remoteCustomSpoofBlocked.ready).toBe(false);
+    expect(remoteCustomSpoofBlocked.kind).toBe("selected-model-unavailable");
+    expect(remoteCustomSpoofBlocked.action).toBe("pick-model");
+
+    const primaryUnknownChannelsBlocked = evaluateModelReadiness({
+      selectedProviderEntry: remoteCompanyEntry,
+      selectedModel: "xiaotong-work-team/deepseek-flash",
+      providerCatalogKnown: true,
+      channelsState: null,
+      channelsLoaded: false,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(primaryUnknownChannelsBlocked.ready).toBe(false);
+    expect(primaryUnknownChannelsBlocked.kind).toBe("selected-model-unavailable");
+    expect(primaryUnknownChannelsBlocked.action).toBe("pick-model");
+    expect(primaryUnknownChannelsBlocked.shortReason).not.toMatch(/企业微信|工牌|公司/);
   });
 });

@@ -1,6 +1,10 @@
 import { useEffect, useSyncExternalStore } from "react";
 import type { ModelChannelsStateView } from "../settings/XtworkModelChannelsSettings";
-import { loadModelChannels, syncCompanyModels } from "./modelChannelsApi";
+import {
+  loadModelChannels,
+  resolveCompanySyncOutcome,
+  syncCompanyModels,
+} from "./modelChannelsApi";
 
 export const MODEL_CHANNELS_CHANGED_EVENT = "xtwork:model-channels-changed";
 
@@ -125,7 +129,8 @@ export async function syncCompanyModelsFromClient(): Promise<{
   try {
     const result = await syncCompanyModels();
     const nextState = result.state;
-    const syncError = nextState.companyAuth.error?.trim() || null;
+    const outcome = resolveCompanySyncOutcome(result);
+    const eligible = nextState.companyAccess?.eligible === true;
     setSnapshot({
       ...snapshot,
       state: nextState,
@@ -133,20 +138,29 @@ export async function syncCompanyModelsFromClient(): Promise<{
       loading: false,
       loadError: null,
       syncingCompany: false,
-      lastSyncError: syncError,
+      lastSyncError: eligible ? outcome.error : null,
       version: snapshot.version + 1,
     });
     emitModelChannelsChanged();
-    return { ok: syncError === null, state: nextState, error: syncError };
+    return { ok: outcome.ok, state: nextState, error: outcome.error };
   } catch (cause) {
     const message = cause instanceof Error ? cause.message : "同步公司模型失败，请稍后重试。";
+    const refreshed = await loadModelChannels(new AbortController().signal).catch(() => null);
+    const nextState = refreshed ?? snapshot.state;
+    const eligible = nextState?.companyAccess?.eligible === true;
     setSnapshot({
       ...snapshot,
+      state: nextState,
+      loaded: refreshed ? true : snapshot.loaded,
+      loading: false,
       syncingCompany: false,
-      lastSyncError: message,
+      lastSyncError: eligible ? message : null,
       version: snapshot.version + 1,
     });
-    return { ok: false, state: snapshot.state, error: message };
+    if (refreshed) {
+      emitModelChannelsChanged();
+    }
+    return { ok: false, state: nextState, error: message };
   }
 }
 

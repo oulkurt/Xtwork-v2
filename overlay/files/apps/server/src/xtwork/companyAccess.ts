@@ -120,13 +120,7 @@ export class CompanyAccessStore {
       if (!this.loaded) {
         await this.initializeLocked(false);
       }
-      const next: CompanyAccessSnapshot = {
-        eligible: false,
-        revision: this.state.revision + 1,
-      };
-      this.state = next;
-      await writeCompanyAccessFile(this.filePath, next, this.now());
-      return this.getState();
+      return await this.writeLocked(false);
     });
   }
 

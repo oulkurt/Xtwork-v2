@@ -98,8 +98,32 @@ export function cancelCompanyLogin(loginRevision?: number) {
   });
 }
 
+export interface SyncCompanyModelsResponse {
+  readonly ok?: boolean;
+  readonly syncError?: string;
+  readonly state: ModelChannelsStateView;
+  readonly models: ReadonlyArray<ChannelModelView>;
+}
+
+export function resolveCompanySyncOutcome(result: SyncCompanyModelsResponse): {
+  readonly ok: boolean;
+  readonly error: string | null;
+} {
+  const eligible = result.state.companyAccess?.eligible === true;
+  const signedIn = result.state.companyAuth.phase === "signed-in";
+  const explicitError =
+    result.syncError?.trim() || result.state.companyAuth.error?.trim() || null;
+  if (explicitError) {
+    return { ok: false, error: explicitError };
+  }
+  if (result.ok === false || !eligible || !signedIn) {
+    return { ok: false, error: "授权状态已失效，未能同步模型。" };
+  }
+  return { ok: true, error: null };
+}
+
 export function syncCompanyModels(signal?: AbortSignal) {
-  return channelsApi<{ state: ModelChannelsStateView; models: ReadonlyArray<ChannelModelView> }>(
+  return channelsApi<SyncCompanyModelsResponse>(
     "company/sync",
     { method: "POST", body: { selectDefault: false }, ...(signal ? { signal } : {}) },
   );

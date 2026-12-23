@@ -349,11 +349,14 @@ export function evaluateModelReadiness(
   const matchedCatalogModel = realModels.find((item) => item.slug === slug);
 
   if (slug.startsWith(COMPANY_CHANNEL_PREFIX)) {
-    const granted =
-      companyEligible &&
-      Boolean(matchedCatalogModel) &&
-      !input.companyBlocked &&
-      (channelsState === null || companyModelGranted(channelsState, slug));
+    const catalogCompanyModel = Boolean(matchedCatalogModel && !matchedCatalogModel.isCustom);
+    const granted = isPrimaryDesktop
+      ? companyEligible &&
+        catalogCompanyModel &&
+        !input.companyBlocked &&
+        channelsState !== null &&
+        companyModelGranted(channelsState, slug)
+      : catalogCompanyModel && !input.companyBlocked;
     if (!granted) {
       if (companyEligible && companyAuth?.phase === "signed-in" && syncError) {
         return blocked(

@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -504,5 +504,96 @@ describe("Xtwork Model Channels HTTP routes (ADR-012 §2, §3.1–§3.4)", () =>
     });
     expect(postLogoutLogin.status).toBe(403);
     expect(postLogoutLogin.body.code).toBe(COMPANY_ACCESS_REQUIRED_CODE);
+
+    for (const statusCode of [401, 403] as const) {
+      const syncDir = createTempDir();
+      const syncSecrets = memorySecrets();
+      await syncSecrets.set(
+        "company:xiaotong-work-team",
+        JSON.stringify({
+          apiKey: "sk-expired-sync-1234",
+          member: { subject: `s-sync-${statusCode}`, name: "同步成员", userId: 4, username: "syncuser" },
+        }),
+      );
+      let syncReconciles = 0;
+      const syncManager = new ChannelManager({
+        dataDir: syncDir,
+        secretStore: syncSecrets,
+        fetchImpl: async () => new Response(JSON.stringify({ error: "denied" }), { status: statusCode }),
+      });
+      await syncManager.initialize();
+      const syncService: ModelChannelsService = {
+        manager: syncManager,
+        reconcileNow: () =>
+          Effect.sync(() => {
+            syncReconciles += 1;
+          }),
+      };
+      const syncRes = await invokeRoute(syncService, {
+        method: "POST",
+        path: "/api/xtwork/channels/company/sync",
+        token: "desktop-tok",
+        body: { selectDefault: false },
+      });
+      expect(syncRes.status).toBe(200);
+      expect(syncRes.body.ok).toBe(false);
+      expect(typeof syncRes.body.syncError).toBe("string");
+      expect(syncRes.body.syncError.length).toBeGreaterThan(0);
+      expect(syncRes.body.models).toEqual([]);
+      expect(syncRes.body.state.companyAccess.eligible).toBe(false);
+      expect(syncRes.body.state.companyAuth.phase).toBe("signed-out");
+      expect(syncRes.body.state.companyAuth.error).toBeUndefined();
+      expect(syncReconciles).toBe(1);
+      await syncManager.close();
+    }
+
+    const retryDir = createTempDir();
+    const retrySecrets = memorySecrets();
+    await retrySecrets.set(
+      "company:xiaotong-work-team",
+      JSON.stringify({
+        apiKey: "sk-http-retry-1234",
+        member: { subject: "s-http-retry", name: "重试用户", userId: 5, username: "httpretry" },
+      }),
+    );
+    let logoutReconciles = 0;
+    const retryManager = new ChannelManager({ dataDir: retryDir, secretStore: retrySecrets });
+    await retryManager.initialize();
+    const retryService: ModelChannelsService = {
+      manager: retryManager,
+      reconcileNow: () =>
+        Effect.sync(() => {
+          logoutReconciles += 1;
+        }),
+    };
+    const retryChannelsDir = join(retryDir, "channels");
+    chmodSync(retryChannelsDir, 0o500);
+    try {
+      const failedLogout = await invokeRoute(retryService, {
+        method: "POST",
+        path: "/api/xtwork/channels/company/logout",
+        token: "desktop-tok",
+        body: {},
+      });
+      expect(failedLogout.status).toBe(500);
+      expect(failedLogout.body.code).toBe("COMPANY_ACCESS_REVOKE_FAILED");
+      expect(failedLogout.body.state.companyAccess.eligible).toBe(true);
+      expect(failedLogout.body.state.companyAuth.phase).toBe("signed-out");
+      expect(failedLogout.body.state.channels).toEqual([]);
+      expect(logoutReconciles).toBe(1);
+    } finally {
+      chmodSync(retryChannelsDir, 0o700);
+    }
+    const retriedLogout = await invokeRoute(retryService, {
+      method: "POST",
+      path: "/api/xtwork/channels/company/logout",
+      token: "desktop-tok",
+      body: {},
+    });
+    expect(retriedLogout.status).toBe(200);
+    expect(retriedLogout.body.loggedOut).toBe(true);
+    expect(retriedLogout.body.state.companyAccess.eligible).toBe(false);
+    expect(logoutReconciles).toBe(2);
+    await retryManager.close();
   });
 });

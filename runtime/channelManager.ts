@@ -1162,7 +1162,11 @@ export class ChannelManager {
       try {
         await this.companyAccess.revoke();
       } catch (err) {
-        persistError = err;
+        const revokeError = new Error("已清除本机凭据，但未能保存退出状态，请重试退出。", {
+          cause: err,
+        }) as Error & { code?: string };
+        revokeError.code = "COMPANY_ACCESS_REVOKE_FAILED";
+        persistError = revokeError;
       }
       try {
         await this.persistToDisk();

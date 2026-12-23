@@ -1057,7 +1057,16 @@ export class CompanyAuthService {
     } catch (err) {
       logoutHookError = err;
     }
-    const signedOutState = this.publish("signed-out", reason ? { error: reason } : {});
+    const hookErrorMessage =
+      logoutHookError instanceof Error ? logoutHookError.message.trim() : "";
+    const combinedError =
+      reason && hookErrorMessage
+        ? `${reason} ${hookErrorMessage}`
+        : hookErrorMessage || reason;
+    const signedOutState = this.publish(
+      "signed-out",
+      combinedError ? { error: combinedError } : {},
+    );
 
     if (previousRefreshToken) {
       try {

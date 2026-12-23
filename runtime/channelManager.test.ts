@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -634,6 +634,64 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
       assert.equal(uncompiledState.zeroChannelState, true);
       assert.equal(uncompiledState.enabledModelCount, 0);
       await uncompiledManager.close();
+
+      const retryDir = join(rootDir, "logout-revoke-retry");
+      const retrySecrets = memorySecrets();
+      await retrySecrets.set(
+        "company:xiaotong-work-team",
+        JSON.stringify({
+          apiKey: "sk-retry-logout-1234",
+          member: { subject: "sub-retry", name: "重试成员", userId: 12, username: "retryuser" },
+        }),
+      );
+      const retryGw = createFakeGateway();
+      const retryManager = new ChannelManager({
+        dataDir: retryDir,
+        secretStore: retrySecrets,
+        gateway: retryGw.coordinator,
+      });
+      await retryManager.initialize();
+      const channelsDir = join(retryDir, "channels");
+      await chmod(channelsDir, 0o500);
+      try {
+        await assert.rejects(
+          () => retryManager.logoutCompany(),
+          (error: Error & { code?: string }) => error.code === "COMPANY_ACCESS_REVOKE_FAILED",
+        );
+        assert.equal(await retrySecrets.get("company:xiaotong-work-team"), undefined);
+        const midState = retryManager.getState();
+        assert.equal(midState.companyAccess.eligible, true);
+        assert.equal(midState.companyAuth.phase, "signed-out");
+        assert.equal(midState.channels.length, 0);
+        assert.equal(midState.zeroChannelState, true);
+        assert.equal(
+          (retryGw.updates[retryGw.updates.length - 1] ?? []).some(
+            (ch) => ch.id === COMPANY_CHANNEL_ID,
+          ),
+          false,
+        );
+        const blockedSync = await retryManager.syncCompanyModels();
+        assert.equal(blockedSync.models.length, 0);
+        assert.equal(blockedSync.state.phase, "signed-out");
+        assert.ok(blockedSync.state.error);
+      } finally {
+        await chmod(channelsDir, 0o700);
+      }
+      const retried = await retryManager.logoutCompany();
+      assert.equal(retried.companyAccess.eligible, false);
+      assert.equal(retried.companyAuth.phase, "signed-out");
+      assert.equal(retried.zeroChannelState, true);
+      await retryManager.close();
+
+      const afterRetryRestart = new ChannelManager({
+        dataDir: retryDir,
+        secretStore: retrySecrets,
+        gateway: retryGw.coordinator,
+      });
+      const restartState = await afterRetryRestart.initialize();
+      assert.equal(restartState.companyAccess.eligible, false);
+      assert.equal(restartState.catalog.some((spec) => spec.category === "company"), false);
+      await afterRetryRestart.close();
     } finally {
       await rm(rootDir, { recursive: true, force: true });
     }

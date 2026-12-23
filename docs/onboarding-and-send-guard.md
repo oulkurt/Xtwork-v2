@@ -19,7 +19,7 @@
    - **公司渠道入口资格门槛与隐藏口令路径（`xtworkCompanyInvitation.ts` + `companyAccess.ts` + `086-company-access-gate.patch`）**：
      - 资格状态由服务端持久化于 `<dataDir>/channels/company-access.json`（严格校验 `version === 1`、布尔 `eligible` 与安全非负整数 `revision`，损坏或未知记录一律 fail-closed 保持关闭），并与 `ChannelManager`、网关编译及 `/api/xtwork/channels/*` 路由共享同一份判断。
      - 既有工牌口令仅在本地与服务端做精确比对，无独立远端邀请码校验接口；口令只用于解锁公司入口可见性与允许发起企业认证，绝不能绕过企业微信 OIDC 认证、成员校验、模型目录或发送权限。
-     - 历史已授权用户（无 `company-access.json` 但本机系统钥匙串中已存有有效公司登录凭据）启动时自动平滑迁移为已解锁；仅残留旧 `channels.json` 记录、旧模型选择或钥匙串读取报错回落均不会解锁。退出公司登录或认证失效（401/403）会同步撤销资格并清除本机凭据与网关路由，重启后保持未解锁，需重新通过隐藏路径输入口令并再次完成企业微信认证方可恢复。
+     - 历史已授权用户（无 `company-access.json` 但本机系统钥匙串中已存有有效公司登录凭据）启动时自动平滑迁移为已解锁；仅残留旧 `channels.json` 记录、旧模型选择或钥匙串读取报错回落均不会解锁。退出公司登录或认证失效（401/403）会清除本机凭据与网关路由，并在 `company-access.json` 持久撤销写入成功后才翻转内存资格与返回成功；若资格文件写入失败则保留可重试退出入口、刷新权威状态并阻断越权使用，重启后待重试落盘完成后保持未解锁。`POST /api/xtwork/channels/company/sync` 显式区分 `ok` 与原始 `syncError`，401/403 自动退出后 UI 展示同步失败错误而不误报成功。
      - 引导页与主桌面普通聊天输入框均支持隐藏输入或粘贴独立口令：粘贴时保留原有草稿与附件，手打提交时（忽略 IME 组字）立即清空口令文本并保留附件，均不发送给模型、不写入消息记录、不进入 `composerDraftStore` 持久化（含超 32 MiB 附件容量回退路径）与草稿转移，亦在 `promptStashStore` / `⌘S` 暂存、排队消息编辑以及预览标注直发入口统一清洗或拦截，防止口令落盘或随标注发出；主桌面 `ChatComposer` 的工牌状态订阅独立于当前所选智能体提供方（选中 Codex/Claude 时验证成功后不再因订阅切换而立刻关闭工牌），通过 `POST /api/xtwork/channels/company/claim` 校验后复用既有工牌验证交互。
 2. **旧版回归首屏入口（`XtworkLegacyImportDialog`）**
    - 首屏底部提供「导入旧版对话」入口，弹窗标题采用「好久不见。要把以前的对话一起带过来吗？」，直接复用正式 `XtworkLegacyImportSection` 的说明与流程（无 Proma，未点检测不后台扫盘，确认预览后才写入「无项目工作区」，未配模型也能直接回看）。
@@ -42,7 +42,7 @@
    - 被拦截时完整保留文字、附件与各对话草稿，同一状态仅在一处报告（打开工牌或状态切换/模型就绪时自动清理旧的发送拦截通知，等待同步时不展示旧错误）；窄视口（320px/390px）下提示条文案独占整行，动作按钮自动换行至次行。
    - **侧聊 `/side` 与新话题边界保护**：旧版导入对话首次成功续聊前、主对话已开启「新话题」（`freshSessionArmed`）或存在排队中的 `freshContext` 任务时，禁止发起新侧聊（含 `/side` 命令、空侧聊与侧栏按钮）；对于预先打开的空侧聊，若主对话已开启或完成新话题导致侧聊分叉点早于主线当前边界，提交前拦截并保留侧聊输入、提示先复制草稿再关闭重开，`ChatComposer` 外部禁发 toast 按对话稳定 ID 去重并在原因变化、解除或离开时立即关闭旧提示；服务端在 `Orchestrator` 中亦跳过早于边界的原生/便携分叉，严禁串发分隔线前后两段历史。
    - **排队与 Pi 底层跨渠道防回落**：显式选择的个人模型失效且存在其他个人渠道时，`provider-pi` 不再静默回落至其他渠道（保留无显式 `default` 初始默认与直接会话的 `xtwork/standard` 合法回退）；已入队的显式模型（含 `xtwork/standard`）从 `models.json` 消失或对应提供方实例被删除时，均在 `Orchestrator` 出队、`queue.resume`、`queued-run.start`、`queued-message.promote-to-steer` 与普通消息发包时保持 `queueHeld: true` 暂停，不批量换绑模型、不被普通发送解开暂停，也不允许原目标失效或与当前运行模型不同的旧排队项通过「立即发送」注入运行中的其他回复，保留原任务与线程选择并提示等待或手动重发。
-   - **远端会话渠道隔离**：`useModelChannelsState(false)`、`evaluateModelReadiness` 与多模型 `resolveMultipleModelTargets` 在非主桌面环境下均不读取本机渠道缓存，按远端自身模型目录判定。
+   - **远端会话渠道隔离**：`useModelChannelsState(false)`、`evaluateModelReadiness` 与多模型 `resolveMultipleModelTargets` 在非主桌面环境下均不读取本机渠道缓存，仅依据目标远端环境自身权威模型目录（含远端已授权的非自定义公司模型）判定，不能借本机资格解锁其他环境，未授权仍不可见。
 3. **旧版记录首次续聊告知（`XtworkLegacyContinuationBar.tsx`）**
    - 在导入对话未被真正非定时新话题（`freshContext: true`）切断之前，依据既有投影事实核对当前选定目标是否已有成功投递记录；首次发送失败或切换至尚未收到旧历史的其他渠道/模型时继续保留简洁范围告知与「改开新话题」入口，新话题切断后不再误提示。
    - 按 `(environmentId, threadId, reconnectEpoch, retryNonce)` 递增请求轮次同步派生策略状态（`useLegacyThreadContinuationPolicy` + `getLegacyBoundaryBlockReason`），从旧记录 A 切到 B 或在 B 返回前切回 A 都会使旧结果立即失效；断线重连后自动重查，失败时提供原地「重试」按钮，且在本地认证 401 时通过 `refreshDesktopPrimaryBearerToken` 重新获取桌面令牌并重试一次。

@@ -12,6 +12,7 @@ import {
   cancelCompanyLogin,
   loadModelChannels,
   openExternalUrl,
+  resolveCompanySyncOutcome,
   revealDesktopWindow,
   startCompanyLogin,
   syncCompanyModels,
@@ -219,13 +220,16 @@ export function XtworkCompanyBadge(props: {
     const startedEmpty = verifying && !signedIn && state?.zeroChannelState === true && props.canSelect === true;
     try {
       let next: ModelChannelsStateView;
+      let syncOutcome: { readonly ok: boolean; readonly error: string | null } | null = null;
       if (action === "cancel") {
         await cancelOwnedLogin();
         if (signal.aborted) return;
         setOwnsLogin(false);
         next = await loadModelChannels(signal);
       } else if (verifying && signedIn) {
-        next = (await syncCompanyModels(signal)).state;
+        const syncRes = await syncCompanyModels(signal);
+        syncOutcome = resolveCompanySyncOutcome(syncRes);
+        next = syncRes.state;
       } else {
         if (verifying) {
           const login = await startCompanyLogin();
@@ -261,13 +265,27 @@ export function XtworkCompanyBadge(props: {
           setOwnsLogin(false);
           setBusy(false);
           emitModelChannelsChanged();
+          if (syncOutcome && !syncOutcome.ok && syncOutcome.error) {
+            toastManager.add({
+              type: "error",
+              title: en ? "Company model sync failed" : "公司模型同步失败",
+              description: syncOutcome.error,
+            });
+          }
           close();
           return;
         }
         setState(next);
         setBusy(false);
         const auth = next.companyAuth;
-        setError((current) => current?.revision === auth.revision ? current : undefined);
+        const failedSyncMessage = syncOutcome && !syncOutcome.ok ? syncOutcome.error : null;
+        setError((current) =>
+          failedSyncMessage
+            ? { message: failedSyncMessage, revision: auth.revision }
+            : current?.revision === auth.revision
+              ? current
+              : undefined,
+        );
         if (auth.phase !== "waiting" && auth.phase !== "connecting") {
           if (verifying) {
             emitModelChannelsChanged();
@@ -275,6 +293,7 @@ export function XtworkCompanyBadge(props: {
           }
           if (
             verifying &&
+            (!syncOutcome || syncOutcome.ok) &&
             (signedIn || ownedLogin.current !== undefined || auth.phase === "signed-in") &&
             !auth.error &&
             companyChannel(next)
