@@ -15,7 +15,7 @@
 ## 关键交互与实现落点
 
 - **协议与解析真源**：[090-default-runtime-mode-by-agent.patch](../overlay/patches/090-default-runtime-mode-by-agent.patch) 在 `packages/contracts/src/providerPolicy.ts` 与 `packages/contracts/src/settings.ts` 提供 `isBuiltInXtworkAssistant`、`resolveDefaultRuntimeModeForAgent`、`resolveFanoutPreviewRuntimeMode`、`resolveDraftEffectiveRuntimeMode`，并将 `ServerSettings.defaultRuntimeMode` 默认值调整为 `null`（同时兼容旧配置中已保存的具体模式）。
-- **未发送前切换与多模型扇出**：新建草稿默认不固化 `runtimeMode`（为 `null`），发送前切换智能体实时按当前目标解析默认权限；多模型扇出在 `useMultipleModelSend` 中按每个目标分别解析默认权限，混合权限且未手动覆盖时在权限入口以「跟随智能体」展示各目标实际权限，手选任意权限后立即覆盖优先。
+- **未发送前切换与多模型扇出**：新建草稿默认不固化 `runtimeMode`（为 `null`），发送前切换智能体实时按当前目标解析默认权限；多模型扇出在 `useMultipleModelSend` 中按每个目标分别解析默认权限，混合权限且未手动覆盖时在权限入口以「跟随智能体」展示各目标实际权限，手选任意权限（即便所选档位与最低预览显示值相同，例如混合内置小瞳与 Codex 时手选 `auto`）后立即写入草稿与待确认发送记录并优先覆盖，不支持 `auto` 的目标按保守兼容档 `approval-required` 分发且重载/恢复不会回退到更宽松权限。
 - **首次本地领航员与引导交接**：[XtworkImService.ts](../overlay/files/apps/server/src/im/XtworkImService.ts) 保留 `ensureLeaderDesktopThread` 默认 `approval-required` 给所有共享调用方，仅 `POST /api/xtwork/im/leaders/primary` 在核验无 IM 绑定、读取设置/绑定/提供方均成功、实例启用且身份可信（内置 `xtworkPi` 尚无已配置模型渠道时同样视为可信内置实例，不因零渠道把首领航员永久钉死为 `approval-required`，同时继续对身份未知、实例禁用或不可用以及任何查询报错保持保守）并尊重项目显式默认与组织上限后传入解析结果；[ChiefNavigatorOnboardingGate.tsx](../overlay/files/apps/web/src/components/leader/ChiefNavigatorOnboardingGate.tsx) 与 [XtworkOnboardingScreen.tsx](../overlay/files/apps/web/src/components/onboarding/XtworkOnboardingScreen.tsx) 复用引导页已选模型透传给首领航员创建接口，使仅外部 Codex 可选时首条消息按 `auto` 发送。
 - **单智能体权限入口与设置页**：当普通模式隐藏模型选择器（`showModelPicker === false`）且未显示底部上下文条时，`ComposerControlsBar` 保留权限芯片菜单供调整权限；`runtimeModeConfig.ts` 统一提供「跟随智能体 / Follow agent」文案图标与多模型扇出权限摘要，设置页 `ProjectDefaultsSettings` 与各权限菜单入口共用同一来源，点击重置返回 `null`。
 

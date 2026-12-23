@@ -1,9 +1,12 @@
 import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  isRuntimeModeAbove,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  resolveDefaultRuntimeModeForAgent,
+  resolveFanoutPreviewRuntimeMode,
   type ModelSelection,
   type RuntimeMode,
   type ServerProvider,
@@ -20,6 +23,7 @@ import type { ProviderInstanceEntry } from "../../providerInstances";
 import { ComposerControlsBar } from "./ComposerControlsBar";
 import { ComposerFooterModeControls } from "./ComposerFooterControls";
 import { resolveRuntimeModeOptions, runtimeModeOptions } from "./runtimeModeConfig";
+import { useComposerSelection } from "./useComposerSelection";
 import { useMultipleModelSend } from "./useMultipleModelSend";
 import { draftFanoutSelectionsAtom } from "./chatViewSend";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
@@ -350,5 +354,230 @@ describe("single-agent permissions menu and multi-model fanout defaults", () => 
     await expect
       .element(page.getByRole("menuitemradio", { name: "Supervised" }))
       .toHaveAttribute("aria-checked", "true");
+  });
+
+  it("commits explicit Auto selection on mixed xtworkPi + Codex fanout through useComposerSelection, dispatches conservative permissions to xtworkPi, and survives persisted draft reload", async () => {
+    startTurnSpy.mockClear();
+    const envId = EnvironmentId.make("env-fanout-auto");
+    const projectId = ProjectId.make("proj-fanout-auto");
+    const threadId = ThreadId.make("thread-fanout-auto");
+    const draftId = "draft-fanout-auto" as DraftId;
+    const piEntry = makeEntry({
+      instanceId: "xtworkPi",
+      driverKind: "pi",
+      supportedRuntimeModes: PI_MODES,
+      modelSlug: "xtwork/standard",
+    });
+    const codexEntry = makeEntry({
+      instanceId: "codex",
+      driverKind: "codex",
+      modelSlug: "gpt-5.4",
+    });
+    const entries = [piEntry, codexEntry];
+    const selections: ReadonlyArray<ModelSelection> = [
+      { instanceId: piEntry.instanceId, model: "xtwork/standard" },
+      { instanceId: codexEntry.instanceId, model: "gpt-5.4" },
+    ];
+    useComposerDraftStore.getState().setLogicalProjectDraftThreadId(
+      `${envId}:${projectId}`,
+      { environmentId: envId, projectId },
+      draftId,
+      {
+        threadId,
+        createdAt: new Date().toISOString(),
+        runtimeMode: null,
+        interactionMode: "default",
+        branch: "main",
+        worktreePath: null,
+        envMode: "local",
+      },
+    );
+    const routeThreadKey = `${envId}:${threadId}`;
+    const fanoutAtom = draftFanoutSelectionsAtom(routeThreadKey);
+    appAtomRegistry.set(fanoutAtom, selections);
+
+    let triggerSend: (() => Promise<void>) | null = null;
+
+    function RealMixedFanoutAutoHarness() {
+      const draftThread = useComposerDraftStore((store) => store.getDraftSession(draftId));
+      const composerRuntimeMode = useComposerDraftStore(
+        (store) => store.getComposerDraft(draftId)?.runtimeMode ?? null,
+      );
+      const fanoutTargetPermissions = entries.map((entry) => ({
+        label: entry.displayName,
+        mode: resolveDefaultRuntimeModeForAgent({
+          configuredDefault: null,
+          instanceId: entry.instanceId,
+          driver: entry.driverKind,
+          supportedRuntimeModes: entry.snapshot.supportedRuntimeModes,
+        }),
+      }));
+      const previewDefault = resolveFanoutPreviewRuntimeMode(
+        entries.map((entry) => ({
+          instanceId: entry.instanceId,
+          driver: entry.driverKind,
+          supportedRuntimeModes: entry.snapshot.supportedRuntimeModes,
+        })),
+        { configuredDefault: null },
+      )!;
+      const persistedDraftRestrictsDefault =
+        draftThread?.runtimeMode != null &&
+        fanoutTargetPermissions.some((entry) =>
+          isRuntimeModeAbove(entry.mode, draftThread.runtimeMode!),
+        );
+      const explicitDraftRuntimeMode =
+        composerRuntimeMode ??
+        (persistedDraftRestrictsDefault ? (draftThread?.runtimeMode ?? null) : null);
+      const fanoutPerAgentPermissions =
+        explicitDraftRuntimeMode === null &&
+        new Set(fanoutTargetPermissions.map((entry) => entry.mode)).size > 1
+          ? fanoutTargetPermissions
+          : undefined;
+      const runtimeMode = explicitDraftRuntimeMode ?? previewDefault;
+
+      const { handleRuntimeModeChangeStable } = useComposerSelection({
+        environmentId: envId,
+        composerDraftTarget: draftId,
+        draftThread,
+        activeThread: undefined,
+        activeRuntime: null,
+        activeProjectSettings: { settings: { newWorktreesStartFromOrigin: false } },
+        settings: DEFAULT_SERVER_SETTINGS as never,
+        providerStatuses: entries.map((entry) => entry.snapshot),
+        lockedProvider: null,
+        supportsProviderSwitchingViaHandoff: false,
+        multipleModelSelections: selections,
+        runtimeMode,
+        hasMixedFanoutPermissions: fanoutPerAgentPermissions !== undefined,
+        isLocalDraftThread: true,
+        canOverrideServerThreadEnvMode: false,
+        setPendingServerThreadEnvModeEntry: () => {},
+        setPendingServerThreadStartFromOriginByThreadId: () => {},
+        scheduleComposerFocus: () => {},
+      });
+
+      const send = useMultipleModelSend({
+        environmentId: envId,
+        routeThreadKey,
+        currentRouteThreadKeyRef: { current: routeThreadKey },
+        draftId,
+        composerDraftTarget: draftId,
+        composerRef: { current: null },
+        promptRef: { current: "compare mixed auto" },
+        runtimeMode,
+        configuredDefaultRuntimeMode: null,
+        explicitRuntimeMode: explicitDraftRuntimeMode,
+        managedRuntimeModeCeiling: undefined,
+        providerInstanceEntries: entries,
+        startFromOrigin: false,
+        resetLocalDispatch: () => {},
+        setThreadError: () => {},
+      });
+
+      triggerSend = () =>
+        send({
+          threadId,
+          project: {
+            id: projectId,
+            environmentId: envId,
+            title: "Demo",
+            workspaceRoot: "/tmp/demo",
+            defaultBranch: "main",
+            archivedAt: null,
+            isScratch: false,
+          } as never,
+          branch: "main",
+          selections,
+          targets: selections.map((selection) => ({ selection, text: "compare mixed auto" })),
+          sendSnapshot: {
+            draftText: "compare mixed auto",
+            messageText: "compare mixed auto",
+            images: [],
+            files: [],
+            attachments: [],
+            terminalContexts: [],
+            sendableTerminalContexts: [],
+            previewAnnotations: [],
+            reviewComments: [],
+            threadContexts: [],
+            environmentContexts: [],
+            replyTo: null,
+          } as never,
+          createdAt: new Date().toISOString(),
+          attachmentsPromise: Promise.resolve([]),
+          usesAttachmentUploads: false,
+          readFileBlockReason: () => null,
+          buildOutgoingMessageContext: () => undefined,
+          isCurrentSend: () => true,
+          draftChangedDuringPreparation: () => false,
+        });
+
+      return (
+        <div>
+          <ComposerFooterModeControls
+            runtimeMode={runtimeMode}
+            runtimeModeOptions={resolveRuntimeModeOptions(runtimeModeOptions, undefined)}
+            fanoutPerAgentPermissions={fanoutPerAgentPermissions}
+            accessDisplay="label"
+            onRuntimeModeChange={handleRuntimeModeChangeStable}
+          />
+          <p role="status">{explicitDraftRuntimeMode ?? "follow-agent"}</p>
+        </div>
+      );
+    }
+
+    await using screen = await render(<RealMixedFanoutAutoHarness />);
+    const trigger = screen.getByRole("button", { name: "Permissions: Follow agent" });
+    await expect.element(trigger).toBeVisible();
+    await userEvent.click(trigger);
+    await userEvent.click(page.getByRole("menuitemradio", { name: "Auto" }));
+
+    await expect.element(screen.getByRole("status")).toHaveTextContent("auto");
+    expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.runtimeMode).toBe("auto");
+    expect(useComposerDraftStore.getState().getDraftSession(draftId)?.runtimeMode).toBe("auto");
+    const autoTrigger = screen.getByRole("button", { name: "Permissions: Auto" });
+    await expect.element(autoTrigger).toBeVisible();
+
+    useComposerDraftStore.getState().setPrompt(draftId, "compare mixed auto");
+    await triggerSend!();
+    expect(startTurnSpy).toHaveBeenCalledTimes(2);
+    const firstDispatch = new Map<string, { turnMode: RuntimeMode; createMode: RuntimeMode }>();
+    for (const [call] of startTurnSpy.mock.calls) {
+      const input = (call as {
+        readonly input: {
+          readonly modelSelection: ModelSelection;
+          readonly runtimeMode: RuntimeMode;
+          readonly bootstrap: { readonly createThread: { readonly runtimeMode: RuntimeMode } };
+        };
+      }).input;
+      firstDispatch.set(input.modelSelection.instanceId, {
+        turnMode: input.runtimeMode,
+        createMode: input.bootstrap.createThread.runtimeMode,
+      });
+    }
+    expect(firstDispatch.get("xtworkPi")).toEqual({
+      turnMode: "approval-required",
+      createMode: "approval-required",
+    });
+    expect(firstDispatch.get("codex")).toEqual({ turnMode: "auto", createMode: "auto" });
+
+    useComposerDraftStore.getState().setRuntimeMode(draftId, null);
+    await expect.element(screen.getByRole("status")).toHaveTextContent("auto");
+    startTurnSpy.mockClear();
+    useComposerDraftStore.getState().setPrompt(draftId, "compare mixed auto");
+    await triggerSend!();
+    expect(startTurnSpy).toHaveBeenCalledTimes(2);
+    const reloadedDispatch = new Map<string, RuntimeMode>();
+    for (const [call] of startTurnSpy.mock.calls) {
+      const input = (call as {
+        readonly input: {
+          readonly modelSelection: ModelSelection;
+          readonly runtimeMode: RuntimeMode;
+        };
+      }).input;
+      reloadedDispatch.set(input.modelSelection.instanceId, input.runtimeMode);
+    }
+    expect(reloadedDispatch.get("xtworkPi")).toBe("approval-required");
+    expect(reloadedDispatch.get("codex")).toBe("auto");
   });
 });
