@@ -6,18 +6,24 @@
 
 ## 首次上手、旧版回归与已有用户路径
 
-1. **新用户首屏（`ChiefNavigatorOnboardingGate` + `XtworkOnboardingScreen` + `XtworkWalkthroughStage` + `XtworkOnboardingConnectDialog`）**
-   - 桌面端（`>= 900px`）采用左右分栏构图与固定高度演示框，外层按视口高度留白，换幕与展开交互不上下跳动；矮窗与窄窗自动转为紧凑单列滚动。左侧复用 `<XtworkBrandWordmark size="standalone" classicOverride />` 与可修改的总主管头像（`NavigatorBotAvatar` 非交互态），不堆叠冗长职责表单。
-   - 模型状态区分 `checking`、`error`（带原地重试）、`waiting`、`ready`、`sync-failed`、`signed-in-no-model` 与 `disconnected`：就绪时主操作为「开始对话」；未连或同步失败时打开「连接模型」弹窗（内嵌独立态 `XtworkCompanyBadge` 与单一「前往个人渠道」入口，绝不自动扫码或发送；取消/`Esc` 还焦原按钮，同步成功自动关窗后还焦「开始对话」或重看态「返回原对话」），并保留「先进入工作区」。
-   - 右侧围绕「筹备周五 15:00 部门分享会」提供 4 幕可交互演示（交办、跟进、安排、整理），按容器宽度自适应紧凑导航；点击「重置」还焦当前幕签；底部「带入真实草稿」只填入开头示例请求且不自动发送。
-   - 点击「修改」打开个性化弹窗（`XtworkChiefPersonalizeDialog`）：取消/`Esc` 放弃修改，空名称禁用保存并提示 `role="alert"`。
+1. **新用户首屏（`ChiefNavigatorOnboardingGate` + `XtworkOnboardingScreen` + `XtworkBluePlush` + `XtworkOnboardingConnectDialog`）**
+   - 采用单一中心构图与容器上沿定位，上方是圆润大对话气泡，下方是蓝发毛绒小瞳角色（`./XtworkBluePlush` 具名导出 `<XtworkBluePlush quiet={boolean} />`）。左上保留 `<XtworkBrandWordmark size="sidebar" classicOverride />`，右上提供「先进入工作区」（重看态为「返回原对话」），底部提供「导入旧版对话」与「自定义小瞳」入口。
+   - 气泡内置真实多行输入与附件处理，复用 `composerDraftStore`、`composerAttachmentFiles` 与 `imageCompression`。第 0 帧即可聚焦输入、粘贴或拖放附件，输入法组词回车不触发提交。开始编辑、添加附件、打开其他动作或展示状态反馈时，气泡尾部在约 160ms 内收起，角色进入安静态后不再反复动画。
+   - 开场主容器、连接来源弹窗与模型选择菜单共用 `onKeyDownCapture` 拦截 `repeat` 态 `Enter` 对按钮/菜单项的默认激活（保留 IME 组词、方向键与松键后单次确认），防止无模型长按回车连续点开公司验证或在 503 失败后焦点切至重试按钮时自动重复提交。
+   - 开场附件收口严格保护用户输入：非图片文件先复用现有 `addFiles` 完成缺失附件标记重选替换，其余用户明确添加的普通文件直接以 `allowDuplicates: true` 加入（每份独立可见可删，发送前零预读文件内容，同名不同内容不互相覆盖）；未经重压缩的图片复用现有去重指纹与 `createComposerImageThumbnail` 核验可预览（避免对已入稿或同批重复图片二次解码），损坏图片拦截并提示「无法读取图片…」，保留其余正文与有效附件，不渲染破图也不误发。
+   - 窄矮窗口适配在 `max-height: 460px` 以下启用紧缩间距（`padding-block-start: clamp(4px, calc((100svh - 336px) / 3), 33px)`），与 461px 以上常规规则平滑衔接，确保 500–541px 连续缩放不跳动。
+   - 模型状态区分 `checking`、`error`（带原地重试）、`waiting`、`ready`、`sync-failed`、`signed-in-no-model`、`selected-model-unavailable`、`model-unselected` 与 `disconnected`。未就绪时左下仅保留添加附件，右下仅保留唯一连接动作「连接模型」（有草稿内容时提高对比度）。点击后先弹出轻量模型来源选择，用户主动选择「公司模型」才展示独立态 `XtworkCompanyBadge`，选择「个人渠道」进入 `/settings/channels`，不自动扫码、不自动扫盘、不自动发送。独立态工牌完成验证后直接使用工牌完成态、无障碍状态播报与模型选择器反馈，不再弹出遮挡窄屏首行输入的顶部全局成功 toast；同步完成后仅关闭弹窗并把焦点还回输入框，原话与附件保持不动，由用户自行决定是否发送；取消或按 `Esc` 时将焦点归还发起该弹窗的原控件（输入框 `Enter` 发起则归还输入框并保留光标位置，点击「连接模型」发起则归还按钮）。
+   - 模型就绪时在工具行标明实际来源与模型，右侧显示明确发送按钮。旧默认模型失效、已选模型被停用、桌面渠道状态未读到或存在多个可用模型且无默认时，均不跨来源自动回落，明确提示用户重新选择并保留草稿。`xtwork/standard` 仅在真实开发回退（`zeroChannelState === false` 且无已配置渠道和企业微信登录）时显示。
+   - 从首屏发起真实发送时，先完成总主管初始化，再通过 `composerDraftStore.moveComposerContent(from, to)` 原子迁移正文、图片与文件附件并单独应用已选模型，确认目标草稿完整转移且未发生 409 并发抢占或目标被占用时，才经由 `useOnboardingHandoffSendEffect`（通过 `overlay/patches/081-xtwork-onboarding-handoff-send.patch` 接入 `ChatComposer`）在完成目录、渠道、工牌与附件上传校验后精确核对内容与模型并触发一次正式发送。环境、身份、路由变化或状态不一致时自动撤销待发标记并完整保留双方草稿。
+   - 点击「自定义小瞳」打开个性化弹窗（`XtworkChiefPersonalizeDialog`），取消或按 `Esc` 放弃修改，空名称禁用保存并给出错误提示。
 2. **旧版回归首屏入口（`XtworkLegacyImportDialog`）**
-   - 首屏左侧底部常驻「导入旧版对话」入口，复用正式 `XtworkLegacyImportSection`（无 Proma，未点检测不后台扫盘），未配模型也能检测、预览、确认并回看原记录。
-   - 跨弹窗动作（打开已导入对话/已归档列表、前往个人渠道、带入真实草稿）初始化总主管时若 `POST /api/xtwork/im/leaders/primary` 失败（如 503），欢迎页会保留原目标与个性化输入、提供就地重试按钮（复用同一幂等 `clientRequestId`，不重复写入旧版导入；409 命中既有总主管时不覆写已有草稿/附件）、展示慢请求状态并同步防双击，窄屏自动将错误与重试按钮滚入视口；已导入场景简短提示「旧版对话已导入，暂时打不开。无需重新导入。」，不误报草稿。
+   - 首屏底部提供「导入旧版对话」入口，弹窗标题采用「好久不见。要把以前的对话一起带过来吗？」，直接复用正式 `XtworkLegacyImportSection` 的说明与流程（无 Proma，未点检测不后台扫盘，确认预览后才写入「无项目工作区」，未配模型也能直接回看）。
+   - 跨弹窗动作（打开已导入对话、已归档列表、前往个人渠道或发送首条消息）初始化总主管时若 `POST /api/xtwork/im/leaders/primary` 失败（如 503），欢迎页会保留原目标、草稿与个性化输入并提供就地重试按钮（复用同一幂等 `clientRequestId`，不重复写入旧版导入，409 命中既有总主管时不覆写已有草稿与附件且不自动发送）、展示慢请求状态并同步防双击，窄屏自动将错误与重试按钮滚入视口。已导入场景提示「旧版对话已导入，暂时打不开。无需重新导入。」，不误报草稿。
 3. **已有 v2 用户、帮助重看与「新版有什么变化」（`XtworkHelpMenu` + `XtworkOnboardingHosts` + `XtworkWhatsNewDrawer`）**
    - 已有总主管用户（服务端 `leaders/primary` 返回 `onboardingRequired: false`）直接进入工作区，不弹出阻塞引导。
    - 侧边栏底部常驻「帮助与引导」（Kubai `CompassIcon`）菜单，可随时打开「重新打开首次上手引导」「查看新版有什么变化」「从旧版小瞳 Work 导入」。
-   - 重看引导与「新版有什么变化」均复用同一份 `xtworkOnboardingContent.ts` 与 `XtworkWalkthroughStage` 单套导航，每步只保留对应真实工作区快捷入口（总主管对话、模型渠道、待办、日程、笔记、导入旧版），关闭或按 `Esc` 回到原具体对话与焦点位置，且不影响待处理请求、任务卡片与现有草稿；重看中填入示例若总主管已有草稿，会另开无项目草稿填入，不覆盖原有草稿。
+   - 重看引导直接复用同一套气泡与毛绒小瞳首屏组件，按环境与总主管身份隔离独立草稿 ID，关闭或按 `Esc` 回到原具体对话与焦点位置，不影响待处理请求、任务卡片与现有草稿。若在重看页主动发送且总主管对话已有草稿，会将重看草稿安全移至新无项目草稿并明确提示手动确认，不覆盖原草稿也不自动发送。首屏与重看路径初始化临时工作区失败时通过 `openScratchProject(env, null)`（`overlay/patches/082-scratch-silent-failure.patch`，仅放开 `failureTitle` 允许传 `null` 抑制通用错误 toast，其余调用不变）抑制通用错误 toast，由开场统一经 `notifyOnboardingStagedDraft` 给出带 `actionLayout: "stacked-end"` 布局与「打开暂存草稿」找回按钮的具体提示（普通工作区入口保持原通用错误提示）；点击找回按钮经 `onboardingReturnFocusElement` 把可见的工作区输入框（含窄屏收起态输入按钮）或帮助按钮登记为还焦目标，隐藏元素跳过，`Esc` 关闭后焦点不再落在 BODY。首次 Gate 交付新工作区时的暂存找回、移至无项目草稿、409 保留与导航失败提示统一经 `deferGateNotificationAfterReveal` 推迟到 reveal 后的下一绘制帧显示，避免与 ResizeObserver 同帧挂载测量控件产生循环告警；意图投递、草稿转移、导航与完成回调不等动画帧。
+   - 「新版有什么变化」（`XtworkWhatsNewDrawer`）列出总主管、待办、日程、本地笔记与旧版导入的真实工作区快捷入口，不携带演示场景或示例带入。
 
 ## 模型就绪态与全路径发送保护
 
@@ -46,4 +52,4 @@
 - 服务端只读策略接口与回归测试：`overlay/files/apps/server/src/xtwork/legacyConversationImporter.ts`、`overlay/files/apps/server/src/xtwork/legacyImportRoutes.ts`、`overlay/files/apps/server/src/xtwork/xtworkQueuedModelGuard.test.ts`
 - 前端模型就绪与提示条：`overlay/files/apps/web/src/components/xtwork/modelChannelsStore.ts`、`overlay/files/apps/web/src/components/xtwork/modelChannelsApi.ts`、`overlay/files/apps/web/src/components/chat/xtworkModelReadiness.ts`、`overlay/files/apps/web/src/components/chat/XtworkComposerReadinessBar.tsx`、`overlay/files/apps/web/src/components/chat/XtworkLegacyContinuationBar.tsx`、`overlay/files/apps/web/src/components/chat/XtworkZeroChannelBanner.tsx`、`overlay/files/apps/web/src/components/chat/XtworkCompanyBadge.tsx`、`overlay/files/apps/web/src/components/chat/companyBadge.css`、`overlay/files/apps/web/src/components/settings/XtworkModelChannelsSettings.tsx`、`overlay/files/apps/web/src/components/settings/legacyImportClient.ts`
 - 前端引导、个性化、新版变化与帮助入口：`overlay/files/apps/web/src/components/leader/ChiefNavigatorOnboardingGate.tsx`、`overlay/files/apps/web/src/components/onboarding/`、`overlay/files/apps/web/src/components/sidebar/XtworkHelpMenu.tsx`
-- 上游最小补丁：`overlay/patches/076-xtwork-onboarding-and-send-guard.patch`、`overlay/patches/079-xtwork-send-guard-hardening.patch`
+- 上游最小补丁：`overlay/patches/076-xtwork-onboarding-and-send-guard.patch`、`overlay/patches/079-xtwork-send-guard-hardening.patch`、`overlay/patches/081-xtwork-onboarding-handoff-send.patch`

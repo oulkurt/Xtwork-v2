@@ -1,12 +1,22 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { useNavigate } from "@tanstack/react-router";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ModelSelection, ThreadId } from "@t3tools/contracts";
 import { RotateCwIcon } from "lucide-react";
 import {
   composerDraftHasUserContent,
   useComposerDraftStore,
 } from "../../composerDraftStore";
+import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
+import { useScratchProject } from "../../hooks/useScratchProject";
 import { useProjects } from "../../state/entities";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import {
@@ -16,6 +26,22 @@ import {
 } from "../onboarding/XtworkChiefPersonalizeDialog";
 import { XtworkLegacyImportDialog } from "../onboarding/XtworkLegacyImportDialog";
 import { XtworkOnboardingScreen } from "../onboarding/XtworkOnboardingScreen";
+import {
+  clearOnboardingHandoffSend,
+  hasPendingOnboardingAttachmentTasks,
+  notifyOnboardingStagedDraft,
+  notifyOnboardingNavigationFailed,
+  promoteOnboardingDraftKey,
+  resolveOnboardingDraftId,
+  resolvePromotedOnboardingDraftId,
+  scheduleOnboardingHandoffSend,
+  transferOnboardingDraftToTarget,
+  tryOnboardingNavigate,
+  waitForOnboardingAttachmentTasks,
+  type TransferOnboardingDraftResult,
+} from "../onboarding/xtworkOnboardingStore";
+import type { DraftId } from "../../composerDraftStore";
+import { toastManager } from "../ui/toast";
 import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import "../xtwork/xtworkMotion.css";
 import {
@@ -47,7 +73,20 @@ export interface ChiefNavigatorOnboardingGateProps {
 }
 
 type PostOnboardingTarget =
-  | { readonly kind: "chief"; readonly prefillPrompt?: string }
+  | { readonly kind: "chief"; readonly intent: "enter" }
+  | { readonly kind: "chief"; readonly intent: "send"; readonly modelSelection: ModelSelection }
+  | { readonly kind: "channels" }
+  | { readonly kind: "thread"; readonly threadId: string }
+  | { readonly kind: "archived" };
+
+function deferGateNotificationAfterReveal(action: () => void): void {
+  if (typeof window === "undefined") return;
+  window.requestAnimationFrame(() => action());
+}
+
+type FailedOnboardingTarget =
+  | { readonly kind: "chief"; readonly intent: "enter" }
+  | { readonly kind: "chief"; readonly intent: "send" }
   | { readonly kind: "channels" }
   | { readonly kind: "thread"; readonly threadId: string }
   | { readonly kind: "archived" };
@@ -67,13 +106,13 @@ function describePendingTarget(target: PostOnboardingTarget | null, isEn: boolea
   if (target.kind === "channels") {
     return isEn ? "Opening personal channels…" : "正在前往个人渠道…";
   }
-  if (target.prefillPrompt) {
-    return isEn ? "Preparing your real draft…" : "正在进入对话并带入示例请求…";
+  if (target.intent === "send") {
+    return isEn ? "Preparing conversation to send…" : "正在进入对话并准备发送…";
   }
-  return "";
+  return isEn ? "Opening workspace…" : "正在进入工作区…";
 }
 
-function describeRetryLabel(target: PostOnboardingTarget | null, isEn: boolean): string {
+function describeRetryLabel(target: FailedOnboardingTarget | null, isEn: boolean): string {
   if (!target) return "";
   if (target.kind === "thread") {
     return isEn ? "Open conversation again" : "重新打开对话";
@@ -84,8 +123,8 @@ function describeRetryLabel(target: PostOnboardingTarget | null, isEn: boolean):
   if (target.kind === "channels") {
     return isEn ? "Retry opening channels" : "重试前往个人渠道";
   }
-  if (target.prefillPrompt) {
-    return isEn ? "Retry filling draft" : "重试带入真实草稿";
+  if (target.intent === "send") {
+    return isEn ? "Retry sending" : "重试发送";
   }
   return isEn ? "Retry" : "重试";
 }
@@ -99,26 +138,26 @@ function formatOnboardingTargetError(
   if (target.kind === "thread") {
     return isEn
       ? "Legacy chats are imported, but couldn't open yet. No need to re-import."
-      : "旧版对话已导入，暂时打不开。无需重新导入。";
+      : "旧版对话已导入，暂时未能打开，无需重新导入。";
   }
   if (target.kind === "archived") {
     return isEn
       ? "Legacy chats are imported, but archived chats couldn't open yet. No need to re-import."
-      : "旧版对话已导入，暂时打不开已归档列表。无需重新导入。";
+      : "旧版对话已导入，暂时未能打开已归档列表，无需重新导入。";
   }
   if (target.kind === "channels") {
     return isEn
-      ? "Couldn't open personal channels yet. Your assistant settings are kept."
-      : "暂时打不开个人渠道，助手设置已保留。";
+      ? "Couldn't open personal channels yet. Your draft and settings are kept."
+      : "暂时未能打开个人渠道，输入内容与设置已保留。";
   }
-  if (target.prefillPrompt) {
+  if (target.intent === "send") {
     return isEn
-      ? "Couldn't open the real draft yet. Your assistant settings are kept."
-      : "暂时无法带入真实草稿，助手设置已保留。";
+      ? "Couldn't open the conversation yet. Your draft and attachments are kept and were not sent."
+      : "暂时未能进入对话，正文与附件已完整保留，未发送。";
   }
   return formatXtworkError(cause, {
     lang,
-    draftPreserved: false,
+    draftPreserved: true,
     fallback: isEn
       ? "Failed to initialize your Chief Navigator. Please try again."
       : "初始化总主管失败，请重试。",
@@ -139,6 +178,32 @@ export function ChiefNavigatorOnboardingGate({
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const storeProjects = useProjects();
   const { onboardingRequired } = useLeaderDirectory();
+  const { openScratchProject, primaryScratchEnvironmentId } = useScratchProject();
+  const handleNewThread = useNewThreadHandler();
+
+  const [effectiveEnvId, setEffectiveEnvId] = useState<EnvironmentId | null>(primaryEnvironmentId);
+
+  useLayoutEffect(() => {
+    if (effectiveEnvId === primaryEnvironmentId) return;
+    if (effectiveEnvId === null && primaryEnvironmentId !== null) {
+      promoteOnboardingDraftKey(
+        resolveOnboardingDraftId({ mode: "initial", environmentId: null }),
+        resolveOnboardingDraftId({ mode: "initial", environmentId: primaryEnvironmentId }),
+      );
+    } else {
+      clearOnboardingHandoffSend();
+    }
+    setEffectiveEnvId(primaryEnvironmentId);
+  }, [effectiveEnvId, primaryEnvironmentId]);
+
+  const onboardingDraftId = useMemo(
+    () =>
+      resolveOnboardingDraftId({
+        mode: "initial",
+        environmentId: effectiveEnvId,
+      }),
+    [effectiveEnvId],
+  );
 
   const [checking, setChecking] = useState(() => active && onboardingRequired === null);
   const [bypassGate, setBypassGate] = useState(false);
@@ -152,13 +217,104 @@ export function ChiefNavigatorOnboardingGate({
   const [customizeOpen, setCustomizeOpen] = useState(false);
   const [legacyImportOpen, setLegacyImportOpen] = useState(false);
   const [pendingTarget, setPendingTarget] = useState<PostOnboardingTarget | null>(null);
-  const [failedTarget, setFailedTarget] = useState<PostOnboardingTarget | null>(null);
+  const [failedTarget, setFailedTarget] = useState<FailedOnboardingTarget | null>(null);
   const [submitError, setSubmitError] = useState("");
+  const [workspaceWaitNotice, setWorkspaceWaitNotice] = useState<"empty" | "draft" | null>(null);
+  const [syncingExternalExit, setSyncingExternalExit] = useState(false);
 
   const submitting = pendingTarget !== null;
   const submittingRef = useRef(false);
+  const syncingExternalExitRef = useRef(false);
   const clientRequestIdRef = useRef<string>(createClientRequestId("chief-primary"));
   const checkControllerRef = useRef<AbortController | null>(null);
+  const onboardingTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const primaryEnvironmentIdRef = useRef<EnvironmentId | null>(primaryEnvironmentId);
+  primaryEnvironmentIdRef.current = primaryEnvironmentId;
+  const onboardingDraftIdRef = useRef<DraftId>(onboardingDraftId);
+  onboardingDraftIdRef.current = onboardingDraftId;
+
+  useEffect(() => {
+    if (primaryEnvironmentId !== null) {
+      setWorkspaceWaitNotice(null);
+    }
+  }, [primaryEnvironmentId]);
+
+  const notifyStagedDraftRecovery = useCallback(() => {
+    notifyOnboardingStagedDraft(isEn);
+  }, [isEn]);
+
+  const preserveOnboardingDraft = useCallback(
+    async (
+      targetEnvId: EnvironmentId,
+      sourceDraftId: DraftId,
+      threadId: string,
+      primaryLeaderId: string,
+      explicitModelSelection?: ModelSelection | null,
+    ): Promise<
+      | { readonly kind: "empty" }
+      | { readonly kind: "chief"; readonly transfer: TransferOnboardingDraftResult }
+      | { readonly kind: "scratch"; readonly transfer: TransferOnboardingDraftResult }
+      | { readonly kind: "staged-in-reopen"; readonly transfer: TransferOnboardingDraftResult }
+      | { readonly kind: "kept-in-onboarding" }
+    > => {
+      await waitForOnboardingAttachmentTasks(sourceDraftId);
+      const resolvedSourceId = resolvePromotedOnboardingDraftId(sourceDraftId);
+      const store = useComposerDraftStore.getState();
+      if (!composerDraftHasUserContent(store.getComposerDraft(resolvedSourceId))) {
+        return { kind: "empty" };
+      }
+      if (threadId) {
+        const chiefRef = scopeThreadRef(targetEnvId, threadId as ThreadId);
+        const movedToChief = transferOnboardingDraftToTarget(
+          resolvedSourceId,
+          chiefRef,
+          explicitModelSelection,
+        );
+        if (movedToChief.transferred) {
+          return { kind: "chief", transfer: movedToChief };
+        }
+      }
+      const scratchEnvId = primaryScratchEnvironmentId();
+      if (scratchEnvId && scratchEnvId === targetEnvId) {
+        const scratchProject = await openScratchProject(scratchEnvId, null).catch(() => null);
+        if (scratchProject) {
+          const openedDraft = await handleNewThread(
+            scopeProjectRef(scratchProject.environmentId, scratchProject.id),
+            { envMode: "local" },
+          ).catch(() => null);
+          if (openedDraft) {
+            const movedToScratch = transferOnboardingDraftToTarget(
+              resolvedSourceId,
+              openedDraft.draftId,
+              explicitModelSelection,
+            );
+            if (movedToScratch.transferred) {
+              return { kind: "scratch", transfer: movedToScratch };
+            }
+          }
+        }
+      }
+      const reopenedDraftId = resolveOnboardingDraftId({
+        mode: "reopened",
+        environmentId: targetEnvId,
+        leaderId: primaryLeaderId || null,
+      });
+      const movedToReopen = transferOnboardingDraftToTarget(
+        resolvedSourceId,
+        reopenedDraftId,
+        explicitModelSelection,
+      );
+      if (movedToReopen.transferred) {
+        return { kind: "staged-in-reopen", transfer: movedToReopen };
+      }
+      return { kind: "kept-in-onboarding" };
+    },
+    [
+      handleNewThread,
+      openScratchProject,
+      primaryScratchEnvironmentId,
+    ],
+  );
 
   const selectableProjects = useMemo(() => {
     if (availableProjects) return availableProjects;
@@ -225,71 +381,227 @@ export function ChiefNavigatorOnboardingGate({
   useEffect(() => {
     if (!active || onboardingRequired !== true) return;
     const onChanged = () => {
-      if (readLeaderDirectorySnapshot().onboardingRequired !== true) return;
-      void fetchPrimaryLeaderState().catch(() => undefined);
+      if (
+        submittingRef.current ||
+        syncingExternalExitRef.current ||
+        readLeaderDirectorySnapshot().onboardingRequired !== true
+      ) {
+        return;
+      }
+      clearOnboardingHandoffSend();
+      syncingExternalExitRef.current = true;
+      setSyncingExternalExit(true);
+      void fetchPrimaryLeaderState()
+        .then(async (refreshed) => {
+          const currentEnvId = primaryEnvironmentIdRef.current;
+          if (
+            currentEnvId &&
+            refreshed &&
+            !refreshed.onboardingRequired &&
+            refreshed.leader?.pinnedThreadId
+          ) {
+            const preserved = await preserveOnboardingDraft(
+              currentEnvId,
+              resolvePromotedOnboardingDraftId(onboardingDraftIdRef.current),
+              refreshed.leader.pinnedThreadId,
+              refreshed.primaryLeaderId ?? "",
+            );
+            if (preserved.kind === "staged-in-reopen" || preserved.kind === "kept-in-onboarding") {
+              notifyStagedDraftRecovery();
+            }
+            if (preserved.kind !== "scratch") {
+              await navigate({
+                to: "/$environmentId/$threadId",
+                params: {
+                  environmentId: currentEnvId,
+                  threadId: refreshed.leader.pinnedThreadId,
+                },
+                replace: true,
+              }).catch(() => undefined);
+            }
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          syncingExternalExitRef.current = false;
+          setSyncingExternalExit(false);
+        });
     };
     window.addEventListener("xtwork:leaders-changed", onChanged);
     return () => {
       window.removeEventListener("xtwork:leaders-changed", onChanged);
     };
-  }, [active, onboardingRequired]);
+  }, [active, navigate, notifyStagedDraftRecovery, onboardingRequired, preserveOnboardingDraft]);
 
   const completeTarget = useCallback(
-    (target: PostOnboardingTarget, threadId: string, primaryLeaderId: string) => {
-      if (
-        target.kind === "chief" &&
-        target.prefillPrompt &&
-        primaryEnvironmentId &&
-        threadId
-      ) {
-        const store = useComposerDraftStore.getState();
-        const chiefRef = scopeThreadRef(primaryEnvironmentId, threadId as ThreadId);
-        if (!composerDraftHasUserContent(store.getComposerDraft(chiefRef))) {
-          store.setPrompt(chiefRef, target.prefillPrompt);
+    async (
+      target: PostOnboardingTarget,
+      threadId: string,
+      primaryLeaderId: string,
+      options: {
+        readonly targetEnvId: EnvironmentId;
+        readonly sourceDraftId: DraftId;
+        readonly conflictRecovered: boolean;
+        readonly onReadyToReveal?: (() => void) | undefined;
+      },
+    ) => {
+      const explicitModelSelection =
+        target.kind === "chief" && target.intent === "send" ? target.modelSelection : null;
+      const preserved = await preserveOnboardingDraft(
+        options.targetEnvId,
+        options.sourceDraftId,
+        threadId,
+        primaryLeaderId,
+        explicitModelSelection,
+      );
+      const draftStagedForRecovery =
+        preserved.kind === "staged-in-reopen" || preserved.kind === "kept-in-onboarding";
+      if (target.kind !== "chief") {
+        const navigated = await tryOnboardingNavigate(() =>
+          target.kind === "channels"
+            ? navigate({ to: "/settings/channels", replace: true })
+            : target.kind === "archived"
+              ? navigate({ to: "/settings/archived", replace: true })
+              : navigate({
+                  to: "/$environmentId/$threadId",
+                  params: { environmentId: options.targetEnvId, threadId: target.threadId },
+                  replace: true,
+                }),
+        );
+        clearOnboardingHandoffSend();
+        options.onReadyToReveal?.();
+        emitNavigatorsChanged();
+        if (draftStagedForRecovery) {
+          deferGateNotificationAfterReveal(() => notifyStagedDraftRecovery());
         }
-      }
-      emitNavigatorsChanged();
-      if (target.kind === "channels") {
-        void navigate({ to: "/settings/channels", replace: true });
+        if (!navigated) {
+          deferGateNotificationAfterReveal(() =>
+            notifyOnboardingNavigationFailed(target.kind, isEn, { setupCompleted: true }),
+          );
+        }
         return;
       }
-      if (target.kind === "thread" && primaryEnvironmentId) {
-        void navigate({
-          to: "/$environmentId/$threadId",
-          params: { environmentId: primaryEnvironmentId, threadId: target.threadId },
-          replace: true,
+      if (preserved.kind === "scratch") {
+        options.onReadyToReveal?.();
+        emitNavigatorsChanged();
+        deferGateNotificationAfterReveal(() => {
+          if (target.intent === "send") {
+            toastManager.add({
+              type: "info",
+              title: isEn
+                ? "Moved to a new draft to protect your existing Chief draft"
+                : "已移至新无项目草稿，原总主管草稿已保留",
+              description: isEn
+                ? "Both drafts are kept and nothing was sent automatically."
+                : "双方草稿均已完整保留且未自动发送，确认后可手动发送。",
+            });
+          } else {
+            toastManager.add({
+              type: "info",
+              title: isEn
+                ? "Draft moved to a new scratch conversation"
+                : "已保留草稿并移至新无项目对话",
+              description: isEn
+                ? "Your existing Chief draft stayed untouched."
+                : "原有总主管草稿未被覆盖。",
+            });
+          }
         });
         return;
       }
-      if (target.kind === "archived") {
-        void navigate({ to: "/settings/archived", replace: true });
-        return;
+
+      const navigated =
+        onCompleted || !threadId
+          ? true
+          : await tryOnboardingNavigate(() =>
+              navigate({
+                to: "/$environmentId/$threadId",
+                params: { environmentId: options.targetEnvId, threadId },
+                replace: true,
+              }),
+            );
+      if (!navigated) {
+        clearOnboardingHandoffSend();
+      } else if (
+        target.intent === "send" &&
+        !draftStagedForRecovery &&
+        !options.conflictRecovered &&
+        preserved.kind === "chief" &&
+        preserved.transfer.modelSelection &&
+        threadId
+      ) {
+        scheduleOnboardingHandoffSend({
+          environmentId: options.targetEnvId,
+          threadId: threadId as ThreadId,
+          draftId: null,
+          expectedPrompt: preserved.transfer.prompt,
+          expectedImageIds: preserved.transfer.imageIds,
+          expectedFileIds: preserved.transfer.fileIds,
+          expectedModelSelection: preserved.transfer.modelSelection,
+        });
       }
+      if (draftStagedForRecovery) {
+        deferGateNotificationAfterReveal(() => notifyStagedDraftRecovery());
+      } else if (!navigated) {
+        deferGateNotificationAfterReveal(() =>
+          notifyOnboardingNavigationFailed(
+            target.intent === "send" && preserved.kind === "chief" ? "chief-send" : "chief-enter",
+            isEn,
+            { setupCompleted: true },
+          ),
+        );
+      } else if (target.intent === "send" && options.conflictRecovered) {
+        deferGateNotificationAfterReveal(() => {
+          toastManager.add({
+            type: "info",
+            title: isEn ? "Draft kept without sending" : "已保留草稿，未自动发送",
+            description: isEn
+              ? "Another window already finished setup. Review and send manually."
+              : "另一个窗口已完成初始化，双方草稿已保留且未自动发送。",
+          });
+        });
+      }
+      options.onReadyToReveal?.();
+      emitNavigatorsChanged();
       if (onCompleted && primaryLeaderId && threadId) {
         onCompleted({
-          environmentId: primaryEnvironmentId,
+          environmentId: options.targetEnvId,
           threadId,
           primaryLeaderId,
         });
-      } else if (primaryEnvironmentId && threadId) {
-        void navigate({
-          to: "/$environmentId/$threadId",
-          params: { environmentId: primaryEnvironmentId, threadId },
-          replace: true,
-        });
       }
     },
-    [navigate, onCompleted, primaryEnvironmentId],
+    [
+      isEn,
+      navigate,
+      notifyStagedDraftRecovery,
+      onCompleted,
+      preserveOnboardingDraft,
+    ],
   );
 
   const finalizeOnboarding = useCallback(
     async (target: PostOnboardingTarget) => {
       const trimmedName = chiefDraft.name.trim();
       if (!trimmedName || submittingRef.current) return;
+      const startedEnvId = primaryEnvironmentIdRef.current;
+      if (!startedEnvId) {
+        const currentDraftId = resolvePromotedOnboardingDraftId(onboardingDraftIdRef.current);
+        const hasDraftOrPending =
+          composerDraftHasUserContent(
+            useComposerDraftStore.getState().getComposerDraft(currentDraftId),
+          ) || hasPendingOnboardingAttachmentTasks(currentDraftId);
+        setWorkspaceWaitNotice(hasDraftOrPending ? "draft" : "empty");
+        setSubmitError("");
+        setFailedTarget(null);
+        return;
+      }
+      const startedDraftId = resolvePromotedOnboardingDraftId(onboardingDraftIdRef.current);
       submittingRef.current = true;
       setPendingTarget(target);
       setFailedTarget(null);
       setSubmitError("");
+      setWorkspaceWaitNotice(null);
       const submittedName = trimmedName;
       const submittedAvatar = chiefDraft.avatar.trim();
       const submittedRole = chiefDraft.role.trim();
@@ -297,6 +609,7 @@ export function ChiefNavigatorOnboardingGate({
         ? chiefDraft.defaultProjectId
         : null;
       try {
+        await waitForOnboardingAttachmentTasks(startedDraftId);
         const created = await leaderApiRequest<CreatePrimaryLeaderResponse>("leaders/primary", {
           method: "POST",
           body: {
@@ -307,6 +620,12 @@ export function ChiefNavigatorOnboardingGate({
             defaultProjectId: submittedDefaultProjectId,
           },
         });
+        if (primaryEnvironmentIdRef.current !== startedEnvId) {
+          clearOnboardingHandoffSend();
+          setPendingTarget(null);
+          submittingRef.current = false;
+          return;
+        }
         const returnedLeader = created.leader;
         const resolvedLeaderId = returnedLeader?.id || created.primaryLeaderId;
         const patchBody: Record<string, unknown> = {};
@@ -333,25 +652,56 @@ export function ChiefNavigatorOnboardingGate({
             },
           );
         }
-        setPrimaryLeaderState({
-          primaryLeaderId: created.primaryLeaderId,
-          onboardingRequired: false,
+        if (primaryEnvironmentIdRef.current !== startedEnvId) {
+          clearOnboardingHandoffSend();
+          setPendingTarget(null);
+          submittingRef.current = false;
+          return;
+        }
+        await completeTarget(target, created.threadId, created.primaryLeaderId, {
+          targetEnvId: startedEnvId,
+          sourceDraftId: startedDraftId,
+          conflictRecovered: false,
+          onReadyToReveal: () => {
+            setPrimaryLeaderState({
+              primaryLeaderId: created.primaryLeaderId,
+              onboardingRequired: false,
+            });
+          },
         });
-        completeTarget(target, created.threadId, created.primaryLeaderId);
+        setPendingTarget(null);
+        submittingRef.current = false;
       } catch (cause) {
         if (isLeaderApiError(cause) && cause.code === "PRIMARY_LEADER_ALREADY_EXISTS") {
           const refreshed = await fetchPrimaryLeaderState().catch(() => null);
-          if (refreshed && !refreshed.onboardingRequired) {
-            completeTarget(
+          if (refreshed && !refreshed.onboardingRequired && primaryEnvironmentIdRef.current === startedEnvId) {
+            await completeTarget(
               target,
               refreshed.leader?.pinnedThreadId ?? "",
               refreshed.primaryLeaderId ?? "",
+              {
+                targetEnvId: startedEnvId,
+                sourceDraftId: startedDraftId,
+                conflictRecovered: true,
+              },
             );
+            setPendingTarget(null);
+            submittingRef.current = false;
+            return;
+          }
+          if (primaryEnvironmentIdRef.current !== startedEnvId) {
+            clearOnboardingHandoffSend();
+            setPendingTarget(null);
+            submittingRef.current = false;
             return;
           }
         }
         setSubmitError(formatOnboardingTargetError(target, cause, lang));
-        setFailedTarget(target);
+        setFailedTarget(
+          target.kind === "chief" && target.intent === "send"
+            ? { kind: "chief", intent: "send" }
+            : target,
+        );
         setPendingTarget(null);
         submittingRef.current = false;
       }
@@ -359,7 +709,18 @@ export function ChiefNavigatorOnboardingGate({
     [chiefDraft, completeTarget, lang],
   );
 
-  if (!active || bypassGate || onboardingRequired === false) {
+  const workspaceWaitMessage =
+    workspaceWaitNotice === "draft"
+      ? isEn
+        ? "Connecting to workspace. Your draft is kept. Try again once ready."
+        : "正在连接工作区，就绪后再试。输入内容已保留。"
+      : workspaceWaitNotice === "empty"
+        ? isEn
+          ? "Connecting to workspace. Try again once ready."
+          : "正在连接工作区，就绪后再试。"
+        : "";
+
+  if (!active || bypassGate || (onboardingRequired === false && !submitting && !syncingExternalExit)) {
     return <>{children}</>;
   }
 
@@ -397,35 +758,39 @@ export function ChiefNavigatorOnboardingGate({
   }
 
   return (
-    <main className="flex h-dvh min-h-0 w-full flex-col overflow-y-auto bg-background px-4 text-foreground max-[899px]:py-5 sm:px-7 min-[900px]:pt-[clamp(1.25rem,calc((100dvh-488px)*0.38),7.5rem)] min-[900px]:pb-10 lg:px-10 [@media(max-height:560px)]:py-4">
-      <div className="w-full">
-        <XtworkOnboardingScreen
-          mode="initial"
-          chiefDraft={chiefDraft}
-          submitting={submitting}
-          submittingLabel={describePendingTarget(pendingTarget, isEn)}
-          submitError={submitError}
-          retrySubmitLabel={describeRetryLabel(failedTarget, isEn)}
-          onRetrySubmit={
-            failedTarget
-              ? () => {
-                  void finalizeOnboarding(failedTarget);
-                }
-              : undefined
-          }
-          onOpenCustomize={() => setCustomizeOpen(true)}
-          onOpenLegacyImport={() => setLegacyImportOpen(true)}
-          onOpenChannels={() => {
-            void finalizeOnboarding({ kind: "channels" });
-          }}
-          onPickStarter={(promptText) => {
-            void finalizeOnboarding({ kind: "chief", prefillPrompt: promptText });
-          }}
-          onPrimaryAction={() => {
-            void finalizeOnboarding({ kind: "chief" });
-          }}
-        />
-      </div>
+    <div className="h-dvh min-h-0 w-full overflow-y-auto">
+      <XtworkOnboardingScreen
+        mode="initial"
+        draftId={onboardingDraftId}
+        chiefDraft={chiefDraft}
+        submitting={submitting}
+        submittingLabel={describePendingTarget(pendingTarget, isEn)}
+        statusNotice={workspaceWaitMessage}
+        submitError={submitError}
+        retrySubmitLabel={describeRetryLabel(failedTarget, isEn)}
+        retrySubmitMode={
+          failedTarget?.kind === "chief" && failedTarget.intent === "send" ? "send" : "target"
+        }
+        textareaRef={onboardingTextareaRef}
+        onRetrySubmit={
+          failedTarget && !(failedTarget.kind === "chief" && failedTarget.intent === "send")
+            ? () => {
+                void finalizeOnboarding(failedTarget);
+              }
+            : undefined
+        }
+        onOpenCustomize={() => setCustomizeOpen(true)}
+        onOpenLegacyImport={() => setLegacyImportOpen(true)}
+        onOpenChannels={() => {
+          void finalizeOnboarding({ kind: "channels" });
+        }}
+        onSendDraft={(modelSelection) => {
+          void finalizeOnboarding({ kind: "chief", intent: "send", modelSelection });
+        }}
+        onPrimaryAction={() => {
+          void finalizeOnboarding({ kind: "chief", intent: "enter" });
+        }}
+      />
 
       <XtworkChiefPersonalizeDialog
         open={customizeOpen}
@@ -447,7 +812,8 @@ export function ChiefNavigatorOnboardingGate({
         onOpenArchived={() => {
           void finalizeOnboarding({ kind: "archived" });
         }}
+        returnFocusRef={onboardingTextareaRef}
       />
-    </main>
+    </div>
   );
 }

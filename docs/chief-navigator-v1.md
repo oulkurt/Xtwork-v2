@@ -163,7 +163,7 @@
 ### 7.2 首次总主管引导门禁与侧栏交互
 - `ChiefNavigatorOnboardingGate.tsx`：挂载于 `routes/__root.tsx` 的桌面端认证后壳层内，调用 `GET /api/xtwork/im/leaders/primary`：
   - 老用户（`onboardingRequired === false`）零闪烁直接放行。
-  - 全新安装（`onboardingRequired === true`）展示居中创建页：头像预览与随机（`NavigatorBotAvatar`）、可编辑名称与随机按钮、职责预设、默认项目选择器（默认“无项目”，排除内部 scratch 项目）。
+  - 全新安装（`onboardingRequired === true`）展示居中气泡与毛绒小瞳欢迎页（`XtworkOnboardingScreen`），支持第 0 帧直接输入与添加附件、连接模型、导入旧版对话，以及通过「自定义小瞳」（`XtworkChiefPersonalizeDialog`）修改头像、名称、职责预设与默认项目（默认“无项目”，排除内部 scratch 项目）。
   - 使用表单级持久化 `clientRequestId` 调用 `POST /api/xtwork/im/leaders/primary`，瞬态建线程失败重试严格幂等不重复创建领航员；若重放返回的 `leader` 与用户重试前修改的 `name`/`avatar`/`role`/`defaultProjectId` 不一致，则自动先调用 `PATCH /api/xtwork/im/leaders/:id` 同步用户修改（失败时停留在表单报错不丢编辑），全部完成后更新目录状态、派发 `xtwork:leaders-changed` 并直接跳转至总主管专属对话。
 - `LeaderSidebarSlot.tsx` & `LeaderSupervisoryBar.tsx`：
   - 总主管始终置顶（index 0）并展示“总主管 / Chief”徽标；当领航员列表加载完成且为空时保留清晰的领航员区块与“创建总主管”入口按钮，点击即可打开首位创建表单。

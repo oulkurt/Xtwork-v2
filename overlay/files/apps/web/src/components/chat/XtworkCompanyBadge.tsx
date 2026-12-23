@@ -192,15 +192,17 @@ export function XtworkCompanyBadge(props: {
     const slug = firstCompanyModel(next, startedEmpty, props.canSelect === true);
     if (slug) props.onSelect?.(slug);
     revealDesktopWindow();
-    toastManager.add({
-      type: "success",
-      title: slug
-        ? en ? "Company model connected" : "已连接公司模型"
-        : en ? "Company models verified" : "公司模型验证通过",
-      description: slug
-        ? en ? "You can change models before sending." : "发送前仍可切换模型。"
-        : en ? "Your conversation and draft are unchanged." : "已保留当前对话和草稿，可在模型列表中选择。",
-    });
+    if (!props.standalone) {
+      toastManager.add({
+        type: "success",
+        title: slug
+          ? en ? "Company model connected" : "已连接公司模型"
+          : en ? "Company models verified" : "公司模型验证通过",
+        description: slug
+          ? en ? "You can change models before sending." : "发送前仍可切换模型。"
+          : en ? "Your conversation and draft are unchanged." : "已保留当前对话和草稿，可在模型列表中选择。",
+      });
+    }
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) close();
     else setSuccess(true);
   });

@@ -1,0 +1,22 @@
+diff --git a/apps/web/src/hooks/useScratchProject.ts b/apps/web/src/hooks/useScratchProject.ts
+index 2bf2b341..4ea661e5 100644
+--- a/apps/web/src/hooks/useScratchProject.ts
++++ b/apps/web/src/hooks/useScratchProject.ts
+@@ -68,7 +68,7 @@ export function createScratchProjectActions(input: {
+ 
+   const openScratchProject = async (
+     environmentId: EnvironmentId,
+-    failureTitle = m(msg("Could not start without a project")),
++    failureTitle: string | null = m(msg("Could not start without a project")),
+   ): Promise<EnvironmentProject | null> => {
+     const command = projectEnvironment.openScratch;
+     const result = await runAtomCommand(
+@@ -79,7 +79,7 @@ export function createScratchProjectActions(input: {
+       { label: command.label, reportFailure: false, reportDefect: true },
+     );
+     if (result._tag === "Success") return result.value;
+-    if (!isAtomCommandInterrupted(result)) {
++    if (!isAtomCommandInterrupted(result) && failureTitle !== null) {
+       reportScratchFailure(failureTitle, squashAtomCommandFailure(result));
+     }
+     return null;

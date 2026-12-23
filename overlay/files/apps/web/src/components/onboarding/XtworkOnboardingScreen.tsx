@@ -1,18 +1,70 @@
+import { useAtomValue } from "@effect/atom-react";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+  type ModelSelection,
+  type ServerProvider,
+} from "@t3tools/contracts";
+import { createModelSelection } from "@t3tools/shared/model";
 import {
   AlertCircleIcon,
   ArrowRightIcon,
-  CheckCircle2Icon,
-  DownloadIcon,
+  ArrowUpIcon,
+  CheckIcon,
+  ChevronDownIcon,
+  FileTextIcon,
   Loader2Icon,
-  PencilIcon,
+  PlusIcon,
   RefreshCwIcon,
-  ScanLineIcon,
+  SlidersHorizontalIcon,
+  XIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+  type RefObject,
+} from "react";
+import { composerRequiresModifier } from "../../composer-logic";
+import {
+  composerFileMatchesReattachMarker,
+  composerFileNeedsReattach,
+  type ComposerFileAttachment,
+  type ComposerImageAttachment,
+  type DraftId,
+  useComposerDraftStore,
+} from "../../composerDraftStore";
+import { useClientSettings } from "../../hooks/useSettings";
+import {
+  createComposerImageThumbnail,
+  inheritComposerImageThumbnail,
+  prepareImageForAttachment,
+} from "../../lib/imageCompression";
+import { isMacPlatform, randomUUID } from "../../lib/utils";
+import { providerInstanceEntriesFor } from "../../providerInstances";
+import { useEnvironmentProviders, usePrimaryEnvironmentId } from "../../state/environments";
+import { primaryServerSettingsAtom, serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
+import {
+  classifyComposerAttachmentFile,
+  composerFileAttachmentMimeType,
+  composerImageDedupKey,
+  normalizeComposerImageFileMimeType,
+  readComposerImageBytes,
+  rememberComposerImageSource,
+  shouldHandleComposerAttachmentPaste,
+} from "../chat/composerAttachmentFiles";
 import { useNavigatorLang } from "../leader/leaderTypes";
-import { isLightAvatarBodyColor, parseNavigatorAvatar } from "../leader/navigatorAvatarModel";
-import { NavigatorBotAvatar } from "../leader/NavigatorBotAvatar";
-import { Button } from "../ui/button";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { XtworkBrandWordmark } from "../xtwork/XtworkBrandWordmark";
 import {
   refreshModelChannelsState,
@@ -20,459 +72,1166 @@ import {
 } from "../xtwork/modelChannelsStore";
 import "../xtwork/xtworkMotion.css";
 import type { ChiefProfileDraft } from "./XtworkChiefPersonalizeDialog";
-import { XtworkOnboardingConnectDialog } from "./XtworkOnboardingConnectDialog";
-import { XtworkWalkthroughStage } from "./XtworkWalkthroughStage";
-import { isValidChannelsState, resolveOnboardingModelStatus } from "./xtworkOnboardingContent";
+import { XtworkBluePlush } from "./XtworkBluePlush";
+import {
+  preventRepeatedEnterActivation,
+  XtworkOnboardingConnectDialog,
+} from "./XtworkOnboardingConnectDialog";
+import {
+  isValidChannelsState,
+  ONBOARDING_QUESTION_EN,
+  ONBOARDING_QUESTION_ZH,
+  resolveOnboardingModelOptions,
+  resolveOnboardingModelSelection,
+  resolveOnboardingModelStatus,
+} from "./xtworkOnboardingContent";
+import {
+  resolvePromotedOnboardingDraftId,
+  trackOnboardingAttachmentTask,
+} from "./xtworkOnboardingStore";
+import "./xtworkOnboarding.css";
+
+const EMPTY_PROVIDERS: ReadonlyArray<ServerProvider> = [];
+const EMPTY_IMAGES: ReadonlyArray<ComposerImageAttachment> = [];
+const EMPTY_FILES: ReadonlyArray<ComposerFileAttachment> = [];
 
 export interface XtworkOnboardingScreenProps {
   readonly mode: "initial" | "reopened";
+  readonly draftId: DraftId;
   readonly chiefDraft: ChiefProfileDraft;
   readonly submitting: boolean;
   readonly submittingLabel?: string | undefined;
+  readonly statusNotice?: string | undefined;
   readonly submitError?: string | undefined;
   readonly retrySubmitLabel?: string | undefined;
+  readonly retrySubmitMode?: "target" | "send" | undefined;
   readonly onRetrySubmit?: (() => void) | undefined;
   readonly onOpenCustomize: () => void;
   readonly onOpenLegacyImport: () => void;
   readonly onOpenChannels?: (() => void) | undefined;
-  readonly onPickStarter: (promptText: string) => void;
+  readonly onSendDraft: (selection: ModelSelection) => void;
   readonly onPrimaryAction: () => void;
+  readonly textareaRef?: RefObject<HTMLTextAreaElement | null> | undefined;
+}
+
+function extractClipboardFiles(clipboard: DataTransfer): File[] {
+  if (clipboard.files.length > 0) {
+    return Array.from(clipboard.files);
+  }
+  const collected: File[] = [];
+  for (const item of Array.from(clipboard.items)) {
+    if (item.kind !== "file") continue;
+    const file = item.getAsFile();
+    if (file) collected.push(file);
+  }
+  return collected;
+}
+
+function unreadableImageErrorMessage(fileName: string, isEn: boolean): string {
+  return isEn
+    ? `"${fileName}" could not be read as an image.`
+    : `无法读取图片“${fileName}”。`;
+}
+
+function maxAttachmentsErrorMessage(isEn: boolean): string {
+  return isEn
+    ? `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message.`
+    : `单条消息最多添加 ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} 个附件。`;
+}
+
+async function verifyOnboardingImagePreviewable(file: File): Promise<boolean> {
+  if (file.size <= 0) return false;
+  if (
+    typeof createImageBitmap === "function" &&
+    (typeof OffscreenCanvas === "function" || typeof document !== "undefined")
+  ) {
+    return (await createComposerImageThumbnail(file)) !== null;
+  }
+  if (typeof Image === "undefined") return false;
+  const probeUrl = URL.createObjectURL(file);
+  try {
+    return await new Promise<boolean>((resolve) => {
+      const probe = new Image();
+      probe.onload = () => resolve(probe.naturalWidth > 0 && probe.naturalHeight > 0);
+      probe.onerror = () => resolve(false);
+      probe.src = probeUrl;
+    });
+  } finally {
+    URL.revokeObjectURL(probeUrl);
+  }
 }
 
 export function XtworkOnboardingScreen({
   mode,
+  draftId,
   chiefDraft,
   submitting,
   submittingLabel = "",
+  statusNotice = "",
   submitError = "",
   retrySubmitLabel = "",
+  retrySubmitMode = "target",
   onRetrySubmit,
   onOpenCustomize,
   onOpenLegacyImport,
   onOpenChannels,
-  onPickStarter,
+  onSendDraft,
   onPrimaryAction,
+  textareaRef: externalTextareaRef,
 }: XtworkOnboardingScreenProps) {
   const isEn = useNavigatorLang() === "en";
+  const sendShortcut = useClientSettings((settings) => settings.sendShortcut);
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const providersByEnvironment = useEnvironmentProviders();
+  const primaryServerSettings = useAtomValue(primaryServerSettingsAtom) ?? DEFAULT_SERVER_SETTINGS;
+  const refreshProviderStatuses = useAtomCommand(serverEnvironment.refreshProviders, {
+    reportFailure: false,
+  });
   const modelStore = useModelChannelsState(true);
   const modelStatus = resolveOnboardingModelStatus(modelStore, isEn);
+
+  const draft = useComposerDraftStore((store) => store.getComposerDraft(draftId));
+  const prompt = draft?.prompt ?? "";
+  const images = draft?.images ?? EMPTY_IMAGES;
+  const files = draft?.files ?? EMPTY_FILES;
+  const draftModelSelection = draft?.activeProvider
+    ? (draft.modelSelectionByProvider[draft.activeProvider] ?? null)
+    : null;
+
+  const hasUserContent = prompt.trim().length > 0 || images.length > 0 || files.length > 0;
+
+  const [plushQuiet, setPlushQuiet] = useState(() => hasUserContent);
+  const [composing, setComposing] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const [preparingImagesCount, setPreparingImagesCount] = useState(0);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [a11yAnnouncement, setA11yAnnouncement] = useState("");
   const [connectOpen, setConnectOpen] = useState(false);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [selectionPrompted, setSelectionPrompted] = useState(false);
+  const [windowFullscreen, setWindowFullscreen] = useState(() => {
+    const bridge = typeof window !== "undefined" ? window.desktopBridge : undefined;
+    return typeof bridge?.getWindowFullscreenState === "function"
+      ? bridge.getWindowFullscreenState()
+      : false;
+  });
+  const isMacosDesktop =
+    typeof window !== "undefined" && Boolean(window.desktopBridge) && isMacPlatform(navigator.platform);
+
+  const internalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const inputRef = externalTextareaRef ?? internalTextareaRef;
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const connectButtonRef = useRef<HTMLButtonElement | null>(null);
-  const postSyncFocusRef = useRef<HTMLButtonElement | null>(null);
+  const modelPickerTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const connectReturnFocusRef = useRef<HTMLElement | null>(null);
   const errorAlertRef = useRef<HTMLDivElement | null>(null);
   const retrySubmitButtonRef = useRef<HTMLButtonElement | null>(null);
-  const retryFocusPendingRef = useRef(false);
+  const composingRef = useRef(false);
+  const dragDepthRef = useRef(0);
+  const mountedRef = useRef(true);
+  const pendingAttachmentSlotsRef = useRef(0);
+  const draftIdRef = useRef(draftId);
+  draftIdRef.current = draftId;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isMacosDesktop) return;
+    const bridge = window.desktopBridge;
+    if (typeof bridge?.onWindowFullscreenStateChange !== "function") return;
+    const unsubscribe = bridge.onWindowFullscreenStateChange((fullscreen) => {
+      setWindowFullscreen(fullscreen);
+    });
+    if (typeof bridge.getWindowFullscreenState === "function") {
+      setWindowFullscreen(bridge.getWindowFullscreenState());
+    }
+    return unsubscribe;
+  }, [isMacosDesktop]);
+
+  useLayoutEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+    const active = document.activeElement;
+    if (
+      active instanceof Element &&
+      active !== document.body &&
+      active !== document.documentElement &&
+      active.closest('[role="dialog"]:not([data-ending-style])') &&
+      !active.closest('[data-testid="reopened-onboarding-dialog"]')
+    ) {
+      return;
+    }
+    input.focus({ preventScroll: true });
+  }, [inputRef]);
+
+  useEffect(() => {
+    if (hasUserContent) {
+      setPlushQuiet(true);
+    }
+  }, [hasUserContent]);
 
   useEffect(() => {
     if (!submitError) return;
     errorAlertRef.current?.scrollIntoView({ block: "nearest", behavior: "auto" });
-    if (!onRetrySubmit) return;
+    if (retrySubmitMode !== "send" && !onRetrySubmit) return;
     const frame = window.requestAnimationFrame(() => {
       const active = document.activeElement;
-      if (active instanceof Element && active.closest('[role="dialog"]:not([data-ending-style])')) {
+      if (
+        active instanceof Element &&
+        active.closest('[role="dialog"]:not([data-ending-style])') &&
+        !active.closest('[data-testid="reopened-onboarding-dialog"]')
+      ) {
         return;
       }
       retrySubmitButtonRef.current?.focus({ preventScroll: true });
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [submitError, onRetrySubmit]);
+  }, [submitError, onRetrySubmit, retrySubmitMode]);
+
+  const providerStatuses = primaryEnvironmentId
+    ? (providersByEnvironment.get(primaryEnvironmentId) ?? EMPTY_PROVIDERS)
+    : EMPTY_PROVIDERS;
+
+  const providerEntries = useMemo(
+    () => providerInstanceEntriesFor(providerStatuses, primaryServerSettings, null),
+    [providerStatuses, primaryServerSettings],
+  );
+
+  const validChannelsState = isValidChannelsState(modelStore.state) ? modelStore.state : null;
+
+  const modelOptions = useMemo(
+    () =>
+      resolveOnboardingModelOptions({
+        channelsState: validChannelsState,
+        providerEntries,
+        isPrimaryDesktop: true,
+        isEn,
+      }),
+    [validChannelsState, providerEntries, isEn],
+  );
+
+  const resolvedModels = useMemo(
+    () =>
+      resolveOnboardingModelSelection({
+        options: modelOptions,
+        channelsState: validChannelsState,
+        providerEntries,
+        draftSelection: draftModelSelection,
+        isPrimaryDesktop: true,
+        isEn,
+      }),
+    [modelOptions, validChannelsState, providerEntries, draftModelSelection, isEn],
+  );
 
   useEffect(() => {
+    if (resolvedModels.canSend) {
+      setSelectionPrompted(false);
+    }
+  }, [resolvedModels.canSend]);
+
+  const latchQuiet = useCallback(() => {
+    setPlushQuiet(true);
+  }, []);
+
+  const openConnectDialog = useCallback((triggerEl: HTMLElement | null) => {
+    connectReturnFocusRef.current = triggerEl;
+    setA11yAnnouncement("");
+    setConnectOpen(true);
+  }, []);
+
+  const addAttachmentFiles = useCallback(
+    async (incomingFiles: File[]) => {
+      if (incomingFiles.length === 0 || submitting) return;
+      latchQuiet();
+      const targetDraftId = draftIdRef.current;
+      const commitNowDraftId = resolvePromotedOnboardingDraftId(targetDraftId);
+      const store = useComposerDraftStore.getState();
+      const current = store.getComposerDraft(commitNowDraftId);
+      let reservedCount =
+        (current?.images.length ?? 0) +
+        (current?.files.length ?? 0) +
+        pendingAttachmentSlotsRef.current;
+
+      const reattachMarkers = (current?.files ?? []).filter(composerFileNeedsReattach);
+      const claimedMarkerIds = new Set<string>();
+      const acceptedImages: File[] = [];
+      const reattachFiles: ComposerFileAttachment[] = [];
+      const regularFiles: ComposerFileAttachment[] = [];
+      let nextError: string | null = null;
+
+      for (const rawFile of incomingFiles) {
+        const kind = classifyComposerAttachmentFile(rawFile);
+        const fileMimeType =
+          kind === "file" ? composerFileAttachmentMimeType(rawFile) : rawFile.type;
+        const matchingReattachMarker =
+          kind === "file"
+            ? reattachMarkers.find(
+                (marker) =>
+                  !claimedMarkerIds.has(marker.id) &&
+                  composerFileMatchesReattachMarker(marker, {
+                    name: rawFile.name || "file",
+                    mimeType: fileMimeType,
+                    sizeBytes: rawFile.size,
+                  }),
+              )
+            : undefined;
+
+        if (!matchingReattachMarker && reservedCount >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS) {
+          nextError = maxAttachmentsErrorMessage(isEn);
+          continue;
+        }
+        if (kind === "unsupported-image") {
+          nextError = isEn
+            ? `"${rawFile.name}" is not a supported image type.`
+            : `“${rawFile.name}”不是受支持的图片格式。`;
+          continue;
+        }
+        if (kind === "image") {
+          if (rawFile.size <= 0) {
+            nextError = unreadableImageErrorMessage(rawFile.name, isEn);
+            continue;
+          }
+          acceptedImages.push(normalizeComposerImageFileMimeType(rawFile));
+          reservedCount += 1;
+          continue;
+        }
+        if (rawFile.size <= 0) {
+          nextError = isEn
+            ? `"${rawFile.name}" is empty or could not be read.`
+            : `“${rawFile.name}”为空或无法读取。`;
+          continue;
+        }
+        if (rawFile.size > PROVIDER_SEND_TURN_MAX_FILE_BYTES) {
+          nextError = isEn
+            ? `"${rawFile.name}" exceeds the file size limit.`
+            : `“${rawFile.name}”超过了单个附件大小限制。`;
+          continue;
+        }
+        const normalizedFile =
+          rawFile.type === fileMimeType
+            ? rawFile
+            : new File([rawFile], rawFile.name, {
+                type: fileMimeType,
+                lastModified: rawFile.lastModified,
+              });
+        const attachment: ComposerFileAttachment = {
+          type: "file",
+          id: randomUUID(),
+          name: normalizedFile.name || "file",
+          mimeType: fileMimeType,
+          sizeBytes: normalizedFile.size,
+          file: normalizedFile,
+        };
+        if (matchingReattachMarker) {
+          claimedMarkerIds.add(matchingReattachMarker.id);
+          reattachFiles.push(attachment);
+          continue;
+        }
+        regularFiles.push(attachment);
+        reservedCount += 1;
+      }
+
+      if (reattachFiles.length > 0) {
+        store.addFiles(commitNowDraftId, reattachFiles);
+      }
+      if (regularFiles.length > 0) {
+        const storedIds = store.addFiles(commitNowDraftId, regularFiles, {
+          allowDuplicates: true,
+        });
+        if (storedIds.length < regularFiles.length) {
+          nextError = maxAttachmentsErrorMessage(isEn);
+        }
+      }
+      setAttachmentError(nextError);
+      if (acceptedImages.length === 0) return;
+      {
+        pendingAttachmentSlotsRef.current += acceptedImages.length;
+        if (mountedRef.current) {
+          setPreparingImagesCount((count) => count + acceptedImages.length);
+        }
+
+        const imageTask = (async () => {
+          const readyImages: ComposerImageAttachment[] = [];
+          const readyImageKeys = new Set<string>();
+          const unreadableImageKeys = new Set<string>();
+          let imageError: string | null = null;
+          try {
+            for (const imageFile of acceptedImages) {
+              const prepared = await prepareImageForAttachment(
+                imageFile,
+                PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+              ).catch(() => ({ ok: false, reason: "unreadable" }) as const);
+              if (!prepared.ok) {
+                imageError =
+                  prepared.reason === "unreadable"
+                    ? unreadableImageErrorMessage(imageFile.name, isEn)
+                    : isEn
+                      ? `"${imageFile.name}" is too large even after compression.`
+                      : `图片“${imageFile.name}”压缩后仍超过限制。`;
+                continue;
+              }
+              if (prepared.file.size <= 0) {
+                imageError = unreadableImageErrorMessage(imageFile.name, isEn);
+                continue;
+              }
+              await readComposerImageBytes(prepared.file);
+              rememberComposerImageSource(imageFile, prepared.file);
+              const candidateMeta = {
+                name: prepared.file.name || "image",
+                mimeType: prepared.file.type,
+                sizeBytes: prepared.file.size,
+                file: prepared.file,
+              };
+              const dedupKey = composerImageDedupKey(candidateMeta);
+              if (unreadableImageKeys.has(dedupKey)) {
+                imageError = unreadableImageErrorMessage(imageFile.name, isEn);
+                continue;
+              }
+              const liveDraft = useComposerDraftStore
+                .getState()
+                .getComposerDraft(resolvePromotedOnboardingDraftId(targetDraftId));
+              const alreadyPresent =
+                readyImageKeys.has(dedupKey) ||
+                (liveDraft?.images.some(
+                  (existing) => composerImageDedupKey(existing) === dedupKey,
+                ) ??
+                  false);
+              if (alreadyPresent) {
+                continue;
+              }
+              if (prepared.recompressed) {
+                await inheritComposerImageThumbnail(imageFile, prepared.file);
+              } else {
+                const previewable = await verifyOnboardingImagePreviewable(prepared.file);
+                if (!previewable) {
+                  unreadableImageKeys.add(dedupKey);
+                  imageError = unreadableImageErrorMessage(imageFile.name, isEn);
+                  continue;
+                }
+              }
+              readyImageKeys.add(dedupKey);
+              readyImages.push({
+                type: "image",
+                id: randomUUID(),
+                ...candidateMeta,
+                previewUrl: URL.createObjectURL(prepared.file),
+              });
+            }
+            if (readyImages.length > 0) {
+              const commitDraftId = resolvePromotedOnboardingDraftId(targetDraftId);
+              const storedIds = new Set(
+                useComposerDraftStore.getState().addImages(commitDraftId, readyImages),
+              );
+              const afterDraft = useComposerDraftStore
+                .getState()
+                .getComposerDraft(commitDraftId);
+              const afterKeys = new Set(
+                (afterDraft?.images ?? []).map((existing) => composerImageDedupKey(existing)),
+              );
+              for (const image of readyImages) {
+                if (!storedIds.has(image.id)) {
+                  URL.revokeObjectURL(image.previewUrl);
+                  if (!afterKeys.has(composerImageDedupKey(image))) {
+                    imageError = maxAttachmentsErrorMessage(isEn);
+                  }
+                }
+              }
+            }
+          } finally {
+            pendingAttachmentSlotsRef.current = Math.max(
+              0,
+              pendingAttachmentSlotsRef.current - acceptedImages.length,
+            );
+            if (mountedRef.current) {
+              setPreparingImagesCount((count) => Math.max(0, count - acceptedImages.length));
+            }
+          }
+          if (imageError && mountedRef.current) {
+            setAttachmentError(imageError);
+          }
+        })();
+
+        trackOnboardingAttachmentTask(targetDraftId, imageTask);
+        await imageTask;
+      }
+    },
+    [isEn, latchQuiet, submitting],
+  );
+
+  const handleTextareaChange = (event: ChangeEvent<HTMLTextAreaElement>) => {
+    latchQuiet();
+    useComposerDraftStore.getState().setPrompt(draftId, event.target.value);
+  };
+
+  const handleTextareaPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const pastedFiles = extractClipboardFiles(event.clipboardData);
+    const plainText = event.clipboardData.getData("text/plain");
+    if (shouldHandleComposerAttachmentPaste({ files: pastedFiles, plainText })) {
+      event.preventDefault();
+      void addAttachmentFiles(pastedFiles);
+      return;
+    }
+    latchQuiet();
+  };
+
+  const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const selected = Array.from(event.target.files ?? []);
+    event.target.value = "";
+    if (selected.length > 0) {
+      void addAttachmentFiles(selected);
+    }
+  };
+
+  const handleBubbleDragEnter = (event: DragEvent<HTMLDivElement>) => {
+    if (!Array.from(event.dataTransfer.types).includes("Files")) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setDragOver(true);
+  };
+
+  const handleBubbleDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (!Array.from(event.dataTransfer.types).includes("Files")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+  };
+
+  const handleBubbleDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (!Array.from(event.dataTransfer.types).includes("Files")) return;
+    event.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragOver(false);
+  };
+
+  const handleBubbleDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    dragDepthRef.current = 0;
+    setDragOver(false);
+    const droppedFiles = Array.from(event.dataTransfer.files);
+    if (droppedFiles.length > 0) {
+      void addAttachmentFiles(droppedFiles);
+    }
+  };
+
+  const chiefDisplayName = chiefDraft.name.trim() || (isEn ? "Xiaotong" : "小瞳");
+  const isPreparingAttachments = preparingImagesCount > 0;
+  const canDispatchSend =
+    resolvedModels.canSend &&
+    resolvedModels.selectedModelSelection !== null &&
+    hasUserContent &&
+    !submitting &&
+    !isPreparingAttachments &&
+    Boolean(chiefDraft.name.trim());
+
+  const handleAttemptSend = () => {
+    if (!hasUserContent || submitting || isPreparingAttachments || !chiefDraft.name.trim()) {
+      return;
+    }
+    latchQuiet();
+    if (resolvedModels.canSend && resolvedModels.selectedModelSelection) {
+      onSendDraft(resolvedModels.selectedModelSelection);
+      return;
+    }
+    if (resolvedModels.options.length > 0) {
+      setSelectionPrompted(true);
+      setModelMenuOpen(true);
+      return;
+    }
+    const activeTrigger =
+      document.activeElement instanceof HTMLElement ? document.activeElement : inputRef.current;
+    openConnectDialog(activeTrigger);
+  };
+
+  const handleTextareaKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (
-      !retryFocusPendingRef.current ||
-      modelStatus.kind === "error" ||
-      modelStatus.kind === "checking"
+      composingRef.current ||
+      event.nativeEvent.isComposing ||
+      event.keyCode === 229 ||
+      event.key === "Process"
     ) {
       return;
     }
-    retryFocusPendingRef.current = false;
-    const active = document.activeElement;
-    if (active && active !== document.body && active !== document.documentElement) {
-      return;
-    }
-    const target = connectButtonRef.current?.isConnected
-      ? connectButtonRef.current
-      : postSyncFocusRef.current?.isConnected
-        ? postSyncFocusRef.current
-        : null;
-    target?.focus({ preventScroll: true });
-  }, [modelStatus.kind]);
-
-  const avatarLight = isLightAvatarBodyColor(parseNavigatorAvatar(chiefDraft.avatar).color);
-  const chiefDisplayName = chiefDraft.name.trim() || (isEn ? "Xiaotong" : "小瞳");
-  const needsModelAction =
-    modelStatus.kind === "disconnected" ||
-    modelStatus.kind === "waiting" ||
-    modelStatus.kind === "signed-in-no-model" ||
-    modelStatus.kind === "sync-failed";
+    if (event.key !== "Enter") return;
+    const requiresModifier = composerRequiresModifier(sendShortcut, prompt);
+    const isModEnter = (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey;
+    const isPlainEnter = !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
+    const shouldSubmit = requiresModifier ? isModEnter : isPlainEnter || isModEnter;
+    if (!shouldSubmit) return;
+    event.preventDefault();
+    if (event.repeat) return;
+    handleAttemptSend();
+  };
 
   const connectButtonLabel =
     modelStatus.kind === "waiting"
       ? isEn
-        ? "View verification"
-        : "查看工牌验证"
+        ? "Verifying badge"
+        : "验证工牌中"
       : modelStatus.kind === "sync-failed"
         ? isEn
-          ? "Retry or manage models"
-          : "重试同步或连接模型"
+          ? "Retry model sync"
+          : "重试模型同步"
         : isEn
-          ? "Connect a model"
+          ? "Connect model"
           : "连接模型";
+
+  const questionPlaceholder = isEn ? ONBOARDING_QUESTION_EN : ONBOARDING_QUESTION_ZH;
+  const needsModelSelection =
+    resolvedModels.options.length > 0 &&
+    (resolvedModels.selectedModelUnavailable || resolvedModels.modelSelectionRequired);
+  const pickerLabel = resolvedModels.selectedOption
+    ? resolvedModels.selectedOption.displayLabel
+    : resolvedModels.selectedModelUnavailable
+      ? isEn
+        ? "Choose another model"
+        : "重选模型"
+      : isEn
+        ? "Choose model"
+        : "选择模型";
+
+  const showUnavailableHint =
+    resolvedModels.selectedModelUnavailable && (hasUserContent || selectionPrompted);
+  const showSelectionRequiredHint =
+    resolvedModels.modelSelectionRequired && selectionPrompted;
+  const hasFeedback =
+    Boolean(submitting && submittingLabel) ||
+    Boolean(statusNotice) ||
+    Boolean(submitError) ||
+    Boolean(attachmentError) ||
+    modelStatus.kind === "error" ||
+    showUnavailableHint ||
+    showSelectionRequiredHint;
+  const engaged = hasUserContent || composing || hasFeedback;
+
+  const renderModelMenu = (elevated: boolean) => (
+    <Menu
+      open={modelMenuOpen}
+      onOpenChange={(nextOpen) => {
+        if (nextOpen) latchQuiet();
+        setModelMenuOpen(nextOpen);
+      }}
+    >
+      <MenuTrigger
+        ref={modelPickerTriggerRef}
+        type="button"
+        disabled={submitting}
+        data-testid="onboarding-model-picker-btn"
+        data-unavailable={elevated ? "true" : "false"}
+        className="xt-onb-btn xt-onb-model-trigger"
+      >
+        <span className="xt-onb-model-trigger-label">{pickerLabel}</span>
+        <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden="true" />
+      </MenuTrigger>
+      <MenuPopup
+        align={elevated ? "end" : "start"}
+        side="top"
+        sideOffset={8}
+        onKeyDownCapture={preventRepeatedEnterActivation}
+      >
+        {resolvedModels.options.map((option) => {
+          const isSelected = resolvedModels.selectedOption?.key === option.key;
+          return (
+            <MenuItem
+              key={option.key}
+              data-testid={`onboarding-model-option-${option.model}`}
+              onClick={() => {
+                latchQuiet();
+                setSelectionPrompted(false);
+                useComposerDraftStore
+                  .getState()
+                  .setModelSelection(
+                    draftId,
+                    createModelSelection(option.instanceId, option.model),
+                    { explicit: true },
+                  );
+                setModelMenuOpen(false);
+                window.requestAnimationFrame(() => {
+                  inputRef.current?.focus({ preventScroll: true });
+                });
+              }}
+            >
+              <span className="min-w-0 flex-1 truncate">{option.displayLabel}</span>
+              {isSelected ? <CheckIcon className="size-3.5 shrink-0" aria-hidden="true" /> : null}
+            </MenuItem>
+          );
+        })}
+        <MenuSeparator />
+        <MenuItem
+          data-testid="onboarding-model-manage-item"
+          onClick={() => {
+            latchQuiet();
+            setModelMenuOpen(false);
+            openConnectDialog(modelPickerTriggerRef.current ?? inputRef.current);
+          }}
+        >
+          <SlidersHorizontalIcon className="size-3.5 shrink-0" aria-hidden="true" />
+          <span>{isEn ? "Connect or manage models…" : "连接或管理模型…"}</span>
+        </MenuItem>
+      </MenuPopup>
+    </Menu>
+  );
 
   return (
     <div
       data-testid={mode === "initial" ? "chief-navigator-onboarding" : "reopened-onboarding-view"}
-      className="xtwork-panel-enter-fade mx-auto flex w-full max-w-[1120px] flex-col gap-5"
+      data-mode={mode}
+      data-macos-desktop={mode === "initial" && isMacosDesktop && !windowFullscreen ? "true" : "false"}
+      className="xt-onb-shell"
+      onKeyDownCapture={preventRepeatedEnterActivation}
     >
-      {mode === "reopened" ? (
-        <div
-          role="status"
-          data-testid="reopened-onboarding-notice"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-muted/40 px-4 py-2.5 text-[13px] text-foreground"
+      <header className={mode === "initial" ? "xt-onb-header drag-region" : "xt-onb-header"}>
+        <XtworkBrandWordmark size="sidebar" classicOverride className="xt-onb-brand" />
+        <button
+          type="button"
+          className="xt-onb-btn"
+          data-testid={mode === "initial" ? "chief-onboarding-submit" : "onboarding-return-btn"}
+          disabled={submitting || (mode === "initial" && !chiefDraft.name.trim())}
+          onClick={() => {
+            latchQuiet();
+            onPrimaryAction();
+          }}
         >
-          <span className="xtwork-cjk-prose min-w-0 flex-1">
-            {isEn
-              ? "Your conversation, pending items, and drafts stay untouched."
-              : "正在重看引导，原有对话、待处理与草稿都会保留。"}
+          <span className="truncate">
+            {mode === "initial"
+              ? isEn
+                ? "Open workspace"
+                : "先进入工作区"
+              : isEn
+                ? "Return to chat"
+                : "返回原对话"}
           </span>
-          <Button
-            ref={postSyncFocusRef}
-            type="button"
-            size="sm"
-            variant="default"
-            data-testid="onboarding-return-btn"
-            onClick={onPrimaryAction}
-          >
-            {isEn ? "Return to conversation" : "返回原对话"}
-          </Button>
-        </div>
-      ) : null}
+          <ArrowRightIcon className="size-4 shrink-0" aria-hidden="true" />
+        </button>
+      </header>
 
-      <div className="grid grid-cols-1 items-start gap-7 min-[900px]:grid-cols-[316px_minmax(0,1fr)] min-[900px]:gap-7 lg:grid-cols-[364px_minmax(0,1fr)] lg:gap-10">
-        <div className="flex min-w-0 flex-col gap-5 min-[900px]:pt-2">
-          <XtworkBrandWordmark size="standalone" classicOverride />
-
-          <div className="space-y-2.5">
-            <h1
-              data-testid="chief-onboarding-title"
-              className="xtwork-cjk-heading text-[26px] font-semibold tracking-tight text-foreground sm:text-[32px] sm:leading-[1.18]"
-            >
-              {isEn ? "Welcome to Xiaotong Work" : "欢迎来到小瞳 Work"}
-            </h1>
-            <p className="xtwork-cjk-prose text-[15px] leading-relaxed text-muted-foreground">
-              {isEn
-                ? "Hand tasks to Xiaotong and keep progress and schedule in one place."
-                : "把任务交给小瞳，随时跟进进度和日程。"}
-            </p>
-          </div>
-
+      <main className="xt-onb-main">
+        <section
+          className="xt-onb-stage"
+          aria-label={isEn ? "Xiaotong welcome composer" : "小瞳欢迎输入区"}
+        >
           <div
-            data-testid="chief-onboarding-persona"
-            className="flex flex-wrap items-center justify-between gap-2 py-0.5"
+            className="xt-onb-bubble"
+            data-testid="onboarding-bubble"
+            data-engaged={engaged ? "true" : "false"}
+            data-drag-over={dragOver ? "true" : "false"}
+            onDragEnter={handleBubbleDragEnter}
+            onDragOver={handleBubbleDragOver}
+            onDragLeave={handleBubbleDragLeave}
+            onDrop={handleBubbleDrop}
+            onClick={(event) => {
+              if (
+                event.target instanceof Element &&
+                event.target.closest('button, input, [role="menu"], [role="menuitem"]')
+              ) {
+                return;
+              }
+              inputRef.current?.focus({ preventScroll: true });
+            }}
           >
-            <div className="flex min-w-0 items-center gap-2.5">
+            <svg
+              className="xt-onb-tail"
+              viewBox="0 0 94 47"
+              width="94"
+              height="47"
+              aria-hidden="true"
+              data-testid="onboarding-bubble-tail"
+            >
+              <path stroke="none" d="M16 -1H79V3.5H16Z" />
+              <path d="M9 1.2 C17 1.2 18 1.2 18.5 5.4 C19.2 14.6 12 29.9 3.3 38.7 C1.2 41 2.5 43.5 6.4 42.9 C30.9 38.5 51.5 27.7 65.7 11.8 C72.9 3.7 75.5 1.2 83 1.2" />
+            </svg>
+
+            <div className="xt-onb-row">
+              <textarea
+                ref={inputRef}
+                rows={1}
+                value={prompt}
+                placeholder={questionPlaceholder}
+                aria-label={questionPlaceholder}
+                data-testid="onboarding-composer-input"
+                data-slot={mode === "reopened" ? "dialog-action" : undefined}
+                disabled={submitting}
+                spellCheck={false}
+                autoComplete="off"
+                className="xt-onb-textarea"
+                onChange={handleTextareaChange}
+                onPaste={handleTextareaPaste}
+                onKeyDown={handleTextareaKeyDown}
+                onCompositionStart={() => {
+                  composingRef.current = true;
+                  setComposing(true);
+                  latchQuiet();
+                }}
+                onCompositionEnd={() => {
+                  composingRef.current = false;
+                  setComposing(false);
+                }}
+              />
+            </div>
+
+            {images.length > 0 || files.length > 0 || isPreparingAttachments ? (
               <div
-                aria-hidden="true"
-                className={`flex size-9 shrink-0 items-center justify-center rounded-xl ${
-                  avatarLight
-                    ? "bg-foreground/[0.06] ring-1 ring-border/70 dark:bg-white/10"
-                    : "bg-muted/70"
-                }`}
+                className="xt-onb-attachments"
+                data-testid="onboarding-attachments-list"
               >
-                <NavigatorBotAvatar
-                  avatar={chiefDraft.avatar}
-                  size={28}
-                  still
-                  testId="chief-onboarding-avatar-preview"
-                />
+                {images.map((image) => (
+                  <span
+                    key={image.id}
+                    className="xt-onb-chip"
+                    data-testid={`onboarding-image-chip-${image.id}`}
+                  >
+                    <img src={image.previewUrl} alt="" className="xt-onb-chip-thumb" />
+                    <span className="xt-onb-chip-name">{image.name}</span>
+                    <button
+                      type="button"
+                      className="xt-onb-chip-remove"
+                      aria-label={isEn ? `Remove ${image.name}` : `移除 ${image.name}`}
+                      onClick={() => {
+                        latchQuiet();
+                        useComposerDraftStore.getState().removeImage(draftId, image.id);
+                      }}
+                    >
+                      <XIcon className="size-3.5" aria-hidden="true" />
+                    </button>
+                  </span>
+                ))}
+                {files.map((file) => (
+                  <span
+                    key={file.id}
+                    className="xt-onb-chip"
+                    data-testid={`onboarding-file-chip-${file.id}`}
+                  >
+                    <FileTextIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                    <span className="xt-onb-chip-name">{file.name}</span>
+                    <button
+                      type="button"
+                      className="xt-onb-chip-remove"
+                      aria-label={isEn ? `Remove ${file.name}` : `移除 ${file.name}`}
+                      onClick={() => {
+                        latchQuiet();
+                        useComposerDraftStore.getState().removeFile(draftId, file.id);
+                      }}
+                    >
+                      <XIcon className="size-3.5" aria-hidden="true" />
+                    </button>
+                  </span>
+                ))}
+                {isPreparingAttachments ? (
+                  <span className="xt-onb-chip" role="status">
+                    <Loader2Icon
+                      className="size-3.5 shrink-0 motion-safe:animate-spin"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      {isEn ? "Preparing image…" : "处理图片中…"}
+                    </span>
+                  </span>
+                ) : null}
               </div>
-              <div className="flex min-w-0 items-center gap-1.5 text-[14px]">
-                <span className="text-muted-foreground">
-                  {isEn ? "Assistant" : "你的助手"}
-                </span>
-                <span
-                  data-testid="chief-onboarding-persona-name"
-                  className="truncate font-semibold text-foreground"
+            ) : null}
+
+            <div className="xt-onb-tools">
+              <div className="xt-onb-tools-left">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  hidden
+                  data-testid="onboarding-file-input"
+                  onChange={handleFileInputChange}
+                />
+                <button
+                  type="button"
+                  className="xt-onb-btn xt-onb-add"
+                  data-testid="onboarding-attach-btn"
+                  disabled={submitting}
+                  aria-label={isEn ? "Add attachment" : "添加附件"}
+                  onClick={() => {
+                    latchQuiet();
+                    fileInputRef.current?.click();
+                  }}
                 >
-                  {chiefDisplayName}
-                </span>
+                  <PlusIcon className="size-5" aria-hidden="true" />
+                </button>
+
+                {resolvedModels.canSend ? renderModelMenu(false) : null}
+              </div>
+
+              <div className="xt-onb-tools-right">
+                {resolvedModels.canSend ? (
+                  <button
+                    type="button"
+                    className="xt-onb-btn xt-onb-send"
+                    data-testid="onboarding-send-btn"
+                    data-active={canDispatchSend ? "true" : "false"}
+                    disabled={!canDispatchSend}
+                    aria-label={isEn ? "Send" : "发送"}
+                    onClick={handleAttemptSend}
+                  >
+                    {submitting ? (
+                      <Loader2Icon
+                        className="size-4 motion-safe:animate-spin"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <ArrowUpIcon className="size-4" aria-hidden="true" />
+                    )}
+                  </button>
+                ) : needsModelSelection ? (
+                  renderModelMenu(true)
+                ) : (
+                  <button
+                    ref={connectButtonRef}
+                    type="button"
+                    className="xt-onb-btn xt-onb-connect-choice"
+                    data-testid="chief-onboarding-connect-btn"
+                    data-elevated={hasUserContent ? "true" : "false"}
+                    disabled={submitting}
+                    onClick={() => {
+                      latchQuiet();
+                      openConnectDialog(connectButtonRef.current);
+                    }}
+                  >
+                    <span>{connectButtonLabel}</span>
+                    <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                  </button>
+                )}
               </div>
             </div>
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              data-testid="chief-onboarding-customize-btn"
-              disabled={submitting}
-              className="h-8 px-2.5 text-[13px] text-muted-foreground hover:text-foreground"
-              onClick={onOpenCustomize}
-            >
-              <PencilIcon className="size-3.5" aria-hidden="true" />
-              <span>{isEn ? "Customize" : "修改"}</span>
-            </Button>
           </div>
 
-          <div className="flex flex-col gap-3">
-            <div
-              role="status"
-              data-testid="onboarding-model-status"
-              data-model-status={modelStatus.kind}
-              className="flex flex-col gap-1 text-[13.5px]"
-            >
-              <div className="flex items-start gap-2">
-                {modelStatus.kind === "ready" ? (
-                  <CheckCircle2Icon
-                    className="mt-0.5 size-4 shrink-0 text-emerald-700 dark:text-emerald-300"
-                    aria-hidden="true"
-                  />
-                ) : modelStatus.kind === "checking" || modelStatus.kind === "waiting" ? (
-                  <Loader2Icon
-                    className="mt-0.5 size-4 shrink-0 text-muted-foreground motion-safe:animate-spin"
-                    aria-hidden="true"
-                  />
-                ) : modelStatus.kind === "error" || modelStatus.kind === "sync-failed" ? (
-                  <AlertCircleIcon
-                    className="mt-0.5 size-4 shrink-0 text-amber-700 dark:text-amber-300"
-                    aria-hidden="true"
-                  />
-                ) : (
-                  <ScanLineIcon
-                    className="mt-0.5 size-4 shrink-0 text-muted-foreground"
-                    aria-hidden="true"
-                  />
-                )}
-                <span
-                  className={`xtwork-cjk-prose min-w-0 flex-1 leading-relaxed ${
-                    modelStatus.kind === "ready" ||
-                    modelStatus.kind === "error" ||
-                    modelStatus.kind === "sync-failed"
-                      ? "font-medium text-foreground"
-                      : "text-muted-foreground"
-                  }`}
+          {hasFeedback ? (
+            <div className="xt-onb-feedback">
+              {submitting && submittingLabel ? (
+                <div
+                  role="status"
+                  data-testid="chief-onboarding-submitting"
+                  className="xt-onb-status-banner"
                 >
-                  {modelStatus.summaryText}
-                </span>
-                {modelStatus.kind === "error" ? (
-                  <Button
+                  <span className="inline-flex min-w-0 flex-1 items-center gap-2">
+                    <Loader2Icon
+                      className="size-4 shrink-0 motion-safe:animate-spin"
+                      aria-hidden="true"
+                    />
+                    <span className="xtwork-cjk-prose min-w-0 flex-1 break-words">
+                      {submittingLabel}
+                    </span>
+                  </span>
+                </div>
+              ) : null}
+
+              {statusNotice ? (
+                <div
+                  role="status"
+                  data-testid="onboarding-workspace-wait-notice"
+                  className="xt-onb-status-banner"
+                >
+                  <span className="inline-flex min-w-0 flex-1 items-center gap-2">
+                    <Loader2Icon
+                      className="size-4 shrink-0 motion-safe:animate-spin"
+                      aria-hidden="true"
+                    />
+                    <span className="xtwork-cjk-prose min-w-0 flex-1 break-words">
+                      {statusNotice}
+                    </span>
+                  </span>
+                </div>
+              ) : null}
+
+              {submitError ? (
+                <div
+                  ref={errorAlertRef}
+                  data-testid="chief-onboarding-error"
+                  role="alert"
+                  className="xt-onb-error-banner"
+                >
+                  <span className="inline-flex min-w-0 flex-1 items-start gap-2">
+                    <AlertCircleIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                    <span className="xtwork-cjk-prose min-w-0 flex-1 break-words">
+                      {submitError}
+                    </span>
+                  </span>
+                  {(retrySubmitMode === "send" || onRetrySubmit) && retrySubmitLabel ? (
+                    <button
+                      ref={retrySubmitButtonRef}
+                      type="button"
+                      className="xt-onb-btn"
+                      data-testid="chief-onboarding-retry-target-btn"
+                      disabled={
+                        submitting ||
+                        !chiefDraft.name.trim() ||
+                        (retrySubmitMode === "send" && (!hasUserContent || isPreparingAttachments))
+                      }
+                      onClick={() => {
+                        if (retrySubmitMode === "send") {
+                          handleAttemptSend();
+                          return;
+                        }
+                        onRetrySubmit?.();
+                      }}
+                    >
+                      <RefreshCwIcon className="size-3.5" aria-hidden="true" />
+                      <span>{retrySubmitLabel}</span>
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {attachmentError ? (
+                <div role="alert" className="xt-onb-error-banner">
+                  <span className="inline-flex min-w-0 flex-1 items-center gap-2">
+                    <AlertCircleIcon className="size-4 shrink-0" aria-hidden="true" />
+                    <span className="xtwork-cjk-prose min-w-0 flex-1 break-words">
+                      {attachmentError}
+                    </span>
+                  </span>
+                  <button
                     type="button"
-                    size="sm"
-                    variant="ghost"
+                    className="xt-onb-chip-remove"
+                    aria-label={isEn ? "Dismiss" : "关闭提示"}
+                    onClick={() => setAttachmentError(null)}
+                  >
+                    <XIcon className="size-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              ) : null}
+
+              {modelStatus.kind === "error" ? (
+                <div
+                  role="status"
+                  data-testid="onboarding-model-status"
+                  data-model-status={modelStatus.kind}
+                  className="xt-onb-status-banner"
+                >
+                  <span className="inline-flex min-w-0 flex-1 items-center gap-2">
+                    <AlertCircleIcon className="size-4 shrink-0" aria-hidden="true" />
+                    <span className="xtwork-cjk-prose min-w-0 flex-1">
+                      {modelStatus.summaryText}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    className="xt-onb-btn"
                     data-testid="onboarding-model-retry-btn"
-                    className="h-7 shrink-0 px-2 text-[13px]"
                     onClick={() => {
-                      retryFocusPendingRef.current = true;
-                      void refreshModelChannelsState().then((next) => {
-                        if (!isValidChannelsState(next)) retryFocusPendingRef.current = false;
-                      });
+                      void refreshModelChannelsState();
                     }}
                   >
                     <RefreshCwIcon className="size-3.5" aria-hidden="true" />
                     <span>{isEn ? "Retry" : "重试"}</span>
-                  </Button>
-                ) : null}
-              </div>
-              {modelStatus.detailError && modelStatus.kind === "sync-failed" ? (
-                <p className="xtwork-cjk-prose pl-6 text-[12.5px] text-muted-foreground">
-                  {modelStatus.detailError}
-                </p>
+                  </button>
+                </div>
               ) : null}
-            </div>
 
-            {mode === "initial" ? (
-              <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center">
-                {needsModelAction ? (
-                  <>
-                    <Button
-                      ref={connectButtonRef}
-                      type="button"
-                      size="default"
-                      variant="default"
-                      data-testid="chief-onboarding-connect-btn"
-                      disabled={submitting}
-                      className="h-10 w-full px-5 text-[14px] font-medium sm:w-auto"
-                      onClick={() => setConnectOpen(true)}
-                    >
-                      <ScanLineIcon className="size-4" aria-hidden="true" />
-                      <span>{connectButtonLabel}</span>
-                    </Button>
-                    <Button
-                      type="button"
-                      size="default"
-                      variant="outline"
-                      data-testid="chief-onboarding-submit"
-                      disabled={submitting || !chiefDraft.name.trim()}
-                      className="h-10 w-full px-4 text-[14px] sm:w-auto"
-                      onClick={onPrimaryAction}
-                    >
-                      {submitting ? (
-                        <Loader2Icon
-                          className="size-4 motion-safe:animate-spin"
-                          aria-hidden="true"
-                        />
-                      ) : (
-                        <ArrowRightIcon className="size-4" aria-hidden="true" />
-                      )}
-                      <span>{isEn ? "Enter workspace first" : "先进入工作区"}</span>
-                    </Button>
-                  </>
-                ) : (
-                  <>
-                    <Button
-                      ref={postSyncFocusRef}
-                      type="button"
-                      size="default"
-                      variant="default"
-                      data-testid="chief-onboarding-submit"
-                      disabled={submitting || !chiefDraft.name.trim()}
-                      className="h-10 w-full px-5 text-[14px] font-medium sm:w-auto"
-                      onClick={onPrimaryAction}
-                    >
-                      {submitting ? (
-                        <Loader2Icon
-                          className="size-4 motion-safe:animate-spin"
-                          aria-hidden="true"
-                        />
-                      ) : (
-                        <ArrowRightIcon className="size-4" aria-hidden="true" />
-                      )}
-                      <span>
-                        {modelStatus.kind === "ready"
-                          ? isEn
-                            ? "Start chatting"
-                            : "开始对话"
-                          : isEn
-                            ? "Enter workspace"
-                            : "进入工作区"}
-                      </span>
-                    </Button>
-                    {modelStatus.kind === "error" ? (
-                      <Button
-                        ref={connectButtonRef}
-                        type="button"
-                        size="default"
-                        variant="outline"
-                        data-testid="chief-onboarding-connect-btn"
-                        disabled={submitting}
-                        className="h-10 w-full px-4 text-[14px] sm:w-auto"
-                        onClick={() => setConnectOpen(true)}
-                      >
-                        <ScanLineIcon className="size-4" aria-hidden="true" />
-                        <span>{isEn ? "Connect a model" : "连接模型"}</span>
-                      </Button>
-                    ) : null}
-                  </>
-                )}
-              </div>
-            ) : needsModelAction ? (
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  ref={connectButtonRef}
-                  type="button"
-                  size="sm"
-                  variant="default"
-                  data-testid="chief-onboarding-connect-btn"
-                  className="h-9 px-4 text-[13.5px]"
-                  onClick={() => setConnectOpen(true)}
+              {showUnavailableHint ? (
+                <div
+                  role="status"
+                  data-testid="onboarding-model-unavailable-notice"
+                  className="xt-onb-status-banner"
                 >
-                  <ScanLineIcon className="size-4" aria-hidden="true" />
-                  <span>{connectButtonLabel}</span>
-                </Button>
-              </div>
-            ) : null}
-          </div>
+                  <span className="xtwork-cjk-prose min-w-0 flex-1">
+                    {isEn
+                      ? "Your previous model is unavailable. Your draft is kept. Choose an available model before sending."
+                      : "原选模型当前不可用，输入内容已保留，请先重新选择可用模型。"}
+                  </span>
+                </div>
+              ) : null}
 
-          {submitting && submittingLabel ? (
-            <div
-              role="status"
-              data-testid="chief-onboarding-submitting"
-              className="flex items-center gap-2 rounded-xl border border-border/80 bg-muted/40 px-3.5 py-2.5 text-[13px] text-foreground"
-            >
-              <Loader2Icon
-                className="size-4 shrink-0 motion-safe:animate-spin"
-                aria-hidden="true"
-              />
-              <span className="xtwork-cjk-prose min-w-0 flex-1 break-words">
-                {submittingLabel}
-              </span>
-            </div>
-          ) : null}
-
-          {submitError ? (
-            <div
-              ref={errorAlertRef}
-              data-testid="chief-onboarding-error"
-              role="alert"
-              className="flex flex-col gap-2.5 rounded-xl border border-destructive/30 bg-destructive/8 px-3.5 py-3 text-[13px] text-destructive"
-            >
-              <div className="flex items-start gap-2">
-                <AlertCircleIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                <span className="xtwork-cjk-prose min-w-0 flex-1 break-words leading-relaxed">
-                  {submitError}
-                </span>
-              </div>
-              {onRetrySubmit && retrySubmitLabel ? (
-                <div className="flex flex-wrap items-center gap-2 pl-6">
-                  <Button
-                    ref={retrySubmitButtonRef}
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    data-testid="chief-onboarding-retry-target-btn"
-                    disabled={submitting || !chiefDraft.name.trim()}
-                    className="h-8 border-destructive/35 bg-background text-[13px] text-foreground hover:bg-accent"
-                    onClick={onRetrySubmit}
-                  >
-                    <RefreshCwIcon className="size-3.5" aria-hidden="true" />
-                    <span>{retrySubmitLabel}</span>
-                  </Button>
+              {showSelectionRequiredHint ? (
+                <div
+                  role="status"
+                  data-testid="onboarding-model-required-notice"
+                  className="xt-onb-status-banner"
+                >
+                  <span className="xtwork-cjk-prose min-w-0 flex-1">
+                    {isEn
+                      ? "Multiple models are available. Choose one before sending."
+                      : "当前有多个可用模型，请先选择发送目标，输入内容已保留。"}
+                  </span>
                 </div>
               ) : null}
             </div>
           ) : null}
 
-          <section
-            aria-label={isEn ? "Import from legacy Xiaotong Work" : "从旧版小瞳 Work 导入"}
-            data-testid="onboarding-legacy-return-banner"
-            className="flex flex-col gap-2.5 border-t border-border/60 pt-4 sm:flex-row sm:items-center sm:justify-between"
+          <div
+            className="xt-onb-toy"
+            data-testid="onboarding-plush-slot"
+            data-plush-quiet={plushQuiet ? "true" : "false"}
           >
-            <div className="min-w-0">
-              <div className="xtwork-cjk-heading text-[13.5px] font-medium text-foreground">
-                {isEn ? "Legacy Xiaotong Work" : "旧版小瞳 Work"}
-              </div>
-              <p className="xtwork-cjk-prose mt-0.5 text-[13px] leading-snug text-muted-foreground">
-                {isEn ? "Original files stay untouched." : "不改旧文件，没配模型也能回看。"}
-              </p>
-            </div>
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              data-testid="chief-onboarding-legacy-import-btn"
-              disabled={submitting}
-              className="h-9 shrink-0 self-start border border-border/75 px-3 text-[13px] sm:self-center"
-              onClick={onOpenLegacyImport}
-            >
-              <DownloadIcon className="size-3.5" aria-hidden="true" />
-              <span>{isEn ? "Import legacy chats" : "导入旧版对话"}</span>
-            </Button>
-          </section>
-        </div>
+            <XtworkBluePlush quiet={plushQuiet} />
+          </div>
+        </section>
+      </main>
 
-        <XtworkWalkthroughStage
-          chiefName={chiefDisplayName}
-          chiefAvatar={chiefDraft.avatar}
-          submitting={submitting}
-          onFillDemoDraft={onPickStarter}
-        />
-      </div>
+      <footer className="xt-onb-footer">
+        <button
+          type="button"
+          className="xt-onb-btn xt-onb-footer-import"
+          data-testid="chief-onboarding-legacy-import-btn"
+          disabled={submitting}
+          onClick={() => {
+            latchQuiet();
+            onOpenLegacyImport();
+          }}
+        >
+          {isEn ? "Import chats" : "导入旧版对话"}
+        </button>
+        <i className="xt-onb-dot" aria-hidden="true" />
+        <button
+          type="button"
+          className="xt-onb-btn xt-onb-customize-btn"
+          data-testid="chief-onboarding-customize-btn"
+          disabled={submitting}
+          aria-label={isEn ? `Customize ${chiefDisplayName}` : `自定义${chiefDisplayName}`}
+          title={isEn ? `Customize ${chiefDisplayName}` : `自定义${chiefDisplayName}`}
+          onClick={() => {
+            latchQuiet();
+            onOpenCustomize();
+          }}
+        >
+          <span className="xt-onb-customize-prefix">{isEn ? "Customize\u00A0" : "自定义"}</span>
+          <span className="xt-onb-persona-name" data-testid="chief-onboarding-persona-name">
+            {chiefDisplayName}
+          </span>
+        </button>
+      </footer>
+
+      <span
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        data-testid="onboarding-a11y-status"
+        className="sr-only pointer-events-none"
+      >
+        {a11yAnnouncement}
+      </span>
 
       <XtworkOnboardingConnectDialog
         open={connectOpen}
         onOpenChange={setConnectOpen}
         chiefDraft={chiefDraft}
+        modelStatusKind={modelStatus.kind}
         submitting={submitting}
-        postSyncFocusRef={postSyncFocusRef}
-        cancelFocusRef={connectButtonRef}
+        postSyncFocusRef={inputRef}
+        cancelFocusRef={connectReturnFocusRef}
+        onCompanyCompleted={() => {
+          setA11yAnnouncement(
+            isEn
+              ? "Company models verified. Your draft is unchanged and ready to choose a model."
+              : "公司模型验证通过，已保留当前草稿，可在模型列表中选择。",
+          );
+        }}
+        onCompanySynced={() => {
+          if (primaryEnvironmentId) {
+            void refreshProviderStatuses({
+              environmentId: primaryEnvironmentId,
+              input: { refreshModels: true },
+            });
+          }
+        }}
         onOpenChannels={() => {
           onOpenChannels?.();
         }}

@@ -67,23 +67,29 @@ export function useCompanySelection(
   const reported = selected && catalog?.some(
     (item) => item.slug === model && item.subProvider === teamId && !item.isCustom,
   );
-  const [confirmed, setConfirmed] = useState<{ model: string; catalog: typeof catalog } | null>(null);
+  const [checked, setChecked] = useState<{
+    model: string;
+    catalog: typeof catalog;
+    granted: boolean;
+  } | null>(null);
   useEffect(() => {
     if (!reported) return;
     const controller = new AbortController();
     void loadModelChannels(controller.signal).then(
       (state) => {
         if (controller.signal.aborted) return;
-        setConfirmed(companyModelGranted(state, model) ? { model, catalog } : null);
+        setChecked({ model, catalog, granted: companyModelGranted(state, model) });
       },
       () => {
-        if (!controller.signal.aborted) setConfirmed(null);
+        if (!controller.signal.aborted) setChecked({ model, catalog, granted: false });
       },
     );
     return () => controller.abort();
   }, [reported, catalog, model]);
-  const active = Boolean(reported && confirmed?.model === model && confirmed.catalog === catalog);
+  const settled = Boolean(reported && checked?.model === model && checked.catalog === catalog);
+  const checking = Boolean(reported && !settled);
+  const active = Boolean(settled && checked?.granted);
   const unselected = pi && !hasAssignedModel({ instanceId: pi.instanceId, model })
     && catalog?.some((item) => item.subProvider === teamId && !item.isCustom);
-  return { active, blocked: (selected && !active) || unselected };
+  return { active, blocked: (selected && !active) || unselected, checking };
 }

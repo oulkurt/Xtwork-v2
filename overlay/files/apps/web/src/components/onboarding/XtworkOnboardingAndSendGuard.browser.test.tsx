@@ -1,5 +1,5 @@
 import "~/index.css";
-import { useRef, useState } from "react";
+import { StrictMode, useEffect, useRef, useState } from "react";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import {
@@ -48,11 +48,25 @@ import {
   useModelChannelsState,
 } from "../xtwork/modelChannelsStore";
 import { XtworkOnboardingHosts } from "./XtworkOnboardingHosts";
-import { ONBOARDING_DEMO_PROMPT_ZH } from "./xtworkOnboardingContent";
-import { resetXtworkOnboardingUiForTests } from "./xtworkOnboardingStore";
+import {
+  resolveOnboardingModelOptions,
+  resolveOnboardingModelSelection,
+} from "./xtworkOnboardingContent";
+import {
+  clearOnboardingHandoffSend,
+  peekOnboardingHandoffSend,
+  resetXtworkOnboardingUiForTests,
+  resolveOnboardingDraftId,
+  resolvePromotedOnboardingDraftId,
+  scheduleOnboardingHandoffSend,
+  trackOnboardingAttachmentTask,
+  transferOnboardingDraftToTarget,
+} from "./xtworkOnboardingStore";
+import { providerInstanceEntriesFor } from "../../providerInstances";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
 
 const testEnv = vi.hoisted(() => ({
-  primaryEnvironmentId: "local" as EnvironmentId,
+  primaryEnvironmentId: "local" as EnvironmentId | null,
   desktopToken: "test-desktop-bearer",
   refreshTokenCalls: 0,
 }));
@@ -150,6 +164,7 @@ function makePiProvider(models: ServerProvider["models"], status: ServerProvider
 }
 
 afterEach(() => {
+  testEnv.primaryEnvironmentId = "local" as EnvironmentId;
   testEnv.desktopToken = "test-desktop-bearer";
   testEnv.refreshTokenCalls = 0;
   vi.unstubAllGlobals();
@@ -164,7 +179,7 @@ afterEach(() => {
   });
 });
 
-it("personalization Cancel and Esc discard edits, empty name disables Save, Save applies, walkthrough and connect modal preserve state, and demo prompt fills editable draft without auto-sending", async () => {
+it("supports frame-0 typing, IME guard, tail retract on error/input, one-way quiet latch, personalization validation, connect modal without auto-scan, and draft transfer on enter", async () => {
   stubDesktopBridge();
   await page.viewport(1280, 900);
 
@@ -236,23 +251,40 @@ it("personalization Cancel and Esc discard edits, empty name disables Save, Save
   );
 
   await expect.element(page.getByTestId("chief-navigator-onboarding")).toBeVisible();
+  await expect
+    .poll(() => document.activeElement?.getAttribute("data-testid"))
+    .toBe("onboarding-composer-input");
   await expect.element(page.getByTestId("onboarding-model-status")).toHaveAttribute(
     "data-model-status",
     "error",
   );
+  await expect.element(page.getByTestId("onboarding-bubble")).toHaveAttribute(
+    "data-engaged",
+    "true",
+  );
+  await expect.element(page.getByTestId("onboarding-plush-slot")).toHaveAttribute(
+    "data-plush-quiet",
+    "false",
+  );
   channelsStatus = "disconnected";
   await page.getByTestId("onboarding-model-retry-btn").click();
-  await expect.element(page.getByTestId("onboarding-model-status")).toHaveAttribute(
-    "data-model-status",
-    "disconnected",
+  await expect.element(page.getByTestId("onboarding-model-status")).not.toBeInTheDocument();
+  await expect.element(page.getByTestId("onboarding-bubble")).toHaveAttribute(
+    "data-engaged",
+    "false",
   );
   await expect.element(page.getByTestId("chief-onboarding-connect-btn")).toBeVisible();
+  expect(page.getByTestId("onboarding-send-btn").query()).toBeNull();
 
   await page.getByTestId("chief-onboarding-customize-btn").click();
   await expect.element(page.getByTestId("chief-personalize-dialog")).toBeVisible();
   await page.getByTestId("chief-onboarding-name").fill("临时取消名");
   await page.getByTestId("chief-personalize-cancel").click();
   await expect.element(page.getByTestId("chief-onboarding-persona-name")).toHaveTextContent("小瞳");
+  await expect.element(page.getByTestId("onboarding-plush-slot")).toHaveAttribute(
+    "data-plush-quiet",
+    "true",
+  );
 
   await page.getByTestId("chief-onboarding-customize-btn").click();
   await page.getByTestId("chief-onboarding-name").fill("   ");
@@ -266,40 +298,65 @@ it("personalization Cancel and Esc discard edits, empty name disables Save, Save
   await page.getByTestId("chief-personalize-save").click();
   await expect.element(page.getByTestId("chief-onboarding-persona-name")).toHaveTextContent("小星");
 
-  await page.getByTestId("onboarding-chapter-cards").click();
-  await expect.element(page.getByTestId("onboarding-stage-cards")).toBeVisible();
-  await page.getByTestId("onboarding-demo-quote-btn").click();
-  await page.getByTestId("onboarding-demo-answer-sample").click();
-  await expect.element(page.getByTestId("onboarding-demo-decision-status")).toHaveTextContent("已确认");
-  await page.getByTestId("onboarding-demo-reset").click();
-  expect(document.activeElement?.getAttribute("data-testid")).toBe("onboarding-chapter-cards");
+  const inputEl = page.getByTestId("onboarding-composer-input").element() as HTMLTextAreaElement;
+  await page.getByTestId("onboarding-composer-input").fill("先梳理下周计划");
+  await expect.element(page.getByTestId("onboarding-bubble")).toHaveAttribute(
+    "data-engaged",
+    "true",
+  );
+  await expect.element(page.getByTestId("chief-onboarding-connect-btn")).toHaveAttribute(
+    "data-elevated",
+    "true",
+  );
+  inputEl.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+  inputEl.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true }),
+  );
+  expect(page.getByTestId("onboarding-connect-dialog").query()).toBeNull();
   expect(createdBodies).toHaveLength(0);
+  inputEl.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+
+  const fileInput = page.getByTestId("onboarding-file-input").element() as HTMLInputElement;
+  const dt = new DataTransfer();
+  dt.items.add(new File(["hello"], "brief.txt", { type: "text/plain" }));
+  Object.defineProperty(fileInput, "files", { value: dt.files, configurable: true });
+  fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+  await expect.element(page.getByTestId("onboarding-attachments-list")).toBeVisible();
+  await page.getByRole("button", { name: "移除 brief.txt" }).click();
+  await expect.element(page.getByTestId("onboarding-attachments-list")).not.toBeInTheDocument();
+
+  await page.getByTestId("onboarding-composer-input").fill("");
+  await expect.element(page.getByTestId("onboarding-plush-slot")).toHaveAttribute(
+    "data-plush-quiet",
+    "true",
+  );
+  await page.getByTestId("onboarding-composer-input").fill("先梳理下周计划");
 
   await page.getByTestId("chief-onboarding-connect-btn").click();
   await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-choose-company-btn")).toBeVisible();
   await expect.element(page.getByTestId("onboarding-open-channels-btn")).toBeVisible();
-  const standaloneCard = document.querySelector<HTMLButtonElement>(
-    '[data-testid="onboarding-connect-dialog"] .xt-badge-card',
-  );
-  expect(standaloneCard?.getAttribute("aria-label")).not.toContain("拖到模型");
+  expect(
+    document.querySelector('[data-testid="onboarding-connect-dialog"] .xt-badge-card'),
+  ).toBeNull();
   await userEvent.keyboard("{Escape}");
   await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
   await expect
     .poll(() => document.activeElement?.getAttribute("data-testid"))
     .toBe("chief-onboarding-connect-btn");
   await expect.element(page.getByTestId("chief-onboarding-persona-name")).toHaveTextContent("小星");
-  await expect.element(page.getByTestId("onboarding-stage-cards")).toBeVisible();
 
-  await page.getByTestId("onboarding-starter-work-to-todos").click();
+  await page.getByTestId("chief-onboarding-submit").click();
   await expect.element(page.getByTestId("workspace-shell")).toBeVisible();
   expect(completedThreadId).toBe("xtwork-leader-main");
   expect(createdBodies).toHaveLength(1);
   expect(createdBodies[0]?.name).toBe("小星");
+  expect(peekOnboardingHandoffSend()).toBeNull();
 
   const draft = useComposerDraftStore
     .getState()
-    .getComposerDraft(scopeThreadRef(testEnv.primaryEnvironmentId, ThreadId.make("xtwork-leader-main")));
-  expect(draft?.prompt).toBe(ONBOARDING_DEMO_PROMPT_ZH);
+    .getComposerDraft(scopeThreadRef(testEnv.primaryEnvironmentId!, ThreadId.make("xtwork-leader-main")));
+  expect(draft?.prompt).toBe("先梳理下周计划");
 });
 
 it("opens legacy import from first screen without background scanning and without Proma, and supports Help menu reopen without disturbing drafts", async () => {
@@ -351,7 +408,7 @@ it("opens legacy import from first screen without background scanning and withou
 
   setLeaderDirectorySnapshot([makeLeader("leader-default", "小瞳", "xtwork-leader-main")]);
   setPrimaryLeaderState({ primaryLeaderId: "leader-default", onboardingRequired: false });
-  const activeRef = scopeThreadRef(testEnv.primaryEnvironmentId, ThreadId.make("thr-active-work"));
+  const activeRef = scopeThreadRef(testEnv.primaryEnvironmentId!, ThreadId.make("thr-active-work"));
   useComposerDraftStore.getState().setPrompt(activeRef, "正在写的草稿不能丢");
 
   await using _reopenScreen = await render(
@@ -633,6 +690,7 @@ it("isolates useModelChannelsState when disabled and keeps badge sync-error stat
 
   resolveSync(jsonResponse({ state: signedInReadyState, models: [{ id: "mix", name: "混合", enabled: true }] }));
   await expect.poll(() => onClose.mock.calls.length).toBeGreaterThan(0);
+  await expect.element(page.getByText("公司模型验证通过")).toBeVisible();
 });
 
 it("blocks Enter submission in ChatComposer when no model is ready or selected personal model was deleted, preserving draft text and attachments without auto-sending", async () => {
@@ -664,7 +722,7 @@ it("blocks Enter submission in ChatComposer when no model is ready or selected p
     }),
   );
 
-  const envId = testEnv.primaryEnvironmentId;
+  const envId = testEnv.primaryEnvironmentId!;
   const threadId = ThreadId.make("xtwork-leader-main");
   const threadRef = scopeThreadRef(envId, threadId);
   const onSend = vi.fn();
@@ -897,7 +955,7 @@ it("blocks Enter submission in ChatComposer when no model is ready or selected p
   expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.prompt).toBe("先整理本周最急两件事");
 });
 
-it("restores focus to Start chatting or Return after standalone company sync succeeds while keeping normal launch focus untouched", async () => {
+it("shows WeCom badge only after explicit company choice and returns focus to composer with draft intact and zero auto-send after sync", async () => {
   stubDesktopBridge();
   await page.viewport(1280, 900);
 
@@ -946,6 +1004,8 @@ it("restores focus to Start chatting or Return after standalone company sync suc
 
   let currentChannelsState: Record<string, unknown> = signedInFailedState;
   let resolveSync!: (response: Response) => void;
+  let companySyncCalls = 0;
+  let companyLoginCalls = 0;
 
   vi.stubGlobal(
     "fetch",
@@ -959,7 +1019,12 @@ it("restores focus to Start chatting or Return after standalone company sync suc
       if (url.endsWith("/api/xtwork/channels/state")) {
         return Promise.resolve(jsonResponse(currentChannelsState));
       }
+      if (url.endsWith("/api/xtwork/channels/company/login")) {
+        companyLoginCalls += 1;
+        return Promise.resolve(jsonResponse({}));
+      }
       if (url.endsWith("/api/xtwork/channels/company/sync")) {
+        companySyncCalls += 1;
         return new Promise<Response>((resolve) => {
           resolveSync = resolve;
         });
@@ -969,6 +1034,7 @@ it("restores focus to Start chatting or Return after standalone company sync suc
   );
 
   {
+    await page.viewport(320, 568);
     await using _screen = await render(
       <ToastProvider>
         <ChiefNavigatorOnboardingGate enabled>
@@ -979,10 +1045,53 @@ it("restores focus to Start chatting or Return after standalone company sync suc
     );
 
     await expect.element(page.getByTestId("chief-onboarding-connect-btn")).toBeVisible();
-    expect(document.activeElement?.getAttribute("data-testid")).not.toBe("chief-onboarding-submit");
+    const inputEl = page.getByTestId("onboarding-composer-input").element() as HTMLTextAreaElement;
+    await page.getByTestId("onboarding-composer-input").fill("我还没说完");
+    inputEl.focus();
+    inputEl.setSelectionRange(2, 2);
+    await userEvent.keyboard("{Enter}");
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+    const companyChoiceBtn = page.getByTestId("onboarding-choose-company-btn").element() as HTMLButtonElement;
+    companyChoiceBtn.focus();
+    const repeatChooseEvent = new KeyboardEvent("keydown", {
+      key: "Enter",
+      repeat: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    companyChoiceBtn.dispatchEvent(repeatChooseEvent);
+    expect(repeatChooseEvent.defaultPrevented).toBe(true);
+    expect(
+      document.querySelector('[data-testid="onboarding-connect-dialog"] .xt-badge-card'),
+    ).toBeNull();
+    expect(companyLoginCalls).toBe(0);
+    expect(companySyncCalls).toBe(0);
+
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
+    await expect
+      .poll(() => document.activeElement?.getAttribute("data-testid"))
+      .toBe("onboarding-composer-input");
+    expect(inputEl.selectionStart).toBe(2);
+    await userEvent.keyboard("A");
+    await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue("我还A没说完");
 
     await page.getByTestId("chief-onboarding-connect-btn").click();
     await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
+    await expect
+      .poll(() => document.activeElement?.getAttribute("data-testid"))
+      .toBe("chief-onboarding-connect-btn");
+
+    await page.getByTestId("onboarding-composer-input").fill("连好模型后再决定发不发");
+
+    await page.getByTestId("chief-onboarding-connect-btn").click();
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+    expect(
+      document.querySelector('[data-testid="onboarding-connect-dialog"] .xt-badge-card'),
+    ).toBeNull();
+    await page.getByTestId("onboarding-choose-company-btn").click();
     const standaloneCard = document.querySelector<HTMLButtonElement>(
       '[data-testid="onboarding-connect-dialog"] .xt-badge-card',
     );
@@ -998,10 +1107,24 @@ it("restores focus to Start chatting or Return after standalone company sync suc
       jsonResponse({ state: signedInReadyState, models: [{ id: "mix", name: "混合", enabled: true }] }),
     );
     await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
-    await expect.element(page.getByTestId("chief-onboarding-submit")).toHaveTextContent("开始对话");
+    await expect.element(page.getByTestId("onboarding-send-btn")).toBeVisible();
+    await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue(
+      "连好模型后再决定发不发",
+    );
     await expect
       .poll(() => document.activeElement?.getAttribute("data-testid"))
-      .toBe("chief-onboarding-submit");
+      .toBe("onboarding-composer-input");
+    expect(document.querySelectorAll('[data-slot="toast-root"]')).toHaveLength(0);
+    const inputRect = inputEl.getBoundingClientRect();
+    expect(
+      document
+        .elementFromPoint(inputRect.left + 12, inputRect.top + 12)
+        ?.getAttribute("data-testid"),
+    ).toBe("onboarding-composer-input");
+    await expect
+      .poll(() => document.querySelector('[data-testid="onboarding-a11y-status"]')?.textContent ?? "")
+      .toContain("公司模型验证通过");
+    expect(peekOnboardingHandoffSend()).toBeNull();
   }
 
   resetModelChannelsStoreForTests();
@@ -1028,6 +1151,7 @@ it("restores focus to Start chatting or Return after standalone company sync suc
 
   await page.getByTestId("chief-onboarding-connect-btn").click();
   await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  await page.getByTestId("onboarding-choose-company-btn").click();
   await page.getByRole("button", { name: "重新同步" }).click();
   currentChannelsState = signedInReadyState;
   resolveSync(
@@ -1036,10 +1160,11 @@ it("restores focus to Start chatting or Return after standalone company sync suc
   await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
   await expect
     .poll(() => document.activeElement?.getAttribute("data-testid"))
-    .toBe("onboarding-return-btn");
+    .toBe("onboarding-composer-input");
+  expect(peekOnboardingHandoffSend()).toBeNull();
 });
 
-it("preserves legacy open, channels, and demo draft targets across 503 retries and keeps existing drafts safe on 409", async () => {
+it("preserves legacy open, channels, and send draft targets across 503 retries and keeps existing drafts safe without auto-sending on 409", async () => {
   stubDesktopBridge();
   await page.viewport(390, 640);
 
@@ -1047,6 +1172,7 @@ it("preserves legacy open, channels, and demo draft targets across 503 retries a
   let legacyExecuteCalls = 0;
   let resolveSlowPost: ((response: Response) => void) | null = null;
   let nextPostMode: "slow-503" | "ok" | "409" = "slow-503";
+  let channelsReadyForSend = false;
 
   const zeroCounts = {
     total: 0,
@@ -1076,6 +1202,35 @@ it("preserves legacy open, channels, and demo draft targets across 503 retries a
     vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.endsWith("/api/xtwork/channels/state")) {
+        if (channelsReadyForSend) {
+          return Promise.resolve(
+            jsonResponse({
+              catalogVersion: "test",
+              catalog: [],
+              channels: [
+                {
+                  id: "personal-a",
+                  name: "个人渠道",
+                  provider: "openai",
+                  baseUrl: "https://api.example.com/v1",
+                  enabled: true,
+                  hasCredentials: true,
+                  isTeamChannel: false,
+                  mixEnabled: false,
+                  immutableFields: [],
+                  createdAt: 1,
+                  updatedAt: 1,
+                  models: [{ id: "gpt-4o", name: "GPT-4o", enabled: true }],
+                },
+              ],
+              companyAuth: { phase: "signed-out", revision: 2 },
+              oauthSessions: [],
+              defaultModelSlug: "personal-a/gpt-4o",
+              enabledModelCount: 1,
+              zeroChannelState: false,
+            }),
+          );
+        }
         return Promise.resolve(
           jsonResponse({
             catalogVersion: "test",
@@ -1299,6 +1454,17 @@ it("preserves legacy open, channels, and demo draft targets across 503 retries a
       .poll(() => document.activeElement?.getAttribute("data-testid"))
       .toBe("chief-onboarding-retry-target-btn");
 
+    const retryBtn = page.getByTestId("chief-onboarding-retry-target-btn").element() as HTMLButtonElement;
+    const repeatRetryEvent = new KeyboardEvent("keydown", {
+      key: "Enter",
+      repeat: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    retryBtn.dispatchEvent(repeatRetryEvent);
+    expect(repeatRetryEvent.defaultPrevented).toBe(true);
+    expect(postBodies).toHaveLength(1);
+
     await page.getByTestId("chief-onboarding-retry-target-btn").click();
     await expect.element(page.getByTestId("workspace-after-legacy")).toBeVisible();
     expect(legacyExecuteCalls).toBe(1);
@@ -1342,31 +1508,41 @@ it("preserves legacy open, channels, and demo draft targets across 503 retries a
   resetModelChannelsStoreForTests();
   postBodies.length = 0;
   nextPostMode = "slow-503";
+  channelsReadyForSend = true;
 
   {
     const existingRef = scopeThreadRef(
-      testEnv.primaryEnvironmentId,
+      testEnv.primaryEnvironmentId!,
       ThreadId.make("xtwork-leader-existing"),
     );
     useComposerDraftStore.getState().setPrompt(existingRef, "用户已有草稿不能覆写");
 
     await using _screen = await render(
       <ToastProvider>
-        <ChiefNavigatorOnboardingGate enabled>
-          <div data-testid="workspace-after-starter">WORKSPACE_AFTER_STARTER</div>
-        </ChiefNavigatorOnboardingGate>
+        <TooltipProvider>
+          <SidebarProvider>
+            <ChiefNavigatorOnboardingGate enabled>
+              <div data-testid="workspace-after-starter">WORKSPACE_AFTER_STARTER</div>
+            </ChiefNavigatorOnboardingGate>
+            <XtworkOnboardingHosts />
+            <XtworkHelpMenu />
+          </SidebarProvider>
+        </TooltipProvider>
       </ToastProvider>,
       { router: "/" },
     );
 
-    const starterBtn = page.getByTestId("onboarding-starter-work-to-todos");
-    starterBtn.element().scrollIntoView({ block: "end" });
-    await starterBtn.click();
+    await page.getByTestId("onboarding-composer-input").fill("发送我刚写的新问题");
+    await expect.element(page.getByTestId("onboarding-send-btn")).toBeEnabled();
+    await page.getByTestId("onboarding-send-btn").click();
     nextPostMode = "409";
     resolveSlowPost!(new Response(JSON.stringify({ error: "HTTP 503" }), { status: 503 }));
     await expect.element(page.getByTestId("chief-onboarding-retry-target-btn")).toHaveTextContent(
-      "重试带入真实草稿",
+      "重试发送",
     );
+    await expect
+      .poll(() => document.activeElement?.getAttribute("data-testid"))
+      .toBe("chief-onboarding-retry-target-btn");
     const retryRect = page
       .getByTestId("chief-onboarding-retry-target-btn")
       .element()
@@ -1379,5 +1555,1055 @@ it("preserves legacy open, channels, and demo draft targets across 503 retries a
     expect(useComposerDraftStore.getState().getComposerDraft(existingRef)?.prompt).toBe(
       "用户已有草稿不能覆写",
     );
+    expect(peekOnboardingHandoffSend()).toBeNull();
+    await expect.element(page.getByRole("button", { name: "打开暂存草稿" })).toBeVisible();
+    expect(document.querySelectorAll('[data-slot="toast-title"]')).toHaveLength(1);
+    await page.getByRole("button", { name: "打开暂存草稿" }).click();
+    await expect.element(page.getByTestId("reopened-onboarding-dialog")).toBeVisible();
+    await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue(
+      "发送我刚写的新问题",
+    );
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByTestId("reopened-onboarding-dialog")).not.toBeInTheDocument();
+    await expect
+      .poll(() => document.activeElement?.getAttribute("data-testid"))
+      .toBe("sidebar-help-menu-trigger");
   }
+});
+
+it("never falls back across model sources on invalid defaults, hides unconfirmed desktop Pi models, and restricts xtwork/standard to genuine dev fallback", () => {
+  const companyChannel = {
+    id: "xiaotong-work-team",
+    name: "公司团队",
+    provider: "company-team",
+    baseUrl: "",
+    enabled: true,
+    hasCredentials: true,
+    isTeamChannel: true,
+    mixEnabled: true,
+    immutableFields: [],
+    createdAt: 1,
+    updatedAt: 1,
+    models: [{ id: "mix", name: "混合", enabled: true }],
+  };
+  const personalChannel = {
+    id: "personal-a",
+    name: "我的渠道",
+    provider: "openai",
+    baseUrl: "https://api.example.com/v1",
+    enabled: true,
+    hasCredentials: true,
+    isTeamChannel: false,
+    mixEnabled: false,
+    immutableFields: [],
+    createdAt: 1,
+    updatedAt: 1,
+    models: [{ id: "gpt-4o", name: "GPT-4o", enabled: true }],
+  };
+  const piProvider = makePiProvider(
+    [
+      { slug: "xiaotong-work-team/mix", name: "混合", subProvider: "xiaotong-work-team", isCustom: false, capabilities: null },
+      { slug: "personal-a/gpt-4o", name: "GPT-4o", subProvider: "personal-a", isCustom: false, capabilities: null },
+      { slug: "xtwork/standard", name: "标准", isCustom: false, capabilities: null },
+    ],
+    "ready",
+  );
+  const entries = providerInstanceEntriesFor(
+    [piProvider],
+    {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        ...DEFAULT_SERVER_SETTINGS.providerInstances,
+        [ProviderInstanceId.make("xtworkPi")]: {
+          driver: ProviderDriverKind.make("pi"),
+          enabled: true,
+          config: {},
+        },
+      },
+    },
+    null,
+  );
+  const verifiedMember = { subject: "u1", userId: 1, name: "Mizu", username: "mizu" };
+
+  const stalePersonalDefaultState = {
+    catalogVersion: "test",
+    catalog: [],
+    channels: [companyChannel],
+    companyAuth: { phase: "signed-in" as const, revision: 2, member: verifiedMember },
+    oauthSessions: [],
+    defaultModelSlug: "personal-old/deleted",
+    enabledModelCount: 1,
+    zeroChannelState: false,
+  };
+  const optsA = resolveOnboardingModelOptions({
+    channelsState: stalePersonalDefaultState,
+    providerEntries: entries,
+    isPrimaryDesktop: true,
+    isEn: false,
+  });
+  const selA = resolveOnboardingModelSelection({
+    options: optsA,
+    channelsState: stalePersonalDefaultState,
+    providerEntries: entries,
+    draftSelection: null,
+    isPrimaryDesktop: true,
+    isEn: false,
+  });
+  expect(selA.canSend).toBe(false);
+  expect(selA.selectedModelUnavailable).toBe(true);
+  expect(selA.selectedModelSelection).toBeNull();
+
+  const staleCompanyDefaultState = {
+    catalogVersion: "test",
+    catalog: [],
+    channels: [personalChannel],
+    companyAuth: { phase: "signed-out" as const, revision: 2 },
+    oauthSessions: [],
+    defaultModelSlug: "xiaotong-work-team/mix",
+    enabledModelCount: 1,
+    zeroChannelState: false,
+  };
+  const optsB = resolveOnboardingModelOptions({
+    channelsState: staleCompanyDefaultState,
+    providerEntries: entries,
+    isPrimaryDesktop: true,
+    isEn: false,
+  });
+  const selB = resolveOnboardingModelSelection({
+    options: optsB,
+    channelsState: staleCompanyDefaultState,
+    providerEntries: entries,
+    draftSelection: null,
+    isPrimaryDesktop: true,
+    isEn: false,
+  });
+  expect(selB.canSend).toBe(false);
+  expect(selB.selectedModelUnavailable).toBe(true);
+
+  const ambiguousNoDefaultState = {
+    catalogVersion: "test",
+    catalog: [],
+    channels: [companyChannel, personalChannel],
+    companyAuth: { phase: "signed-in" as const, revision: 3, member: verifiedMember },
+    oauthSessions: [],
+    defaultModelSlug: null,
+    enabledModelCount: 2,
+    zeroChannelState: false,
+  };
+  const optsC = resolveOnboardingModelOptions({
+    channelsState: ambiguousNoDefaultState,
+    providerEntries: entries,
+    isPrimaryDesktop: true,
+    isEn: false,
+  });
+  expect(optsC.some((item) => item.model === "xtwork/standard")).toBe(false);
+  const selC = resolveOnboardingModelSelection({
+    options: optsC,
+    channelsState: ambiguousNoDefaultState,
+    providerEntries: entries,
+    draftSelection: null,
+    isPrimaryDesktop: true,
+    isEn: false,
+  });
+  expect(selC.canSend).toBe(false);
+  expect(selC.modelSelectionRequired).toBe(true);
+
+  const desktopNullChannelsOpts = resolveOnboardingModelOptions({
+    channelsState: null,
+    providerEntries: entries,
+    isPrimaryDesktop: true,
+    isEn: false,
+  });
+  expect(desktopNullChannelsOpts).toHaveLength(0);
+
+  const genuineDevFallbackState = {
+    catalogVersion: "test",
+    catalog: [],
+    channels: [],
+    companyAuth: { phase: "signed-out" as const, revision: 1 },
+    oauthSessions: [],
+    defaultModelSlug: "xtwork/standard",
+    enabledModelCount: 0,
+    zeroChannelState: false,
+  };
+  const optsD = resolveOnboardingModelOptions({
+    channelsState: genuineDevFallbackState,
+    providerEntries: entries,
+    isPrimaryDesktop: true,
+    isEn: false,
+  });
+  expect(optsD.map((item) => item.model)).toEqual(["xtwork/standard"]);
+  const selD = resolveOnboardingModelSelection({
+    options: optsD,
+    channelsState: genuineDevFallbackState,
+    providerEntries: entries,
+    draftSelection: null,
+    isPrimaryDesktop: true,
+    isEn: false,
+  });
+  expect(selD.canSend).toBe(true);
+  expect(selD.selectedModelSelection?.model).toBe("xtwork/standard");
+});
+
+it("hands off onboarding draft atomically via moveComposerContent and submits once in ChatComposer only after exact model verification, aborting on mismatch or route switch", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  const readyChannelsState = {
+    catalogVersion: "test",
+    catalog: [],
+    channels: [
+      {
+        id: "personal-b",
+        name: "个人 DeepSeek",
+        provider: "deepseek",
+        baseUrl: "https://api.deepseek.com/v1",
+        enabled: true,
+        hasCredentials: true,
+        isTeamChannel: false,
+        mixEnabled: false,
+        immutableFields: [],
+        createdAt: 1,
+        updatedAt: 1,
+        models: [{ id: "deepseek-r1", name: "DeepSeek R1", enabled: true }],
+      },
+    ],
+    companyAuth: { phase: "signed-out" as const, revision: 2 },
+    oauthSessions: [],
+    defaultModelSlug: "personal-b/deepseek-r1",
+    enabledModelCount: 1,
+    zeroChannelState: false,
+  };
+
+  let holdChannelsFetch = false;
+  const channelsResolvers: Array<() => void> = [];
+  const flushChannelsFetch = () => {
+    holdChannelsFetch = false;
+    while (channelsResolvers.length > 0) {
+      channelsResolvers.shift()?.();
+    }
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => {
+      if (holdChannelsFetch) {
+        await new Promise<void>((resolve) => {
+          channelsResolvers.push(resolve);
+        });
+      }
+      return jsonResponse(readyChannelsState);
+    }),
+  );
+  setModelChannelsStoreForTests({ state: readyChannelsState, loaded: true });
+
+  const envId = testEnv.primaryEnvironmentId!;
+  const threadId = ThreadId.make("xtwork-leader-handoff");
+  const threadRef = scopeThreadRef(envId, threadId);
+  const sourceDraftId = resolveOnboardingDraftId({ mode: "initial", environmentId: envId });
+  const expectedSelection = {
+    instanceId: ProviderInstanceId.make("xtworkPi"),
+    model: "personal-b/deepseek-r1",
+  };
+
+  useComposerDraftStore.getState().setPrompt(sourceDraftId, "帮我整理今天待办");
+  const attachedFile = new File(["todo"], "tasks.txt", { type: "text/plain" });
+  useComposerDraftStore.getState().addFiles(sourceDraftId, [
+    {
+      type: "file",
+      id: "handoff-file-1",
+      name: "tasks.txt",
+      mimeType: "text/plain",
+      sizeBytes: 4,
+      file: attachedFile,
+    },
+  ]);
+
+  const defaultRejected = scheduleOnboardingHandoffSend({
+    environmentId: envId,
+    threadId,
+    draftId: null,
+    expectedPrompt: "帮我整理今天待办",
+    expectedImageIds: [],
+    expectedFileIds: ["handoff-file-1"],
+    expectedModelSelection: { instanceId: ProviderInstanceId.make("xtworkPi"), model: "default" },
+  });
+  expect(defaultRejected).toBe("");
+  expect(peekOnboardingHandoffSend()).toBeNull();
+
+  const transfer = transferOnboardingDraftToTarget(sourceDraftId, threadRef, expectedSelection);
+  expect(transfer.transferred).toBe(true);
+  expect(useComposerDraftStore.getState().getComposerDraft(sourceDraftId)).toBeNull();
+  expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.files[0]?.id).toBe(
+    "handoff-file-1",
+  );
+
+  scheduleOnboardingHandoffSend({
+    environmentId: envId,
+    threadId,
+    draftId: null,
+    expectedPrompt: transfer.prompt,
+    expectedImageIds: transfer.imageIds,
+    expectedFileIds: transfer.fileIds,
+    expectedModelSelection: expectedSelection,
+  });
+
+  const onSend = vi.fn();
+  const scheduleComposerFocus = vi.fn();
+  const piReadyProvider = makePiProvider(
+    [
+      {
+        slug: "personal-b/deepseek-r1",
+        name: "DeepSeek R1",
+        subProvider: "personal-b",
+        isCustom: false,
+        capabilities: null,
+      },
+    ],
+    "ready",
+  );
+
+  function HandoffComposerHarness({
+    targetThreadId,
+    activeModel,
+    multipleModelSelections = null,
+  }: {
+    readonly targetThreadId: ThreadId;
+    readonly activeModel: string;
+    readonly multipleModelSelections?: ReadonlyArray<{
+      readonly instanceId: ProviderInstanceId;
+      readonly model: string;
+    }> | null;
+  }) {
+    const targetRef = scopeThreadRef(envId, targetThreadId);
+    const currentDraft = useComposerDraftStore.getState().getComposerDraft(targetRef);
+    const promptRef = useRef(currentDraft?.prompt ?? "");
+    const imagesRef = useRef<ComposerImageAttachment[]>(currentDraft?.images ?? []);
+    const filesRef = useRef<ComposerFileAttachment[]>(currentDraft?.files ?? []);
+    const terminalRef = useRef<TerminalContextDraft[]>([]);
+    const composerRef = useRef<ChatComposerHandle | null>(null);
+    return (
+      <ToastProvider>
+        <TooltipProvider>
+          <ChatComposer
+            composerDraftTarget={targetRef}
+            environmentId={envId}
+            canOperateThread
+            attachmentUploadsCapabilityKnown
+            supportsAttachmentUploads
+            supportsQuestionAttachments={false}
+            maxFileAttachmentBytes={10_000_000}
+            routeKind="server"
+            routeThreadRef={targetRef}
+            draftId={null}
+            multipleModelSelections={multipleModelSelections}
+            supportsMultipleModels={multipleModelSelections !== null}
+            onMultipleModelSelectionsChange={() => {}}
+            activeThreadId={targetThreadId}
+            activeThread={makeThreadFixture({
+              environmentId: envId,
+              id: targetThreadId,
+              projectId: ProjectId.make("proj-1"),
+              title: "小瞳",
+            })}
+            activeThreadRuns={[]}
+            promptHistoryEntries={[]}
+            forceExpandedOnMobile={false}
+            projectSelectionRequired={false}
+            phase="ready"
+            canInterrupt={false}
+            isSendBusy={false}
+            canResume={false}
+            sendDisabledReason={null}
+            isPreparingWorktree={false}
+            canSteer={false}
+            bannerItems={[]}
+            resumeCompactionTokens={null}
+            keepFullHistory={false}
+            onToggleKeepFullHistory={() => {}}
+            environmentUnavailable={null}
+            activePendingApproval={null}
+            pendingApprovals={[]}
+            onHeldRequestIdsChange={() => {}}
+            pendingUserInputs={[]}
+            activePendingIsResponding={false}
+            respondingRequestIds={[]}
+            runtimeMode="full-access"
+            lockedProvider={null}
+            providerStatuses={[piReadyProvider]}
+            providerCatalogKnown
+            activeProjectDefaultModelSelection={null}
+            activeThreadModelSelection={{
+              instanceId: ProviderInstanceId.make("xtworkPi"),
+              model: activeModel,
+            }}
+            activeProjectId={ProjectId.make("proj-1")}
+            compactThreadUnavailable
+            compactDisabled
+            resolvedTheme="light"
+            settings={{
+              ...DEFAULT_UNIFIED_SETTINGS,
+              ...DEFAULT_CLIENT_SETTINGS,
+              providerInstances: {
+                ...DEFAULT_UNIFIED_SETTINGS.providerInstances,
+                [ProviderInstanceId.make("xtworkPi")]: {
+                  driver: ProviderDriverKind.make("pi"),
+                  enabled: true,
+                  config: {},
+                },
+              },
+            }}
+            keybindings={DEFAULT_RESOLVED_KEYBINDINGS}
+            getShortcutContext={() => ({
+              terminalFocus: false,
+              terminalOpen: false,
+              modelPickerOpen: false,
+              previewFocus: false,
+              previewOpen: false,
+              isWeb: false,
+              isDesktop: true,
+            })}
+            terminalOpen={false}
+            gitCwd={null}
+            pullRequestProjectId={null}
+            pullRequestRepository={null}
+            threadPullRequests={undefined}
+            onComposerOverlayHeightChange={() => {}}
+            permissionsShownInStrip={false}
+            promptRef={promptRef}
+            composerImagesRef={imagesRef}
+            composerFilesRef={filesRef}
+            composerTerminalContextsRef={terminalRef}
+            composerRef={composerRef}
+            onPageScrollKeyDown={() => {}}
+            onPageScrollKeyUp={() => {}}
+            onPageScrollRelease={() => {}}
+            editingQueuedAttachments={null}
+            onRemoveEditingQueuedAttachment={() => {}}
+            onCompactContext={() => {}}
+            onSend={onSend}
+            onResume={() => {}}
+            onInterrupt={() => {}}
+            onSelectActivePendingUserInputOption={() => {}}
+            onAdvanceActivePendingUserInput={() => {}}
+            onDismissActivePendingUserInput={() => {}}
+            onPreviousActivePendingUserInputQuestion={() => {}}
+            onChangeActivePendingUserInputCustomAnswer={() => {}}
+            onProviderModelSelect={() => {}}
+            onOpenProviderSetup={() => {}}
+            getModelDisabledReason={() => null}
+            handleRuntimeModeChange={() => {}}
+            focusComposer={() => {}}
+            scheduleComposerFocus={scheduleComposerFocus}
+            setThreadError={() => {}}
+            onExpandImage={() => {}}
+            onFileOpen={() => {}}
+          />
+        </TooltipProvider>
+      </ToastProvider>
+    );
+  }
+
+  {
+    await using _screen = await render(
+      <HandoffComposerHarness targetThreadId={threadId} activeModel="personal-b/deepseek-r1" />,
+      { router: "/" },
+    );
+    await expect.poll(() => onSend.mock.calls.length).toBe(1);
+    expect(scheduleComposerFocus).toHaveBeenCalledTimes(1);
+    expect(peekOnboardingHandoffSend()).toBeNull();
+  }
+
+  onSend.mockClear();
+  clearOnboardingHandoffSend();
+  const mismatchThreadId = ThreadId.make("xtwork-leader-mismatch");
+  const mismatchRef = scopeThreadRef(envId, mismatchThreadId);
+  useComposerDraftStore.getState().setPrompt(mismatchRef, "模型变化后不能误发");
+  scheduleOnboardingHandoffSend({
+    environmentId: envId,
+    threadId: mismatchThreadId,
+    draftId: null,
+    expectedPrompt: "模型变化后不能误发",
+    expectedImageIds: [],
+    expectedFileIds: [],
+    expectedModelSelection: {
+      instanceId: ProviderInstanceId.make("xtworkPi"),
+      model: "personal-a/other-model",
+    },
+  });
+
+  {
+    await using _screen = await render(
+      <HandoffComposerHarness
+        targetThreadId={mismatchThreadId}
+        activeModel="personal-b/deepseek-r1"
+      />,
+      { router: "/" },
+    );
+    await expect.poll(() => peekOnboardingHandoffSend()).toBeNull();
+    expect(onSend).not.toHaveBeenCalled();
+    expect(useComposerDraftStore.getState().getComposerDraft(mismatchRef)?.prompt).toBe(
+      "模型变化后不能误发",
+    );
+  }
+
+  onSend.mockClear();
+  clearOnboardingHandoffSend();
+  const strictThreadId = ThreadId.make("xtwork-leader-strict");
+  const strictRef = scopeThreadRef(envId, strictThreadId);
+  useComposerDraftStore.getState().setPrompt(strictRef, "严格模式只发一次");
+  holdChannelsFetch = true;
+  setModelChannelsStoreForTests({ state: null, loaded: false });
+  scheduleOnboardingHandoffSend({
+    environmentId: envId,
+    threadId: strictThreadId,
+    draftId: null,
+    expectedPrompt: "严格模式只发一次",
+    expectedImageIds: [],
+    expectedFileIds: [],
+    expectedModelSelection: expectedSelection,
+  });
+  {
+    await using _screen = await render(
+      <StrictMode>
+        <HandoffComposerHarness
+          targetThreadId={strictThreadId}
+          activeModel="personal-b/deepseek-r1"
+        />
+      </StrictMode>,
+      { router: "/" },
+    );
+    expect(onSend).not.toHaveBeenCalled();
+    expect(peekOnboardingHandoffSend()).not.toBeNull();
+    flushChannelsFetch();
+    await expect.poll(() => onSend.mock.calls.length).toBe(1);
+    expect(peekOnboardingHandoffSend()).toBeNull();
+  }
+
+  onSend.mockClear();
+  clearOnboardingHandoffSend();
+  const remountThreadId = ThreadId.make("xtwork-leader-sync-remount");
+  const remountRef = scopeThreadRef(envId, remountThreadId);
+  useComposerDraftStore.getState().setPrompt(remountRef, "真实卸载同步重挂载不能误发");
+  holdChannelsFetch = true;
+  setModelChannelsStoreForTests({ state: null, loaded: false });
+  scheduleOnboardingHandoffSend({
+    environmentId: envId,
+    threadId: remountThreadId,
+    draftId: null,
+    expectedPrompt: "真实卸载同步重挂载不能误发",
+    expectedImageIds: [],
+    expectedFileIds: [],
+    expectedModelSelection: expectedSelection,
+  });
+  {
+    await using screen = await render(
+      <HandoffComposerHarness
+        key="first-mount"
+        targetThreadId={remountThreadId}
+        activeModel="personal-b/deepseek-r1"
+      />,
+      { router: "/" },
+    );
+    expect(peekOnboardingHandoffSend()).not.toBeNull();
+    await screen.rerender(
+      <HandoffComposerHarness
+        key="second-mount"
+        targetThreadId={remountThreadId}
+        activeModel="personal-b/deepseek-r1"
+      />,
+    );
+    flushChannelsFetch();
+    await expect.poll(() => peekOnboardingHandoffSend()).toBeNull();
+    expect(onSend).not.toHaveBeenCalled();
+  }
+
+  onSend.mockClear();
+  clearOnboardingHandoffSend();
+  const multiThreadId = ThreadId.make("xtwork-leader-multi");
+  const multiRef = scopeThreadRef(envId, multiThreadId);
+  useComposerDraftStore.getState().setPrompt(multiRef, "多模型绝不群发");
+  setModelChannelsStoreForTests({ state: readyChannelsState, loaded: true });
+  scheduleOnboardingHandoffSend({
+    environmentId: envId,
+    threadId: multiThreadId,
+    draftId: null,
+    expectedPrompt: "多模型绝不群发",
+    expectedImageIds: [],
+    expectedFileIds: [],
+    expectedModelSelection: expectedSelection,
+  });
+  {
+    await using _screen = await render(
+      <HandoffComposerHarness
+        targetThreadId={multiThreadId}
+        activeModel="personal-b/deepseek-r1"
+        multipleModelSelections={[
+          expectedSelection,
+          { instanceId: ProviderInstanceId.make("xtworkPi"), model: "xiaotong-work-team/mix" },
+        ]}
+      />,
+      { router: "/" },
+    );
+    await expect.poll(() => peekOnboardingHandoffSend()).toBeNull();
+    expect(onSend).not.toHaveBeenCalled();
+    expect(useComposerDraftStore.getState().getComposerDraft(multiRef)?.prompt).toBe(
+      "多模型绝不群发",
+    );
+  }
+});
+
+it("uses live edited text and switched model on 503 send retry, waits for in-flight image tasks on workspace leave, hydrates null env without clearing drafts or cross-env leaking, and navigates before revealing workspace", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  const dualChannelsState = {
+    catalogVersion: "test",
+    catalog: [],
+    channels: [
+      {
+        id: "personal-a",
+        name: "个人渠道",
+        provider: "openai",
+        baseUrl: "https://api.example.com/v1",
+        enabled: true,
+        hasCredentials: true,
+        isTeamChannel: false,
+        mixEnabled: false,
+        immutableFields: [],
+        createdAt: 1,
+        updatedAt: 1,
+        models: [{ id: "gpt-4o", name: "GPT-4o", enabled: true }],
+      },
+      {
+        id: "xiaotong-work-team",
+        name: "公司团队",
+        provider: "company-team",
+        baseUrl: "",
+        enabled: true,
+        hasCredentials: true,
+        isTeamChannel: true,
+        mixEnabled: true,
+        immutableFields: [],
+        createdAt: 1,
+        updatedAt: 1,
+        models: [{ id: "mix", name: "混合", enabled: true }],
+      },
+    ],
+    companyAuth: {
+      phase: "signed-in" as const,
+      revision: 3,
+      member: { subject: "u1", userId: 1, name: "Mizu", username: "mizu" },
+    },
+    oauthSessions: [],
+    defaultModelSlug: "personal-a/gpt-4o",
+    enabledModelCount: 2,
+    zeroChannelState: false,
+  };
+
+  let postAttempts = 0;
+  let failFirstPost = true;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/channels/state")) {
+        return jsonResponse(dualChannelsState);
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && (!init?.method || init.method === "GET")) {
+        return jsonResponse({ primaryLeaderId: null, leader: null, onboardingRequired: true });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && init?.method === "POST") {
+        postAttempts += 1;
+        if (failFirstPost && postAttempts === 1) {
+          return jsonResponse({ error: "HTTP 503" }, 503);
+        }
+        return jsonResponse({
+          primaryLeaderId: "leader-live",
+          leader: {
+            id: "leader-live",
+            name: "小瞳",
+            avatar: "",
+            role: "帮我安排工作、跟进进度、汇总结果",
+            status: "active",
+            pinnedThreadId: "xtwork-leader-live",
+            defaultProjectId: null,
+            awarenessScope: { kind: "all_local", projectIds: [] },
+            ownerDmDesktopGrants: [],
+            createdAt: 1,
+            updatedAt: 1,
+          },
+          threadId: "xtwork-leader-live",
+        });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  {
+    setModelChannelsStoreForTests({ state: dualChannelsState, loaded: true });
+    let revealedPathname: string | null = null;
+    function RevealProbe({ getPathname }: { readonly getPathname: () => string | undefined }) {
+      useEffect(() => {
+        revealedPathname = getPathname() ?? null;
+      }, [getPathname]);
+      return <div data-testid="workspace-live-retry">WORKSPACE_LIVE_RETRY</div>;
+    }
+
+    let routerRef: { state: { location: { pathname: string } } } | undefined;
+    await using screen = await render(
+      <ToastProvider>
+        <ChiefNavigatorOnboardingGate enabled>
+          <RevealProbe getPathname={() => routerRef?.state.location.pathname} />
+        </ChiefNavigatorOnboardingGate>
+      </ToastProvider>,
+      { router: "/" },
+    );
+    routerRef = screen.router;
+
+    await expect.element(page.getByTestId("onboarding-composer-input")).toBeVisible();
+    await page.getByTestId("onboarding-composer-input").fill("原个人问题");
+    await page.getByTestId("onboarding-send-btn").click();
+    await expect.element(page.getByTestId("chief-onboarding-retry-target-btn")).toBeVisible();
+
+    await page.getByTestId("onboarding-composer-input").fill("改后的公司问题");
+    await page.getByTestId("onboarding-model-picker-btn").click();
+    await page.getByTestId("onboarding-model-option-xiaotong-work-team/mix").click();
+    await page.getByTestId("chief-onboarding-retry-target-btn").click();
+
+    await expect.element(page.getByTestId("workspace-live-retry")).toBeVisible();
+    expect(revealedPathname).toBe("/local/xtwork-leader-live");
+    const handoff = peekOnboardingHandoffSend();
+    expect(handoff?.expectedPrompt).toBe("改后的公司问题");
+    expect(handoff?.expectedModelSelection.model).toBe("xiaotong-work-team/mix");
+  }
+
+  resetLeaderDirectorySnapshotForTests();
+  resetModelChannelsStoreForTests();
+  resetXtworkOnboardingUiForTests();
+  useComposerDraftStore.setState({ draftsByThreadKey: {}, draftThreadsByThreadKey: {} });
+  failFirstPost = false;
+  postAttempts = 0;
+  testEnv.primaryEnvironmentId = null;
+
+  {
+    setModelChannelsStoreForTests({ state: dualChannelsState, loaded: true });
+    await using screen = await render(
+      <ToastProvider>
+        <ChiefNavigatorOnboardingGate enabled>
+          <div data-testid="workspace-after-hydrate">WORKSPACE_AFTER_HYDRATE</div>
+        </ChiefNavigatorOnboardingGate>
+      </ToastProvider>,
+      { router: "/" },
+    );
+
+    await expect.element(page.getByTestId("onboarding-composer-input")).toBeVisible();
+    await page.getByTestId("onboarding-composer-input").fill("首帧输入不丢");
+    const fileInput = page.getByTestId("onboarding-file-input").element() as HTMLInputElement;
+    const dt = new DataTransfer();
+    dt.items.add(new File(["alpha"], "notes.txt", { type: "text/plain" }));
+    Object.defineProperty(fileInput, "files", { value: dt.files, configurable: true });
+    fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+    await expect.element(page.getByTestId("onboarding-attachments-list")).toBeVisible();
+
+    const pendingDraftId = resolveOnboardingDraftId({ mode: "initial", environmentId: null });
+    let releaseImage: (() => void) | null = null;
+    const slowImageTask = new Promise<void>((resolve) => {
+      releaseImage = () => {
+        const targetId = resolvePromotedOnboardingDraftId(pendingDraftId);
+        useComposerDraftStore.getState().addImages(targetId, [
+          {
+            type: "image",
+            id: "slow-img-1",
+            name: "photo.png",
+            mimeType: "image/png",
+            sizeBytes: 12,
+            previewUrl: "blob:slow-img-1",
+            file: new File([new Uint8Array([1, 2, 3])], "photo.png", { type: "image/png" }),
+          },
+        ]);
+        resolve();
+      };
+    });
+    trackOnboardingAttachmentTask(pendingDraftId, slowImageTask);
+
+    await page.getByTestId("chief-onboarding-submit").click();
+    await expect.element(page.getByTestId("onboarding-workspace-wait-notice")).toBeVisible();
+    expect(postAttempts).toBe(0);
+
+    testEnv.primaryEnvironmentId = EnvironmentId.make("env-a");
+    await screen.rerender(
+      <ToastProvider>
+        <ChiefNavigatorOnboardingGate enabled>
+          <div data-testid="workspace-after-hydrate">WORKSPACE_AFTER_HYDRATE</div>
+        </ChiefNavigatorOnboardingGate>
+      </ToastProvider>,
+    );
+
+    await expect.element(page.getByTestId("onboarding-workspace-wait-notice")).not.toBeInTheDocument();
+    await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue("首帧输入不丢");
+    expect(postAttempts).toBe(0);
+
+    const envADraftId = resolveOnboardingDraftId({
+      mode: "initial",
+      environmentId: EnvironmentId.make("env-a"),
+    });
+    expect(useComposerDraftStore.getState().getComposerDraft(envADraftId)?.files).toHaveLength(1);
+
+    await page.getByTestId("chief-onboarding-submit").click();
+    expect(postAttempts).toBe(0);
+    releaseImage!();
+    await expect.element(page.getByTestId("workspace-after-hydrate")).toBeVisible();
+    expect(postAttempts).toBe(1);
+
+    const chiefRefA = scopeThreadRef(
+      EnvironmentId.make("env-a"),
+      ThreadId.make("xtwork-leader-live"),
+    );
+    const transferred = useComposerDraftStore.getState().getComposerDraft(chiefRefA);
+    expect(transferred?.prompt).toBe("首帧输入不丢");
+    expect(transferred?.files.map((file) => file.name)).toEqual(["notes.txt"]);
+    expect(transferred?.images.map((image) => image.id)).toEqual(["slow-img-1"]);
+  }
+
+  resetLeaderDirectorySnapshotForTests();
+  resetXtworkOnboardingUiForTests();
+  useComposerDraftStore.setState({ draftsByThreadKey: {}, draftThreadsByThreadKey: {} });
+  testEnv.primaryEnvironmentId = EnvironmentId.make("env-a");
+
+  {
+    await using screen = await render(
+      <ToastProvider>
+        <ChiefNavigatorOnboardingGate enabled>
+          <div data-testid="workspace-env-isolation">WORKSPACE_ENV_ISOLATION</div>
+        </ChiefNavigatorOnboardingGate>
+      </ToastProvider>,
+      { router: "/" },
+    );
+
+    await page.getByTestId("onboarding-composer-input").fill("环境A私密草稿");
+    testEnv.primaryEnvironmentId = EnvironmentId.make("env-b");
+    await screen.rerender(
+      <ToastProvider>
+        <ChiefNavigatorOnboardingGate enabled>
+          <div data-testid="workspace-env-isolation">WORKSPACE_ENV_ISOLATION</div>
+        </ChiefNavigatorOnboardingGate>
+      </ToastProvider>,
+    );
+
+    await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue("");
+    const envADraftId = resolveOnboardingDraftId({
+      mode: "initial",
+      environmentId: EnvironmentId.make("env-a"),
+    });
+    expect(useComposerDraftStore.getState().getComposerDraft(envADraftId)?.prompt).toBe(
+      "环境A私密草稿",
+    );
+  }
+
+  resetLeaderDirectorySnapshotForTests();
+  resetModelChannelsStoreForTests();
+  resetXtworkOnboardingUiForTests();
+  useComposerDraftStore.setState({ draftsByThreadKey: {}, draftThreadsByThreadKey: {} });
+  failFirstPost = false;
+  postAttempts = 0;
+  testEnv.primaryEnvironmentId = EnvironmentId.make("local");
+
+  {
+    setModelChannelsStoreForTests({ state: dualChannelsState, loaded: true });
+    await using screen = await render(
+      <ToastProvider>
+        <ChiefNavigatorOnboardingGate enabled>
+          <div data-testid="workspace-after-nav-reject">WORKSPACE_AFTER_NAV_REJECT</div>
+        </ChiefNavigatorOnboardingGate>
+      </ToastProvider>,
+      { router: "/" },
+    );
+
+    vi.spyOn(screen.router!, "navigate").mockRejectedValueOnce(new Error("navigation rejected"));
+    await expect.element(page.getByTestId("onboarding-composer-input")).toBeVisible();
+    await page.getByTestId("onboarding-composer-input").fill("导航失败时不能挂起自动发送");
+    await page.getByTestId("onboarding-send-btn").click();
+
+    await expect.element(page.getByTestId("workspace-after-nav-reject")).toBeVisible();
+    expect(postAttempts).toBe(1);
+    expect(peekOnboardingHandoffSend()).toBeNull();
+    const rejectedChiefRef = scopeThreadRef(
+      EnvironmentId.make("local"),
+      ThreadId.make("xtwork-leader-live"),
+    );
+    expect(useComposerDraftStore.getState().getComposerDraft(rejectedChiefRef)?.prompt).toBe(
+      "导航失败时不能挂起自动发送",
+    );
+    await expect.element(page.getByText("已保留草稿，未自动发送")).toBeVisible();
+  }
+});
+
+it("preserves same-name different-content files, keeps reattach replacement, and rejects corrupt images without redundant decode on onboarding drop", async () => {
+  stubDesktopBridge();
+  await page.viewport(1080, 760);
+
+  const readyChannelsState = {
+    catalogVersion: "test",
+    catalog: [],
+    channels: [
+      {
+        id: "local-demo",
+        name: "我的个人渠道",
+        provider: "openai-compatible",
+        baseUrl: "http://127.0.0.1:4010/v1",
+        enabled: true,
+        hasCredentials: true,
+        isTeamChannel: false,
+        mixEnabled: false,
+        immutableFields: [],
+        createdAt: 1,
+        updatedAt: 1,
+        models: [{ id: "lite", name: "轻量", enabled: true }],
+      },
+    ],
+    companyAuth: { phase: "signed-out" as const, revision: 1 },
+    oauthSessions: [],
+    defaultModelSlug: "local-demo/lite",
+    enabledModelCount: 1,
+    zeroChannelState: false,
+  };
+
+  setModelChannelsStoreForTests({ state: readyChannelsState, loaded: true });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && init?.method === "POST") {
+        return Promise.resolve(
+          jsonResponse({
+            primaryLeaderId: "leader-default",
+            leader: makeLeader("leader-default", "小瞳", "xtwork-leader-attachments"),
+            threadId: "xtwork-leader-attachments",
+          }),
+        );
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/primary")) {
+        return Promise.resolve(
+          jsonResponse({ primaryLeaderId: null, leader: null, onboardingRequired: true }),
+        );
+      }
+      if (url.endsWith("/api/xtwork/channels/state")) {
+        return Promise.resolve(jsonResponse(readyChannelsState));
+      }
+      return Promise.resolve(jsonResponse({}));
+    }),
+  );
+
+  const onboardingDraftId = resolveOnboardingDraftId({
+    mode: "initial",
+    environmentId: EnvironmentId.make("local"),
+  });
+  useComposerDraftStore.getState().addFiles(onboardingDraftId, [
+    {
+      type: "file",
+      id: "stale-marker-1",
+      name: "一份资料.txt",
+      mimeType: "text/plain",
+      sizeBytes: new Blob(["第一条"]).size,
+      file: null,
+    },
+  ]);
+
+  const decodeSpy = vi.spyOn(window, "createImageBitmap");
+  const arrayBufferSpy = vi.spyOn(File.prototype, "arrayBuffer");
+  const validPngBytes = Uint8Array.from(
+    atob(
+      "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAS0lEQVR4AdyQQQ0AIAhFGW0MYAUjWMOzMaxhFUNpgceJMTfY/uUf4PG0tHk9UXFO1gVnD6GQrqwO6Feri3FQ+xIKUcQQ0CWr+0/wAAAA///IU1ooAAAABklEQVQDAOiDMJEelDJBAAAAAElFTkSuQmCC",
+    ),
+    (char) => char.charCodeAt(0),
+  );
+
+  const dropOnBubble = (files: File[]) => {
+    const bubble = document.querySelector<HTMLElement>('[data-testid="onboarding-bubble"]');
+    if (!bubble) throw new Error("missing onboarding bubble");
+    const transfer = new DataTransfer();
+    for (const file of files) transfer.items.add(file);
+    bubble.dispatchEvent(
+      new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer }),
+    );
+  };
+
+  await using _screen = await render(
+    <ToastProvider>
+      <ChiefNavigatorOnboardingGate enabled>
+        <div data-testid="workspace-after-attachment-send">WORKSPACE_AFTER_ATTACHMENT_SEND</div>
+      </ChiefNavigatorOnboardingGate>
+    </ToastProvider>,
+    { router: "/" },
+  );
+
+  await expect.element(page.getByTestId("onboarding-composer-input")).toBeVisible();
+  await page.getByTestId("onboarding-composer-input").fill("先把这两份资料和截图整理一下");
+
+  const firstDoc = new File(["第一条"], "一份资料.txt", { type: "text/plain" });
+  const secondDoc = new File(["第二条"], "一份资料.txt", { type: "text/plain" });
+
+  dropOnBubble([firstDoc]);
+  await expect
+    .poll(() => {
+      const draft = useComposerDraftStore.getState().getComposerDraft(onboardingDraftId);
+      return {
+        count: draft?.files.length ?? 0,
+        hasMarker: draft?.files.some((file) => file.id === "stale-marker-1") ?? false,
+        hasLiveFile: draft?.files.every((file) => file.file !== null) ?? false,
+      };
+    })
+    .toEqual({ count: 1, hasMarker: false, hasLiveFile: true });
+
+  dropOnBubble([secondDoc]);
+  await expect
+    .poll(() => useComposerDraftStore.getState().getComposerDraft(onboardingDraftId)?.files.length)
+    .toBe(2);
+  expect(arrayBufferSpy).not.toHaveBeenCalled();
+
+  const corruptJpg = new File(["no such image"], "图片.jpg", { type: "image/jpeg" });
+  const validPng = new File([validPngBytes], "笔记.png", { type: "image/png" });
+  const duplicatePng = new File([validPngBytes], "笔记.png", { type: "image/png" });
+
+  dropOnBubble([corruptJpg, validPng, duplicatePng]);
+
+  await expect.element(page.getByText("无法读取图片“图片.jpg”。")).toBeVisible();
+  await expect
+    .poll(() => useComposerDraftStore.getState().getComposerDraft(onboardingDraftId)?.images.length)
+    .toBe(1);
+  expect(
+    useComposerDraftStore
+      .getState()
+      .getComposerDraft(onboardingDraftId)
+      ?.images.map((image) => image.name),
+  ).toEqual(["笔记.png"]);
+  expect(document.querySelectorAll('[data-testid^="onboarding-image-chip-"]')).toHaveLength(1);
+  expect(decodeSpy).toHaveBeenCalledTimes(2);
+
+  dropOnBubble([new File([validPngBytes], "笔记.png", { type: "image/png" })]);
+  await expect
+    .poll(() => useComposerDraftStore.getState().getComposerDraft(onboardingDraftId)?.images.length)
+    .toBe(1);
+  expect(decodeSpy).toHaveBeenCalledTimes(2);
+
+  await page.getByTestId("onboarding-send-btn").click();
+  await expect.element(page.getByTestId("workspace-after-attachment-send")).toBeVisible();
+
+  const chiefRef = scopeThreadRef(
+    EnvironmentId.make("local"),
+    ThreadId.make("xtwork-leader-attachments"),
+  );
+  const transferred = useComposerDraftStore.getState().getComposerDraft(chiefRef);
+  expect(transferred?.prompt).toBe("先把这两份资料和截图整理一下");
+  expect(transferred?.images.map((image) => image.name)).toEqual(["笔记.png"]);
+  expect(transferred?.files.map((file) => file.name)).toEqual(["一份资料.txt", "一份资料.txt"]);
+  expect(await Promise.all((transferred?.files ?? []).map((file) => file.file!.text()))).toEqual([
+    "第一条",
+    "第二条",
+  ]);
+  const handoff = peekOnboardingHandoffSend();
+  expect(handoff?.expectedImageIds).toEqual(transferred?.images.map((image) => image.id));
+  expect(handoff?.expectedFileIds).toEqual(transferred?.files.map((file) => file.id));
 });

@@ -1,9 +1,10 @@
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import type { ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ModelSelection, ThreadId } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   composerDraftHasUserContent,
+  type DraftId,
   useComposerDraftStore,
 } from "../../composerDraftStore";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
@@ -20,7 +21,7 @@ import {
   useNavigatorLang,
   type LeaderProfile,
 } from "../leader/leaderTypes";
-import { Dialog, DialogPanel, DialogPopup } from "../ui/dialog";
+import { Dialog, DialogPanel, DialogPopup, DialogTitle } from "../ui/dialog";
 import { toastManager } from "../ui/toast";
 import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import {
@@ -31,10 +32,21 @@ import {
 import { XtworkLegacyImportDialog } from "./XtworkLegacyImportDialog";
 import { XtworkOnboardingScreen } from "./XtworkOnboardingScreen";
 import {
+  clearOnboardingHandoffSend,
   closeLegacyImportModal,
   closeReopenedOnboarding,
   closeWhatsNewDrawer,
+  hasPendingOnboardingAttachmentTasks,
+  notifyOnboardingStagedDraft,
+  notifyOnboardingNavigationFailed,
+  promoteOnboardingDraftKey,
+  resolveOnboardingDraftId,
+  resolvePromotedOnboardingDraftId,
+  scheduleOnboardingHandoffSend,
+  transferOnboardingDraftToTarget,
+  tryOnboardingNavigate,
   useXtworkOnboardingModal,
+  waitForOnboardingAttachmentTasks,
 } from "./xtworkOnboardingStore";
 import { XtworkWhatsNewDrawer } from "./XtworkWhatsNewDrawer";
 
@@ -54,7 +66,89 @@ export function XtworkOnboardingHosts() {
   const [customizeSaving, setCustomizeSaving] = useState(false);
   const [customizeError, setCustomizeError] = useState("");
   const [reopenedLegacyOpen, setReopenedLegacyOpen] = useState(false);
-  const [starterBusy, setStarterBusy] = useState(false);
+  const [sendBusy, setSendBusy] = useState(false);
+  const [reopenedError, setReopenedError] = useState("");
+  const [workspaceWaitNotice, setWorkspaceWaitNotice] = useState(false);
+  const sendBusyRef = useRef(false);
+  const reopenedTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const reopenedCloseReasonRef = useRef<"dismiss" | "navigate">("dismiss");
+  const [effectiveEnvId, setEffectiveEnvId] = useState<EnvironmentId | null>(primaryEnvironmentId);
+  const primaryEnvironmentIdRef = useRef<EnvironmentId | null>(primaryEnvironmentId);
+  primaryEnvironmentIdRef.current = primaryEnvironmentId;
+  const identityKey = `${primaryEnvironmentId ?? ""}:${primaryLeaderId ?? ""}`;
+  const previousIdentityKeyRef = useRef(identityKey);
+
+  useEffect(() => {
+    if (primaryEnvironmentId !== null) {
+      setWorkspaceWaitNotice(false);
+    }
+  }, [primaryEnvironmentId]);
+
+  useLayoutEffect(() => {
+    if (effectiveEnvId === primaryEnvironmentId) return;
+    if (effectiveEnvId === null && primaryEnvironmentId !== null) {
+      promoteOnboardingDraftKey(
+        resolveOnboardingDraftId({
+          mode: "reopened",
+          environmentId: null,
+          leaderId: primaryLeaderId,
+        }),
+        resolveOnboardingDraftId({
+          mode: "reopened",
+          environmentId: primaryEnvironmentId,
+          leaderId: primaryLeaderId,
+        }),
+      );
+    } else {
+      clearOnboardingHandoffSend();
+    }
+    setEffectiveEnvId(primaryEnvironmentId);
+  }, [effectiveEnvId, primaryEnvironmentId, primaryLeaderId]);
+
+  useEffect(() => {
+    if (previousIdentityKeyRef.current !== identityKey) {
+      previousIdentityKeyRef.current = identityKey;
+      clearOnboardingHandoffSend();
+    }
+  }, [identityKey]);
+
+  const reopenedDraftId = useMemo(
+    () =>
+      resolveOnboardingDraftId({
+        mode: "reopened",
+        environmentId: effectiveEnvId,
+        leaderId: primaryLeaderId,
+      }),
+    [effectiveEnvId, primaryLeaderId],
+  );
+
+  const initialDraftId = useMemo(
+    () =>
+      resolveOnboardingDraftId({
+        mode: "initial",
+        environmentId: effectiveEnvId,
+      }),
+    [effectiveEnvId],
+  );
+
+  const reopenedDraftIdRef = useRef<DraftId>(reopenedDraftId);
+  reopenedDraftIdRef.current = reopenedDraftId;
+
+  useEffect(() => {
+    if (activeModal !== "reopen") {
+      setReopenedError("");
+      setWorkspaceWaitNotice(false);
+      return;
+    }
+    reopenedCloseReasonRef.current = "dismiss";
+    const store = useComposerDraftStore.getState();
+    if (
+      !composerDraftHasUserContent(store.getComposerDraft(reopenedDraftId)) &&
+      composerDraftHasUserContent(store.getComposerDraft(initialDraftId))
+    ) {
+      transferOnboardingDraftToTarget(initialDraftId, reopenedDraftId);
+    }
+  }, [activeModal, initialDraftId, reopenedDraftId]);
 
   const primaryLeader = useMemo(
     () => leaders.find((item) => item.id === primaryLeaderId) ?? null,
@@ -94,7 +188,9 @@ export function XtworkOnboardingHosts() {
   const handleSaveChiefPersonalization = async (draft: ChiefProfileDraft) => {
     if (!primaryLeader) {
       setCustomizeError(
-        isEn ? "Could not find your Chief Navigator yet. Try again shortly." : "暂未读取到总主管资料，请稍后再试。",
+        isEn
+          ? "Could not load Xiaotong's settings yet. Try again shortly."
+          : "暂未读取到小瞳设定，请稍后再试。",
       );
       return;
     }
@@ -117,7 +213,7 @@ export function XtworkOnboardingHosts() {
       setCustomizeOpen(false);
       toastManager.add({
         type: "success",
-        title: isEn ? "Chief Navigator updated" : "总主管设定已保存",
+        title: isEn ? "Settings saved" : "设定已保存",
         description: draft.name,
       });
     } catch (cause) {
@@ -133,85 +229,218 @@ export function XtworkOnboardingHosts() {
     }
   };
 
-  const handlePickStarterFromReopened = async (promptText: string) => {
-    if (starterBusy) return;
-    setStarterBusy(true);
+  const moveReopenedDraftToScratch = async (
+    sourceDraftId: DraftId,
+    targetEnvId: EnvironmentId,
+    modelSelection?: ModelSelection | null,
+  ) => {
+    const scratchEnvId = primaryScratchEnvironmentId();
+    if (!scratchEnvId || scratchEnvId !== targetEnvId) return null;
+    const scratchProject = await openScratchProject(scratchEnvId, null);
+    if (!scratchProject) return null;
+    const openedDraft = await handleNewThread(
+      scopeProjectRef(scratchProject.environmentId, scratchProject.id),
+      { envMode: "local" },
+    );
+    if (!openedDraft) return null;
+    const moved = transferOnboardingDraftToTarget(
+      sourceDraftId,
+      openedDraft.draftId,
+      modelSelection,
+    );
+    return moved.transferred ? openedDraft : null;
+  };
+
+  const handleSendFromReopened = async (modelSelection: ModelSelection) => {
+    if (sendBusyRef.current) return;
+    const startedEnvId = primaryEnvironmentIdRef.current;
+    if (!startedEnvId) {
+      setWorkspaceWaitNotice(true);
+      setReopenedError("");
+      return;
+    }
+    const startedDraftId = resolvePromotedOnboardingDraftId(reopenedDraftIdRef.current);
+    sendBusyRef.current = true;
+    setSendBusy(true);
+    setReopenedError("");
+    setWorkspaceWaitNotice(false);
     try {
+      await waitForOnboardingAttachmentTasks(startedDraftId);
+      const resolvedDraftId = resolvePromotedOnboardingDraftId(startedDraftId);
+      if (primaryEnvironmentIdRef.current !== startedEnvId) {
+        clearOnboardingHandoffSend();
+        return;
+      }
       const store = useComposerDraftStore.getState();
-      if (primaryEnvironmentId && primaryLeader?.pinnedThreadId) {
-        const chiefRef = scopeThreadRef(primaryEnvironmentId, primaryLeader.pinnedThreadId as ThreadId);
-        const existingChiefDraft = store.getComposerDraft(chiefRef);
-        if (!composerDraftHasUserContent(existingChiefDraft)) {
-          store.setPrompt(chiefRef, promptText);
+      if (!composerDraftHasUserContent(store.getComposerDraft(resolvedDraftId))) {
+        closeReopenedOnboarding(true);
+        return;
+      }
+      if (primaryLeader?.pinnedThreadId) {
+        const chiefThreadId = primaryLeader.pinnedThreadId as ThreadId;
+        const chiefRef = scopeThreadRef(startedEnvId, chiefThreadId);
+        const transfer = transferOnboardingDraftToTarget(
+          resolvedDraftId,
+          chiefRef,
+          modelSelection,
+        );
+        if (transfer.transferred && transfer.modelSelection) {
+          const navigated = await tryOnboardingNavigate(() =>
+            navigate({
+              to: "/$environmentId/$threadId",
+              params: {
+                environmentId: startedEnvId,
+                threadId: chiefThreadId,
+              },
+            }),
+          );
+          if (navigated) {
+            scheduleOnboardingHandoffSend({
+              environmentId: startedEnvId,
+              threadId: chiefThreadId,
+              draftId: null,
+              expectedPrompt: transfer.prompt,
+              expectedImageIds: transfer.imageIds,
+              expectedFileIds: transfer.fileIds,
+              expectedModelSelection: transfer.modelSelection,
+            });
+          } else {
+            clearOnboardingHandoffSend();
+            notifyOnboardingNavigationFailed("chief-send", isEn);
+          }
+          reopenedCloseReasonRef.current = "navigate";
           closeReopenedOnboarding(false);
-          await navigate({
-            to: "/$environmentId/$threadId",
-            params: {
-              environmentId: primaryEnvironmentId,
-              threadId: primaryLeader.pinnedThreadId,
-            },
-          });
-          toastManager.add({
-            type: "info",
-            title: isEn ? "Example filled into draft" : "已填入可编辑草稿",
-            description: isEn
-              ? "Review or edit before sending — nothing was sent automatically."
-              : "请确认或修改后再发送，未自动发出。",
-          });
           return;
         }
       }
 
-      const scratchEnvId = primaryScratchEnvironmentId() ?? primaryEnvironmentId;
-      if (scratchEnvId) {
-        const scratchProject = await openScratchProject(scratchEnvId);
-        if (scratchProject) {
-          const openedDraft = await handleNewThread(
-            scopeProjectRef(scratchProject.environmentId, scratchProject.id),
-            { envMode: "local" },
-          );
-          if (openedDraft) {
-            store.setPrompt(openedDraft.draftId, promptText);
-            closeReopenedOnboarding(false);
-            toastManager.add({
-              type: "info",
-              title: isEn
-                ? "Filled into a new draft to keep existing drafts safe"
-                : "已在新建无项目草稿填入示例",
-              description: isEn
-                ? "Your Chief Navigator draft was preserved untouched. Nothing was auto-sent."
-                : "原有总主管草稿完整保留，未覆盖也未自动发送。",
-            });
-            return;
-          }
-        }
+      const movedScratch = await moveReopenedDraftToScratch(
+        resolvedDraftId,
+        startedEnvId,
+        modelSelection,
+      );
+      if (movedScratch) {
+        reopenedCloseReasonRef.current = "navigate";
+        closeReopenedOnboarding(false);
+        toastManager.add({
+          type: "info",
+          title: isEn
+            ? "Moved to a new draft to protect your existing Chief draft"
+            : "已移至新无项目草稿，原总主管草稿已保留",
+          description: isEn
+            ? "Both drafts are kept and nothing was sent automatically."
+            : "双方草稿均已完整保留且未自动发送，确认后可手动发送。",
+        });
+        return;
       }
+      setReopenedError(
+        isEn
+          ? "Your existing Chief draft stayed intact and a new scratch draft could not be opened. Your text and attachments remain here and were not sent."
+          : "原有总主管草稿已保留，临时工作区未能打开。当前草稿与附件仍保留在这里，未自动发送。",
+      );
+    } finally {
+      sendBusyRef.current = false;
+      setSendBusy(false);
+    }
+  };
+
+  const handleCloseReopened = async () => {
+    if (sendBusyRef.current) return;
+    sendBusyRef.current = true;
+    setSendBusy(true);
+    try {
+      await waitForOnboardingAttachmentTasks(resolvePromotedOnboardingDraftId(reopenedDraftIdRef.current));
       closeReopenedOnboarding(true);
     } finally {
-      setStarterBusy(false);
+      sendBusyRef.current = false;
+      setSendBusy(false);
     }
   };
 
-  const handleOpenImportedThread = (threadId: string) => {
-    setReopenedLegacyOpen(false);
-    closeReopenedOnboarding(false);
-    closeLegacyImportModal(false);
-    if (primaryEnvironmentId) {
-      void navigate({
-        to: "/$environmentId/$threadId",
-        params: {
-          environmentId: primaryEnvironmentId,
-          threadId,
-        },
-      });
+  const handleOpenChannelsFromReopened = async () => {
+    if (sendBusyRef.current) return;
+    const startedDraftId = resolvePromotedOnboardingDraftId(reopenedDraftIdRef.current);
+    const startedEnvId = primaryEnvironmentIdRef.current;
+    const hasDraftOrPending =
+      composerDraftHasUserContent(useComposerDraftStore.getState().getComposerDraft(startedDraftId)) ||
+      hasPendingOnboardingAttachmentTasks(startedDraftId);
+    if (!startedEnvId && hasDraftOrPending) {
+      setWorkspaceWaitNotice(true);
+      setReopenedError("");
+      return;
+    }
+    sendBusyRef.current = true;
+    setSendBusy(true);
+    setWorkspaceWaitNotice(false);
+    try {
+      await waitForOnboardingAttachmentTasks(startedDraftId);
+      const resolvedDraftId = resolvePromotedOnboardingDraftId(startedDraftId);
+      const store = useComposerDraftStore.getState();
+      let draftStagedInReopen = false;
+      if (
+        startedEnvId &&
+        primaryEnvironmentIdRef.current === startedEnvId &&
+        composerDraftHasUserContent(store.getComposerDraft(resolvedDraftId))
+      ) {
+        let movedToChief = false;
+        if (primaryLeader?.pinnedThreadId) {
+          const chiefRef = scopeThreadRef(
+            startedEnvId,
+            primaryLeader.pinnedThreadId as ThreadId,
+          );
+          movedToChief = transferOnboardingDraftToTarget(resolvedDraftId, chiefRef).transferred;
+        }
+        if (!movedToChief) {
+          const movedScratch = await moveReopenedDraftToScratch(resolvedDraftId, startedEnvId, null);
+          draftStagedInReopen = movedScratch === null;
+        }
+      }
+      reopenedCloseReasonRef.current = "navigate";
+      closeReopenedOnboarding(false);
+      if (draftStagedInReopen) {
+        notifyOnboardingStagedDraft(isEn);
+      }
+      const navigated = await tryOnboardingNavigate(() => navigate({ to: "/settings/channels" }));
+      if (!navigated) notifyOnboardingNavigationFailed("channels", isEn);
+    } finally {
+      sendBusyRef.current = false;
+      setSendBusy(false);
     }
   };
 
-  const handleOpenArchived = () => {
+  const handleOpenImportedThread = async (threadId: string) => {
+    const envId = primaryEnvironmentIdRef.current;
+    if (reopenedLegacyOpen) {
+      await waitForOnboardingAttachmentTasks(resolvePromotedOnboardingDraftId(reopenedDraftIdRef.current));
+    }
     setReopenedLegacyOpen(false);
+    reopenedCloseReasonRef.current = "navigate";
     closeReopenedOnboarding(false);
     closeLegacyImportModal(false);
-    void navigate({ to: "/settings/archived" });
+    const navigated = envId
+      ? await tryOnboardingNavigate(() =>
+          navigate({
+            to: "/$environmentId/$threadId",
+            params: {
+              environmentId: envId,
+              threadId,
+            },
+          }),
+        )
+      : false;
+    if (!navigated) notifyOnboardingNavigationFailed("thread", isEn);
+  };
+
+  const handleOpenArchived = async () => {
+    if (reopenedLegacyOpen) {
+      await waitForOnboardingAttachmentTasks(resolvePromotedOnboardingDraftId(reopenedDraftIdRef.current));
+    }
+    setReopenedLegacyOpen(false);
+    reopenedCloseReasonRef.current = "navigate";
+    closeReopenedOnboarding(false);
+    closeLegacyImportModal(false);
+    const navigated = await tryOnboardingNavigate(() => navigate({ to: "/settings/archived" }));
+    if (!navigated) notifyOnboardingNavigationFailed("archived", isEn);
   };
 
   return (
@@ -220,29 +449,46 @@ export function XtworkOnboardingHosts() {
         open={activeModal === "reopen"}
         onOpenChange={(nextOpen) => {
           if (!nextOpen) {
-            if (customizeOpen || reopenedLegacyOpen) return;
-            closeReopenedOnboarding(true);
+            if (customizeOpen || reopenedLegacyOpen || sendBusyRef.current) return;
+            void handleCloseReopened();
           }
         }}
       >
         <DialogPopup
           data-testid="reopened-onboarding-dialog"
-          className="flex max-h-[calc(100dvh-1.5rem)] w-[calc(100%-1.5rem)] max-w-5xl flex-col overflow-hidden"
-          showCloseButton
+          className="flex h-[calc(100dvh-1.5rem)] max-h-[calc(100dvh-1.5rem)] w-[calc(100%-1.5rem)] max-w-6xl flex-col overflow-hidden p-0"
+          showCloseButton={false}
+          finalFocus={() => (reopenedCloseReasonRef.current === "navigate" ? false : true)}
         >
-          <DialogPanel className="min-h-0 flex-1 overflow-y-auto px-5 py-5 sm:px-7 sm:py-6">
+          <DialogTitle className="sr-only">
+            {isEn ? "Welcome back to Xiaotong" : "小瞳上手引导"}
+          </DialogTitle>
+          <DialogPanel className="min-h-0 flex-1 overflow-y-auto p-0">
             <XtworkOnboardingScreen
               mode="reopened"
+              draftId={reopenedDraftId}
               chiefDraft={currentChiefDraft}
-              submitting={starterBusy}
+              submitting={sendBusy}
+              statusNotice={
+                workspaceWaitNotice
+                  ? isEn
+                    ? "Connecting to workspace. Your draft is kept. Try again once ready."
+                    : "正在连接工作区，就绪后再试。输入内容已保留。"
+                  : ""
+              }
+              submitError={reopenedError}
+              textareaRef={reopenedTextareaRef}
               onOpenCustomize={handleOpenCustomize}
               onOpenLegacyImport={() => setReopenedLegacyOpen(true)}
               onOpenChannels={() => {
-                closeReopenedOnboarding(false);
-                void navigate({ to: "/settings/channels" });
+                void handleOpenChannelsFromReopened();
               }}
-              onPickStarter={(text) => void handlePickStarterFromReopened(text)}
-              onPrimaryAction={() => closeReopenedOnboarding(true)}
+              onSendDraft={(selection) => {
+                void handleSendFromReopened(selection);
+              }}
+              onPrimaryAction={() => {
+                void handleCloseReopened();
+              }}
             />
           </DialogPanel>
         </DialogPopup>
@@ -275,8 +521,13 @@ export function XtworkOnboardingHosts() {
           if (reopenedLegacyOpen) setReopenedLegacyOpen(false);
           else closeLegacyImportModal(true);
         }}
-        onOpenThread={handleOpenImportedThread}
-        onOpenArchived={handleOpenArchived}
+        onOpenThread={(threadId) => {
+          void handleOpenImportedThread(threadId);
+        }}
+        onOpenArchived={() => {
+          void handleOpenArchived();
+        }}
+        returnFocusRef={reopenedLegacyOpen ? reopenedTextareaRef : undefined}
       />
     </>
   );

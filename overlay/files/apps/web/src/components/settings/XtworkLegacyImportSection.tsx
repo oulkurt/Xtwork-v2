@@ -730,7 +730,7 @@ export function XtworkLegacyImportSection({
           <div className="px-4 py-4 text-sm text-muted-foreground">
             {showCalendarAndVaultActions
               ? "支持从旧版小瞳 Work（含开发版与备份目录）导入全部普通对话、Agent 会话及附件，并保留原有日程与笔记库导入入口。未点击检测前不会读取本机目录；确认预览后才会写入「无项目工作区」。"
-              : "支持从旧版小瞳 Work（含开发版与备份目录）导入全部普通对话、Agent 会话及附件（日程和笔记库可在「插件」中导入）。未点击检测前不会读取本机目录；确认预览后才会写入「无项目工作区」。"}
+              : "支持从旧版小瞳 Work（含开发版与备份目录）导入对话、Agent 会话及附件（日程和笔记库可在「插件」中导入）。点击检测后才会读取本机目录，确认预览后才复制到「无项目工作区」，不改动旧文件，未配模型也能直接回看。"}
           </div>
         ) : detectState === "loading" ? (
           <div className="flex items-center gap-2 px-4 py-4 text-sm text-muted-foreground">

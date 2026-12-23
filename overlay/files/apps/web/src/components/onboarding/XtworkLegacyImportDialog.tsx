@@ -1,11 +1,10 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type RefObject } from "react";
 import { useNavigatorLang } from "../leader/leaderTypes";
 import { XtworkLegacyImportSection } from "../settings/XtworkLegacyImportSection";
 import { Button } from "../ui/button";
 import {
   Dialog,
   DialogClose,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogPanel,
@@ -18,6 +17,7 @@ export interface XtworkLegacyImportDialogProps {
   readonly onOpenChange: (open: boolean) => void;
   readonly onOpenThread?: (threadId: string) => void;
   readonly onOpenArchived?: () => void;
+  readonly returnFocusRef?: RefObject<HTMLElement | null> | undefined;
 }
 
 export function XtworkLegacyImportDialog({
@@ -25,6 +25,7 @@ export function XtworkLegacyImportDialog({
   onOpenChange,
   onOpenThread,
   onOpenArchived,
+  returnFocusRef,
 }: XtworkLegacyImportDialogProps) {
   const lang = useNavigatorLang();
   const isEn = lang === "en";
@@ -39,17 +40,19 @@ export function XtworkLegacyImportDialog({
       <DialogPopup
         data-testid="xtwork-legacy-import-dialog"
         className="flex max-h-[calc(100dvh-1rem)] max-w-2xl flex-col overflow-hidden"
-        finalFocus={() => !navigatingOutRef.current}
+        finalFocus={() => {
+          if (navigatingOutRef.current) return false;
+          const target = returnFocusRef?.current;
+          if (target?.isConnected) return target;
+          return true;
+        }}
       >
         <DialogHeader className="shrink-0 pr-8">
           <DialogTitle>
-            {isEn ? "Import from legacy Xiaotong Work" : "从旧版小瞳 Work 导入"}
-          </DialogTitle>
-          <DialogDescription>
             {isEn
-              ? "Detect → Preview → Confirm. Original files stay untouched; readable without a model."
-              : "检测 → 预览 → 确认；不会改旧文件，没配模型也能回看。"}
-          </DialogDescription>
+              ? "Long time no see. Bring your previous conversations along?"
+              : "好久不见。要把以前的对话一起带过来吗？"}
+          </DialogTitle>
         </DialogHeader>
 
         <DialogPanel className="min-h-0 flex-1 overflow-y-auto">
@@ -74,7 +77,7 @@ export function XtworkLegacyImportDialog({
           <DialogClose
             render={
               <Button type="button" size="sm" variant="outline">
-                {isEn ? "Close" : "关闭"}
+                {isEn ? "Cancel" : "取消"}
               </Button>
             }
           />

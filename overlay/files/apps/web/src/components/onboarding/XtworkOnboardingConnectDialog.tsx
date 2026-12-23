@@ -1,7 +1,8 @@
-import { ArrowRightIcon, KeyRoundIcon } from "lucide-react";
-import { useEffect, useRef, type RefObject } from "react";
+import { ArrowLeftIcon, ArrowRightIcon, Building2Icon, KeyRoundIcon } from "lucide-react";
+import { useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { XtworkCompanyBadge } from "../chat/XtworkCompanyBadge";
 import { useNavigatorLang } from "../leader/leaderTypes";
+import type { ModelChannelsStateView } from "../settings/XtworkModelChannelsSettings";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -18,13 +19,34 @@ import {
   refreshModelChannelsState,
 } from "../xtwork/modelChannelsStore";
 import type { ChiefProfileDraft } from "./XtworkChiefPersonalizeDialog";
+import type { OnboardingModelStatusKind } from "./xtworkOnboardingContent";
+
+export function preventRepeatedEnterActivation(event: KeyboardEvent<HTMLElement>): void {
+  if (
+    !event.repeat ||
+    event.key !== "Enter" ||
+    event.nativeEvent.isComposing ||
+    event.keyCode === 229
+  ) {
+    return;
+  }
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  if (target.closest('button, [role="button"], [role="menuitem"], a[href]')) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+}
 
 export interface XtworkOnboardingConnectDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly chiefDraft: ChiefProfileDraft;
+  readonly modelStatusKind?: OnboardingModelStatusKind | undefined;
   readonly submitting?: boolean | undefined;
   readonly onOpenChannels: () => void;
+  readonly onCompanySynced?: ((nextState: ModelChannelsStateView) => void) | undefined;
+  readonly onCompanyCompleted?: (() => void) | undefined;
   readonly postSyncFocusRef?: RefObject<HTMLElement | null> | undefined;
   readonly cancelFocusRef?: RefObject<HTMLElement | null> | undefined;
 }
@@ -33,26 +55,49 @@ export function XtworkOnboardingConnectDialog({
   open,
   onOpenChange,
   chiefDraft,
+  modelStatusKind = "disconnected",
   submitting = false,
   onOpenChannels,
+  onCompanySynced,
+  onCompanyCompleted,
   postSyncFocusRef,
   cancelFocusRef,
 }: XtworkOnboardingConnectDialogProps) {
   const isEn = useNavigatorLang() === "en";
+  const [step, setStep] = useState<"choose" | "company">("choose");
   const closeReasonRef = useRef<"dismiss" | "synced" | "channels">("dismiss");
 
   useEffect(() => {
     if (open) {
       closeReasonRef.current = "dismiss";
+      setStep("choose");
     }
   }, [open]);
+
+  const companyDescription =
+    modelStatusKind === "waiting"
+      ? isEn
+        ? "WeCom verification in progress."
+        : "企业微信验证进行中。"
+      : modelStatusKind === "sync-failed"
+        ? isEn
+          ? "WeCom verified. Retry model sync."
+          : "已验证企业微信，可重试同步。"
+        : modelStatusKind === "signed-in-no-model"
+          ? isEn
+            ? "WeCom verified. No company models enabled."
+            : "已验证企业微信，暂无可用公司模型。"
+          : isEn
+            ? "Sign in with WeCom."
+            : "用企业微信登录。";
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogPopup
         data-testid="onboarding-connect-dialog"
-        className="flex max-h-[calc(100dvh-1.5rem)] max-w-xl flex-col overflow-hidden"
+        className="flex max-h-[calc(100dvh-1.5rem)] max-w-lg flex-col overflow-hidden"
         showCloseButton
+        onKeyDownCapture={preventRepeatedEnterActivation}
         finalFocus={() => {
           const reason = closeReasonRef.current;
           if (reason === "channels") return false;
@@ -68,25 +113,46 @@ export function XtworkOnboardingConnectDialog({
         }}
       >
         <DialogHeader className="shrink-0 pr-8">
-          <DialogTitle>{isEn ? "Connect a model" : "连接模型"}</DialogTitle>
-          <DialogDescription>
-            {isEn
-              ? "Verify with WeCom or add a personal channel. Nothing scans or sends automatically."
-              : "可刷企业微信工牌，或添加个人渠道。不会自动扫码或发送。"}
-          </DialogDescription>
+          {step === "company" ? (
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                data-testid="onboarding-connect-back-btn"
+                className="-ml-2 h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+                onClick={() => setStep("choose")}
+              >
+                <ArrowLeftIcon className="size-3.5" aria-hidden="true" />
+                <span>{isEn ? "Back" : "返回"}</span>
+              </Button>
+              <DialogTitle>{isEn ? "Company models" : "公司模型"}</DialogTitle>
+            </div>
+          ) : (
+            <>
+              <DialogTitle>{isEn ? "Connect a model" : "连接模型"}</DialogTitle>
+              <DialogDescription>
+                {isEn
+                  ? "Once connected, you decide when to send."
+                  : "连好后，你再决定何时发送。"}
+              </DialogDescription>
+            </>
+          )}
         </DialogHeader>
 
-        <DialogPanel className="min-h-0 flex-1 space-y-4 overflow-y-auto">
-          {open ? (
+        <DialogPanel className="min-h-0 flex-1 space-y-3 overflow-y-auto">
+          {open && step === "company" ? (
             <XtworkCompanyBadge
               standalone
               avatar={chiefDraft.avatar}
               chiefName={chiefDraft.name}
               onSynced={(nextState) => {
                 applyModelChannelsState(nextState);
+                onCompanySynced?.(nextState);
               }}
               onCompleted={() => {
                 closeReasonRef.current = "synced";
+                onCompanyCompleted?.();
               }}
               onClose={() => {
                 if (closeReasonRef.current !== "synced") {
@@ -95,46 +161,72 @@ export function XtworkOnboardingConnectDialog({
                 onOpenChange(false);
               }}
             />
-          ) : null}
-
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/30 px-4 py-3">
-            <div className="flex min-w-0 flex-1 items-start gap-2.5">
-              <span className="mt-0.5 inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-background text-foreground">
-                <KeyRoundIcon className="size-4" aria-hidden="true" />
-              </span>
-              <div className="min-w-0 flex-1">
-                <div className="text-xs font-semibold text-foreground">
-                  {isEn ? "Personal channels" : "个人模型渠道"}
+          ) : (
+            <div className="flex flex-col gap-2.5">
+              <button
+                type="button"
+                disabled={submitting}
+                data-testid="onboarding-choose-company-btn"
+                onClick={() => {
+                  if (submitting) return;
+                  setStep("company");
+                }}
+                className="flex w-full items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3.5 text-left transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+              >
+                <div className="flex min-w-0 flex-1 items-start gap-3">
+                  <span className="mt-0.5 inline-flex size-9 shrink-0 items-center justify-center rounded-lg border border-border bg-background text-foreground">
+                    <Building2Icon className="size-4" aria-hidden="true" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-medium text-foreground">
+                      {isEn ? "Company models" : "公司模型"}
+                    </div>
+                    <p className="xtwork-cjk-prose mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                      {companyDescription}
+                    </p>
+                  </div>
                 </div>
-                <p className="xtwork-cjk-prose mt-0.5 text-xs text-muted-foreground">
-                  {isEn ? "API keys or subscription accounts." : "API Key 或个人订阅账号。"}
-                </p>
-              </div>
+                <ArrowRightIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+              </button>
+
+              <button
+                type="button"
+                disabled={submitting}
+                data-testid="onboarding-open-channels-btn"
+                onClick={() => {
+                  if (submitting) return;
+                  closeReasonRef.current = "channels";
+                  onOpenChange(false);
+                  onOpenChannels();
+                }}
+                className="flex w-full items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3.5 text-left transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+              >
+                <div className="flex min-w-0 flex-1 items-start gap-3">
+                  <span className="mt-0.5 inline-flex size-9 shrink-0 items-center justify-center rounded-lg border border-border bg-background text-foreground">
+                    <KeyRoundIcon className="size-4" aria-hidden="true" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-medium text-foreground">
+                      {isEn ? "Personal channels" : "个人渠道"}
+                    </div>
+                    <p className="xtwork-cjk-prose mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                      {isEn
+                        ? "Use your own API key or subscription."
+                        : "使用自己的 API Key 或订阅。"}
+                    </p>
+                  </div>
+                </div>
+                <ArrowRightIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+              </button>
             </div>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={submitting}
-              data-testid="onboarding-open-channels-btn"
-              onClick={() => {
-                if (submitting) return;
-                closeReasonRef.current = "channels";
-                onOpenChange(false);
-                onOpenChannels();
-              }}
-            >
-              <span>{isEn ? "Open channels" : "前往个人渠道"}</span>
-              <ArrowRightIcon className="size-3.5" aria-hidden="true" />
-            </Button>
-          </div>
+          )}
         </DialogPanel>
 
         <DialogFooter className="shrink-0 justify-end">
           <DialogClose
             render={
               <Button type="button" size="sm" variant="ghost">
-                {isEn ? "Close" : "关闭"}
+                {isEn ? "Cancel" : "取消"}
               </Button>
             }
           />

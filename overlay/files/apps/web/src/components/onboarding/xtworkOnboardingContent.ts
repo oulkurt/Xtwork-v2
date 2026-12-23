@@ -1,60 +1,73 @@
+import { ProviderInstanceId, type ModelSelection } from "@t3tools/contracts";
+import { createModelSelection } from "@t3tools/shared/model";
+import { BUILT_IN_ASSISTANT_ID } from "../../desktopFeatureVisibility";
+import type { ProviderInstanceEntry } from "../../providerInstances";
+import { companyChannel, companyModelGranted } from "../chat/companyBadge";
+import { evaluateModelReadiness } from "../chat/xtworkModelReadiness";
 import type { ModelChannelsStateView } from "../settings/XtworkModelChannelsSettings";
 import type { ModelChannelsStoreSnapshot } from "../xtwork/modelChannelsStore";
 
-export type OnboardingChapterId = "dispatch" | "cards" | "planning" | "workspace";
+export const ONBOARDING_QUESTION_ZH = "今天，想先做点什么？";
+export const ONBOARDING_QUESTION_EN = "What shall we do first?";
 
-export interface OnboardingChapter {
-  readonly id: OnboardingChapterId;
-  readonly tabLabelZh: string;
-  readonly tabLabelEn: string;
-  readonly headlineZh: string;
-  readonly headlineEn: string;
-  readonly newInV2Zh: string;
-  readonly newInV2En: string;
+export type WhatsNewItemId = "chief" | "todo" | "calendar" | "notes" | "legacy";
+
+export interface WhatsNewItem {
+  readonly id: WhatsNewItemId;
+  readonly titleZh: string;
+  readonly titleEn: string;
+  readonly summaryZh: string;
+  readonly summaryEn: string;
+  readonly actionLabelZh: string;
+  readonly actionLabelEn: string;
 }
 
-export const ONBOARDING_DEMO_PROMPT_ZH =
-  "周五 15:00，三楼会议室，部门分享会共 45 分钟。先讲季度进展，再演示新流程，最后留 10 分钟答疑。帮我排一份议程，列出要提前确认的事。";
-
-export const ONBOARDING_DEMO_PROMPT_EN =
-  "Friday 15:00, Room 3F, 45-min team sharing: Q2 update, new workflow demo, and 10-min Q&A. Draft an agenda and list what I need to confirm first.";
-
-export const ONBOARDING_CHAPTERS: readonly OnboardingChapter[] = [
+export const WHATS_NEW_ITEMS: readonly WhatsNewItem[] = [
   {
-    id: "dispatch",
-    tabLabelZh: "交办",
-    tabLabelEn: "Assign",
-    headlineZh: "周五的分享会，怎么准备？",
-    headlineEn: "How should we prep Friday's sharing?",
-    newInV2Zh: "新版可由总主管统一拆解和跟进事项，进展收在同一处查看。",
-    newInV2En: "New: a Chief Navigator breaks down and tracks multi-step work in one place.",
+    id: "chief",
+    titleZh: "总主管",
+    titleEn: "Chief Navigator",
+    summaryZh: "在主对话里拆解任务、跟进进展，并可直接引用回复。",
+    summaryEn: "Break down tasks, track progress, and quote replies in your main chat.",
+    actionLabelZh: "进入总主管对话",
+    actionLabelEn: "Open Chief chat",
   },
   {
-    id: "cards",
-    tabLabelZh: "跟进",
-    tabLabelEn: "Track",
-    headlineZh: "议程定了，演示用哪份数据？",
-    headlineEn: "Agenda set—which data for the demo?",
-    newInV2Zh: "新版把分派进展收在对话内任务卡里，点卡片就能直接引用回复。",
-    newInV2En: "New: delegated progress lives in inline task cards with direct quote replies.",
+    id: "todo",
+    titleZh: "待办",
+    titleEn: "Todo",
+    summaryZh: "在对话旁记录、勾选和管理待办事项。",
+    summaryEn: "Capture, check off, and manage tasks alongside your chat.",
+    actionLabelZh: "打开待办",
+    actionLabelEn: "Open Todo",
   },
   {
-    id: "planning",
-    tabLabelZh: "安排",
-    tabLabelEn: "Plan",
-    headlineZh: "周四交提纲，周五开会",
-    headlineEn: "Outline due Thursday, session on Friday",
-    newInV2Zh: "新版内置侧栏待办与日程，在待办里排好时间的事项也会显示在日程里。",
-    newInV2En: "New: built-in sidebar Todo and Calendar panels; scheduled todos also appear in Calendar.",
+    id: "calendar",
+    titleZh: "日程",
+    titleEn: "Calendar",
+    summaryZh: "在右侧并排查看日程安排与带截止时间的待办。",
+    summaryEn: "View your schedule and dated todos side by side with your chat.",
+    actionLabelZh: "打开日程",
+    actionLabelEn: "Open Calendar",
   },
   {
-    id: "workspace",
-    tabLabelZh: "整理",
-    tabLabelEn: "Files",
-    headlineZh: "做好的提纲放在哪？",
-    headlineEn: "Where does the finished outline go?",
-    newInV2Zh: "新版可把无项目成果原地存成项目，也能在侧栏授权接入本地笔记库。",
-    newInV2En: "New: save a No-project workspace as a project in place, or authorize a local notes folder in the sidebar.",
+    id: "notes",
+    titleZh: "本地笔记",
+    titleEn: "Local notes",
+    summaryZh: "授权接入并在侧边面板浏览本地笔记库。",
+    summaryEn: "Connect and browse a local notes folder right beside your chat.",
+    actionLabelZh: "打开笔记",
+    actionLabelEn: "Open Notes",
+  },
+  {
+    id: "legacy",
+    titleZh: "导入旧版对话",
+    titleEn: "Import legacy chats",
+    summaryZh: "预览旧版记录并确认后再导入，原文件不变，未配模型也能查看。",
+    summaryEn:
+      "Preview and import past chats without changing original files, readable even before connecting a model.",
+    actionLabelZh: "导入旧版对话",
+    actionLabelEn: "Import legacy chats",
   },
 ];
 
@@ -65,12 +78,42 @@ export type OnboardingModelStatusKind =
   | "ready"
   | "sync-failed"
   | "signed-in-no-model"
+  | "selected-model-unavailable"
+  | "model-unselected"
   | "disconnected";
 
 export interface OnboardingModelStatus {
   readonly kind: OnboardingModelStatusKind;
   readonly summaryText: string;
   readonly detailError: string | null;
+}
+
+export interface OnboardingModelOption {
+  readonly key: string;
+  readonly instanceId: ProviderInstanceId;
+  readonly model: string;
+  readonly displayLabel: string;
+}
+
+export interface OnboardingResolvedModels {
+  readonly options: readonly OnboardingModelOption[];
+  readonly selectedOption: OnboardingModelOption | null;
+  readonly selectedModelSelection: ModelSelection | null;
+  readonly selectedModelUnavailable: boolean;
+  readonly modelSelectionRequired: boolean;
+  readonly canSend: boolean;
+}
+
+function isGenuineDevFallbackChannels(state: ModelChannelsStateView): boolean {
+  const hasConfiguredUserChannel =
+    state.enabledModelCount > 0 ||
+    state.companyAuth.phase === "signed-in" ||
+    state.channels.some((channel) => channel.enabled || channel.hasCredentials);
+  return (
+    !hasConfiguredUserChannel &&
+    state.zeroChannelState === false &&
+    state.defaultModelSlug === "xtwork/standard"
+  );
 }
 
 export function isValidChannelsState(
@@ -86,8 +129,257 @@ export function isValidChannelsState(
   );
 }
 
+export function resolveOnboardingModelOptions(input: {
+  readonly channelsState: ModelChannelsStateView | null;
+  readonly providerEntries: ReadonlyArray<ProviderInstanceEntry>;
+  readonly isPrimaryDesktop?: boolean | undefined;
+  readonly isEn: boolean;
+}): readonly OnboardingModelOption[] {
+  const { channelsState, providerEntries, isEn } = input;
+  const isPrimaryDesktop = input.isPrimaryDesktop !== false;
+  const options: OnboardingModelOption[] = [];
+  const seenKeys = new Set<string>();
+  const piInstanceId = ProviderInstanceId.make(BUILT_IN_ASSISTANT_ID);
+
+  const pushOption = (option: OnboardingModelOption) => {
+    if (seenKeys.has(option.key)) return;
+    seenKeys.add(option.key);
+    options.push(option);
+  };
+
+  const piEntry = providerEntries.find((entry) => entry.instanceId === BUILT_IN_ASSISTANT_ID);
+  const piHardDisabled =
+    piEntry !== undefined &&
+    (!piEntry.enabled ||
+      !piEntry.isAvailable ||
+      !piEntry.installed ||
+      piEntry.status === "disabled" ||
+      piEntry.status === "error");
+
+  const isPiSlugReady = (slug: string): boolean => {
+    if (piEntry === undefined) return true;
+    return evaluateModelReadiness({
+      selectedProviderEntry: piEntry,
+      selectedModel: slug,
+      providerCatalogKnown: true,
+      channelsState,
+      channelsLoaded: channelsState !== null,
+      isPrimaryDesktop,
+      lang: isEn ? "en" : "zh",
+    }).ready;
+  };
+
+  if (!piHardDisabled && channelsState !== null) {
+    const grantedCompany = companyChannel(channelsState);
+    for (const channel of channelsState.channels) {
+      if (!channel.enabled || !channel.hasCredentials) continue;
+      const isCompany = channel.id === "xiaotong-work-team" || channel.isTeamChannel;
+      if (isCompany && (!grantedCompany || grantedCompany.id !== channel.id)) continue;
+      const sourceLabel = isCompany
+        ? isEn
+          ? "Company"
+          : "公司模型"
+        : channel.name.trim() || channel.id;
+      if (channel.mixEnabled) {
+        const slug = `${channel.id}/mix`;
+        if ((!isCompany || companyModelGranted(channelsState, slug)) && isPiSlugReady(slug)) {
+          const modelLabel = isEn ? "Mix" : "混合";
+          pushOption({
+            key: `${piInstanceId}::${slug}`,
+            instanceId: piInstanceId,
+            model: slug,
+            displayLabel: `${sourceLabel} · ${modelLabel}`,
+          });
+        }
+      }
+      for (const model of channel.models) {
+        if (!model.enabled) continue;
+        if (model.id === "mix" && channel.mixEnabled) continue;
+        const slug = `${channel.id}/${model.id}`;
+        if (isCompany && !companyModelGranted(channelsState, slug)) continue;
+        if (!isPiSlugReady(slug)) continue;
+        const modelLabel = model.name.trim() || model.id;
+        pushOption({
+          key: `${piInstanceId}::${slug}`,
+          instanceId: piInstanceId,
+          model: slug,
+          displayLabel: `${sourceLabel} · ${modelLabel}`,
+        });
+      }
+    }
+    const catalogHasStandard =
+      piEntry === undefined || piEntry.models.some((model) => model.slug === "xtwork/standard");
+    if (
+      options.length === 0 &&
+      isGenuineDevFallbackChannels(channelsState) &&
+      catalogHasStandard &&
+      isPiSlugReady("xtwork/standard")
+    ) {
+      const sourceLabel = isEn ? "Xiaotong" : "小瞳";
+      const modelLabel = isEn ? "Standard" : "标准";
+      pushOption({
+        key: `${piInstanceId}::xtwork/standard`,
+        instanceId: piInstanceId,
+        model: "xtwork/standard",
+        displayLabel: `${sourceLabel} · ${modelLabel}`,
+      });
+    }
+  }
+
+  for (const entry of providerEntries) {
+    if (entry.instanceId === BUILT_IN_ASSISTANT_ID) continue;
+    if (!entry.enabled || !entry.isAvailable || !entry.installed || entry.status !== "ready") {
+      continue;
+    }
+    const sourceLabel = entry.displayName.trim() || entry.instanceId;
+    for (const model of entry.models) {
+      const readiness = evaluateModelReadiness({
+        selectedProviderEntry: entry,
+        selectedModel: model.slug,
+        providerCatalogKnown: true,
+        channelsState,
+        channelsLoaded: channelsState !== null,
+        isPrimaryDesktop,
+        lang: isEn ? "en" : "zh",
+      });
+      if (!readiness.ready) continue;
+      const modelLabel = model.name.trim() || model.slug;
+      pushOption({
+        key: `${entry.instanceId}::${model.slug}`,
+        instanceId: entry.instanceId,
+        model: model.slug,
+        displayLabel: `${sourceLabel} · ${modelLabel}`,
+      });
+    }
+  }
+
+  return options;
+}
+
+export function resolveOnboardingModelSelection(input: {
+  readonly options: readonly OnboardingModelOption[];
+  readonly channelsState: ModelChannelsStateView | null;
+  readonly providerEntries?: ReadonlyArray<ProviderInstanceEntry> | undefined;
+  readonly draftSelection: ModelSelection | null;
+  readonly isPrimaryDesktop?: boolean | undefined;
+  readonly isEn?: boolean | undefined;
+}): OnboardingResolvedModels {
+  const { options, channelsState, draftSelection } = input;
+  const providerEntries = input.providerEntries ?? [];
+  const isPrimaryDesktop = input.isPrimaryDesktop !== false;
+  const isEn = input.isEn === true;
+
+  const verifyReadyOption = (
+    matched: OnboardingModelOption,
+    optionsPayload?: ModelSelection["options"],
+  ): OnboardingResolvedModels => {
+    const entry = providerEntries.find((item) => item.instanceId === matched.instanceId);
+    if (entry !== undefined) {
+      const readiness = evaluateModelReadiness({
+        selectedProviderEntry: entry,
+        selectedModel: matched.model,
+        providerCatalogKnown: true,
+        channelsState,
+        channelsLoaded: channelsState !== null,
+        isPrimaryDesktop,
+        lang: isEn ? "en" : "zh",
+      });
+      if (!readiness.ready) {
+        return {
+          options,
+          selectedOption: null,
+          selectedModelSelection: null,
+          selectedModelUnavailable: options.length > 0,
+          modelSelectionRequired: false,
+          canSend: false,
+        };
+      }
+    }
+    return {
+      options,
+      selectedOption: matched,
+      selectedModelSelection: createModelSelection(
+        matched.instanceId,
+        matched.model,
+        optionsPayload,
+      ),
+      selectedModelUnavailable: false,
+      modelSelectionRequired: false,
+      canSend: true,
+    };
+  };
+
+  if (draftSelection && draftSelection.model.trim() && draftSelection.model !== "default") {
+    const matched = options.find(
+      (item) =>
+        item.instanceId === draftSelection.instanceId && item.model === draftSelection.model,
+    );
+    if (matched) {
+      return verifyReadyOption(matched, draftSelection.options);
+    }
+    return {
+      options,
+      selectedOption: null,
+      selectedModelSelection: null,
+      selectedModelUnavailable: options.length > 0,
+      modelSelectionRequired: false,
+      canSend: false,
+    };
+  }
+
+  if (options.length === 0) {
+    return {
+      options,
+      selectedOption: null,
+      selectedModelSelection: null,
+      selectedModelUnavailable: false,
+      modelSelectionRequired: false,
+      canSend: false,
+    };
+  }
+
+  const defaultSlug = channelsState?.defaultModelSlug?.trim() || "";
+  if (defaultSlug.length > 0 && defaultSlug !== "default") {
+    const defaultMatched = options.find(
+      (item) => item.instanceId === BUILT_IN_ASSISTANT_ID && item.model === defaultSlug,
+    );
+    if (defaultMatched) {
+      return verifyReadyOption(defaultMatched);
+    }
+    return {
+      options,
+      selectedOption: null,
+      selectedModelSelection: null,
+      selectedModelUnavailable: true,
+      modelSelectionRequired: false,
+      canSend: false,
+    };
+  }
+
+  const piEntry = providerEntries.find((entry) => entry.instanceId === BUILT_IN_ASSISTANT_ID);
+  const piHardDisabled =
+    piEntry !== undefined &&
+    (!piEntry.enabled ||
+      !piEntry.isAvailable ||
+      !piEntry.installed ||
+      piEntry.status === "disabled" ||
+      piEntry.status === "error");
+  if (options.length > 1 || (channelsState === null && isPrimaryDesktop && !piHardDisabled)) {
+    return {
+      options,
+      selectedOption: null,
+      selectedModelSelection: null,
+      selectedModelUnavailable: false,
+      modelSelectionRequired: true,
+      canSend: false,
+    };
+  }
+
+  return verifyReadyOption(options[0]!);
+}
+
 function resolveReadyChannelLabel(state: ModelChannelsStateView, isEn: boolean): string {
-  if (state.enabledModelCount === 0 && state.defaultModelSlug === "xtwork/standard") {
+  if (isGenuineDevFallbackChannels(state)) {
     return isEn ? "Standard" : "标准";
   }
   let channelName: string | null = null;
@@ -135,7 +427,7 @@ export function resolveOnboardingModelStatus(
     };
   }
   const hasEnabledModel =
-    validState.enabledModelCount > 0 || validState.defaultModelSlug === "xtwork/standard";
+    validState.enabledModelCount > 0 || isGenuineDevFallbackChannels(validState);
   if (hasEnabledModel) {
     const readyLabel = resolveReadyChannelLabel(validState, isEn);
     return {

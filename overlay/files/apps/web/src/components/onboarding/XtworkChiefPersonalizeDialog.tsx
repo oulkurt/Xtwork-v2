@@ -12,7 +12,6 @@ import { Button } from "../ui/button";
 import {
   Dialog,
   DialogClose,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogPanel,
@@ -149,12 +148,7 @@ export function XtworkChiefPersonalizeDialog({
         showCloseButton={!saving}
       >
         <DialogHeader className="shrink-0 pr-8">
-          <DialogTitle>{isEn ? "Personalize Chief Navigator" : "个性化总主管设定"}</DialogTitle>
-          <DialogDescription>
-            {isEn
-              ? "Changes apply only when you save. Cancel or press Esc to keep your current setup."
-              : "修改后点击「保存」生效；取消或按 Esc 不会改动原有设定。"}
-          </DialogDescription>
+          <DialogTitle>{isEn ? "Customize Xiaotong" : "自定义小瞳"}</DialogTitle>
         </DialogHeader>
 
         <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
@@ -236,7 +230,7 @@ export function XtworkChiefPersonalizeDialog({
                   >
                     <AlertCircleIcon className="size-3.5 shrink-0" aria-hidden="true" />
                     <span>
-                      {isEn ? "Enter a name before saving." : "请输入总主管名称后再保存。"}
+                      {isEn ? "Enter a name before saving." : "请输入名称后再保存。"}
                     </span>
                   </div>
                 ) : null}
