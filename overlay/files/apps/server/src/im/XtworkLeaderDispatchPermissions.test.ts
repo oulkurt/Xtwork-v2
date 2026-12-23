@@ -322,6 +322,175 @@ it.layer(makeOrchestratorTestLayer())("Cross-thread leader mentions and Dispatch
         assert.equal(targetRecords.runs.length, 0);
       }),
   );
+
+  it.effect(
+    "narrows full-access origin by unsent composer runtimeMode/interactionMode and org ceiling, blocks spoofed elevation and invalid modes, and allows equal modes",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const leaders = yield* makeLeaderStore();
+        const projectId = ProjectId.make("project:leader-unsent-composer-mode");
+        const fullTargetId = ThreadId.make("thread:leader-full-target");
+        const supervisedTargetId = ThreadId.make("thread:leader-supervised-target");
+        const fullOriginId = ThreadId.make("thread:origin-full-unsent");
+        const supervisedOriginId = ThreadId.make("thread:origin-supervised-spoof");
+        const planOriginId = ThreadId.make("thread:origin-plan-spoof");
+
+        yield* createThreadWithModes({
+          threadId: fullTargetId,
+          projectId,
+          title: "小瞳",
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        yield* createThreadWithModes({
+          threadId: supervisedTargetId,
+          projectId,
+          title: "小瞳需审批",
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+        });
+        yield* createThreadWithModes({
+          threadId: fullOriginId,
+          projectId,
+          title: "已发完全访问对话",
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        yield* createThreadWithModes({
+          threadId: supervisedOriginId,
+          projectId,
+          title: "需审批原对话",
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+        });
+        yield* createThreadWithModes({
+          threadId: planOriginId,
+          projectId,
+          title: "规划原对话",
+          runtimeMode: "full-access",
+          interactionMode: "plan",
+        });
+
+        const leader = yield* leaders.ensureDefaultLeader();
+        yield* leaders.updateLeader(leader.id, { pinnedThreadId: fullTargetId });
+
+        const mentions = yield* makeLeaderMentionService({
+          leaders,
+          orchestrator,
+          ensureLeaderThread: (leaderId) =>
+            Effect.gen(function* () {
+              const current = (yield* leaders.getLeader(leaderId))!;
+              return { leader: current, threadId: current.pinnedThreadId! };
+            }).pipe(Effect.orDie),
+        });
+
+        const narrowedByComposer = yield* mentions
+          .submitMention({
+            leaderId: leader.id,
+            originThreadId: fullOriginId,
+            prompt: "执行 pwd",
+            originRuntimeMode: "approval-required",
+            originInteractionMode: "default",
+            executeInline: true,
+          })
+          .pipe(Effect.flip);
+        assert.isTrue("code" in narrowedByComposer);
+        if ("code" in narrowedByComposer) {
+          assert.equal(narrowedByComposer.code, "ORIGIN_MODE_STRICTER_THAN_TARGET");
+        }
+        assert.equal(narrowedByComposer.message, "这条对话需要审批。请到「小瞳」对话里发送。");
+
+        const narrowedByPlan = yield* mentions
+          .submitMention({
+            leaderId: leader.id,
+            originThreadId: fullOriginId,
+            prompt: "先规划",
+            originRuntimeMode: "full-access",
+            originInteractionMode: "plan",
+            executeInline: true,
+          })
+          .pipe(Effect.flip);
+        assert.isTrue("code" in narrowedByPlan);
+        if ("code" in narrowedByPlan) {
+          assert.equal(narrowedByPlan.code, "ORIGIN_MODE_STRICTER_THAN_TARGET");
+        }
+
+        const narrowedByOrg = yield* mentions
+          .submitMention({
+            leaderId: leader.id,
+            originThreadId: fullOriginId,
+            prompt: "受组织上限限制",
+            maxRuntimeMode: "auto",
+            executeInline: true,
+          })
+          .pipe(Effect.flip);
+        assert.isTrue("code" in narrowedByOrg);
+        if ("code" in narrowedByOrg) {
+          assert.equal(narrowedByOrg.code, "ORIGIN_MODE_STRICTER_THAN_TARGET");
+        }
+
+        const spoofedRuntime = yield* mentions
+          .submitMention({
+            leaderId: leader.id,
+            originThreadId: supervisedOriginId,
+            prompt: "伪造完全访问",
+            originRuntimeMode: "full-access",
+            originInteractionMode: "default",
+            executeInline: true,
+          })
+          .pipe(Effect.flip);
+        assert.isTrue("code" in spoofedRuntime);
+        if ("code" in spoofedRuntime) {
+          assert.equal(spoofedRuntime.code, "ORIGIN_MODE_STRICTER_THAN_TARGET");
+        }
+
+        const spoofedPlan = yield* mentions
+          .submitMention({
+            leaderId: leader.id,
+            originThreadId: planOriginId,
+            prompt: "伪造默认交互",
+            originRuntimeMode: "full-access",
+            originInteractionMode: "default",
+            executeInline: true,
+          })
+          .pipe(Effect.flip);
+        assert.isTrue("code" in spoofedPlan);
+        if ("code" in spoofedPlan) {
+          assert.equal(spoofedPlan.code, "ORIGIN_MODE_STRICTER_THAN_TARGET");
+        }
+
+        const invalidMode = yield* mentions
+          .submitMention({
+            leaderId: leader.id,
+            originThreadId: fullOriginId,
+            prompt: "非法模式",
+            originRuntimeMode: "god-mode" as unknown as RuntimeMode,
+            executeInline: true,
+          })
+          .pipe(Effect.flip);
+        assert.isTrue("code" in invalidMode);
+        if ("code" in invalidMode) {
+          assert.equal(invalidMode.code, "INVALID_ORIGIN_MODE");
+        }
+
+        const targetBeforeEqual = yield* orchestrator.getThreadRecords(fullTargetId, ["runs"]);
+        assert.equal(targetBeforeEqual.runs.length, 0);
+
+        yield* leaders.updateLeader(leader.id, { pinnedThreadId: supervisedTargetId });
+        const equalAllowed = yield* mentions.submitMention({
+          leaderId: leader.id,
+          originThreadId: fullOriginId,
+          prompt: "同等需审批允许",
+          originRuntimeMode: "approval-required",
+          originInteractionMode: "default",
+          executeInline: false,
+        });
+        assert.equal(equalAllowed.mention.leaderId, leader.id);
+        const supervisedTargetShell = yield* orchestrator.getThreadShell(supervisedTargetId);
+        assert.equal(supervisedTargetShell?.runtimeMode, "approval-required");
+      }),
+  );
 });
 
 it.effect(

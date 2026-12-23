@@ -1,4 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalJsonInEffect:off effectTryWithoutCatch:off
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -13,17 +12,14 @@ import {
 } from "@t3tools/contracts";
 import { PI_SUPPORTED_RUNTIME_MODES } from "@t3tools/provider-pi/server";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as Etag from "effect/http/Etag";
 import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { PI_DRIVER, PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
 import { ImApprovals, imError } from "./XtworkImSecurity.ts";
 import { XtworkIm, route as xtworkImRoute } from "./XtworkImService.ts";
@@ -63,7 +59,7 @@ function makeProvider(overrides: {
       : { availability: overrides.availability ?? "available" }),
     status: overrides.status ?? "ready",
     auth: { status: overrides.authStatus ?? "authenticated" },
-    checkedAt: new Date().toISOString(),
+    checkedAt: "2026-01-01T00:00:00.000Z",
     models: (overrides.models ?? [{ slug: "xtwork/standard", name: "Standard" }]).map((m) => ({
       slug: m.slug,
       name: m.name,
@@ -99,15 +95,11 @@ async function withPrimaryLeaderHarness(
     readonly leaders: Awaited<ReturnType<typeof makeLeaderStore extends (...args: never[]) => Effect.Effect<infer A, unknown, unknown> ? () => Promise<A> : never>>;
   }) => Promise<void>,
 ) {
-  const dir = await mkdtemp(join(tmpdir(), "xtwork-primary-runtime-mode-"));
-  const dbPath = join(dir, "state.sqlite");
-  const sqlLayer = NodeSqliteClient.layer({ filename: dbPath });
   const createdThreads: DispatchedCreate[] = [];
   const shells = new Map<string, { readonly id: string; readonly deletedAt: null; readonly archivedAt: null; readonly runtimeMode: RuntimeMode }>();
   const scratchProjectId = ProjectId.make("proj-scratch-1");
 
-  try {
-    await Effect.runPromise(
+  await Effect.runPromise(
       Effect.gen(function* () {
         const rawLeaders = yield* makeLeaderStore();
         const leaders = options.failListBindings
@@ -147,7 +139,7 @@ async function withPrimaryLeaderHarness(
         const fakeProjects = {
           ensureScratchProject: Effect.succeed({
             projectId: scratchProjectId,
-            workspaceRoot: dir,
+            workspaceRoot: "/xtwork-primary-runtime-mode-scratch",
           }),
         };
         const fakeServerSettings = {
@@ -222,11 +214,8 @@ async function withPrimaryLeaderHarness(
         } finally {
           yield* Effect.promise(() => dispose());
         }
-      }).pipe(Effect.provide(sqlLayer)),
-    );
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
 }
 
 describe("primary local navigator runtimeMode defaults and fail-closed boundaries", () => {

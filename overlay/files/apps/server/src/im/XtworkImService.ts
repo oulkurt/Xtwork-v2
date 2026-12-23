@@ -7,9 +7,10 @@ import {
   MessageId,
   ModelSelection,
   ProjectId,
+  ProviderInteractionMode,
   resolveDefaultRuntimeModeForAgent,
   resolveProviderInstanceEnabled,
-  type RuntimeMode,
+  RuntimeMode,
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -3623,11 +3624,32 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       if (!service.mentions) return failure("跨对话领航员调用服务暂不可用。", 503);
       const originThreadId = typeof params.originThreadId === "string" ? params.originThreadId : "";
       const prompt = typeof params.prompt === "string" ? params.prompt : "";
+      const rawOriginRuntimeMode = params.originRuntimeMode;
+      const rawOriginInteractionMode = params.originInteractionMode;
+      if (
+        rawOriginRuntimeMode !== undefined &&
+        !Schema.is(RuntimeMode)(rawOriginRuntimeMode)
+      ) {
+        return failure("无效的来源运行权限模式。", 400, "INVALID_ORIGIN_MODE");
+      }
+      if (
+        rawOriginInteractionMode !== undefined &&
+        !Schema.is(ProviderInteractionMode)(rawOriginInteractionMode)
+      ) {
+        return failure("无效的来源交互模式。", 400, "INVALID_ORIGIN_MODE");
+      }
       const submitted = yield* service.mentions
         .submitMention({
           leaderId,
           originThreadId,
           prompt,
+          ...(rawOriginRuntimeMode !== undefined
+            ? { originRuntimeMode: rawOriginRuntimeMode }
+            : {}),
+          ...(rawOriginInteractionMode !== undefined
+            ? { originInteractionMode: rawOriginInteractionMode }
+            : {}),
+          maxRuntimeMode: service.serverSettings?.managedPolicy?.limits?.maxRuntimeMode,
         })
         .pipe(Effect.result);
       if (submitted._tag === "Failure") {

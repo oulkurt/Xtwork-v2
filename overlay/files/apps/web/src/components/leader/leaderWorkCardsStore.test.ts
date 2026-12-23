@@ -1343,6 +1343,69 @@ describe("leaderWorkCardsStore", () => {
     expect(remoteRemember).toEqual({ handled: false });
   });
 
+  it("forwards current composer runtimeMode/interactionMode on cross-thread @mention and preserves draft on 409 refusal", async () => {
+    vi.stubGlobal("window", { desktopBridge: {} });
+    const sentBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/api/xtwork/im/leaders")) {
+          if (init?.method === "POST" && url.includes("/mention")) {
+            sentBodies.push(JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>);
+            return new Response(
+              JSON.stringify({
+                error: "这条对话需要审批。请到「小瞳」对话里发送。",
+                code: "ORIGIN_MODE_STRICTER_THAN_TARGET",
+              }),
+              { status: 409, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              leaders: [
+                {
+                  leader: {
+                    id: "leader-default",
+                    name: "小瞳",
+                    avatar: "blue",
+                    role: "",
+                    status: "active",
+                    pinnedThreadId: "xtwork-leader-default-1",
+                    awarenessScope: { kind: "all_local" },
+                  },
+                  bindings: [],
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 200 });
+      }),
+    );
+    const dir = await import("./leaderDirectoryStore");
+    await dir.fetchLeaderDirectory();
+    const res = await interceptLeaderComposerSend({
+      prompt: "@小瞳 校验本机命令确认",
+      activeThreadId: "thr-origin-full",
+      environmentId: "env-local",
+      primaryEnvironmentId: "env-local",
+      isServerThread: true,
+      isEn: false,
+      originRuntimeMode: "approval-required",
+      originInteractionMode: "default",
+    });
+    expect(res).toEqual({ handled: true, clearComposer: false });
+    expect(sentBodies).toHaveLength(1);
+    expect(sentBodies[0]).toMatchObject({
+      originThreadId: "thr-origin-full",
+      prompt: "校验本机命令确认",
+      originRuntimeMode: "approval-required",
+      originInteractionMode: "default",
+    });
+  });
+
   it("formats long deliverable paths with middle truncation and maps all work-card status states", () => {
     expect(formatDeliverableLabel("竞品分析报告", "/tmp/report.md")).toBe("竞品分析报告");
     const longPath = "apps/server/src/orchestration-v2/auth/oauth2-pkce-callback-validator-v12.test.ts";

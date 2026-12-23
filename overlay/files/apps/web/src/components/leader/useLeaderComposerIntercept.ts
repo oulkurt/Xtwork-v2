@@ -1,3 +1,4 @@
+import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts";
 import { readPrimaryEnvironmentId } from "../../state/environments";
 import { toastManager } from "../ui/toast";
 import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
@@ -187,6 +188,8 @@ export async function interceptLeaderComposerSend(input: {
   readonly primaryEnvironmentId?: string | null;
   readonly isServerThread: boolean;
   readonly isEn: boolean;
+  readonly originRuntimeMode?: RuntimeMode | undefined;
+  readonly originInteractionMode?: ProviderInteractionMode | undefined;
 }): Promise<LeaderComposerInterceptResult> {
   if (typeof window === "undefined" || !window.desktopBridge) {
     return { handled: false };
@@ -291,6 +294,12 @@ export async function interceptLeaderComposerSend(input: {
       {
         originThreadId: input.activeThreadId,
         prompt: mention.body,
+        ...(input.originRuntimeMode !== undefined
+          ? { originRuntimeMode: input.originRuntimeMode }
+          : {}),
+        ...(input.originInteractionMode !== undefined
+          ? { originInteractionMode: input.originInteractionMode }
+          : {}),
       },
     );
     emitNavigatorCardsChanged(input.activeThreadId);

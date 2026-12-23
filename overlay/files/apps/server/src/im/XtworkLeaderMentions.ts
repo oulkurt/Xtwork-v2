@@ -2,11 +2,15 @@
 import {
   CommandId,
   MessageId,
+  ProviderInteractionMode,
   RunId,
+  RuntimeMode,
   ThreadId,
+  isRuntimeModeAbove,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import { randomUUID } from "node:crypto";
@@ -91,8 +95,35 @@ function formatMentionModeRefusal(
   }
 }
 
+const isRuntimeMode = Schema.is(RuntimeMode);
+const isProviderInteractionMode = Schema.is(ProviderInteractionMode);
+
 function hasStricterMentionCeiling(origin: DispatchModes): boolean {
   return origin.runtimeMode !== "full-access" || origin.interactionMode !== "default";
+}
+
+function narrowMentionOriginModes(
+  base: DispatchModes,
+  requested: {
+    readonly runtimeMode?: RuntimeMode | undefined;
+    readonly interactionMode?: ProviderInteractionMode | undefined;
+  },
+  maxRuntimeMode?: RuntimeMode | undefined,
+): DispatchModes {
+  const afterOrg =
+    maxRuntimeMode !== undefined && isRuntimeModeAbove(base.runtimeMode, maxRuntimeMode)
+      ? { ...base, runtimeMode: maxRuntimeMode }
+      : base;
+  const runtimeMode =
+    requested.runtimeMode !== undefined &&
+    isRuntimeModeAbove(afterOrg.runtimeMode, requested.runtimeMode)
+      ? requested.runtimeMode
+      : afterOrg.runtimeMode;
+  const interactionMode: ProviderInteractionMode =
+    afterOrg.interactionMode === "plan" || requested.interactionMode === "plan"
+      ? "plan"
+      : afterOrg.interactionMode;
+  return { runtimeMode, interactionMode };
 }
 
 export interface ExcerptMessageInput {
@@ -575,10 +606,28 @@ export const makeLeaderMentionService = Effect.fnUntraced(function* (deps: {
     readonly leaderId: string;
     readonly originThreadId: string;
     readonly prompt: string;
+    readonly originRuntimeMode?: RuntimeMode | undefined;
+    readonly originInteractionMode?: ProviderInteractionMode | undefined;
+    readonly maxRuntimeMode?: RuntimeMode | undefined;
     readonly executeInline?: boolean;
   }) {
     if (!deps.orchestrator) {
       return yield* new ImError({ message: "对话编排服务暂不可用。", code: "UNAVAILABLE" });
+    }
+    if (
+      input.originRuntimeMode !== undefined &&
+      !isRuntimeMode(input.originRuntimeMode)
+    ) {
+      return yield* new ImError({ message: "无效的来源运行权限模式。", code: "INVALID_ORIGIN_MODE" });
+    }
+    if (
+      input.originInteractionMode !== undefined &&
+      !isProviderInteractionMode(input.originInteractionMode)
+    ) {
+      return yield* new ImError({ message: "无效的来源交互模式。", code: "INVALID_ORIGIN_MODE" });
+    }
+    if (input.maxRuntimeMode !== undefined && !isRuntimeMode(input.maxRuntimeMode)) {
+      return yield* new ImError({ message: "无效的组织权限上限。", code: "INVALID_ORIGIN_MODE" });
     }
     const prompt = input.prompt.trim();
     if (!prompt) {
@@ -612,10 +661,17 @@ export const makeLeaderMentionService = Effect.fnUntraced(function* (deps: {
     if (!originShell || originShell.deletedAt !== null || originShell.archivedAt !== null) {
       return yield* new ImError({ message: "找不到来源对话或来源对话已归档。", code: "ORIGIN_NOT_FOUND" });
     }
-    const originModes: DispatchModes = {
-      runtimeMode: originShell.runtimeMode,
-      interactionMode: originShell.interactionMode,
-    };
+    const originModes = narrowMentionOriginModes(
+      {
+        runtimeMode: originShell.runtimeMode,
+        interactionMode: originShell.interactionMode,
+      },
+      {
+        runtimeMode: input.originRuntimeMode,
+        interactionMode: input.originInteractionMode,
+      },
+      input.maxRuntimeMode,
+    );
 
     if (targetLeader.pinnedThreadId) {
       const existingTargetShell = yield* deps.orchestrator

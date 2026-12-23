@@ -700,7 +700,7 @@ index 1992b748..aed55e23 100644
      branch: draftThread.branch,
      worktreePath: draftThread.worktreePath,
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
-index c0b7e737..5c8ece49 100644
+index c0b7e737..cfb24ef8 100644
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx
 @@ -87,11 +87,15 @@ import {
@@ -730,7 +730,7 @@ index c0b7e737..5c8ece49 100644
  import {
    canResumeThread,
    deriveProviderSubagentStatus,
-@@ -865,13 +873,32 @@ export default function ChatView(props: ChatViewProps) {
+@@ -865,13 +873,33 @@ export default function ChatView(props: ChatViewProps) {
        })
      : null;
    const draftFallback = draftModelResolution?.fallback ? draftModelResolution : null;
@@ -748,6 +748,7 @@ index c0b7e737..5c8ece49 100644
 +          .defaultRuntimeMode,
 +        instanceId: draftInitialModelSelection.instanceId,
 +        driver: draftInitialProvider?.driver ?? null,
++        isBuiltInAssistant: draftInitialProvider?.isBuiltInAssistant,
 +        supportedRuntimeModes: draftInitialProvider?.supportedRuntimeModes,
 +        maxRuntimeMode: environmentById.get(draftThread.environmentId)?.serverConfig?.managedPolicy
 +          ?.limits?.maxRuntimeMode,
@@ -765,7 +766,7 @@ index c0b7e737..5c8ece49 100644
        )
      : undefined;
    const isServerThread = serverThread !== null;
-@@ -1022,12 +1049,6 @@ export default function ChatView(props: ChatViewProps) {
+@@ -1022,12 +1050,6 @@ export default function ChatView(props: ChatViewProps) {
    const [, setThreadErrorBannerDismissTick] = useState(0);
    const threadErrorIsServerRuntimeError =
      localServerError === null && visibleThreadError === serverRuntime?.lastError;
@@ -778,7 +779,7 @@ index c0b7e737..5c8ece49 100644
    const isLocalDraftThread = !isServerThread && localDraftThread !== undefined;
    const canCheckoutPullRequestIntoThread =
      developerFeatures && canWriteSourceControl && isLocalDraftThread;
-@@ -1437,6 +1458,123 @@ export default function ChatView(props: ChatViewProps) {
+@@ -1437,6 +1459,128 @@ export default function ChatView(props: ChatViewProps) {
    const selectedProvider = selectedProviderEntry?.driverKind ?? requestedDriverKind;
    const activeProviderInstanceId = selectedProviderEntry?.instanceId ?? null;
    const activeProviderStatus = selectedProviderEntry?.snapshot ?? null;
@@ -800,6 +801,7 @@ index c0b7e737..5c8ece49 100644
 +            configuredDefault: configuredDefaultRuntimeMode,
 +            instanceId: selection.instanceId,
 +            driver: entry?.driverKind ?? null,
++            isBuiltInAssistant: entry?.snapshot.isBuiltInAssistant,
 +            supportedRuntimeModes: entry?.snapshot.supportedRuntimeModes,
 +            maxRuntimeMode: managedRuntimeModeCeiling,
 +          }),
@@ -833,6 +835,7 @@ index c0b7e737..5c8ece49 100644
 +          return {
 +            instanceId: selection.instanceId,
 +            driver: entry?.driverKind ?? null,
++            isBuiltInAssistant: entry?.snapshot.isBuiltInAssistant,
 +            supportedRuntimeModes: entry?.snapshot.supportedRuntimeModes,
 +          };
 +        }),
@@ -849,6 +852,9 @@ index c0b7e737..5c8ece49 100644
 +      instanceId:
 +        selectedProviderEntry?.instanceId ?? activeThread?.modelSelection.instanceId ?? null,
 +      driver: selectedProviderEntry?.driverKind ?? null,
++      isBuiltInAssistant:
++        activeProviderStatus?.isBuiltInAssistant ??
++        selectedProviderEntry?.snapshot.isBuiltInAssistant,
 +      supportedRuntimeModes: activeProviderStatus?.supportedRuntimeModes,
 +      maxRuntimeMode: managedRuntimeModeCeiling,
 +    });
@@ -902,7 +908,7 @@ index c0b7e737..5c8ece49 100644
    const conversationProviderStatus =
      providerStatuses.find((status) => status.instanceId === activeRuntime?.providerInstanceId) ??
      activeProviderStatus;
-@@ -2763,7 +2901,7 @@ export default function ChatView(props: ChatViewProps) {
+@@ -2763,7 +2907,7 @@ export default function ChatView(props: ChatViewProps) {
      activeThreadBranch: activeThreadBranch ?? null,
      activeThreadWorktreePath: activeThread?.worktreePath ?? null,
      activeThreadEnvMode: draftThread?.envMode ?? (activeThread?.worktreePath ? "worktree" : "local"),
@@ -911,7 +917,7 @@ index c0b7e737..5c8ece49 100644
      serverProjection,
      composerRef,
      promptRef,
-@@ -3251,6 +3389,7 @@ export default function ChatView(props: ChatViewProps) {
+@@ -3251,6 +3395,7 @@ export default function ChatView(props: ChatViewProps) {
      supportsProviderSwitchingViaHandoff,
      multipleModelSelections,
      runtimeMode,
@@ -919,7 +925,7 @@ index c0b7e737..5c8ece49 100644
      isLocalDraftThread,
      canOverrideServerThreadEnvMode,
      setPendingServerThreadEnvModeEntry,
-@@ -3295,6 +3434,9 @@ export default function ChatView(props: ChatViewProps) {
+@@ -3295,6 +3440,9 @@ export default function ChatView(props: ChatViewProps) {
      isGitRepo,
      phase,
      runtimeMode,
@@ -929,7 +935,7 @@ index c0b7e737..5c8ece49 100644
      sendEnvMode,
      startFromOrigin,
      localCheckoutBranchMismatch,
-@@ -4141,6 +4283,8 @@ export default function ChatView(props: ChatViewProps) {
+@@ -4141,6 +4289,8 @@ export default function ChatView(props: ChatViewProps) {
                                  respondingRequestIds={respondingRequestIds}
                                  runtimeMode={runtimeMode}
                                  defaultRuntimeMode={defaultRuntimeMode}
@@ -938,7 +944,7 @@ index c0b7e737..5c8ece49 100644
                                  lockedProvider={modelPickerLockedProvider}
                                  providerStatuses={providerStatuses as ServerProvider[]}
                                  providerCatalogKnown={serverConfig !== null}
-@@ -4266,8 +4410,11 @@ export default function ChatView(props: ChatViewProps) {
+@@ -4266,8 +4416,11 @@ export default function ChatView(props: ChatViewProps) {
                                              environmentId={environmentId}
                                              runtimeMode={runtimeMode}
                                              supportedRuntimeModes={
@@ -1012,7 +1018,7 @@ index deaa5966..bb790fd9 100644
          />
        </MenuPopup>
 diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
-index c23adeb1..35940118 100644
+index 3f476ead..eb84913e 100644
 --- a/apps/web/src/components/chat/ChatComposer.tsx
 +++ b/apps/web/src/components/chat/ChatComposer.tsx
 @@ -28,6 +28,7 @@ import type { ComposerAttachmentInsertion } from "../composerAttachmentInsertion
@@ -1043,7 +1049,7 @@ index c23adeb1..35940118 100644
      );
    // Modes above an administrator's ceiling stay listed, disabled with the reason.
    const compatibleRuntimeModeOptions = resolveRuntimeModeOptions(
-@@ -2847,6 +2852,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2897,6 +2902,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        compatibleRuntimeMode={compatibleRuntimeMode}
        defaultRuntimeMode={props.defaultRuntimeMode}
        compatibleRuntimeModeOptions={compatibleRuntimeModeOptions}
@@ -1462,7 +1468,7 @@ index 77fdd4a4..1ecc855e 100644
      if (isLocalDraftThread) {
        setDraftThreadContext(composerDraftTarget, { runtimeMode: mode });
 diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
-index 2a35e3d6..a429ab9f 100644
+index c73bb08e..fa0684e1 100644
 --- a/apps/web/src/components/chat/useComposerSend.ts
 +++ b/apps/web/src/components/chat/useComposerSend.ts
 @@ -240,6 +240,9 @@ interface ComposerSendInput {
@@ -1496,7 +1502,32 @@ index 2a35e3d6..a429ab9f 100644
      startFromOrigin,
      resetLocalDispatch,
      setThreadError,
-@@ -1765,7 +1775,11 @@ export function useComposerSend(input: ComposerSendInput) {
+@@ -615,6 +625,15 @@ export function useComposerSend(input: ComposerSendInput) {
+       !draftHasNonPromptContent(composerDraftTarget) &&
+       (isRememberCmd || sendCtx?.providerAvailable)
+     ) {
++      const composerDraftInteractionMode =
++        useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.interactionMode ??
++        null;
++      const effectiveMentionInteractionMode: ProviderInteractionMode =
++        composerDraftInteractionMode === "plan" || activeThread?.interactionMode === "plan"
++          ? "plan"
++          : (composerDraftInteractionMode ??
++            activeThread?.interactionMode ??
++            DEFAULT_INTERACTION_MODE);
+       const intercepted = await interceptLeaderComposerSend({
+         prompt: promptAtSend,
+         activeThreadId: activeThread?.id ?? null,
+@@ -622,6 +641,8 @@ export function useComposerSend(input: ComposerSendInput) {
+         primaryEnvironmentId,
+         isServerThread,
+         isEn: navigatorLang === "en",
++        originRuntimeMode: runtimeMode,
++        originInteractionMode: effectiveMentionInteractionMode,
+       });
+       if (intercepted.handled) {
+         if (intercepted.clearComposer) {
+@@ -1768,7 +1789,11 @@ export function useComposerSend(input: ComposerSendInput) {
        freshContext: freshArm !== undefined,
        freshSessionArm: freshArm,
        modelSelection: ctxSelectedModelSelection,
@@ -1510,7 +1541,7 @@ index 2a35e3d6..a429ab9f 100644
      });
      let pendingSendDraftSettled = false;
 diff --git a/apps/web/src/components/chat/useMultipleModelSend.ts b/apps/web/src/components/chat/useMultipleModelSend.ts
-index 7d43596c..cbe745cd 100644
+index 7d43596c..b1292ab3 100644
 --- a/apps/web/src/components/chat/useMultipleModelSend.ts
 +++ b/apps/web/src/components/chat/useMultipleModelSend.ts
 @@ -4,9 +4,11 @@ import { m } from "~/i18n/messages";
@@ -1548,7 +1579,7 @@ index 7d43596c..cbe745cd 100644
      startFromOrigin,
      resetLocalDispatch,
      setThreadError,
-@@ -163,11 +172,22 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
+@@ -163,11 +172,23 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
            target.selection.model,
          ]);
          const existingUncertain = uncertainSubmissionsRef.current.get(retryKey);
@@ -1559,6 +1590,7 @@ index 7d43596c..cbe745cd 100644
 +          configuredDefault: explicitRuntimeMode ?? configuredDefaultRuntimeMode,
 +          instanceId: target.selection.instanceId,
 +          driver: targetEntry?.driverKind ?? null,
++          isBuiltInAssistant: targetEntry?.snapshot.isBuiltInAssistant,
 +          supportedRuntimeModes: targetEntry?.snapshot.supportedRuntimeModes,
 +          maxRuntimeMode: managedRuntimeModeCeiling,
 +        });
@@ -1571,7 +1603,7 @@ index 7d43596c..cbe745cd 100644
          };
        });
        promptRef.current = "";
-@@ -177,7 +197,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
+@@ -177,7 +198,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
          files: sendSnapshot.files,
          suppressPromotedTo: draftId !== null,
          environmentId,
@@ -1580,7 +1612,7 @@ index 7d43596c..cbe745cd 100644
          pendingTargets: targetPlans.map((plan) => ({
            targetKey: plan.retryKey,
            targetThreadId: plan.targetThreadId,
-@@ -203,7 +223,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
+@@ -203,7 +224,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
        setThreadError(threadId, null);
        const starts = Promise.all(
          targetPlans.map(async (plan) => {
@@ -1589,7 +1621,7 @@ index 7d43596c..cbe745cd 100644
            const started = await startFanoutThread({
              retryKey,
              model: target.selection.model,
-@@ -225,14 +245,14 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
+@@ -225,14 +246,14 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
                    },
                    modelSelection: target.selection,
                    titleSeed: title,
