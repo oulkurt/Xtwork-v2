@@ -440,8 +440,9 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
   });
 
   const resolveCompanyMemberName = (): string | undefined => {
-    const authState = modelChannels?.manager.companyAuth.getState();
-    if (authState?.phase !== "signed-in") return undefined;
+    if (!modelChannels?.manager.isCompanyAccessEligible()) return undefined;
+    const authState = modelChannels.manager.companyAuth.getState();
+    if (authState.phase !== "signed-in") return undefined;
     return normalizeNonEmpty(authState.member?.name);
   };
 

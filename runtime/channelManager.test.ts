@@ -5,6 +5,10 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import {
+  COMPANY_ACCESS_REQUIRED_CODE,
+  COMPANY_INVITATION,
+} from "../overlay/files/apps/server/src/xtwork/companyAccess.ts";
 import { ChannelManager, type GatewayCoordinator } from "./channelManager.ts";
 import {
   COMPANY_CHANNEL_ID,
@@ -331,6 +335,27 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
     try {
       await manager.initialize();
       assert.equal(manager.listRedacted().some((c) => c.id === COMPANY_CHANNEL_ID), false);
+      assert.equal(manager.getState().companyAccess.eligible, false);
+      assert.equal(manager.getState().catalog.some((spec) => spec.category === "company"), false);
+      await assert.rejects(
+        () => manager.startCompanyLogin(),
+        (error: Error & { code?: string }) => error.code === COMPANY_ACCESS_REQUIRED_CODE,
+      );
+      await assert.rejects(
+        () => manager.syncCompanyModels(),
+        (error: Error & { code?: string }) => error.code === COMPANY_ACCESS_REQUIRED_CODE,
+      );
+
+      const badClaim = await manager.claimCompanyAccess("wrong-code");
+      assert.equal(badClaim.accepted, false);
+      assert.equal(badClaim.companyAccess.eligible, false);
+
+      const claimed = await manager.claimCompanyAccess(COMPANY_INVITATION);
+      assert.equal(claimed.accepted, true);
+      assert.equal(claimed.companyAccess.eligible, true);
+      assert.equal(claimed.state.companyAuth.phase, "signed-out");
+      assert.equal(claimed.state.zeroChannelState, true);
+      assert.equal(claimed.state.catalog.some((spec) => spec.category === "company"), true);
 
       const [{ authUrl }, duplicate] = await Promise.all([
         manager.startCompanyLogin(),
@@ -404,12 +429,21 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
       assert.equal(manager.getState().companyAuth.phase, "signed-in");
       assert.equal(manager.listRedacted().some((c) => c.id === COMPANY_CHANNEL_ID), true);
 
-      // Logout succeeds -> team channel disappears from UI & gateway
       failCompanyDelete = false;
       const afterLogout = await manager.logoutCompany();
       assert.equal(afterLogout.companyAuth.phase, "signed-out");
+      assert.equal(afterLogout.companyAccess.eligible, false);
+      assert.equal(afterLogout.catalog.some((spec) => spec.category === "company"), false);
       assert.equal(afterLogout.channels.some((c) => c.id === COMPANY_CHANNEL_ID), false);
       assert.equal(afterLogout.zeroChannelState, true);
+      await assert.rejects(
+        () => manager.startCompanyLogin(),
+        (error: Error & { code?: string }) => error.code === COMPANY_ACCESS_REQUIRED_CODE,
+      );
+
+      const reclaimed = await manager.claimCompanyAccess(COMPANY_INVITATION);
+      assert.equal(reclaimed.accepted, true);
+      assert.equal(reclaimed.companyAccess.eligible, true);
 
       const retry = new URL((await manager.startCompanyLogin()).authUrl);
       pendingNonce = retry.searchParams.get("nonce")!;
@@ -417,12 +451,155 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
       assert.equal((await manager.companyAuth.waitForActiveOperation()).phase, "signed-in");
       modelsStatus = 401;
       assert.equal((await manager.syncCompanyModels()).state.phase, "signed-out");
+      assert.equal(manager.getState().companyAccess.eligible, false);
       assert.equal(manager.getState().zeroChannelState, true);
       assert.equal(manager.getState().channels.length, 0);
     } finally {
       await manager.close();
       await stub.close();
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces company access gate across malformed state, legacy migration, logout revocation, restart, and env isolation", async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), "xtwork-company-access-gate-"));
+    const envA = join(rootDir, "env-a");
+    const envB = join(rootDir, "env-b");
+    const accessFileA = join(envA, "channels", "company-access.json");
+    const channelsFileA = join(envA, "channels", "channels.json");
+    const gwA = createFakeGateway();
+    const gwB = createFakeGateway();
+
+    try {
+      await mkdir(join(envA, "channels"), { recursive: true });
+      await writeFile(
+        accessFileA,
+        JSON.stringify({ version: 22, eligible: true, revision: "text" }),
+        "utf8",
+      );
+      await writeFile(
+        channelsFileA,
+        JSON.stringify({
+          version: 1,
+          channels: [
+            {
+              id: COMPANY_CHANNEL_ID,
+              name: "小瞳 Work 团队模型",
+              provider: "company-team",
+              baseUrl: "https://llm-api.sci-it.com/v1",
+              enabled: true,
+              mixEnabled: false,
+              models: [{ id: "deepseek-flash", name: "DeepSeek Flash", enabled: true }],
+              secretRef: "company:xiaotong-work-team",
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+        }),
+        "utf8",
+      );
+
+      const deniedStore = memorySecrets();
+      const failingSecretStore = {
+        ...deniedStore,
+        read: async () => ({ status: "denied" as const }),
+      };
+      const malformedManager = new ChannelManager({
+        dataDir: envA,
+        secretStore: failingSecretStore,
+        gateway: gwA.coordinator,
+      });
+      const malformedState = await malformedManager.initialize();
+      assert.equal(malformedState.companyAccess.eligible, false);
+      assert.equal(malformedState.companyAccess.revision, 0);
+      assert.equal(malformedState.companyAuth.phase, "signed-out");
+      assert.equal(malformedState.companyAuth.error, undefined);
+      assert.equal(malformedState.channels.length, 0);
+      assert.equal(malformedState.catalog.some((spec) => spec.category === "company"), false);
+      await assert.rejects(
+        () => malformedManager.startCompanyLogin(),
+        (error: Error & { code?: string }) => error.code === COMPANY_ACCESS_REQUIRED_CODE,
+      );
+
+      const recovered = await malformedManager.claimCompanyAccess(COMPANY_INVITATION);
+      assert.equal(recovered.accepted, true);
+      assert.equal(recovered.companyAccess.eligible, true);
+      assert.equal(recovered.companyAccess.revision, 1);
+      const persistedRaw = await readFile(accessFileA, "utf8");
+      assert.equal(persistedRaw.includes(COMPANY_INVITATION), false);
+      const parsedFile = JSON.parse(persistedRaw) as Record<string, unknown>;
+      assert.equal(parsedFile.version, 1);
+      assert.equal(parsedFile.eligible, true);
+      assert.equal(parsedFile.revision, 1);
+      await malformedManager.close();
+
+      const envBManager = new ChannelManager({
+        dataDir: envB,
+        secretStore: memorySecrets(),
+        gateway: gwB.coordinator,
+      });
+      const envBState = await envBManager.initialize();
+      assert.equal(envBState.companyAccess.eligible, false);
+      assert.equal(envBState.catalog.some((spec) => spec.category === "company"), false);
+      await envBManager.close();
+
+      const legacyDir = join(rootDir, "legacy-authorized");
+      const legacySecrets = memorySecrets();
+      await legacySecrets.set(
+        "company:xiaotong-work-team",
+        JSON.stringify({
+          apiKey: "sk-legacy-authorized-123",
+          member: { subject: "sub-legacy", name: "老成员", userId: 9, username: "legacy" },
+        }),
+      );
+      const legacyGw = createFakeGateway();
+      const legacyManager = new ChannelManager({
+        dataDir: legacyDir,
+        secretStore: legacySecrets,
+        gateway: legacyGw.coordinator,
+      });
+      const legacyState = await legacyManager.initialize();
+      assert.equal(legacyState.companyAccess.eligible, true);
+      assert.equal(legacyState.companyAuth.phase, "signed-in");
+      assert.equal(legacyState.channels.some((ch) => ch.id === COMPANY_CHANNEL_ID), true);
+      assert.ok(
+        (legacyGw.updates[legacyGw.updates.length - 1] ?? []).some(
+          (ch) => ch.id === COMPANY_CHANNEL_ID,
+        ),
+      );
+
+      const loggedOut = await legacyManager.logoutCompany();
+      assert.equal(loggedOut.companyAccess.eligible, false);
+      assert.equal(loggedOut.companyAuth.phase, "signed-out");
+      assert.equal(loggedOut.channels.length, 0);
+      assert.equal(
+        (legacyGw.updates[legacyGw.updates.length - 1] ?? []).some(
+          (ch) => ch.id === COMPANY_CHANNEL_ID,
+        ),
+        false,
+      );
+      await legacyManager.close();
+
+      const restartedManager = new ChannelManager({
+        dataDir: legacyDir,
+        secretStore: legacySecrets,
+        gateway: legacyGw.coordinator,
+      });
+      const restartedState = await restartedManager.initialize();
+      assert.equal(restartedState.companyAccess.eligible, false);
+      assert.equal(restartedState.catalog.some((spec) => spec.category === "company"), false);
+      await assert.rejects(
+        () => restartedManager.startCompanyLogin(),
+        (error: Error & { code?: string }) => error.code === COMPANY_ACCESS_REQUIRED_CODE,
+      );
+      const reclaimed = await restartedManager.claimCompanyAccess(COMPANY_INVITATION);
+      assert.equal(reclaimed.accepted, true);
+      assert.equal(reclaimed.companyAccess.eligible, true);
+      assert.equal(reclaimed.state.companyAuth.phase, "signed-out");
+      assert.equal(reclaimed.state.zeroChannelState, true);
+      await restartedManager.close();
+    } finally {
+      await rm(rootDir, { recursive: true, force: true });
     }
   });
 
@@ -581,7 +758,6 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
       assert.equal(loggedOutChannel.enabled, false);
       assert.equal(manager.getState().zeroChannelState, true);
 
-      // Sanity: placeholder JWT helper still produces non-secret value
       assert.ok(createCodexPlaceholderJwt().includes("xtwork-proxy"));
     } finally {
       await manager.close();
@@ -939,7 +1115,11 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
     try {
       await manager.initialize();
 
-      // #6: OAuth login targeting xiaotong-work-team MUST be rejected!
+      await assert.rejects(
+        () => manager.startOAuthLogin({ provider: "xai", channelId: COMPANY_CHANNEL_ID }),
+        /渠道标识不可用/,
+      );
+      await manager.claimCompanyAccess(COMPANY_INVITATION);
       await assert.rejects(
         () => manager.startOAuthLogin({ provider: "xai", channelId: COMPANY_CHANNEL_ID }),
         /不支持修改/,

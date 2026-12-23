@@ -18,6 +18,11 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
+  CompanyAccessStore,
+  createCompanyAccessRequiredError,
+  type CompanyAccessSnapshot,
+} from "../overlay/files/apps/server/src/xtwork/companyAccess.ts";
+import {
   CompanyAuthService,
   COMPANY_SECRET_REF,
   normalizeCompanyTeamModels,
@@ -183,6 +188,7 @@ export interface ModelChannelsStateSnapshot {
   readonly catalog: readonly ProviderCapabilitySpec[];
   readonly channels: readonly RedactedChannel[];
   readonly companyAuth: CompanyAuthState;
+  readonly companyAccess: CompanyAccessSnapshot;
   readonly oauthSessions: readonly OAuthLoginSessionView[];
   readonly defaultModelSlug: string | null;
   readonly zeroChannelState: boolean;
@@ -548,6 +554,7 @@ async function atomicWriteJson0600(filePath: string, data: unknown): Promise<voi
 export class ChannelManager {
   readonly dataDir: string;
   readonly channelsFilePath: string;
+  readonly companyAccess: CompanyAccessStore;
   readonly secretStore: SecretStore;
   readonly fence: ChannelCredentialFence;
   readonly oauthManager: OAuthTokenManager;
@@ -575,6 +582,10 @@ export class ChannelManager {
   constructor(options: ChannelManagerOptions) {
     this.dataDir = options.dataDir;
     this.channelsFilePath = join(options.dataDir, "channels", "channels.json");
+    this.companyAccess = new CompanyAccessStore(
+      join(options.dataDir, "channels", "company-access.json"),
+      options.now ?? Date.now,
+    );
     this.secretStore =
       options.secretStore ??
       createSecretStore({
@@ -660,16 +671,17 @@ export class ChannelManager {
     return await this.runSerialized(async () => {
       await this.loadFromDisk();
       await this.companyAuth.initialize();
+      await this.companyAccess.initialize({
+        legacySignedIn: this.companyAuth.isSignedIn(),
+      });
 
-      // Reconcile company team channel visibility with live verified company credentials.
       const companyMember = this.companyAuth.getState().member;
-      if (companyMember) {
+      if (this.companyAccess.isEligible() && companyMember) {
         this.ensureCompanyTeamChannelRecord();
       } else {
         this.channels = this.channels.filter((ch) => ch.id !== COMPANY_CHANNEL_ID);
       }
 
-      // Audit presence of SecretStore refs for member channels.
       await this.refreshCredentialsPresence();
       await this.syncGatewayAndNotify();
       this.initialized = true;
@@ -782,7 +794,7 @@ export class ChannelManager {
 
   private async refreshCredentialsPresence(): Promise<void> {
     this.credentialsPresence.clear();
-    if (this.companyAuth.getApiKeyInternal()) {
+    if (this.companyAccess.isEligible() && this.companyAuth.getApiKeyInternal()) {
       this.credentialsPresence.set(COMPANY_CHANNEL_ID, true);
     }
     for (const ch of this.channels) {
@@ -844,7 +856,7 @@ export class ChannelManager {
 
     for (const ch of this.channels) {
       if (ch.id === COMPANY_CHANNEL_ID) {
-        if (!companySignedIn || !companyApiKey) continue;
+        if (!this.companyAccess.isEligible() || !companySignedIn || !companyApiKey) continue;
         const authoritativeBaseUrl = this.companyAuth.getApiBase()
           ? `${this.companyAuth.getApiBase()}/v1`
           : COMPANY_TEAM_BASE_URL;
@@ -988,11 +1000,12 @@ export class ChannelManager {
   }
 
   listRedacted(): RedactedChannel[] {
+    const companyEligible = this.companyAccess.isEligible();
     const companySignedIn = this.companyAuth.isSignedIn();
     const out: RedactedChannel[] = [];
     for (const ch of this.channels) {
       const isTeam = ch.id === COMPANY_CHANNEL_ID;
-      if (isTeam && !companySignedIn) continue;
+      if (isTeam && (!companyEligible || !companySignedIn)) continue;
       out.push({
         id: ch.id,
         name: ch.name,
@@ -1014,7 +1027,37 @@ export class ChannelManager {
     return out;
   }
 
+  isCompanyAccessEligible(): boolean {
+    return this.companyAccess.isEligible();
+  }
+
+  getCompanyAccess(): CompanyAccessSnapshot {
+    return this.companyAccess.getState();
+  }
+
+  async claimCompanyAccess(invitation: string): Promise<{
+    readonly accepted: boolean;
+    readonly companyAccess: CompanyAccessSnapshot;
+    readonly state: ModelChannelsStateSnapshot;
+  }> {
+    return await this.runSerialized(async () => {
+      const claimed = await this.companyAccess.claim(invitation);
+      if (claimed.accepted && this.companyAuth.isSignedIn()) {
+        this.ensureCompanyTeamChannelRecord();
+        await this.refreshCredentialsPresence();
+        await this.syncGatewayAndNotify();
+      }
+      return {
+        accepted: claimed.accepted,
+        companyAccess: claimed.state,
+        state: this.getState(),
+      };
+    });
+  }
+
   getState(): ModelChannelsStateSnapshot {
+    const companyAccess = this.companyAccess.getState();
+    const companyEligible = companyAccess.eligible;
     const channels = this.listRedacted();
     let enabledModelCount = 0;
     for (const ch of channels) {
@@ -1023,27 +1066,46 @@ export class ChannelManager {
         if (m.enabled) enabledModelCount += 1;
       }
     }
+    const rawCompanyAuth = this.companyAuth.getState();
+    const companyAuth: CompanyAuthState = companyEligible
+      ? rawCompanyAuth
+      : { revision: rawCompanyAuth.revision, phase: "signed-out" };
+    const rawDefaultSlug = this.gateway ? this.gateway.getDefaultModelSlug() : this.defaultModelSlug;
+    const defaultModelSlug =
+      !companyEligible && rawDefaultSlug?.startsWith(`${COMPANY_CHANNEL_ID}/`)
+        ? null
+        : rawDefaultSlug;
+    const rawZero = this.gateway ? this.gateway.isZeroChannelState() : this.zeroChannelState;
+    const zeroChannelState = companyEligible
+      ? rawZero
+      : defaultModelSlug === null && enabledModelCount === 0;
+    const catalog = companyEligible
+      ? listProviderCatalogSpecs()
+      : listProviderCatalogSpecs().filter((spec) => spec.category !== "company");
     return {
       catalogVersion: PROVIDER_CATALOG_VERSION,
-      catalog: listProviderCatalogSpecs(),
+      catalog,
       channels,
-      companyAuth: this.companyAuth.getState(),
+      companyAuth,
+      companyAccess,
       oauthSessions: this.oauthLogin.listSessions(),
-      defaultModelSlug: this.gateway ? this.gateway.getDefaultModelSlug() : this.defaultModelSlug,
-      zeroChannelState: this.gateway ? this.gateway.isZeroChannelState() : this.zeroChannelState,
+      defaultModelSlug,
+      zeroChannelState,
       enabledModelCount,
     };
   }
 
-  // ============================================================================
-  // Company Team Channel operations (WeCom OIDC + PKCE)
-  // ============================================================================
-
   async startCompanyLogin(): Promise<{ readonly state: CompanyAuthState; readonly authUrl: string }> {
+    if (!this.companyAccess.isEligible()) {
+      throw createCompanyAccessRequiredError();
+    }
     return await this.companyAuth.startLogin();
   }
 
   cancelCompanyLogin(loginRevision?: number): CompanyAuthState {
+    if (!this.companyAccess.isEligible()) {
+      throw createCompanyAccessRequiredError();
+    }
     return this.companyAuth.cancelLogin(loginRevision);
   }
 
@@ -1051,20 +1113,23 @@ export class ChannelManager {
     readonly state: CompanyAuthState;
     readonly models: readonly StoredChannelModel[];
   }> {
+    if (!this.companyAccess.isEligible()) {
+      throw createCompanyAccessRequiredError();
+    }
     return await this.companyAuth.syncModels(selectDefault);
   }
 
   async logoutCompany(): Promise<ModelChannelsStateSnapshot> {
-    // CompanyAuthService.logout runs read-back verified SecretStore.delete FIRST and throws if it fails!
+    if (!this.companyAccess.isEligible()) {
+      throw createCompanyAccessRequiredError();
+    }
     await this.companyAuth.logout();
     return this.getState();
   }
 
   private async applyCompanyModelsSynced(models: readonly StoredChannelModel[], selectDefault: boolean): Promise<void> {
     await this.runSerialized(async () => {
-      // Guard against syncModels() vs logout() race: if company account is no longer signed in,
-      // discard late model sync results without recreating the team channel or writing metadata.
-      if (!this.companyAuth.isSignedIn()) {
+      if (!this.companyAccess.isEligible() || !this.companyAuth.isSignedIn()) {
         return;
       }
       this.ensureCompanyTeamChannelRecord(models);
@@ -1082,12 +1147,15 @@ export class ChannelManager {
       this.credentialsPresence.delete(COMPANY_CHANNEL_ID);
       let persistError: unknown;
       try {
-        await this.persistToDisk();
+        await this.companyAccess.revoke();
       } catch (err) {
         persistError = err;
       }
-      // ALWAYS update live gateway & Pi so the revoked company apiKey is immediately purged from memory
-      // even if persisting channels.json fails!
+      try {
+        await this.persistToDisk();
+      } catch (err) {
+        persistError ??= err;
+      }
       await this.syncGatewayAndNotify();
       if (persistError !== undefined) {
         throw persistError;
@@ -1130,7 +1198,9 @@ export class ChannelManager {
 
       const rawId = input.id ? sanitizeChannelId(input.id) : `${input.provider}-${randomUUID().slice(0, 8)}`;
       if (rawId === COMPANY_CHANNEL_ID) {
-        throw new Error("渠道标识与公司团队渠道冲突。");
+        throw new Error(
+          this.companyAccess.isEligible() ? "渠道标识与公司团队渠道冲突。" : "渠道标识不可用。",
+        );
       }
       const id = this.channels.some((c) => c.id === rawId)
         ? `${rawId}-${randomUUID().slice(0, 4)}`
@@ -1392,6 +1462,9 @@ export class ChannelManager {
   async deleteChannel(channelId: string): Promise<ModelChannelsStateSnapshot> {
     return await this.runSerialized(async () => {
       if (channelId === COMPANY_CHANNEL_ID) {
+        if (!this.companyAccess.isEligible()) {
+          throw new Error(`找不到模型渠道：${channelId}`);
+        }
         throw new Error("公司团队渠道不支持直接删除，请通过「退出登录」断开公司账号。");
       }
       const idx = this.channels.findIndex((c) => c.id === channelId);
@@ -1444,7 +1517,11 @@ export class ChannelManager {
       throw new Error(`渠道类型 ${input.provider} 不支持 OAuth 订阅登录。`);
     }
     if (input.channelId && sanitizeChannelId(input.channelId) === COMPANY_CHANNEL_ID) {
-      throw new Error("公司团队渠道不支持修改，不能使用 OAuth 订阅登录覆盖。");
+      throw new Error(
+        this.companyAccess.isEligible()
+          ? "公司团队渠道不支持修改，不能使用 OAuth 订阅登录覆盖。"
+          : "渠道标识不可用。",
+      );
     }
     return await this.oauthLogin.start(input);
   }
@@ -1760,7 +1837,7 @@ export class ChannelManager {
   }
 
   async testChannelDirect(input: TestChannelDirectInput): Promise<ChannelTestResult> {
-    if (!isProviderType(input.provider)) {
+    if (!isProviderType(input.provider) || (input.provider === "company-team" && !this.companyAccess.isEligible())) {
       return { success: false, message: "不支持的渠道类型。", errorType: "bad_request" };
     }
     if (isOAuthProviderType(input.provider)) {
@@ -1934,7 +2011,7 @@ export class ChannelManager {
   }
 
   async fetchChannelModels(input: FetchChannelModelsInput): Promise<FetchChannelModelsResult> {
-    if (!isProviderType(input.provider)) {
+    if (!isProviderType(input.provider) || (input.provider === "company-team" && !this.companyAccess.isEligible())) {
       return { success: false, message: "不支持的渠道类型。", models: [], errorType: "bad_request" };
     }
     const spec = getProviderSpec(input.provider);

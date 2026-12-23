@@ -117,12 +117,20 @@ if (existsSync(join(runtimeDir, "gateway.ts"))) {
     "providerCatalog.ts",
     "companyAuth.ts",
     "oauthLoginFlows.ts",
-    "channelManager.ts",
     "bundledPiSettings.ts",
     "bundledPiSettings.test.ts",
   ]) {
     cpSync(join(runtimeDir, file), join(target, file));
   }
+  const channelManagerSource = readFileSync(join(runtimeDir, "channelManager.ts"), "utf8");
+  const companyAccessImport = '"../overlay/files/apps/server/src/xtwork/companyAccess.ts"';
+  if (!channelManagerSource.includes(companyAccessImport)) {
+    throw new Error(`Expected canonical companyAccess import anchor in runtime/channelManager.ts`);
+  }
+  writeFileSync(
+    join(target, "channelManager.ts"),
+    channelManagerSource.replaceAll(companyAccessImport, '"./companyAccess.ts"'),
+  );
 }
 
 const quotedName = JSON.stringify(brand.name);

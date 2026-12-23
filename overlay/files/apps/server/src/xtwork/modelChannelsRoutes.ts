@@ -29,6 +29,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { PI_INHERIT_MODEL, PI_INSTANCE_ID } from "./bundledPiSettings.ts";
+import { COMPANY_ACCESS_REQUIRED_CODE } from "./companyAccess.ts";
 import {
   ChannelManager,
   type CatalogChangeEvent,
@@ -119,6 +120,9 @@ function mapActionError(error: unknown): {
     error instanceof Error ? error.message : String(error ?? "操作失败"),
   );
   const code = (error as { code?: string })?.code;
+  if (code === COMPANY_ACCESS_REQUIRED_CODE) {
+    return { status: 403, message, code: COMPANY_ACCESS_REQUIRED_CODE };
+  }
   if (code === "EADDRINUSE" || message.includes("49160")) {
     return { status: 409, message, code: "CALLBACK_PORT_IN_USE" };
   }
@@ -331,13 +335,21 @@ export const serveModelChannels = Effect.fnUntraced(function* (service: ModelCha
       return jsonResponse(service.manager.getState());
     }
     if (action === "catalog") {
+      const eligible = service.manager.isCompanyAccessEligible();
+      const catalog = eligible
+        ? listProviderCatalogSpecs()
+        : listProviderCatalogSpecs().filter((spec) => spec.category !== "company");
       return jsonResponse({
         catalogVersion: PROVIDER_CATALOG_VERSION,
-        catalog: listProviderCatalogSpecs(),
+        catalog,
       });
     }
     if (action === "company/status") {
-      return jsonResponse({ companyAuth: service.manager.companyAuth.getState() });
+      const snapshot = service.manager.getState();
+      return jsonResponse({
+        companyAuth: snapshot.companyAuth,
+        companyAccess: snapshot.companyAccess,
+      });
     }
     if (action === "oauth/status") {
       const sessionId = url.searchParams.get("sessionId");
@@ -418,6 +430,11 @@ export const serveModelChannels = Effect.fnUntraced(function* (service: ModelCha
     const channelId = asNonEmptyString(body.id ?? body.channelId);
     if (!channelId) return errorResponse("缺少渠道 ID。", 400);
     if (channelId === COMPANY_CHANNEL_ID) {
+      if (!service.manager.isCompanyAccessEligible()) {
+        return errorResponse(`找不到模型渠道：${channelId}`, 404, {
+          code: "CHANNEL_NOT_FOUND",
+        });
+      }
       return errorResponse("公司团队渠道不支持直接删除，请通过「退出登录」断开公司账号。", 403, {
         code: "TEAM_CHANNEL_IMMUTABLE",
       });
@@ -443,7 +460,7 @@ export const serveModelChannels = Effect.fnUntraced(function* (service: ModelCha
         }),
       );
     }
-    if (!isProviderType(provider)) {
+    if (!isProviderType(provider) || (provider === "company-team" && !service.manager.isCompanyAccessEligible())) {
       return errorResponse("不支持的模型渠道类型。", 400);
     }
     const zhipuTeam = parseZhipuTeam(body.zhipuTeam);
@@ -468,7 +485,7 @@ export const serveModelChannels = Effect.fnUntraced(function* (service: ModelCha
 
   if (action === "fetch-models") {
     const provider = body.provider;
-    if (!isProviderType(provider)) {
+    if (!isProviderType(provider) || (provider === "company-team" && !service.manager.isCompanyAccessEligible())) {
       return errorResponse("不支持的模型渠道类型。", 400);
     }
     const channelId = asNonEmptyString(body.id ?? body.channelId);
@@ -499,6 +516,24 @@ export const serveModelChannels = Effect.fnUntraced(function* (service: ModelCha
     );
   }
 
+  if (action === "company/claim") {
+    const invitation = typeof body.invitation === "string" ? body.invitation : "";
+    return yield* tryPromiseAction(() => service.manager.claimCompanyAccess(invitation)).pipe(
+      Effect.tap((result) => (result.accepted ? service.reconcileNow() : Effect.void)),
+      Effect.match({
+        onSuccess: (result) =>
+          result.accepted
+            ? jsonResponse(result)
+            : errorResponse("无效的口令。", 400, {
+                accepted: false,
+                code: "INVALID_COMPANY_INVITATION",
+              }),
+        onFailure: (mapped) =>
+          errorResponse(mapped.message, mapped.status, mapped.code ? { code: mapped.code } : undefined),
+      }),
+    );
+  }
+
   if (action === "company/login") {
     return yield* tryPromiseAction(() => service.manager.startCompanyLogin()).pipe(
       Effect.match({
@@ -514,8 +549,13 @@ export const serveModelChannels = Effect.fnUntraced(function* (service: ModelCha
     if (revision !== undefined && (typeof revision !== "number" || !Number.isSafeInteger(revision))) {
       return errorResponse("无效的登录请求。", 400);
     }
-    const companyAuth = service.manager.cancelCompanyLogin(revision);
-    return jsonResponse({ companyAuth });
+    return yield* tryPromiseAction(async () => service.manager.cancelCompanyLogin(revision)).pipe(
+      Effect.match({
+        onSuccess: (companyAuth) => jsonResponse({ companyAuth }),
+        onFailure: (mapped) =>
+          errorResponse(mapped.message, mapped.status, mapped.code ? { code: mapped.code } : undefined),
+      }),
+    );
   }
 
   if (action === "company/sync") {
@@ -524,7 +564,8 @@ export const serveModelChannels = Effect.fnUntraced(function* (service: ModelCha
       Effect.tap(() => service.reconcileNow()),
       Effect.match({
         onSuccess: (result) => jsonResponse({ ...result, state: service.manager.getState() }),
-        onFailure: (mapped) => errorResponse(mapped.message, mapped.status),
+        onFailure: (mapped) =>
+          errorResponse(mapped.message, mapped.status, mapped.code ? { code: mapped.code } : undefined),
       }),
     );
   }
@@ -549,6 +590,9 @@ export const serveModelChannels = Effect.fnUntraced(function* (service: ModelCha
       body.method === "browser" || body.method === "device_code" ? body.method : undefined;
     const channelId = asNonEmptyString(body.channelId);
     if (channelId === COMPANY_CHANNEL_ID) {
+      if (!service.manager.isCompanyAccessEligible()) {
+        return errorResponse("渠道标识不可用。", 400);
+      }
       return errorResponse("公司团队渠道不支持修改，不能使用 OAuth 订阅登录覆盖。", 403, {
         code: "TEAM_CHANNEL_IMMUTABLE",
       });

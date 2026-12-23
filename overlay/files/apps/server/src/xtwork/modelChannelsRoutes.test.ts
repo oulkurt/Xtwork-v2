@@ -16,6 +16,7 @@ import { afterEach, describe, expect, it } from "vite-plus/test";
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import { PI_INSTANCE_ID } from "./bundledPiSettings.ts";
 import { ChannelManager } from "./channelManager.ts";
+import { COMPANY_ACCESS_REQUIRED_CODE, COMPANY_INVITATION } from "./companyAccess.ts";
 import { COMPANY_CHANNEL_ID } from "./gateway.ts";
 import {
   computeReconciledDefaultSelection,
@@ -156,7 +157,22 @@ describe("Xtwork Model Channels HTTP routes (ADR-012 §2, §3.1–§3.4)", () =>
     expect(created.body.state.zeroChannelState).toBe(false);
     expect(reconcileCalls).toBe(1);
 
-    // Company team channel delete MUST be forbidden (403)
+    const hiddenDelete = await invokeRoute(service, {
+      method: "POST",
+      path: "/api/xtwork/channels/delete",
+      token: "desktop-tok",
+      body: { id: COMPANY_CHANNEL_ID },
+    });
+    expect(hiddenDelete.status).toBe(404);
+    expect(hiddenDelete.body.code).toBe("CHANNEL_NOT_FOUND");
+
+    await invokeRoute(service, {
+      method: "POST",
+      path: "/api/xtwork/channels/company/claim",
+      token: "desktop-tok",
+      body: { invitation: COMPANY_INVITATION },
+    });
+
     const teamDelete = await invokeRoute(service, {
       method: "POST",
       path: "/api/xtwork/channels/delete",
@@ -185,7 +201,7 @@ describe("Xtwork Model Channels HTTP routes (ADR-012 §2, §3.1–§3.4)", () =>
     expect(deleted.status).toBe(200);
     expect(deleted.body.deleted).toBe(true);
     expect(deleted.body.state.zeroChannelState).toBe(true);
-    expect(reconcileCalls).toBe(3);
+    expect(reconcileCalls).toBe(4);
   });
 
   it("smoothly reconciles defaultModelSelection without clobbering external providers or valid models", () => {
@@ -339,6 +355,21 @@ describe("Xtwork Model Channels HTTP routes (ADR-012 §2, §3.1–§3.4)", () =>
     expect(badFetch.status).toBe(400);
 
     // #6: OAuth start targeting xiaotong-work-team -> HTTP 403 TEAM_CHANNEL_IMMUTABLE
+    const hiddenOAuth = await invokeRoute(service, {
+      method: "POST",
+      path: "/api/xtwork/channels/oauth/start",
+      token: "desktop-tok",
+      body: { provider: "xai", channelId: COMPANY_CHANNEL_ID },
+    });
+    expect(hiddenOAuth.status).toBe(400);
+
+    await invokeRoute(service, {
+      method: "POST",
+      path: "/api/xtwork/channels/company/claim",
+      token: "desktop-tok",
+      body: { invitation: COMPANY_INVITATION },
+    });
+
     const badOAuth = await invokeRoute(service, {
       method: "POST",
       path: "/api/xtwork/channels/oauth/start",
@@ -347,5 +378,131 @@ describe("Xtwork Model Channels HTTP routes (ADR-012 §2, §3.1–§3.4)", () =>
     });
     expect(badOAuth.status).toBe(403);
     expect(badOAuth.body.code).toBe("TEAM_CHANNEL_IMMUTABLE");
+  });
+
+  it("gates company routes server-side until claimed, preserves legacy authorized users, and revokes on logout", async () => {
+    const dir = createTempDir();
+    const secrets = memorySecrets();
+    const manager = new ChannelManager({ dataDir: dir, secretStore: secrets });
+    await manager.initialize();
+    const service: ModelChannelsService = { manager, reconcileNow: () => Effect.void };
+
+    const initialState = await invokeRoute(service, {
+      method: "GET",
+      path: "/api/xtwork/channels/state",
+      token: "desktop-tok",
+    });
+    expect(initialState.status).toBe(200);
+    expect(initialState.body.companyAccess).toEqual({ eligible: false, revision: 0 });
+    expect(
+      (initialState.body.catalog as Array<{ category: string }>).some(
+        (spec) => spec.category === "company",
+      ),
+    ).toBe(false);
+
+    const initialCatalog = await invokeRoute(service, {
+      method: "GET",
+      path: "/api/xtwork/channels/catalog",
+      token: "desktop-tok",
+    });
+    expect(initialCatalog.status).toBe(200);
+    expect(
+      (initialCatalog.body.catalog as Array<{ category: string }>).some(
+        (spec) => spec.category === "company",
+      ),
+    ).toBe(false);
+
+    for (const path of [
+      "/api/xtwork/channels/company/login",
+      "/api/xtwork/channels/company/sync",
+      "/api/xtwork/channels/company/cancel",
+      "/api/xtwork/channels/company/logout",
+    ]) {
+      const blocked = await invokeRoute(service, {
+        method: "POST",
+        path,
+        token: "desktop-tok",
+        body: {},
+      });
+      expect(blocked.status).toBe(403);
+      expect(blocked.body.code).toBe(COMPANY_ACCESS_REQUIRED_CODE);
+    }
+
+    const remoteClaim = await invokeRoute(service, {
+      method: "POST",
+      path: "/api/xtwork/channels/company/claim",
+      token: "remote-tok",
+      subject: "remote-browser",
+      body: { invitation: COMPANY_INVITATION },
+    });
+    expect(remoteClaim.status).toBe(403);
+
+    const invalidClaim = await invokeRoute(service, {
+      method: "POST",
+      path: "/api/xtwork/channels/company/claim",
+      token: "desktop-tok",
+      body: { invitation: "not-a-valid-code" },
+    });
+    expect(invalidClaim.status).toBe(400);
+    expect(invalidClaim.body.accepted).toBe(false);
+    expect(JSON.stringify(invalidClaim.body)).not.toContain("not-a-valid-code");
+
+    const validClaim = await invokeRoute(service, {
+      method: "POST",
+      path: "/api/xtwork/channels/company/claim",
+      token: "desktop-tok",
+      body: { invitation: `${COMPANY_INVITATION}\r\n` },
+    });
+    expect(validClaim.status).toBe(200);
+    expect(validClaim.body.accepted).toBe(true);
+    expect(validClaim.body.companyAccess.eligible).toBe(true);
+    expect(validClaim.body.state.companyAuth.phase).toBe("signed-out");
+    expect(validClaim.body.state.zeroChannelState).toBe(true);
+    expect(JSON.stringify(validClaim.body)).not.toContain(COMPANY_INVITATION);
+
+    const legacyDir = createTempDir();
+    const legacySecrets = memorySecrets();
+    await legacySecrets.set(
+      "company:xiaotong-work-team",
+      JSON.stringify({
+        apiKey: "sk-legacy-route-1234",
+        member: { subject: "s-legacy", name: "老用户", userId: 3, username: "olduser" },
+      }),
+    );
+    const legacyManager = new ChannelManager({ dataDir: legacyDir, secretStore: legacySecrets });
+    await legacyManager.initialize();
+    const legacyService: ModelChannelsService = {
+      manager: legacyManager,
+      reconcileNow: () => Effect.void,
+    };
+
+    const legacyState = await invokeRoute(legacyService, {
+      method: "GET",
+      path: "/api/xtwork/channels/state",
+      token: "desktop-tok",
+    });
+    expect(legacyState.status).toBe(200);
+    expect(legacyState.body.companyAccess.eligible).toBe(true);
+    expect(legacyState.body.companyAuth.phase).toBe("signed-in");
+
+    const loggedOut = await invokeRoute(legacyService, {
+      method: "POST",
+      path: "/api/xtwork/channels/company/logout",
+      token: "desktop-tok",
+      body: {},
+    });
+    expect(loggedOut.status).toBe(200);
+    expect(loggedOut.body.loggedOut).toBe(true);
+    expect(loggedOut.body.state.companyAccess.eligible).toBe(false);
+    expect(loggedOut.body.state.companyAuth.phase).toBe("signed-out");
+
+    const postLogoutLogin = await invokeRoute(legacyService, {
+      method: "POST",
+      path: "/api/xtwork/channels/company/login",
+      token: "desktop-tok",
+      body: {},
+    });
+    expect(postLogoutLogin.status).toBe(403);
+    expect(postLogoutLogin.body.code).toBe(COMPANY_ACCESS_REQUIRED_CODE);
   });
 });
