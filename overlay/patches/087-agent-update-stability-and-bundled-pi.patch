@@ -1,3 +1,45 @@
+diff --git a/apps/server/src/provider/Drivers/CodexDriver.ts b/apps/server/src/provider/Drivers/CodexDriver.ts
+index 03245ba4..2625f214 100644
+--- a/apps/server/src/provider/Drivers/CodexDriver.ts
++++ b/apps/server/src/provider/Drivers/CodexDriver.ts
+@@ -43,6 +43,7 @@ import {
+   enrichProviderSnapshotWithVersionAdvisory,
+   makeCachedProviderMaintenanceResolution,
+   makePackageManagedProviderMaintenanceResolver,
++  resolveProviderBinaryIdentityEffect,
+   resolveProviderMaintenanceCapabilitiesEffect,
+   type ProviderMaintenanceCapabilities,
+ } from "@t3tools/provider-core/server/maintenanceResolver";
+@@ -220,6 +221,13 @@ export const CodexDriver: ProviderDriver<
+       binaryPath: expandHomePath(config.binaryPath, yield* HostProcess.HomeDirectory),
+       homePath: homeLayout.effectiveHomePath ?? "",
+     } satisfies CodexSettings;
++    const resolveBinaryIdentity = resolveProviderBinaryIdentityEffect({
++      binaryPath: effectiveConfig.binaryPath,
++      env: processEnv,
++    }).pipe(
++      Effect.provideService(FileSystem.FileSystem, fileSystem),
++      Effect.provideService(Path.Path, pathService),
++    );
+     const resolveInstallation = yield* makeCachedProviderMaintenanceResolution(
+       resolveProviderMaintenanceCapabilitiesEffect(
+         makeCodexMaintenanceResolver(homeLayout.sharedHomePath),
+@@ -232,6 +240,7 @@ export const CodexDriver: ProviderDriver<
+         Effect.provideService(FileSystem.FileSystem, fileSystem),
+         Effect.provideService(Path.Path, pathService),
+       ),
++      resolveBinaryIdentity,
+     );
+     const resolveMaintenance: typeof resolveInstallation = (options) =>
+       resolveInstallation(options).pipe(
+@@ -284,6 +293,7 @@ export const CodexDriver: ProviderDriver<
+     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
+     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<CodexSettings>>({
+       resolveMaintenance,
++      resolveInstallationIdentity: resolveBinaryIdentity,
+       getSettings: snapshotSettings.getSettings,
+       streamSettings: snapshotSettings.streamSettings,
+       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
 diff --git a/apps/server/src/provider/ProviderHostLive.ts b/apps/server/src/provider/ProviderHostLive.ts
 index fed07efc..70e9fdb5 100644
 --- a/apps/server/src/provider/ProviderHostLive.ts
@@ -349,8 +391,78 @@ index 804e8ff4..84e21452 100644
      readonly settings: {
        readonly get: Effect.Effect<ServerSettings, ServerSettingsError>;
        /** Runs `use` on a settings snapshot that no settings write can change until it finishes. */
+diff --git a/packages/provider-core/src/server/maintenanceResolver.ts b/packages/provider-core/src/server/maintenanceResolver.ts
+index b339ea49..19e839e3 100644
+--- a/packages/provider-core/src/server/maintenanceResolver.ts
++++ b/packages/provider-core/src/server/maintenanceResolver.ts
+@@ -1297,17 +1297,61 @@ export const resolveProviderMaintenanceCapabilitiesEffect = Effect.fn(
+   });
+ }, Effect.flatMap(withConfiguredNpmVersionLookup));
+ 
++export const resolveProviderBinaryIdentityEffect = Effect.fn("resolveProviderBinaryIdentityEffect")(
++  function* (options?: {
++    readonly binaryPath?: string | null;
++    readonly env?: NodeJS.ProcessEnv;
++  }) {
++    const binaryPath = nonEmptyString(options?.binaryPath);
++    if (!binaryPath) {
++      return null;
++    }
++
++    const env = options?.env ?? (yield* readCommandLookupEnv);
++    const resolvedCommandPath = yield* resolveCommandPath(binaryPath, { env });
++    if (!resolvedCommandPath) {
++      return null;
++    }
++
++    const fileSystem = yield* FileSystem.FileSystem;
++    const realCommandPath = yield* fileSystem
++      .realPath(resolvedCommandPath)
++      .pipe(Effect.orElseSucceed(() => null));
++    if (!realCommandPath) {
++      return null;
++    }
++
++    const platform = yield* HostProcess.Platform;
++    const canonical = (target: string) => {
++      const slashed = target.replaceAll("\\", "/");
++      const trimmed =
++        slashed.length > 1 && !/^[a-z]:\/$/i.test(slashed) ? slashed.replace(/\/+$/, "") : slashed;
++      return platform === "win32" || platform === "darwin" ? trimmed.toLowerCase() : trimmed;
++    };
++    return `${canonical(resolvedCommandPath)}\0${canonical(realCommandPath)}`;
++  },
++);
++
+ export const makeCachedProviderMaintenanceResolution = Effect.fn(
+   "makeCachedProviderMaintenanceResolution",
+-)(function* (resolve: Effect.Effect<ProviderMaintenanceCapabilities>) {
++)(function* (
++  resolve: Effect.Effect<ProviderMaintenanceCapabilities>,
++  resolveKey?: Effect.Effect<string | null>,
++) {
+   const cache = yield* Cache.make({
+     capacity: 1,
+     timeToLive: MAINTENANCE_CAPABILITIES_CACHE_TTL,
+-    lookup: () => resolve,
++    lookup: (_key: string | null | undefined) => resolve,
+   });
+-  const cached = Cache.get(cache, undefined);
++  const readKey: Effect.Effect<string | null | undefined> = resolveKey ?? Effect.undefined;
+   return (options?: { readonly fresh?: boolean }) =>
+-    options?.fresh ? Cache.invalidate(cache, undefined).pipe(Effect.andThen(cached)) : cached;
++    readKey.pipe(
++      Effect.flatMap((key) =>
++        options?.fresh
++          ? Cache.invalidate(cache, key).pipe(Effect.andThen(Cache.get(cache, key)))
++          : Cache.get(cache, key),
++      ),
++    );
+ });
+ 
+ function manualUpdateMessage(latestVersion: string, installPath: string | undefined): string {
 diff --git a/packages/provider-core/src/server/managedProvider.test.ts b/packages/provider-core/src/server/managedProvider.test.ts
-index f878b2f4..f1dbae76 100644
+index f878b2f4..f06d9ebb 100644
 --- a/packages/provider-core/src/server/managedProvider.test.ts
 +++ b/packages/provider-core/src/server/managedProvider.test.ts
 @@ -18,6 +18,7 @@ import * as Stream from "effect/Stream";
@@ -361,7 +473,7 @@ index f878b2f4..f1dbae76 100644
  import { makeManagedServerProvider } from "./managedProvider.ts";
  
  const emptyCapabilities = createModelCapabilities({ optionDescriptors: [] });
-@@ -1029,4 +1030,102 @@ describe("makeManagedServerProvider", () => {
+@@ -1029,4 +1030,248 @@ describe("makeManagedServerProvider", () => {
        }),
      ).pipe(Effect.provide(layerAlwaysRunTest)),
    );
@@ -463,9 +575,155 @@ index f878b2f4..f1dbae76 100644
 +        }),
 +      ).pipe(Effect.provide(layerAlwaysRunTest)),
 +  );
++
++  it.effect(
++    "verifies installation identity across interval, usage, settings, and cold-start refreshes without fresh network lookups",
++    () =>
++      Effect.scoped(
++        Effect.gen(function* () {
++          interface CheckSettings extends TestSettings {
++            readonly enableProviderUpdateChecks: boolean;
++          }
++          const settingsPubSub = yield* PubSub.unbounded<CheckSettings>();
++          const settingsRef = yield* Ref.make<CheckSettings>({
++            enabled: true,
++            enableProviderUpdateChecks: true,
++          });
++          const identityRef = yield* Ref.make<string | null>("/tmp/pi\0/opt/ext-a/pi");
++          const freshCallsRef = yield* Ref.make(0);
++          const gateRef = yield* Ref.make<Deferred.Deferred<void> | null>(null);
++          const provider = yield* makeManagedServerProvider<CheckSettings>({
++            resolveMaintenance: (options) =>
++              (options?.fresh === true
++                ? Ref.update(freshCallsRef, (count) => count + 1)
++                : Effect.void
++              ).pipe(Effect.as(maintenanceCapabilities)),
++            resolveInstallationIdentity: Ref.get(identityRef),
++            getSettings: Ref.get(settingsRef),
++            streamSettings: Stream.fromPubSub(settingsPubSub),
++            haveSettingsChanged: (previous, next) =>
++              previous.enabled !== next.enabled ||
++              previous.enableProviderUpdateChecks !== next.enableProviderUpdateChecks,
++            initialSnapshot: () => Effect.succeed(initialSnapshot),
++            checkProvider: Effect.succeed({
++              ...refreshedSnapshot,
++              usageLimits: {
++                checkedAt: refreshedSnapshot.checkedAt,
++                windows: [
++                  { id: "five_hour", kind: "session", label: "Session", usedPercent: 10 },
++                ],
++              },
++            }),
++            enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
++              Effect.gen(function* () {
++                const gate = yield* Ref.get(gateRef);
++                if (gate) yield* Deferred.await(gate);
++                yield* publishSnapshot({
++                  ...snapshot,
++                  versionAdvisory: settings.enableProviderUpdateChecks
++                    ? {
++                        status: "behind_latest",
++                        currentVersion: snapshot.version,
++                        latestVersion: "1.1.0",
++                        updateCommand: "npm install -g @openai/codex@latest",
++                        canUpdate: true,
++                        checkedAt: "2026-04-10T00:00:05.000Z",
++                        message: "Update available.",
++                      }
++                    : {
++                        status: "unknown",
++                        currentVersion: snapshot.version,
++                        latestVersion: null,
++                        updateCommand: null,
++                        canUpdate: false,
++                        checkedAt: "2026-04-10T00:00:05.000Z",
++                        message: null,
++                      },
++                });
++              }),
++            refreshInterval: "1 minute",
++          });
++
++          yield* Stream.take(provider.streamChanges, 2).pipe(Stream.runDrain);
++          assert.strictEqual((yield* provider.getSnapshot).versionAdvisory?.status, "behind_latest");
++          assert.strictEqual(yield* Ref.get(freshCallsRef), 0);
++
++          const sameGate = yield* Deferred.make<void>();
++          yield* Ref.set(gateRef, sameGate);
++          const sameAuto = yield* Stream.take(provider.streamChanges, 1).pipe(
++            Stream.runCollect,
++            Effect.forkChild,
++          );
++          yield* Effect.yieldNow;
++          yield* TestClock.adjust("1 minute");
++          const sameAutoChunk = yield* Fiber.join(sameAuto);
++          assert.strictEqual(
++            Array.from(sameAutoChunk)[0]?.versionAdvisory?.status,
++            "behind_latest",
++          );
++          yield* Deferred.succeed(sameGate, undefined);
++          yield* Ref.set(gateRef, null);
++          assert.strictEqual(yield* Ref.get(freshCallsRef), 0);
++
++          const switchGate = yield* Deferred.make<void>();
++          yield* Ref.set(gateRef, switchGate);
++          yield* Ref.set(identityRef, "/tmp/pi\0/opt/ext-b/pi");
++          const switchedAuto = yield* Stream.take(provider.streamChanges, 1).pipe(
++            Stream.runCollect,
++            Effect.forkChild,
++          );
++          yield* Effect.yieldNow;
++          yield* TestClock.adjust("1 minute");
++          const switchedAutoChunk = yield* Fiber.join(switchedAuto);
++          assert.strictEqual(Array.from(switchedAutoChunk)[0]?.versionAdvisory, undefined);
++          const restoredAfterSwitch = yield* Stream.take(provider.streamChanges, 1).pipe(
++            Stream.runCollect,
++            Effect.forkChild,
++          );
++          yield* Effect.yieldNow;
++          yield* Deferred.succeed(switchGate, undefined);
++          yield* Fiber.join(restoredAfterSwitch);
++          assert.strictEqual((yield* provider.getSnapshot).versionAdvisory?.status, "behind_latest");
++
++          const usageGate = yield* Deferred.make<void>();
++          yield* Ref.set(gateRef, usageGate);
++          yield* Ref.set(identityRef, "/tmp/pi\0/opt/ext-c/pi");
++          const switchedUsage = yield* Stream.take(provider.streamChanges, 1).pipe(
++            Stream.runCollect,
++            Effect.forkChild,
++          );
++          yield* Effect.yieldNow;
++          yield* provider.refreshUsage!;
++          const switchedUsageChunk = yield* Fiber.join(switchedUsage);
++          assert.strictEqual(Array.from(switchedUsageChunk)[0]?.versionAdvisory, undefined);
++          const restoredAfterUsage = yield* Stream.take(provider.streamChanges, 1).pipe(
++            Stream.runCollect,
++            Effect.forkChild,
++          );
++          yield* Effect.yieldNow;
++          yield* Deferred.succeed(usageGate, undefined);
++          yield* Fiber.join(restoredAfterUsage);
++
++          const disableGate = yield* Deferred.make<void>();
++          yield* Ref.set(gateRef, disableGate);
++          const disabledUpdate = yield* Stream.take(provider.streamChanges, 1).pipe(
++            Stream.runCollect,
++            Effect.forkChild,
++          );
++          yield* Effect.yieldNow;
++          const nextDisabled: CheckSettings = { enabled: true, enableProviderUpdateChecks: false };
++          yield* Ref.set(settingsRef, nextDisabled);
++          yield* PubSub.publish(settingsPubSub, nextDisabled);
++          const disabledChunk = yield* Fiber.join(disabledUpdate);
++          assert.strictEqual(Array.from(disabledChunk)[0]?.versionAdvisory, undefined);
++          yield* Deferred.succeed(disableGate, undefined);
++          assert.strictEqual(yield* Ref.get(freshCallsRef), 0);
++        }),
++      ).pipe(Effect.provide(layerAlwaysRunTest)),
++  );
  });
 diff --git a/packages/provider-core/src/server/managedProvider.ts b/packages/provider-core/src/server/managedProvider.ts
-index 33a82733..bd5eec90 100644
+index 33a82733..4fb4d7a1 100644
 --- a/packages/provider-core/src/server/managedProvider.ts
 +++ b/packages/provider-core/src/server/managedProvider.ts
 @@ -4,6 +4,8 @@ import {
@@ -489,11 +747,12 @@ index 33a82733..bd5eec90 100644
  import {
    applyUsageLimitsUpdate,
    makeUsageLimits,
-@@ -29,6 +36,95 @@ interface ProviderSnapshotState {
+@@ -29,6 +36,134 @@ interface ProviderSnapshotState {
    // null preserves an explicitly cleared plan across probes and enrichment.
    readonly usageAuthLabel: string | null | undefined;
    readonly checked: boolean;
 +  readonly maintenanceCapabilities: ProviderMaintenanceCapabilities | undefined;
++  readonly installationIdentity: string | null | undefined;
 +  readonly carriedAdvisory: boolean;
 +}
 +
@@ -506,6 +765,7 @@ index 33a82733..bd5eec90 100644
 +    left.packageName === right.packageName &&
 +    left.installPath === right.installPath &&
 +    left.manualCommand === right.manualCommand &&
++    left.latestVersionCacheKey === right.latestVersionCacheKey &&
 +    left.update?.lockKey === right.update?.lockKey &&
 +    left.update?.executable === right.update?.executable &&
 +    left.update?.command === right.update?.command &&
@@ -518,19 +778,27 @@ index 33a82733..bd5eec90 100644
 +  return provider.installedVersion !== undefined ? provider.installedVersion : provider.version;
 +}
 +
-+function resolveCarriedVersionAdvisory(input: {
++function isProviderUpdateChecksDisabled(settings: unknown): boolean {
++  return (
++    typeof settings === "object" &&
++    settings !== null &&
++    "enableProviderUpdateChecks" in settings &&
++    (settings as { readonly enableProviderUpdateChecks?: unknown }).enableProviderUpdateChecks ===
++      false
++  );
++}
++
++function canCarryVersionAdvisoryCandidate(input: {
 +  readonly previous: ServerProvider;
 +  readonly next: ServerProvider;
-+  readonly previousCapabilities: ProviderMaintenanceCapabilities | undefined;
-+  readonly nextCapabilities: ProviderMaintenanceCapabilities | undefined;
 +  readonly updateChecksDisabled: boolean;
-+}): ServerProvider["versionAdvisory"] {
++}): boolean {
 +  if (input.next.versionAdvisory !== undefined) {
-+    return input.next.versionAdvisory;
++    return false;
 +  }
 +  const previousAdvisory = input.previous.versionAdvisory;
 +  if (input.updateChecksDisabled || !previousAdvisory) {
-+    return undefined;
++    return false;
 +  }
 +  if (
 +    input.previous.instanceId !== input.next.instanceId ||
@@ -540,15 +808,44 @@ index 33a82733..bd5eec90 100644
 +    !input.previous.installed ||
 +    !input.next.installed
 +  ) {
-+    return undefined;
++    return false;
 +  }
 +  const previousVersion = effectiveProviderVersion(input.previous);
 +  const nextVersion = effectiveProviderVersion(input.next);
++  return (
++    previousVersion !== null &&
++    nextVersion !== null &&
++    previousVersion === nextVersion &&
++    previousAdvisory.currentVersion === nextVersion
++  );
++}
++
++function resolveCarriedVersionAdvisory(input: {
++  readonly previous: ServerProvider;
++  readonly next: ServerProvider;
++  readonly previousCapabilities: ProviderMaintenanceCapabilities | undefined;
++  readonly nextCapabilities: ProviderMaintenanceCapabilities | undefined;
++  readonly previousIdentity: string | null | undefined;
++  readonly nextIdentity: string | null | undefined;
++  readonly updateChecksDisabled: boolean;
++}): ServerProvider["versionAdvisory"] {
++  if (input.next.versionAdvisory !== undefined) {
++    return input.next.versionAdvisory;
++  }
 +  if (
-+    previousVersion === null ||
-+    nextVersion === null ||
-+    previousVersion !== nextVersion ||
-+    previousAdvisory.currentVersion !== nextVersion
++    !canCarryVersionAdvisoryCandidate({
++      previous: input.previous,
++      next: input.next,
++      updateChecksDisabled: input.updateChecksDisabled,
++    })
++  ) {
++    return undefined;
++  }
++  const previousAdvisory = input.previous.versionAdvisory!;
++  if (
++    input.previousIdentity !== undefined &&
++    input.nextIdentity !== undefined &&
++    input.previousIdentity !== input.nextIdentity
 +  ) {
 +    return undefined;
 +  }
@@ -585,31 +882,85 @@ index 33a82733..bd5eec90 100644
  }
  
  function withUsageLimits(
-@@ -83,6 +179,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+@@ -48,6 +183,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+   Settings,
+ >(input: {
+   readonly resolveMaintenance: ManagedServerProvider["resolveMaintenance"];
++  readonly resolveInstallationIdentity?: Effect.Effect<string | null>;
+   readonly getSettings: Effect.Effect<Settings, ServerSettingsError>;
+   readonly streamSettings: Stream.Stream<Settings>;
+   readonly haveSettingsChanged: (previous: Settings, next: Settings) => boolean;
+@@ -83,6 +219,9 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
      enrichmentGeneration: 0,
      usageAuthLabel: undefined,
      checked: false,
 +    maintenanceCapabilities: undefined,
++    installationIdentity: undefined,
 +    carriedAdvisory: false,
    });
    const settingsRef = yield* Ref.make(initialSettings);
    const recheckPendingRef = yield* Ref.make(false);
-@@ -108,9 +206,12 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+@@ -92,11 +231,26 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+   const publishEnrichedSnapshot = Effect.fn("publishEnrichedSnapshot")(function* (
+     generation: number,
+     nextSnapshot: ServerProvider,
++    identityBeforeEnrich: string | null | undefined,
+   ) {
++    const currentState = yield* Ref.get(snapshotStateRef);
++    if (currentState.enrichmentGeneration !== generation) {
++      return;
++    }
++    const baselineCapabilities =
++      nextSnapshot.versionAdvisory !== undefined &&
++      currentState.maintenanceCapabilities === undefined
++        ? yield* input.resolveMaintenance()
++        : undefined;
+     const snapshotToPublish = yield* Ref.modify(snapshotStateRef, (state) => {
+       if (state.enrichmentGeneration !== generation) {
+         return [null, state] as const;
+       }
++      const nextMaintenanceCapabilities = state.maintenanceCapabilities ?? baselineCapabilities;
++      const nextInstallationIdentity =
++        state.installationIdentity !== undefined
++          ? state.installationIdentity
++          : identityBeforeEnrich;
+       // Enrichment must not revert usage updates newer than its input snapshot.
+       const merged = withUsageLimits(
+         state.usageAuthLabel === undefined
+@@ -108,9 +262,30 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
          state.snapshot.usageLimits,
        );
        if (Equal.equals(state.snapshot, merged)) {
 -        return [null, state] as const;
 +        return [
 +          null,
-+          state.carriedAdvisory ? { ...state, carriedAdvisory: false } : state,
++          state.carriedAdvisory ||
++          state.maintenanceCapabilities !== nextMaintenanceCapabilities ||
++          state.installationIdentity !== nextInstallationIdentity
++            ? {
++                ...state,
++                maintenanceCapabilities: nextMaintenanceCapabilities,
++                installationIdentity: nextInstallationIdentity,
++                carriedAdvisory: false,
++              }
++            : state,
 +        ] as const;
        }
 -      return [merged, { ...state, snapshot: merged }] as const;
-+      return [merged, { ...state, snapshot: merged, carriedAdvisory: false }] as const;
++      return [
++        merged,
++        {
++          ...state,
++          snapshot: merged,
++          maintenanceCapabilities: nextMaintenanceCapabilities,
++          installationIdentity: nextInstallationIdentity,
++          carriedAdvisory: false,
++        },
++      ] as const;
      });
      if (snapshotToPublish === null) {
        return;
-@@ -118,6 +219,34 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+@@ -118,6 +293,34 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
      yield* PubSub.publish(changesPubSub, snapshotToPublish);
    });
  
@@ -644,22 +995,38 @@ index 33a82733..bd5eec90 100644
    const restartSnapshotEnrichment = Effect.fn("restartSnapshotEnrichment")(function* (
      settings: Settings,
      snapshot: ServerProvider,
-@@ -139,14 +268,28 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+@@ -132,21 +335,40 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+       return;
+     }
+ 
+-    const fiber = yield* input
+-      .enrichSnapshot({
++    const fiber = yield* Effect.gen(function* () {
++      const identityBeforeEnrich =
++        input.resolveInstallationIdentity !== undefined
++          ? yield* input.resolveInstallationIdentity
++          : undefined;
++      yield* input.enrichSnapshot!({
+         settings,
+         snapshot,
          getSnapshot: Ref.get(snapshotStateRef).pipe(Effect.map((state) => state.snapshot)),
-         publishSnapshot: (nextSnapshot) => publishEnrichedSnapshot(generation, nextSnapshot),
-       })
+-        publishSnapshot: (nextSnapshot) => publishEnrichedSnapshot(generation, nextSnapshot),
+-      })
 -      .pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(scope));
-+      .pipe(
-+        Effect.andThen(settleUnpublishedCarriedAdvisory(generation)),
-+        Effect.catchCause((cause) =>
-+          Cause.hasInterruptsOnly(cause)
-+            ? Effect.void
-+            : Effect.logError(cause).pipe(
-+                Effect.andThen(settleUnpublishedCarriedAdvisory(generation)),
-+              ),
-+        ),
-+        Effect.forkIn(scope),
-+      );
++        publishSnapshot: (nextSnapshot) =>
++          publishEnrichedSnapshot(generation, nextSnapshot, identityBeforeEnrich),
++      });
++    }).pipe(
++      Effect.andThen(settleUnpublishedCarriedAdvisory(generation)),
++      Effect.catchCause((cause) =>
++        Cause.hasInterruptsOnly(cause)
++          ? Effect.void
++          : Effect.logError(cause).pipe(
++              Effect.andThen(settleUnpublishedCarriedAdvisory(generation)),
++            ),
++      ),
++      Effect.forkIn(scope),
++    );
  
      yield* Ref.set(enrichmentFiberRef, fiber);
    });
@@ -675,7 +1042,80 @@ index 33a82733..bd5eec90 100644
    ) {
      const previousSettings = yield* Ref.get(settingsRef);
      const settingsChanged =
-@@ -227,15 +370,42 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+@@ -161,19 +383,42 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+       return yield* Ref.get(snapshotStateRef).pipe(Effect.map((state) => state.snapshot));
+     }
+ 
++    const updateChecksDisabled = isProviderUpdateChecksDisabled(nextSettings);
+     if (
+       !forceRefresh &&
+       input.checkProviderOnSettingsChange?.(previousSettings, nextSettings) === false
+     ) {
+-      const state = yield* Ref.get(snapshotStateRef);
+-      const nextGeneration = state.enrichmentGeneration + 1;
+-      yield* Ref.set(snapshotStateRef, {
+-        ...state,
+-        enrichmentGeneration: nextGeneration,
++      const {
++        snapshot: nextSnapshot,
++        generation: nextGeneration,
++        changed,
++      } = yield* Ref.modify(snapshotStateRef, (state) => {
++        const generation = state.enrichmentGeneration + 1;
++        const snapshot = updateChecksDisabled
++          ? withVersionAdvisory(state.snapshot, undefined)
++          : state.snapshot;
++        return [
++          { snapshot, generation, changed: snapshot !== state.snapshot },
++          {
++            ...state,
++            snapshot,
++            enrichmentGeneration: generation,
++            ...(updateChecksDisabled
++              ? {
++                  maintenanceCapabilities: undefined,
++                  installationIdentity: undefined,
++                  carriedAdvisory: false,
++                }
++              : {}),
++          },
++        ] as const;
+       });
+       yield* Ref.set(settingsRef, nextSettings);
+-      yield* restartSnapshotEnrichment(nextSettings, state.snapshot, nextGeneration);
+-      return state.snapshot;
++      if (changed) {
++        yield* PubSub.publish(changesPubSub, nextSnapshot);
++      }
++      yield* restartSnapshotEnrichment(nextSettings, nextSnapshot, nextGeneration);
++      return nextSnapshot;
+     }
+ 
+     // A probe without usage must not erase a report published while its I/O was in flight.
+@@ -191,6 +436,22 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+         return snapshot;
+       }
+     }
++    const stateBeforeApply = yield* Ref.get(snapshotStateRef);
++    const willConsiderCarry =
++      input.enrichSnapshot !== undefined &&
++      canCarryVersionAdvisoryCandidate({
++        previous: stateBeforeApply.snapshot,
++        next: probedSnapshot,
++        updateChecksDisabled,
++      });
++    const resolvedMaintenanceCapabilities =
++      options?.maintenanceCapabilities ??
++      (willConsiderCarry ? yield* input.resolveMaintenance() : undefined);
++    const resolvedInstallationIdentity =
++      input.resolveInstallationIdentity !== undefined &&
++      (options?.maintenanceCapabilities !== undefined || willConsiderCarry)
++        ? yield* input.resolveInstallationIdentity
++        : undefined;
+     const { snapshot: nextSnapshot, generation: nextGeneration } = yield* Ref.modify(
+       snapshotStateRef,
+       (state) => {
+@@ -227,15 +488,40 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
                  ...probedSnapshot,
                  auth: { ...probedSnapshot.auth, label: usageAuthLabel ?? undefined },
                };
@@ -684,21 +1124,18 @@ index 33a82733..bd5eec90 100644
 -            ? { ...labeledProbe, auth: { ...labeledProbe.auth, workspaceId } }
 -            : labeledProbe,
 -          usageLimits,
-+        const nextMaintenanceCapabilities =
-+          options?.maintenanceCapabilities ?? state.maintenanceCapabilities;
-+        const updateChecksDisabled =
-+          typeof nextSettings === "object" &&
-+          nextSettings !== null &&
-+          "enableProviderUpdateChecks" in nextSettings &&
-+          (nextSettings as { readonly enableProviderUpdateChecks?: unknown })
-+            .enableProviderUpdateChecks === false;
-+        const versionAdvisory = resolveCarriedVersionAdvisory({
-+          previous: state.snapshot,
-+          next: probedSnapshot,
-+          previousCapabilities: state.maintenanceCapabilities,
-+          nextCapabilities: options?.maintenanceCapabilities,
-+          updateChecksDisabled,
-+        });
++        const versionAdvisory =
++          input.enrichSnapshot === undefined
++            ? probedSnapshot.versionAdvisory
++            : resolveCarriedVersionAdvisory({
++                previous: state.snapshot,
++                next: probedSnapshot,
++                previousCapabilities: state.maintenanceCapabilities,
++                nextCapabilities: resolvedMaintenanceCapabilities,
++                previousIdentity: state.installationIdentity,
++                nextIdentity: resolvedInstallationIdentity,
++                updateChecksDisabled,
++              });
 +        const carriedAdvisory =
 +          probedSnapshot.versionAdvisory === undefined && versionAdvisory !== undefined;
 +        const snapshot = withVersionAdvisory(
@@ -718,13 +1155,14 @@ index 33a82733..bd5eec90 100644
 +            enrichmentGeneration: generation,
 +            usageAuthLabel,
 +            checked: true,
-+            maintenanceCapabilities: nextMaintenanceCapabilities,
++            maintenanceCapabilities: resolvedMaintenanceCapabilities,
++            installationIdentity: resolvedInstallationIdentity,
 +            carriedAdvisory,
 +          },
          ] as const;
        },
      );
-@@ -244,8 +414,13 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+@@ -244,8 +530,13 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
      yield* restartSnapshotEnrichment(nextSettings, nextSnapshot, nextGeneration);
      return nextSnapshot;
    });
@@ -740,7 +1178,7 @@ index 33a82733..bd5eec90 100644
  
    // Providers call this on every token-usage tick, usually without changing the snapshot.
    const applyUsageLimits: ManagedServerProvider["applyUsageLimits"] = Effect.fnUntraced(
-@@ -286,9 +461,14 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+@@ -286,9 +577,14 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
      },
    );
  
@@ -757,7 +1195,7 @@ index 33a82733..bd5eec90 100644
    });
  
    const refreshUsage = Effect.fn("ManagedServerProvider.refreshUsage")(function* () {
-@@ -457,7 +637,11 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+@@ -457,7 +753,11 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
      isAwaitingFirstCheck: Ref.get(snapshotStateRef).pipe(Effect.map((state) => !state.checked)),
      refresh: input
        .resolveMaintenance({ fresh: true })
@@ -771,13 +1209,14 @@ index 33a82733..bd5eec90 100644
      refreshUsage: refreshUsage(),
      get streamChanges() {
 diff --git a/packages/provider-pi/src/server/driver.test.ts b/packages/provider-pi/src/server/driver.test.ts
-index 974ea0b7..225af1dd 100644
+index 974ea0b7..fc8d5c6d 100644
 --- a/packages/provider-pi/src/server/driver.test.ts
 +++ b/packages/provider-pi/src/server/driver.test.ts
-@@ -1,8 +1,11 @@
+@@ -1,17 +1,23 @@
  import * as NodeServices from "@effect/platform-node/NodeServices";
  import { assert, it } from "@effect/vitest";
- import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts";
+-import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts";
++import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
 +import * as HostProcess from "@t3tools/shared/HostProcess";
  import * as Deferred from "effect/Deferred";
  import * as Effect from "effect/Effect";
@@ -786,7 +1225,19 @@ index 974ea0b7..225af1dd 100644
  import * as Layer from "effect/Layer";
  import * as Queue from "effect/Queue";
  import * as Schema from "effect/Schema";
-@@ -260,4 +263,81 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
+ import * as Sink from "effect/Sink";
+ import * as Stream from "effect/Stream";
++import * as TestClock from "effect/testing/TestClock";
+ import * as HttpClient from "effect/http/HttpClient";
++import * as HttpClientResponse from "effect/http/HttpClientResponse";
+ import * as ChildProcess from "effect/process/ChildProcess";
+ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+ 
++import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+ import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
+ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+@@ -260,4 +266,204 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
          );
        }),
    );
@@ -867,9 +1318,132 @@ index 974ea0b7..225af1dd 100644
 +        }),
 +      ),
 +  );
++
++  it.effect(
++    "clears stale external pi advisory immediately on automatic refresh when a same-version symlink switches to bundled pi without extra network calls",
++    () =>
++      Effect.scoped(
++        Effect.gen(function* () {
++          const fs = yield* FileSystem.FileSystem;
++          const path = yield* Path.Path;
++          const root = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-pi-switch-" });
++          const makeExec = (filePath: string) =>
++            Effect.gen(function* () {
++              yield* fs.makeDirectory(path.dirname(filePath), { recursive: true });
++              yield* fs.writeFileString(filePath, "#!/bin/sh\nexit 0\n");
++              yield* fs.chmod(filePath, 0o755);
++            });
++          const bundledBin = path.join(root, "resources", "runtime", "pi", "pi");
++          const externalBin = path.join(root, "external", "bin", "pi");
++          const linkBin = path.join(root, "links", "pi");
++          yield* makeExec(bundledBin);
++          yield* makeExec(externalBin);
++          yield* fs.makeDirectory(path.dirname(linkBin), { recursive: true });
++          yield* fs.symlink(externalBin, linkBin);
++
++          const { spawner } = yield* makePiSpawner();
++          let httpRequests = 0;
++          const httpClient = HttpClient.make((request) => {
++            httpRequests += 1;
++            return Effect.succeed(
++              HttpClientResponse.fromWeb(request, Response.json({ version: "1.2.0" })),
++            );
++          });
++          const latestVersions = yield* ProviderLatestVersions.make();
++          const serverReady = yield* Deferred.make<void>();
++          const hostSettings = { ...DEFAULT_SERVER_SETTINGS, enableProviderUpdateChecks: true };
++          const host = ProviderHost.ProviderHost.of({
++            awaitServerReady: Deferred.await(serverReady),
++            paths: {
++              cwd: root,
++              baseDir: root,
++              stateDir: path.join(root, "userdata"),
++              providerStatusCacheDir: path.join(root, "caches"),
++              attachmentsDir: path.join(root, "attachments"),
++            },
++            settings: {
++              get: Effect.succeed(hostSettings),
++              withSnapshot: (use) => use(hostSettings),
++              changes: Stream.empty,
++              subscribe: Effect.succeed(Stream.empty),
++            },
++            shouldRunBackgroundWork: () => Effect.succeed(true),
++            resolveAttachmentPath: () => null,
++            credentials: () => Effect.die("unused"),
++          });
++          const instance = yield* PiDriver.create({
++            instanceId: ProviderInstanceId.make("pi-symlink"),
++            displayName: "Pi Symlink",
++            accentColor: undefined,
++            environment: [],
++            enabled: true,
++            config: { enabled: true, binaryPath: linkBin, launchArgs: "", customModels: [] },
++          }).pipe(
++            Effect.provideService(ProviderHost.ProviderHost, host),
++            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
++            Effect.provideService(HttpClient.HttpClient, httpClient),
++            Effect.provideService(ProviderLatestVersions.ProviderLatestVersions, latestVersions),
++            Effect.provideService(HostProcess.Environment, {
++              PATH: "",
++              XTWORK_PI_BINARY: bundledBin,
++            }),
++          );
++
++          const changes = yield* Queue.unbounded<ServerProvider>();
++          yield* instance.snapshot.streamChanges.pipe(
++            Stream.runForEach((snapshot) => Queue.offer(changes, snapshot).pipe(Effect.asVoid)),
++            Effect.forkScoped,
++          );
++          yield* Effect.yieldNow;
++          yield* Deferred.succeed(serverReady, undefined);
++
++          const coldBase = yield* Queue.take(changes);
++          assert.strictEqual(coldBase.versionAdvisory, undefined);
++          const coldEnriched = yield* Queue.take(changes);
++          assert.strictEqual(coldEnriched.versionAdvisory?.status, "behind_latest");
++          assert.strictEqual(coldEnriched.versionAdvisory?.canUpdate, true);
++          assert.strictEqual(httpRequests, 1);
++
++          yield* TestClock.adjust("5 minutes");
++          const sameAutoBase = yield* Queue.take(changes);
++          const sameAutoEnriched = yield* Queue.take(changes);
++          assert.strictEqual(sameAutoBase.versionAdvisory?.status, "behind_latest");
++          assert.strictEqual(sameAutoBase.versionAdvisory?.canUpdate, true);
++          assert.strictEqual(sameAutoEnriched.versionAdvisory?.status, "behind_latest");
++          assert.strictEqual(httpRequests, 1);
++
++          yield* TestClock.adjust("1 second");
++          const sameManual = yield* instance.snapshot.refresh;
++          const sameManualBase = yield* Queue.take(changes);
++          const sameManualEnriched = yield* Queue.take(changes);
++          assert.strictEqual(sameManual.versionAdvisory?.status, "behind_latest");
++          assert.strictEqual(sameManualBase.versionAdvisory?.status, "behind_latest");
++          assert.strictEqual(sameManualEnriched.versionAdvisory?.status, "behind_latest");
++          assert.strictEqual(httpRequests, 1);
++
++          yield* fs.remove(linkBin);
++          yield* fs.symlink(bundledBin, linkBin);
++
++          yield* TestClock.adjust("5 minutes");
++          const switchedBase = yield* Queue.take(changes);
++          const switchedEnriched = yield* Queue.take(changes);
++          assert.strictEqual(switchedBase.versionAdvisory, undefined);
++          assert.strictEqual(switchedEnriched.versionAdvisory?.status, "unknown");
++          assert.strictEqual(switchedEnriched.versionAdvisory?.latestVersion, null);
++          assert.strictEqual(switchedEnriched.versionAdvisory?.canUpdate, false);
++          assert.strictEqual(switchedEnriched.versionAdvisory?.updateCommand, null);
++          assert.strictEqual(httpRequests, 1);
++
++          const bundledCaps = yield* instance.snapshot.resolveMaintenance({ fresh: true });
++          assert.isNull(bundledCaps.update);
++          assert.isNull(bundledCaps.packageName);
++          assert.isNull(bundledCaps.latestVersion);
++        }),
++      ),
++  );
  });
 diff --git a/packages/provider-pi/src/server/driver.ts b/packages/provider-pi/src/server/driver.ts
-index 4190e1d6..749bfcaf 100644
+index 4190e1d6..531abefe 100644
 --- a/packages/provider-pi/src/server/driver.ts
 +++ b/packages/provider-pi/src/server/driver.ts
 @@ -1,5 +1,7 @@
@@ -880,9 +1454,11 @@ index 4190e1d6..749bfcaf 100644
  import { PiSettings } from "../settings.ts";
  import * as Effect from "effect/Effect";
  import * as FileSystem from "effect/FileSystem";
-@@ -32,6 +34,9 @@ import {
+@@ -31,7 +33,11 @@ import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/
+ import {
    makeCachedProviderMaintenanceResolution,
    makePackageManagedProviderMaintenanceResolver,
++  resolveProviderBinaryIdentityEffect,
    resolveProviderMaintenanceCapabilitiesEffect,
 +  type ProviderMaintenanceCapabilities,
 +  type ProviderMaintenanceCapabilitiesResolver,
@@ -890,7 +1466,7 @@ index 4190e1d6..749bfcaf 100644
  } from "@t3tools/provider-core/server/maintenanceResolver";
  import {
    haveProviderSnapshotSettingsChanged,
-@@ -42,6 +47,7 @@ import {
+@@ -42,6 +48,7 @@ import {
  const decodePiSettings = Schema.decodeSync(PiSettings);
  
  const DRIVER_KIND = ProviderDriverKind.make("pi");
@@ -898,7 +1474,7 @@ index 4190e1d6..749bfcaf 100644
  const UPDATE = makePackageManagedProviderMaintenanceResolver({
    provider: DRIVER_KIND,
    npmPackageName: "@earendil-works/pi-coding-agent",
-@@ -49,6 +55,66 @@ const UPDATE = makePackageManagedProviderMaintenanceResolver({
+@@ -49,6 +56,66 @@ const UPDATE = makePackageManagedProviderMaintenanceResolver({
    nativeUpdate: { args: ["update", "--self"] },
  });
  
@@ -965,7 +1541,7 @@ index 4190e1d6..749bfcaf 100644
  export type PiDriverEnv =
    | PiAdapterV2DriverEnv
    | ProviderHost.ProviderHost
-@@ -99,7 +165,11 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
+@@ -99,7 +166,11 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
      const host = yield* ProviderHost.ProviderHost;
      // Pi runs extensions' session_start in its cwd; the server's cwd is $HOME on packaged desktop.
      const probeCwd = pathService.join(host.paths.providerStatusCacheDir, "pi-status-probe");
@@ -978,7 +1554,7 @@ index 4190e1d6..749bfcaf 100644
      const continuationIdentity = defaultProviderContinuationIdentity({
        driverKind: DRIVER_KIND,
        instanceId,
-@@ -111,8 +181,13 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
+@@ -111,8 +182,20 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
        continuationGroupKey: continuationIdentity.continuationKey,
      });
      const effectiveConfig = { ...config, enabled } satisfies PiSettings;
@@ -987,9 +1563,32 @@ index 4190e1d6..749bfcaf 100644
 +      bundledPiBinaryPath: configuredBundledPiBinaryPath,
 +      cwd: host.paths.cwd,
 +    });
++    const resolveBinaryIdentity = resolveProviderBinaryIdentityEffect({
++      binaryPath: effectiveConfig.binaryPath,
++      env: processEnv,
++    }).pipe(
++      Effect.provideService(FileSystem.FileSystem, fileSystem),
++      Effect.provideService(Path.Path, pathService),
++    );
      const resolveMaintenance = yield* makeCachedProviderMaintenanceResolution(
 -      resolveProviderMaintenanceCapabilitiesEffect(UPDATE, {
 +      resolveProviderMaintenanceCapabilitiesEffect(maintenanceResolver, {
          binaryPath: effectiveConfig.binaryPath,
          env: processEnv,
        }).pipe(
+@@ -120,6 +203,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
+         Effect.provideService(FileSystem.FileSystem, fileSystem),
+         Effect.provideService(Path.Path, pathService),
+       ),
++      resolveBinaryIdentity,
+     );
+ 
+     const orchestrationAdapter = yield* PiAdapterV2Driver.create({
+@@ -154,6 +238,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
+     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
+     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<PiSettings>>({
+       resolveMaintenance,
++      resolveInstallationIdentity: resolveBinaryIdentity,
+       getSettings: snapshotSettings.getSettings,
+       streamSettings: snapshotSettings.streamSettings,
+       haveSettingsChanged: haveProviderSnapshotSettingsChanged,

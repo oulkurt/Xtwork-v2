@@ -18,8 +18,10 @@
 ### 2.1 单一负责人维护临时版本结论
 
 - **`packages/provider-core/src/server/managedProvider.ts` 作为临时 `versionAdvisory` 保护的唯一负责人**：
-  - 仅在同 `instanceId`、同 `driver`、刷新前后均 `enabled && installed`、有效安装版本（`installedVersion ?? version`）一致且与旧建议的 `currentVersion` 一致、安装维护能力未变更、且未关闭 `enableProviderUpdateChecks` 时，在异步富化尚未返回前延续上一次有效 `versionAdvisory`。
-  - 发生版本变更、禁用、卸载、切换安装路径/包管理器（由 `refresh` 的 `resolveMaintenance({ fresh: true })` 对比得出）或关闭 `enableProviderUpdateChecks` 时，立即清空临时结论，不继承陈旧建议。
+  - 仅在同 `instanceId`、同 `driver`、刷新前后均 `enabled && installed`、有效安装版本（`installedVersion ?? version`）一致且与旧建议的 `currentVersion` 一致、安装身份与维护能力（含 `latestVersionCacheKey`）未变更、且未关闭 `enableProviderUpdateChecks` 时，在异步富化尚未返回前延续上一次有效 `versionAdvisory`。
+  - 覆盖手动 `refresh`、定时 `refreshOnInterval`、设置流 `streamSettings`（含 `checkProviderOnSettingsChange === false` 提前清空分支）、`refreshUsage` 与冷启动基线回填全链路：仅在确需继承临时建议时调用非 `fresh` 的 `resolveMaintenance()` 与可选 `resolveInstallationIdentity` 校验安装身份，冷启动首帧不阻塞就绪快照发布，空闲刷新不触发重复联网查询（保留 `ProviderLatestVersions`、`ClaudeMaintenance` 与 `MuseDriver` 缓存语义）。
+  - `makeCachedProviderMaintenanceResolution` 支持可选 `resolveKey`（`resolveProviderBinaryIdentityEffect` 按规范 `resolvedCommandPath + realPath` 生成本地无联网键），`PiDriver` 与 `CodexDriver` 在同一安装下命中 1 小时缓存、零额外进程/联网开销，一旦软链接或 `PATH` 目标切换（例如外部同版 Pi 切至随包 Pi）则立即失效旧缓存并重判维护能力，不再残留至缓存过期。
+  - 发生版本变更、禁用、卸载、切换安装路径/包管理器或关闭 `enableProviderUpdateChecks` 时，立即清空临时结论，不继承陈旧建议。
   - 若当次异步 `enrichSnapshot` 抛错或结束时未发布新结论，主动落盘明确的终态 `unknown`（`status: "unknown", latestVersion: null`），既不保留旧的 `behind_latest`，也不误判为 `current`（已最新）。
   - 刷新与富化按 `enrichmentGeneration` 严格隔离，乱序到达的旧世代富化结果被直接丢弃。
 - **`apps/server/src/provider/ProviderRegistry.ts` 保持薄合并层**：
@@ -74,7 +76,7 @@
 node scripts/prepare.mjs
 (cd .build/t3code/packages/provider-core && pnpm run typecheck && pnpm exec vp test run src/server/managedProvider.test.ts)
 (cd .build/t3code/packages/provider-pi && pnpm run typecheck && pnpm exec vp test run src/server/driver.test.ts src/server/status.test.ts)
-(cd .build/t3code/apps/server && pnpm run typecheck && pnpm exec vp test run src/provider/ProviderRegistry.test.ts src/provider/providerMaintenanceRunner.test.ts)
+(cd .build/t3code/apps/server && pnpm run typecheck && pnpm exec vp test run src/provider/ProviderRegistry.test.ts src/provider/providerMaintenanceRunner.test.ts src/provider/Drivers/ClaudeMaintenance.test.ts src/provider/Drivers/CodexDriver.test.ts)
 (cd .build/t3code/apps/web && pnpm exec vp run typecheck && pnpm exec vp test run src/components/ProviderUpdateLaunchNotification.logic.test.ts src/components/sidebar/updateEverything.logic.test.ts src/components/ProviderUpdatesAction.browser.test.tsx src/components/sidebar/SidebarUpdatePill.browser.test.tsx)
 node scripts/check-all.mjs
 node scripts/check-repo-invariants.mjs --diff HEAD
