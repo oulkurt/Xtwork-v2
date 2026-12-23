@@ -89,25 +89,6 @@
   animation: xtwork-feedback-tray-in 180ms var(--xtwork-ease-out) both;
 }
 
-.xtwork-feedback-scroll {
-  scrollbar-width: thin;
-  scrollbar-color: var(--app-scrollbar-thumb) transparent;
-}
-
-.xtwork-feedback-scroll::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
-}
-
-.xtwork-feedback-scroll::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.xtwork-feedback-scroll::-webkit-scrollbar-thumb {
-  background: var(--app-scrollbar-thumb);
-  border-radius: 9999px;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .xtwork-feedback-press:not([data-slot="button"]):not([aria-haspopup]),
   .xtwork-feedback-card {

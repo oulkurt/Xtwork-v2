@@ -1,0 +1,309 @@
+diff --git a/apps/web/src/components/ui/autocomplete.tsx b/apps/web/src/components/ui/autocomplete.tsx
+index 32e85eb7..d82c1af2 100644
+--- a/apps/web/src/components/ui/autocomplete.tsx
++++ b/apps/web/src/components/ui/autocomplete.tsx
+@@ -191,7 +191,7 @@ function AutocompleteEmpty({ className, ...props }: AutocompletePrimitive.Empty.
+ function AutocompleteList({ className, ...props }: AutocompletePrimitive.List.Props) {
+   return (
+     // A flex column lets the viewport shrink with a height-capped parent instead of overflowing it.
+-    <ScrollArea className="flex flex-col" scrollbarGutter scrollFade>
++    <ScrollArea className="flex flex-col" scrollbarGutter scrollFade viewportLane="menu">
+       <AutocompletePrimitive.List
+         className={cn("not-empty:scroll-py-1 not-empty:p-1", className)}
+         data-slot="autocomplete-list"
+diff --git a/apps/web/src/components/ui/combobox.tsx b/apps/web/src/components/ui/combobox.tsx
+index b83277c1..494f0444 100644
+--- a/apps/web/src/components/ui/combobox.tsx
++++ b/apps/web/src/components/ui/combobox.tsx
+@@ -228,7 +228,7 @@ function ComboboxEmpty({ className, ...props }: ComboboxPrimitive.Empty.Props) {
+ 
+ function ComboboxList({ className, ...props }: ComboboxPrimitive.List.Props) {
+   return (
+-    <ScrollArea scrollbarGutter scrollFade>
++    <ScrollArea scrollbarGutter scrollFade viewportLane="menu">
+       <ComboboxPrimitive.List
+         className={cn("not-empty:scroll-py-1 not-empty:px-1 not-empty:py-1", className)}
+         data-slot="combobox-list"
+diff --git a/apps/web/src/components/ui/menu.tsx b/apps/web/src/components/ui/menu.tsx
+index 51b3eae8..0d09cc20 100644
+--- a/apps/web/src/components/ui/menu.tsx
++++ b/apps/web/src/components/ui/menu.tsx
+@@ -64,7 +64,7 @@ function MenuPopup({
+           data-slot="menu-popup"
+           {...props}
+         >
+-          <div className="max-h-(--available-height) w-full overflow-y-auto p-1">{children}</div>
++          <div data-xtwork-scroll-lane="menu" className="max-h-(--available-height) w-full overflow-y-auto p-1">{children}</div>
+         </MenuPrimitive.Popup>
+       </MenuPrimitive.Positioner>
+     </MenuPrimitive.Portal>
+diff --git a/apps/web/src/components/ui/scroll-area.tsx b/apps/web/src/components/ui/scroll-area.tsx
+index a2b3cf39..1c40b095 100644
+--- a/apps/web/src/components/ui/scroll-area.tsx
++++ b/apps/web/src/components/ui/scroll-area.tsx
+@@ -1,4 +1,4 @@
+-import { ScrollArea as ScrollAreaPrimitive } from "@base-ui/react/scroll-area";
++import type { ComponentProps } from "react";
+ 
+ import { cn } from "~/lib/utils";
+ 
+@@ -24,13 +24,16 @@ function ScrollArea({
+   children,
+   scrollFade = false,
+   scrollFadePadding = true,
+-  scrollbarGutter = false,
+-  hideScrollbars = false,
++  scrollbarGutter: _scrollbarGutter = false,
++  hideScrollbars: _hideScrollbars = false,
+   chainVerticalScroll = false,
+   radius = "inherit",
+   viewportTabIndex,
++  viewportLane,
++  viewportHeadings = false,
++  viewportGroups = false,
+   ...props
+-}: ScrollAreaPrimitive.Root.Props & {
++}: ComponentProps<"div"> & {
+   scrollFade?: boolean;
+   scrollFadePadding?: boolean;
+   scrollbarGutter?: boolean;
+@@ -38,18 +41,26 @@ function ScrollArea({
+   chainVerticalScroll?: boolean;
+   radius?: "inherit" | "none";
+   viewportTabIndex?: number;
++  viewportLane?: "menu";
++  viewportHeadings?: boolean;
++  viewportGroups?: boolean;
+ }) {
+   return (
+-    <ScrollAreaPrimitive.Root
++    <div
+       className={cn(
+         "relative size-full min-h-0 overflow-hidden",
+         radius === "none" ? "rounded-none" : "rounded-[inherit]",
+         className,
+       )}
++      data-slot="scroll-area"
+       {...props}
+     >
+-      <ScrollAreaPrimitive.Viewport
++      <div
+         {...(viewportTabIndex === undefined ? {} : { tabIndex: viewportTabIndex })}
++        data-auto-tab={viewportTabIndex === undefined ? "" : undefined}
++        data-xtwork-scroll-lane={viewportLane}
++        data-xtwork-scroll-headings={viewportHeadings ? "auto" : undefined}
++        data-xtwork-scroll-groups={viewportGroups ? "auto" : undefined}
+         className={cn(
+           "h-full max-h-[inherit] overflow-auto overscroll-contain rounded-[inherit] outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background data-has-overflow-x:overscroll-x-contain",
+           chainVerticalScroll && "overscroll-y-auto",
+@@ -57,46 +68,13 @@ function ScrollArea({
+             "mask-t-from-[calc(100%-min(var(--fade-size),var(--scroll-area-overflow-y-start)))] mask-b-from-[calc(100%-min(var(--fade-size),var(--scroll-area-overflow-y-end)))] mask-l-from-[calc(100%-min(var(--fade-size),var(--scroll-area-overflow-x-start)))] mask-r-from-[calc(100%-min(var(--fade-size),var(--scroll-area-overflow-x-end)))] focus-visible:mask-none [--fade-size:1.5rem]",
+           scrollFade && scrollFadePadding && "scroll-p-[var(--fade-size)]",
+           scrollFade && !scrollFadePadding && "has-focus-visible:mask-none",
+-          scrollbarGutter && "scrollbar-gutter-stable",
+-          hideScrollbars &&
+-            "[-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+         )}
+         data-slot="scroll-area-viewport"
+       >
+         {children}
+-      </ScrollAreaPrimitive.Viewport>
+-      {!hideScrollbars && (
+-        <>
+-          <ScrollBar orientation="vertical" />
+-          <ScrollBar orientation="horizontal" />
+-          <ScrollAreaPrimitive.Corner data-slot="scroll-area-corner" />
+-        </>
+-      )}
+-    </ScrollAreaPrimitive.Root>
+-  );
+-}
+-
+-function ScrollBar({
+-  className,
+-  orientation = "vertical",
+-  ...props
+-}: ScrollAreaPrimitive.Scrollbar.Props) {
+-  return (
+-    <ScrollAreaPrimitive.Scrollbar
+-      className={cn(
+-        "flex opacity-0 transition-opacity delay-300 data-[orientation=horizontal]:mx-1 data-[orientation=horizontal]:mb-px data-[orientation=horizontal]:h-1.5 data-[orientation=vertical]:my-1 data-[orientation=vertical]:mr-px data-[orientation=vertical]:w-1.5 data-[orientation=horizontal]:flex-col data-hovering:opacity-100 data-scrolling:opacity-100 data-hovering:delay-0 data-scrolling:delay-0 data-hovering:duration-100 data-scrolling:duration-100",
+-        className,
+-      )}
+-      data-slot="scroll-area-scrollbar"
+-      orientation={orientation}
+-      {...props}
+-    >
+-      <ScrollAreaPrimitive.Thumb
+-        className="relative flex-1 rounded-full bg-[var(--app-scrollbar-thumb)] transition-colors hover:bg-[var(--app-scrollbar-thumb-hover)]"
+-        data-slot="scroll-area-thumb"
+-      />
+-    </ScrollAreaPrimitive.Scrollbar>
++      </div>
++    </div>
+   );
+ }
+ 
+-export { getVirtualizedScrollFadeClassName, ScrollArea, ScrollBar };
++export { getVirtualizedScrollFadeClassName, ScrollArea };
+diff --git a/apps/web/src/components/ui/select.tsx b/apps/web/src/components/ui/select.tsx
+index ded58e13..8dd6d1d6 100644
+--- a/apps/web/src/components/ui/select.tsx
++++ b/apps/web/src/components/ui/select.tsx
+@@ -149,6 +149,7 @@ function SelectPopup({
+             <SelectPrimitive.List
+               className={cn("max-h-(--available-height) overflow-y-auto p-1", className)}
+               data-slot="select-list"
++              data-xtwork-scroll-lane="menu"
+             >
+               {children}
+             </SelectPrimitive.List>
+diff --git a/apps/web/src/index.css b/apps/web/src/index.css
+index afd4dad8..4bf43a7b 100644
+--- a/apps/web/src/index.css
++++ b/apps/web/src/index.css
+@@ -521,13 +521,12 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
+       rgb(0 0 0 / 96%) 82%,
+       black 100%
+     ),
+-    linear-gradient(black, black), linear-gradient(black, black);
+-  -webkit-mask-position: top, bottom, right;
++    linear-gradient(black, black);
++  -webkit-mask-position: top, bottom;
+   -webkit-mask-repeat: no-repeat;
+   -webkit-mask-size:
+     100% calc(var(--workspace-titlebar-scroll-fade-height) + 1px),
+-    100% calc(100% - var(--workspace-titlebar-scroll-fade-height)),
+-    var(--app-scrollbar-width) 100%;
++    100% calc(100% - var(--workspace-titlebar-scroll-fade-height));
+   mask-image:
+     linear-gradient(
+       to bottom,
+@@ -539,31 +538,17 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
+       rgb(0 0 0 / 96%) 82%,
+       black 100%
+     ),
+-    linear-gradient(black, black), linear-gradient(black, black);
+-  mask-position: top, bottom, right;
++    linear-gradient(black, black);
++  mask-position: top, bottom;
+   mask-repeat: no-repeat;
+   mask-size:
+     100% calc(var(--workspace-titlebar-scroll-fade-height) + 1px),
+-    100% calc(100% - var(--workspace-titlebar-scroll-fade-height)),
+-    var(--app-scrollbar-width) 100%;
++    100% calc(100% - var(--workspace-titlebar-scroll-fade-height));
+ }
+ 
+-/* Virtualizers own their native scroll element, so they cannot use ScrollArea's
+-   viewport fade. Keep the scrollbar lane opaque while sharing the same fade
+-   contract across those lists. */
+ @utility virtualized-scroll-fade {
+-  -webkit-mask-image: var(--virtualized-scroll-fade-mask), linear-gradient(black, black);
+-  mask-image: var(--virtualized-scroll-fade-mask), linear-gradient(black, black);
+-  -webkit-mask-position: left, right;
+-  mask-position: left, right;
+-  -webkit-mask-repeat: no-repeat;
+-  mask-repeat: no-repeat;
+-  -webkit-mask-size:
+-    calc(100% - var(--app-scrollbar-width)) 100%,
+-    var(--app-scrollbar-width) 100%;
+-  mask-size:
+-    calc(100% - var(--app-scrollbar-width)) 100%,
+-    var(--app-scrollbar-width) 100%;
++  -webkit-mask-image: var(--virtualized-scroll-fade-mask);
++  mask-image: var(--virtualized-scroll-fade-mask);
+ }
+ 
+ /* Stage-channel art needs a mask and pseudo-element gradient, so keep the
+@@ -1984,24 +1969,6 @@ code {
+   -webkit-app-region: no-drag;
+ }
+ 
+-/* Keep parent scrollbar styles off iframe owners to avoid WebKit resize loops: https://webkit.org/b/324485 */
+-:where(:not(iframe))::-webkit-scrollbar {
+-  width: var(--app-scrollbar-width);
+-}
+-
+-:where(:not(iframe))::-webkit-scrollbar-track {
+-  background: transparent;
+-}
+-
+-:where(:not(iframe))::-webkit-scrollbar-thumb {
+-  background: var(--app-scrollbar-thumb);
+-  border-radius: 3px;
+-}
+-
+-:where(:not(iframe))::-webkit-scrollbar-thumb:hover {
+-  background: var(--app-scrollbar-thumb-hover);
+-}
+-
+ /* Chat markdown rendering */
+ 
+ .chat-markdown > :first-child {
+@@ -2326,8 +2293,6 @@ code {
+   border-radius: 0.5rem;
+   background: var(--muted);
+   padding: 0.8rem 0.9rem;
+-  scrollbar-width: thin;
+-  scrollbar-color: color-mix(in srgb, var(--contrast-border) 78%, transparent) transparent;
+ }
+ 
+ .chat-markdown pre code {
+@@ -2336,15 +2301,6 @@ code {
+   padding: 0;
+ }
+ 
+-.chat-markdown pre::-webkit-scrollbar {
+-  height: var(--app-scrollbar-width);
+-}
+-
+-.chat-markdown pre::-webkit-scrollbar-thumb {
+-  border-radius: 999px;
+-  background: color-mix(in srgb, var(--contrast-border) 78%, transparent);
+-}
+-
+ :is(.chat-markdown, .composer-tiptap) .chat-markdown-codeblock-header {
+   color: color-mix(in srgb, var(--contrast-foreground) 72%, transparent);
+ }
+@@ -2461,15 +2417,6 @@ code {
+   max-width: none;
+ }
+ 
+-/* Keep overflow discoverable when the edge fade falls between columns. */
+-.chat-markdown
+-  .chat-markdown-table-container
+-  [data-slot="scroll-area-scrollbar"][data-orientation="horizontal"] {
+-  opacity: 1;
+-  --app-scrollbar-thumb: color-mix(in srgb, var(--muted-foreground) 60%, transparent);
+-  --app-scrollbar-thumb-hover: color-mix(in srgb, var(--muted-foreground) 80%, transparent);
+-}
+-
+ :root {
+   --diff-addition: var(--success);
+   --diff-deletion: var(--destructive);
+diff --git a/apps/web/src/main.tsx b/apps/web/src/main.tsx
+index 119f2b6e..14161ca7 100644
+--- a/apps/web/src/main.tsx
++++ b/apps/web/src/main.tsx
+@@ -5,9 +5,11 @@ import "@fontsource-variable/inter";
+ import "./index.css";
+ import "./components/xtwork/xtworkMotion.css";
+ import "./components/xtwork/xtworkMaterials.css";
++import "./components/xtwork/xtworkScrollbars.css";
+ 
+ import { hasCloudPublicConfig } from "./cloud/publicConfig";
+ import { hydrateXtworkVisualMaterials } from "./components/xtwork/xtworkVisualMaterials";
++import { installXtworkScrollbars } from "./components/xtwork/xtworkScrollbars";
+ import { toastManager } from "./components/ui/toast";
+ import { isElectron } from "./env";
+ import { startAppServices } from "./appInit";
+@@ -24,6 +26,8 @@ import { whenLocaleReady } from "./i18n/runtime";
+ import { reloadOnceForChunkLoadError } from "./lib/chunkReloadGuard";
+ 
+ hydrateXtworkVisualMaterials();
++const disposeXtworkScrollbars = installXtworkScrollbars();
++import.meta.hot?.dispose(disposeXtworkScrollbars);
+ 
+ const clerkPublishableKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined;
+ 

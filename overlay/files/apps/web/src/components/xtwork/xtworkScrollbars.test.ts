@@ -1,0 +1,116 @@
+import { describe, expect, it } from "vite-plus/test";
+import {
+  computeLandmarkWidth,
+  computeStickyHorizontalGeometry,
+  computeThumbMetrics,
+  extractWordBoundarySnippet,
+  resolveActiveLandmarkIndex,
+  smoothThumbLength,
+} from "./xtworkScrollbars";
+
+describe("xtworkScrollbars core calculations", () => {
+  it("clamps thumb length between 32px and 40% and prevents negative travel on short tracks", () => {
+    const longDoc = computeThumbMetrics({
+      clientSize: 500,
+      scrollSize: 50000,
+      scrollPos: 25000,
+      trackLength: 400,
+    });
+    expect(longDoc.needed).toBe(true);
+    expect(longDoc.targetLength).toBe(32);
+    expect(longDoc.maxTravel).toBe(368);
+
+    const shortOverflow = computeThumbMetrics({
+      clientSize: 400,
+      scrollSize: 480,
+      scrollPos: 40,
+      trackLength: 300,
+    });
+    expect(shortOverflow.needed).toBe(true);
+    expect(shortOverflow.targetLength).toBeCloseTo(120, 4);
+    expect(shortOverflow.offset).toBeCloseTo(90, 4);
+
+    const tinyTrack = computeThumbMetrics({
+      clientSize: 40,
+      scrollSize: 400,
+      scrollPos: 200,
+      trackLength: 20,
+    });
+    expect(tinyTrack.needed).toBe(true);
+    expect(tinyTrack.targetLength).toBe(20);
+    expect(tinyTrack.maxTravel).toBe(0);
+    expect(tinyTrack.offset).toBe(0);
+
+    const noOverflow = computeThumbMetrics({
+      clientSize: 400,
+      scrollSize: 400,
+      scrollPos: 0,
+      trackLength: 394,
+    });
+    expect(noOverflow.needed).toBe(false);
+  });
+
+  it("smooths thumb length exponentially with 1 - exp(-14 * dt) and snaps under reduced motion", () => {
+    const dt = 0.016;
+    const expected = 40 + (120 - 40) * (1 - Math.exp(-14 * dt));
+    expect(smoothThumbLength(40, 120, dt, false)).toBeCloseTo(expected, 5);
+    expect(smoothThumbLength(40, 120, dt, true)).toBe(120);
+    expect(smoothThumbLength(119.9, 120, dt, false)).toBe(120);
+  });
+
+  it("computes landmark proximity width using 6 + 20 * max(0, 1 - d/100)^1.6", () => {
+    expect(computeLandmarkWidth(0)).toBeCloseTo(26, 5);
+    expect(computeLandmarkWidth(50)).toBeCloseTo(6 + 20 * Math.pow(0.5, 1.6), 5);
+    expect(computeLandmarkWidth(100)).toBeCloseTo(6, 5);
+    expect(computeLandmarkWidth(180)).toBeCloseTo(6, 5);
+  });
+
+  it("activates the landmark matching the 30% reading line", () => {
+    const landmarks = [
+      { position: 0 },
+      { position: 420 },
+      { position: 980 },
+      { position: 1600 },
+    ];
+    expect(resolveActiveLandmarkIndex(landmarks, 100)).toBe(0);
+    expect(resolveActiveLandmarkIndex(landmarks, 420)).toBe(1);
+    expect(resolveActiveLandmarkIndex(landmarks, 979)).toBe(1);
+    expect(resolveActiveLandmarkIndex(landmarks, 1100)).toBe(2);
+    expect(resolveActiveLandmarkIndex(landmarks, 2000)).toBe(3);
+  });
+
+  it("pins sticky horizontal scrollbar 2px above visible bottom and unpins when table bottom is visible", () => {
+    const pinned = computeStickyHorizontalGeometry({
+      elRect: { top: 120, bottom: 1204, height: 1084 },
+      visibleTop: 0,
+      visibleBottom: 669,
+      trackHeight: 8,
+      insetEdge: 3,
+    });
+    expect(pinned.sticky).toBe(true);
+    expect(pinned.top).toBe(669 - 2 - 8);
+
+    const unpinned = computeStickyHorizontalGeometry({
+      elRect: { top: 120, bottom: 600, height: 480 },
+      visibleTop: 0,
+      visibleBottom: 669,
+      trackHeight: 8,
+      insetEdge: 3,
+    });
+    expect(unpinned.sticky).toBe(false);
+    expect(unpinned.top).toBe(600 - 3 - 8);
+  });
+
+  it("extracts word-boundary search context up to 30 chars before and 44 chars after", () => {
+    const sample =
+      "This is a very long introductory paragraph before the target phrase 海棠花开 in the middle of a wide table cell with trailing explanatory notes.";
+    const idx = sample.indexOf("海棠");
+    const snippet = extractWordBoundarySnippet(sample, idx, idx + 2, 30, 44);
+    expect(snippet.match).toBe("海棠");
+    expect(snippet.before.length).toBeLessThanOrEqual(31);
+    expect(snippet.after.length).toBeLessThanOrEqual(45);
+    expect(snippet.before).toBe("…before the target phrase ");
+    expect(snippet.after.endsWith("…")).toBe(true);
+    expect(snippet.after).not.toContain("notes.");
+  });
+});

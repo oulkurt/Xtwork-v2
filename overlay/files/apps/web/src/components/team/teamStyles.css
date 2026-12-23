@@ -21,25 +21,6 @@
   }
 }
 
-.xtwork-team-scroll {
-  scrollbar-width: thin;
-  scrollbar-color: var(--app-scrollbar-thumb) transparent;
-}
-
-.xtwork-team-scroll::-webkit-scrollbar {
-  width: var(--app-scrollbar-width);
-  height: var(--app-scrollbar-width);
-}
-
-.xtwork-team-scroll::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.xtwork-team-scroll::-webkit-scrollbar-thumb {
-  background: var(--app-scrollbar-thumb);
-  border-radius: 9999px;
-}
-
 @keyframes xtwork-team-fade-slide {
   from {
     opacity: 0;
