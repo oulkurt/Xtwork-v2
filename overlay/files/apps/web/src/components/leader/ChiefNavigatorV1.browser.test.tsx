@@ -46,6 +46,7 @@ import {
 } from "./leaderSidebarWorkThreads";
 import {
   isDispatchedWorkThread,
+  readLeaderDirectorySnapshot,
   resetLeaderDirectorySnapshotForTests,
   setLeaderDirectorySnapshot,
   setPrimaryLeaderState,
@@ -1990,6 +1991,81 @@ it("hides Promote to Navigator before work-task directory loads and on dispatche
   ).toBe(true);
 
   __setClientSettingsForTests(previousSettings);
+});
+
+it("keeps a new Navigator thread out of ordinary chats before open returns and after a late list response", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+  const chief = makeLeaderListItem("leader-default", "总主管", "promoted");
+  const threadId = "xtwork-leader-leader-eng-1234abcd";
+  const engineer = makeLeaderListItem("leader-eng", "研发", threadId);
+  const unbound = { ...engineer, leader: { ...engineer.leader, pinnedThreadId: null } };
+  const open = Promise.withResolvers<Response>();
+  const stale = Promise.withResolvers<void>();
+  let created = false;
+  let opening = false;
+  let refreshes = 0;
+  vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+    if (input.endsWith("/leaders/leader-eng/open-thread")) {
+      opening = true;
+      return open.promise;
+    }
+    if (input.endsWith("/leaders") && init?.method === "POST") {
+      created = true;
+      return jsonResponse({ leader: unbound.leader });
+    }
+    if (input.endsWith("/leaders")) {
+      if (!created) return jsonResponse({ leaders: [chief] });
+      const response = jsonResponse({ leaders: [chief, unbound] });
+      refreshes += 1;
+      if (refreshes === 1) await stale.promise;
+      return response;
+    }
+    return jsonResponse({});
+  });
+  const thread = (id: string, environmentId = "local") =>
+    makeThreadFixture({
+      environmentId: EnvironmentId.make(environmentId),
+      projectId: ProjectId.make("proj-scratch"),
+      id: ThreadId.make(id),
+      title: "研发",
+    });
+  const historyId = "xtwork-leader-leader-eng-00000000";
+  testEnvState.threads = [thread("ordinary"), thread("promoted"), thread(historyId)];
+  const sidebar = () => (
+    <TooltipProvider>
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>
+    </TooltipProvider>
+  );
+  await using screen = await render(sidebar());
+  const row = (id: string, env = "local") =>
+    screen.container.querySelector(`[data-thread-item="${env}:${id}"]`);
+  await screen.getByTestId("leader-create-trigger").click();
+  await screen.getByTestId("leader-create-name").fill("研发");
+  await screen.getByRole("button", { name: "创建", exact: true }).click();
+  await vi.waitFor(() => expect(opening).toBe(true));
+  expect(refreshes).toBe(1);
+  testEnvState.threads = [...testEnvState.threads, thread(threadId), thread(threadId, "remote")];
+  await screen.rerender(sidebar());
+  await expect.element(screen.getByTestId("leader-row-leader-eng")).toBeVisible();
+  expect(row("ordinary")).not.toBeNull();
+  expect(row(historyId)).not.toBeNull();
+  expect(row("promoted")).toBeNull();
+  expect(row(threadId, "remote")).not.toBeNull();
+  expect(row(threadId)).toBeNull();
+
+  await act(() => open.resolve(jsonResponse({ threadId, leader: engineer.leader })));
+  await vi.waitFor(() => expect(screen.router?.state.location.pathname).toBe(`/local/${threadId}`));
+  expect(readLeaderDirectorySnapshot().pinnedThreadIds.has(threadId)).toBe(true);
+  await act(() => stale.resolve());
+  expect(readLeaderDirectorySnapshot().pinnedThreadIds.has(threadId)).toBe(true);
+  expect(row(threadId)).toBeNull();
+  expect(row("ordinary")).not.toBeNull();
+  expect(row(historyId)).not.toBeNull();
+  expect(row(threadId, "remote")).not.toBeNull();
+  expect(screen.getByTestId("leader-row-leader-eng").query()).not.toBeNull();
 });
 
 it("renders reachable Create Chief Navigator entry in LeaderSidebarSlot when leaders list is empty", async () => {

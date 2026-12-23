@@ -32,10 +32,13 @@ import {
   type NavigatorLang,
 } from "./leaderTypes";
 import {
+  beginLeaderThreadOpen,
   fetchDispatchedWorkThreads,
+  fetchLeaderDirectory,
   fetchPrimaryLeaderState,
-  setLeaderDirectorySnapshot,
+  readLeaderDirectorySnapshot,
   setPrimaryLeaderState,
+  upsertDirectoryLeader,
   useLeaderDirectory,
 } from "./leaderDirectoryStore";
 import { createClientRequestId } from "./leaderWorkCardsStore";
@@ -55,7 +58,6 @@ import { NavigatorBotAvatar, useNavigatorAvatarPresentation } from "./NavigatorB
 
 export interface LeaderSidebarSlotProps {
   readonly onOpenThread?: (environmentId: EnvironmentId, threadId: string) => void;
-  readonly onPinnedThreadIdsChange?: (ids: ReadonlySet<string>) => void;
   readonly availableProjects?: readonly { readonly id: string; readonly title: string }[];
 }
 
@@ -285,7 +287,6 @@ function LeaderSidebarRow({
 
 export function LeaderSidebarSlot({
   onOpenThread,
-  onPinnedThreadIdsChange,
   availableProjects,
 }: LeaderSidebarSlotProps) {
   const desktop = typeof window !== "undefined" && Boolean(window.desktopBridge);
@@ -296,9 +297,7 @@ export function LeaderSidebarSlot({
   const threadShells = useQuietThreadShells();
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
-  const { primaryLeaderId } = useLeaderDirectory();
-  const [leaders, setLeaders] = useState<readonly LeaderListItem[]>([]);
-  const [hasLoaded, setHasLoaded] = useState(false);
+  const { primaryLeaderId, items: leaders, loaded: hasLoaded } = useLeaderDirectory();
   const [loadError, setLoadError] = useState("");
   const [openError, setOpenError] = useState("");
   const [openingId, setOpeningId] = useState<string | null>(null);
@@ -315,7 +314,7 @@ export function LeaderSidebarSlot({
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
   const [editingProjectLeaderId, setEditingProjectLeaderId] = useState<string | null>(null);
   const [editingProjectValue, setEditingProjectValue] = useState<string>("");
-  const lastPinnedKeyRef = useRef("");
+  const refreshAfterCreateRef = useRef(false);
   const createSubmitEpochRef = useRef(0);
   const createAsFirstPrimaryRef = useRef(false);
   const createClientRequestIdRef = useRef<string>(createClientRequestId("sidebar-primary"));
@@ -359,19 +358,6 @@ export function LeaderSidebarSlot({
 
   const createAvatarLight = isLightAvatarBodyColor(parseNavigatorAvatar(newAvatar).color);
 
-  const notifyPinnedIds = (items: readonly LeaderListItem[]) => {
-    setLeaderDirectorySnapshot(items);
-    if (!onPinnedThreadIdsChange) return;
-    const ids = items
-      .map((item) => item.leader.pinnedThreadId)
-      .filter((id): id is string => typeof id === "string" && id.length > 0)
-      .sort();
-    const key = ids.join("\0");
-    if (key === lastPinnedKeyRef.current) return;
-    lastPinnedKeyRef.current = key;
-    onPinnedThreadIdsChange(new Set(ids));
-  };
-
   useEffect(() => {
     if (!desktop) return;
     const controller = new AbortController();
@@ -401,25 +387,27 @@ export function LeaderSidebarSlot({
         timer = undefined;
       }
       inFlight = true;
+      const afterCreate = refreshAfterCreateRef.current;
+      refreshAfterCreateRef.current = false;
       try {
-        const res = await leaderRequest<{ leaders?: LeaderListItem[] }>("leaders", undefined, controller.signal);
-        if (!controller.signal.aborted && Array.isArray(res.leaders)) {
-          setLeaders(res.leaders);
-          setHasLoaded(true);
-          notifyPinnedIds(res.leaders);
-          setLoadError("");
-        }
+        await fetchLeaderDirectory(controller.signal);
         if (!controller.signal.aborted) {
+          setLoadError("");
           void fetchPrimaryLeaderState(controller.signal).catch(() => undefined);
           void fetchDispatchedWorkThreads(controller.signal).catch(() => undefined);
         }
       } catch (cause) {
         if (!controller.signal.aborted) {
+          const detail = formatXtworkError(cause, {
+            lang,
+            fallback: isEn ? "Failed to load Navigators." : "加载领航员列表失败。",
+          });
           setLoadError(
-            formatXtworkError(cause, {
-              lang,
-              fallback: isEn ? "Failed to load Navigators." : "加载领航员列表失败。",
-            }),
+            afterCreate
+              ? isEn
+                ? `Navigator created, but refreshing the list failed: ${detail}`
+                : `领航员已创建，但刷新列表失败：${detail}`
+              : detail,
           );
         }
       }
@@ -538,16 +526,16 @@ export function LeaderSidebarSlot({
     if (openingId) return;
     setOpeningId(leaderId);
     setOpenError("");
+    const finishOpen = beginLeaderThreadOpen(leaderId, threadShellById);
     try {
-      const res = await leaderRequest<{ threadId: string }>(`leaders/${leaderId}/open-thread`, {});
-      if (res.threadId && primaryEnvironmentId) {
-        const nextLeaders = leaders.map((entry) =>
-          entry.leader.id === leaderId
-            ? { ...entry, leader: { ...entry.leader, pinnedThreadId: res.threadId } }
-            : entry,
-        );
-        setLeaders(nextLeaders);
-        notifyPinnedIds(nextLeaders);
+      const res = await leaderRequest<{ threadId: string; leader?: LeaderProfile }>(
+        `leaders/${leaderId}/open-thread`,
+        {},
+      );
+      if (res.threadId) {
+        const leader =
+          res.leader ?? readLeaderDirectorySnapshot().leaders.find((item) => item.id === leaderId);
+        if (leader) upsertDirectoryLeader({ ...leader, pinnedThreadId: res.threadId });
         navigateToThread(res.threadId);
       }
     } catch (cause) {
@@ -557,8 +545,10 @@ export function LeaderSidebarSlot({
           fallback: isEn ? "Failed to open Navigator thread." : "打开领航员对话失败。",
         }),
       );
+    } finally {
+      finishOpen();
+      setOpeningId(null);
     }
-    setOpeningId(null);
   }
 
   async function handleSetPrimary(leaderId: string) {
@@ -575,7 +565,6 @@ export function LeaderSidebarSlot({
         onboardingRequired: false,
       });
       emitNavigatorsChanged();
-      fetchNowRef.current?.();
     } catch (cause) {
       setOpenError(
         formatXtworkError(cause, {
@@ -608,20 +597,13 @@ export function LeaderSidebarSlot({
           body: { defaultProjectId: nextProjectId },
         },
       );
-      const nextLeaders = leaders.map((entry) =>
-        entry.leader.id === leaderId
-          ? {
-              ...entry,
-              leader: {
-                ...entry.leader,
-                ...(res.leader ?? {}),
-                defaultProjectId: nextProjectId,
-              },
-            }
-          : entry,
-      );
-      setLeaders(nextLeaders);
-      notifyPinnedIds(nextLeaders);
+      const current = readLeaderDirectorySnapshot().leaders.find((leader) => leader.id === leaderId);
+      if (current) {
+        upsertDirectoryLeader({
+          ...current,
+          defaultProjectId: res.leader?.defaultProjectId ?? nextProjectId,
+        });
+      }
       setEditingProjectLeaderId(null);
       emitNavigatorsChanged();
     } catch (cause) {
@@ -644,6 +626,7 @@ export function LeaderSidebarSlot({
     setCreateError("");
     setOpenError("");
     const creatingFirstPrimary = createAsFirstPrimaryRef.current;
+    const finishPrimary = creatingFirstPrimary ? beginLeaderThreadOpen(null, threadShellById) : null;
     let createdId: string | undefined;
     let createdThreadId: string | undefined;
     try {
@@ -665,6 +648,7 @@ export function LeaderSidebarSlot({
         createdId = created.primaryLeaderId || returnedLeader?.id;
         createdThreadId = created.threadId;
         if (returnedLeader && createdId) {
+          upsertDirectoryLeader({ ...returnedLeader, pinnedThreadId: createdThreadId });
           const patchBody: Record<string, unknown> = {};
           if (returnedLeader.name !== trimmed) patchBody.name = trimmed;
           if (submittedAvatar && returnedLeader.avatar !== submittedAvatar) {
@@ -677,13 +661,14 @@ export function LeaderSidebarSlot({
             patchBody.defaultProjectId = submittedDefaultProjectId;
           }
           if (Object.keys(patchBody).length > 0) {
-            await leaderApiRequest<{ readonly leader?: LeaderProfile }>(
+            const patched = await leaderApiRequest<{ readonly leader?: LeaderProfile }>(
               `leaders/${encodeURIComponent(createdId)}`,
               {
                 method: "PATCH",
                 body: patchBody,
               },
             );
+            if (patched.leader) upsertDirectoryLeader(patched.leader);
           }
         }
         if (createdId) {
@@ -693,13 +678,14 @@ export function LeaderSidebarSlot({
           });
         }
       } else {
-        const created = await leaderRequest<{ leader: { id: string } }>("leaders", {
+        const created = await leaderRequest<{ leader: LeaderProfile }>("leaders", {
           name: trimmed,
           ...(newAvatar.trim() ? { avatar: newAvatar.trim() } : {}),
           ...(newRole.trim() ? { role: newRole.trim() } : {}),
           ...(newDefaultProjectId ? { defaultProjectId: newDefaultProjectId } : {}),
         });
         createdId = created.leader?.id;
+        if (createdId) upsertDirectoryLeader(created.leader);
       }
     } catch (cause) {
       if (createSubmitEpochRef.current === submitEpoch) {
@@ -713,6 +699,8 @@ export function LeaderSidebarSlot({
         setSubmitting(false);
       }
       return;
+    } finally {
+      finishPrimary?.();
     }
 
     const ownsDraft = createSubmitEpochRef.current === submitEpoch;
@@ -726,31 +714,14 @@ export function LeaderSidebarSlot({
       setSelectedTemplateId(null);
       setCreateError("");
       setCreating(false);
-    }
-    emitNavigatorsChanged();
-
-    try {
-      const listRes = await leaderRequest<{ leaders?: LeaderListItem[] }>("leaders");
-      if (Array.isArray(listRes.leaders)) {
-        setLeaders(listRes.leaders);
-        notifyPinnedIds(listRes.leaders);
-        setLoadError("");
-      }
-    } catch (refreshCause) {
-      const detail = formatXtworkError(refreshCause, { lang });
-      setLoadError(
-        isEn
-          ? `Navigator created, but refreshing the list failed: ${detail}`
-          : `领航员已创建，但刷新列表失败：${detail}`,
-      );
-    }
-    if (createSubmitEpochRef.current === submitEpoch) {
       setSubmitting(false);
     }
+    refreshAfterCreateRef.current = true;
+    emitNavigatorsChanged();
 
-    if (createdThreadId && createSubmitEpochRef.current === submitEpoch) {
+    if (createdThreadId && ownsDraft) {
       navigateToThread(createdThreadId);
-    } else if (createdId && createSubmitEpochRef.current === submitEpoch) {
+    } else if (createdId && ownsDraft) {
       await openLeaderById(createdId);
     }
   }

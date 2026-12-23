@@ -18,6 +18,7 @@ import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import "../xtwork/xtworkMotion.css";
 import {
   closePromoteNavigatorDialog,
+  upsertDirectoryLeader,
   useLeaderDirectory,
   usePromoteNavigatorDialogState,
 } from "./leaderDirectoryStore";
@@ -143,6 +144,7 @@ export function PromoteToNavigatorDialog() {
           },
         },
       );
+      upsertDirectoryLeader(res.leader);
       emitNavigatorsChanged();
       setConfirmDiscard(false);
       closePromoteNavigatorDialog();

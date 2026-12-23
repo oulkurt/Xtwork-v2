@@ -1,0 +1,35 @@
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index b1da9663..6f7bbf63 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -1198,14 +1198,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+             ),
+           ),
+         );
+-  const [leaderPinnedThreadIds, setLeaderPinnedThreadIds] = useState<ReadonlySet<string>>(
+-    () => new Set(),
+-  );
+   const rawThreads = useQuietThreadShells();
+   const threads =
+-    leaderPinnedThreadIds.size === 0
++    leaderDirectory.pinnedThreadIds.size === 0 && leaderDirectory.pendingThreadMatches.length === 0
+       ? rawThreads
+-      : rawThreads.filter((thread) => !leaderPinnedThreadIds.has(thread.id));
++      : rawThreads.filter(
++          (thread) =>
++            !isPrimaryDesktopEnvironment(thread.environmentId, primaryEnvironmentId) ||
++            (!leaderDirectory.pinnedThreadIds.has(thread.id) &&
++              !leaderDirectory.pendingThreadMatches.some((matches) => matches(thread.id))),
++        );
+   const promotingDraftThreadKeys = usePromotingDraftThreadKeys();
+   const listedThreads =
+     promotingDraftThreadKeys.length === 0
+@@ -3138,7 +3140,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+         fixedHeader={
+           <SidebarGroup className="z-[1]">
+             <PluginSidebarTopSlot />
+-            <LeaderSidebarSlot onPinnedThreadIdsChange={setLeaderPinnedThreadIds} />
++            <LeaderSidebarSlot />
+             <TeamSidebarSlot />
+             <SidebarThreadHeader
+               hasProjects={projectGroups.length > 0}

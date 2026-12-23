@@ -16,6 +16,7 @@ import { render } from "../../../test/render";
 import { ToastProvider } from "../ui/toast";
 import { AppRouteModal, AppRouteModalClose } from "../AppRouteModal";
 import { LeaderSidebarSlot } from "./LeaderSidebarSlot";
+import { readLeaderDirectorySnapshot } from "./leaderDirectoryStore";
 import { LeaderSupervisoryBar } from "./LeaderSupervisoryBar";
 import { NavigatorBotAvatar } from "./NavigatorBotAvatar";
 import { NAVIGATOR_NICKNAMES_ZH, WINKFOLD_PACKS, getWinkfoldPackAvatars } from "./navigatorAvatarModel";
@@ -224,8 +225,9 @@ it("renders the Navigator sidebar section with heading, quick-create form, and o
         new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
       if (url.endsWith("/api/xtwork/im/leaders") && init?.method === "POST") {
         createdPayloads.push(body ?? {});
-        leadersList = [...leadersList, secondLeaderItem];
-        return json({ leader: secondLeaderItem.leader });
+        const leader = { ...secondLeaderItem.leader, pinnedThreadId: null };
+        leadersList = [...leadersList, { ...secondLeaderItem, leader }];
+        return json({ leader });
       }
       if (url.endsWith("/api/xtwork/im/leaders")) {
         return json({ leaders: leadersList });
@@ -234,6 +236,7 @@ it("renders the Navigator sidebar section with heading, quick-create form, and o
         return json({ threadId: "xtwork-leader-leader-default-abc123" });
       }
       if (url.endsWith("/api/xtwork/im/leaders/leader-eng/open-thread")) {
+        leadersList = [sampleLeaderItem, secondLeaderItem];
         return json({ threadId: "xtwork-leader-leader-eng-xyz789" });
       }
       return json({});
@@ -287,6 +290,9 @@ it("renders the Navigator sidebar section with heading, quick-create form, and o
     expect(createdPayloads[0]?.avatar).toBe(`wf:v1:${rolledShape?.replace("/", ":")}`);
     expect(opened).toContainEqual({ envId: "local", threadId: "xtwork-leader-leader-eng-xyz789" });
   });
+  expect(readLeaderDirectorySnapshot().leaderByPinnedThreadId.get("xtwork-leader-leader-eng-xyz789")?.id).toBe(
+    "leader-eng",
+  );
   await expect.element(page.getByTestId("leader-slot-leader-eng")).toBeVisible();
   await expect.element(page.getByTestId("leader-channels-leader-eng")).not.toBeInTheDocument();
   expect(page.getByTestId("leader-slot-leader-eng").element().textContent).not.toContain("领航控制面");
