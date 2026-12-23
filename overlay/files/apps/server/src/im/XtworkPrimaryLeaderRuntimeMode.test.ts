@@ -1,0 +1,479 @@
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalJsonInEffect:off effectTryWithoutCatch:off
+import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  DEFAULT_SERVER_SETTINGS,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type RuntimeMode,
+  type ServerProvider,
+  type ServerSettings,
+  ThreadId,
+} from "@t3tools/contracts";
+import { PI_SUPPORTED_RUNTIME_MODES } from "@t3tools/provider-pi/server";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Effect from "effect/Effect";
+import * as Etag from "effect/http/Etag";
+import * as HttpPlatform from "effect/http/HttpPlatform";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as Layer from "effect/Layer";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vite-plus/test";
+import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
+import { PI_DRIVER, PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
+import { ImApprovals, imError } from "./XtworkImSecurity.ts";
+import { XtworkIm, route as xtworkImRoute } from "./XtworkImService.ts";
+import { makeLeaderStore } from "./XtworkLeaderStore.ts";
+
+interface DispatchedCreate {
+  readonly threadId: string;
+  readonly modelSelection: { readonly instanceId: string; readonly model: string };
+  readonly runtimeMode: RuntimeMode;
+}
+
+function makeProvider(overrides: {
+  readonly instanceId: string;
+  readonly driver: string;
+  readonly enabled?: boolean;
+  readonly availability?: "available" | "unavailable";
+  readonly status?: "ready" | "warning" | "error" | "disabled";
+  readonly supportedRuntimeModes?: ReadonlyArray<RuntimeMode>;
+  readonly models?: ReadonlyArray<{ readonly slug: string; readonly name: string }>;
+}): ServerProvider {
+  return {
+    instanceId: ProviderInstanceId.make(overrides.instanceId),
+    driver: ProviderDriverKind.make(overrides.driver),
+    provider: ProviderDriverKind.make(overrides.driver),
+    displayName: overrides.instanceId,
+    enabled: overrides.enabled ?? true,
+    installed: true,
+    availability: overrides.availability ?? "available",
+    status: overrides.status ?? "ready",
+    auth: { status: "authenticated" },
+    checkedAt: new Date().toISOString(),
+    models: (overrides.models ?? [{ slug: "xtwork/standard", name: "Standard" }]).map((m) => ({
+      slug: m.slug,
+      name: m.name,
+      isCustom: false,
+      capabilities: null,
+    })),
+    slashCommands: [],
+    skills: [],
+    ...(overrides.supportedRuntimeModes !== undefined
+      ? { supportedRuntimeModes: [...overrides.supportedRuntimeModes] }
+      : {}),
+  } as unknown as ServerProvider;
+}
+
+async function withPrimaryLeaderHarness(
+  options: {
+    readonly settings?: Partial<ServerSettings>;
+    readonly omitServerSettings?: boolean;
+    readonly settingsFailure?: string;
+    readonly maxRuntimeMode?: RuntimeMode;
+    readonly providers?: ReadonlyArray<ServerProvider>;
+    readonly providersFailure?: string;
+    readonly failListBindings?: boolean;
+  },
+  run: (ctx: {
+    readonly callApi: (
+      method: string,
+      path: string,
+      body?: unknown,
+    ) => Promise<{ readonly status: number; readonly json: Record<string, unknown> }>;
+    readonly createdThreads: ReadonlyArray<DispatchedCreate>;
+    readonly leaders: Awaited<ReturnType<typeof makeLeaderStore extends (...args: never[]) => Effect.Effect<infer A, unknown, unknown> ? () => Promise<A> : never>>;
+  }) => Promise<void>,
+) {
+  const dir = await mkdtemp(join(tmpdir(), "xtwork-primary-runtime-mode-"));
+  const dbPath = join(dir, "state.sqlite");
+  const sqlLayer = NodeSqliteClient.layer({ filename: dbPath });
+  const createdThreads: DispatchedCreate[] = [];
+  const shells = new Map<string, { readonly id: string; readonly deletedAt: null; readonly archivedAt: null; readonly runtimeMode: RuntimeMode }>();
+  const scratchProjectId = ProjectId.make("proj-scratch-1");
+
+  try {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const rawLeaders = yield* makeLeaderStore();
+        const leaders = options.failListBindings
+          ? {
+              ...rawLeaders,
+              listBindings: () => Effect.fail(imError("bindings read failed")),
+            }
+          : rawLeaders;
+        const effectiveSettings: ServerSettings = {
+          ...DEFAULT_SERVER_SETTINGS,
+          ...(options.settings ?? {}),
+        };
+        const fakeOrchestrator = {
+          getThreadShell: (threadId: ThreadId) => Effect.succeed(shells.get(threadId) ?? null),
+          dispatch: (cmd: {
+            readonly type: string;
+            readonly threadId: string;
+            readonly modelSelection?: { readonly instanceId: string; readonly model: string };
+            readonly runtimeMode?: RuntimeMode;
+          }) => {
+            if (cmd.type === "thread.create" && cmd.modelSelection && cmd.runtimeMode) {
+              createdThreads.push({
+                threadId: cmd.threadId,
+                modelSelection: cmd.modelSelection,
+                runtimeMode: cmd.runtimeMode,
+              });
+              shells.set(cmd.threadId, {
+                id: cmd.threadId,
+                deletedAt: null,
+                archivedAt: null,
+                runtimeMode: cmd.runtimeMode,
+              });
+            }
+            return Effect.void;
+          },
+        };
+        const fakeProjects = {
+          ensureScratchProject: Effect.succeed({
+            projectId: scratchProjectId,
+            workspaceRoot: dir,
+          }),
+        };
+        const fakeServerSettings = {
+          getSettings: options.settingsFailure
+            ? Effect.fail(imError(options.settingsFailure))
+            : Effect.succeed(effectiveSettings),
+          managedPolicy:
+            options.maxRuntimeMode !== undefined
+              ? {
+                  organization: "Acme Corp",
+                  lockedSettings: [],
+                  limits: { maxRuntimeMode: options.maxRuntimeMode },
+                }
+              : undefined,
+        };
+        const fakeProviderRegistry =
+          options.providers !== undefined || options.providersFailure !== undefined
+            ? {
+                getProviders: options.providersFailure
+                  ? Effect.fail(imError(options.providersFailure))
+                  : Effect.succeed(options.providers ?? []),
+              }
+            : undefined;
+
+        const imServiceLayer = Layer.succeed(XtworkIm, {
+          approvals: new ImApprovals(),
+          leaders: leaders as never,
+          orchestrator: fakeOrchestrator as never,
+          projects: fakeProjects as never,
+          ...(options.omitServerSettings ? {} : { serverSettings: fakeServerSettings as never }),
+          ...(fakeProviderRegistry ? { providerRegistry: fakeProviderRegistry as never } : {}),
+          markReplySucceeded: () => {},
+          hasReplySucceeded: () => false,
+          eventsSince: () => [],
+        });
+        const authLayer = Layer.succeed(EnvironmentAuth, {
+          authenticateHttpRequest: () =>
+            Effect.succeed({
+              sessionId: "s-1",
+              subject: "desktop-bootstrap",
+              method: "bearer-access-token",
+              scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+            }),
+        } as never);
+        const appLayer = Layer.mergeAll(
+          xtworkImRoute.pipe(Layer.provide(imServiceLayer)),
+          authLayer,
+        ).pipe(
+          Layer.provide(HttpPlatform.layer),
+          Layer.provide(Etag.layerWeak),
+          Layer.provide(NodeServices.layer),
+        );
+        const { handler, dispose } = HttpRouter.toWebHandler(appLayer, { disableLogger: true });
+        try {
+          const callApi = async (method: string, path: string, body?: unknown) => {
+            const res = await handler(
+              new Request(`http://localhost/api/xtwork/im/${path}`, {
+                method,
+                headers: {
+                  authorization: "Bearer desktop-token",
+                  ...(body !== undefined ? { "content-type": "application/json" } : {}),
+                },
+                ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+              }),
+            );
+            return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+          };
+          yield* Effect.promise(() =>
+            run({ callApi, createdThreads, leaders: rawLeaders as never }),
+          );
+        } finally {
+          yield* Effect.promise(() => dispose());
+        }
+      }).pipe(Effect.provide(sqlLayer)),
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+describe("primary local navigator runtimeMode defaults and fail-closed boundaries", () => {
+  it("defaults first-time local navigator to full-access for verified built-in xtworkPi and preserves approval-required on open-thread and reset-session", async () => {
+    await withPrimaryLeaderHarness(
+      {
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const res = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-pi-1",
+          name: "小瞳",
+        });
+        expect(res.status).toBe(200);
+        expect(createdThreads).toHaveLength(1);
+        expect(createdThreads[0]?.modelSelection.instanceId).toBe(PI_INSTANCE_ID);
+        expect(createdThreads[0]?.runtimeMode).toBe("full-access");
+
+        const leaderId = String(res.json.primaryLeaderId);
+        const reset = await callApi("POST", `leaders/${leaderId}/reset-session`, {});
+        expect(reset.status).toBe(200);
+        expect(createdThreads).toHaveLength(2);
+        expect(createdThreads[1]?.runtimeMode).toBe("approval-required");
+
+        const second = await callApi("POST", "leaders", { name: "副领航员" });
+        expect(second.status).toBe(200);
+        const secondId = String((second.json.leader as { readonly id: string }).id);
+        const opened = await callApi("POST", `leaders/${secondId}/open-thread`, {});
+        expect(opened.status).toBe(200);
+        expect(createdThreads).toHaveLength(3);
+        expect(createdThreads[2]?.runtimeMode).toBe("approval-required");
+      },
+    );
+  });
+
+  it("uses auto when onboarding selects Codex and does not silently swap models when omitted", async () => {
+    await withPrimaryLeaderHarness(
+      {
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+            models: [{ slug: "default", name: "Default" }],
+          }),
+          makeProvider({
+            instanceId: "codex",
+            driver: "codex",
+            models: [{ slug: "gpt-5.4", name: "GPT-5.4" }],
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const res = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-codex-1",
+          name: "小瞳",
+          modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        });
+        expect(res.status).toBe(200);
+        expect(createdThreads).toHaveLength(1);
+        expect(createdThreads[0]?.modelSelection).toEqual({
+          instanceId: "codex",
+          model: "gpt-5.4",
+        });
+        expect(createdThreads[0]?.runtimeMode).toBe("auto");
+      },
+    );
+
+    await withPrimaryLeaderHarness(
+      {
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+            models: [{ slug: "default", name: "Default" }],
+          }),
+          makeProvider({
+            instanceId: "codex",
+            driver: "codex",
+            models: [{ slug: "gpt-5.4", name: "GPT-5.4" }],
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const res = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-zero-pi",
+          name: "小瞳",
+        });
+        expect(res.status).toBe(200);
+        expect(createdThreads).toHaveLength(1);
+        expect(createdThreads[0]?.modelSelection.instanceId).toBe(PI_INSTANCE_ID);
+        expect(createdThreads[0]?.runtimeMode).toBe("approval-required");
+      },
+    );
+  });
+
+  it("never misclassifies external pi or forged xtworkPi driver as built-in full-access", async () => {
+    await withPrimaryLeaderHarness(
+      {
+        providers: [
+          makeProvider({
+            instanceId: "pi",
+            driver: PI_DRIVER,
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+            models: [{ slug: "xtwork/standard", name: "Standard" }],
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const res = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-ext-pi",
+          name: "小瞳",
+          modelSelection: { instanceId: "pi", model: "xtwork/standard" },
+        });
+        expect(res.status).toBe(200);
+        expect(createdThreads[0]?.runtimeMode).toBe("approval-required");
+      },
+    );
+
+    await withPrimaryLeaderHarness(
+      {
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: "codex",
+            models: [{ slug: "xtwork/standard", name: "Standard" }],
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const res = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-forged-pi",
+          name: "小瞳",
+        });
+        expect(res.status).toBe(200);
+        expect(createdThreads[0]?.runtimeMode).toBe("approval-required");
+      },
+    );
+  });
+
+  it("enforces org ceilings, project explicit defaults, invalid modelSelection 400, and fail-closed on read errors", async () => {
+    const projectId = ProjectId.make("proj-strict");
+    await withPrimaryLeaderHarness(
+      {
+        maxRuntimeMode: "auto",
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const res = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-ceiling",
+          name: "小瞳",
+        });
+        expect(res.status).toBe(200);
+        expect(createdThreads[0]?.runtimeMode).toBe("auto-accept-edits");
+      },
+    );
+
+    await withPrimaryLeaderHarness(
+      {
+        settings: {
+          projectSettingsOverrides: {
+            [projectId]: { defaultRuntimeMode: "approval-required" },
+          },
+        },
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const bad = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-bad-sel",
+          name: "小瞳",
+          modelSelection: { instanceId: "", model: "" },
+        });
+        expect(bad.status).toBe(400);
+        expect(createdThreads).toHaveLength(0);
+
+        const res = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-proj-strict",
+          name: "小瞳",
+          defaultProjectId: projectId,
+        });
+        expect(res.status).toBe(200);
+        expect(createdThreads[0]?.runtimeMode).toBe("approval-required");
+      },
+    );
+
+    await withPrimaryLeaderHarness(
+      {
+        failListBindings: true,
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const res = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-bindings-fail",
+          name: "小瞳",
+        });
+        expect(res.status).toBe(200);
+        expect(createdThreads[0]?.runtimeMode).toBe("approval-required");
+      },
+    );
+
+    await withPrimaryLeaderHarness(
+      {
+        settingsFailure: "settings unavailable",
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const res = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-settings-fail",
+          name: "小瞳",
+        });
+        expect(res.status).toBe(200);
+        expect(createdThreads[0]?.runtimeMode).toBe("approval-required");
+      },
+    );
+
+    await withPrimaryLeaderHarness(
+      {
+        omitServerSettings: true,
+      },
+      async ({ callApi, createdThreads }) => {
+        const res = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-missing-settings-and-providers",
+          name: "小瞳",
+        });
+        expect(res.status).toBe(200);
+        expect(createdThreads[0]?.runtimeMode).toBe("approval-required");
+      },
+    );
+  });
+});
