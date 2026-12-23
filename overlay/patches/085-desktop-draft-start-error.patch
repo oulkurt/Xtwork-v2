@@ -1,0 +1,105 @@
+diff --git a/apps/web/src/hooks/useScratchProject.ts b/apps/web/src/hooks/useScratchProject.ts
+index 4ea661e5..496171fd 100644
+--- a/apps/web/src/hooks/useScratchProject.ts
++++ b/apps/web/src/hooks/useScratchProject.ts
+@@ -25,3 +25,7 @@ import { type NewThreadHandler, useNewThreadHandler } from "./useHandleNewThread
+
+-function reportScratchFailure(title: string, error: unknown) {
++type ScratchFailureTarget = string | ((message: string) => void);
++
++function reportScratchFailure(target: ScratchFailureTarget, error: unknown) {
++  const description = thrownErrorMessage(error, m) ?? m(msg("An error occurred."));
++  if (typeof target === "function") return target(description);
+   toastManager.add(
+@@ -29,4 +33,4 @@ function reportScratchFailure(title: string, error: unknown) {
+       type: "error",
+-      title,
+-      description: thrownErrorMessage(error, m) ?? m(msg("An error occurred.")),
++      title: target,
++      description,
+     }),
+@@ -71,3 +75,3 @@ export function createScratchProjectActions(input: {
+     environmentId: EnvironmentId,
+-    failureTitle: string | null = m(msg("Could not start without a project")),
++    failureTarget: ScratchFailureTarget | null = m(msg("Could not start without a project")),
+   ): Promise<EnvironmentProject | null> => {
+@@ -81,4 +85,4 @@ export function createScratchProjectActions(input: {
+     if (result._tag === "Success") return result.value;
+-    if (!isAtomCommandInterrupted(result) && failureTitle !== null) {
+-      reportScratchFailure(failureTitle, squashAtomCommandFailure(result));
++    if (!isAtomCommandInterrupted(result) && failureTarget !== null) {
++      reportScratchFailure(failureTarget, squashAtomCommandFailure(result));
+     }
+diff --git a/apps/web/src/routes/_chat.index.tsx b/apps/web/src/routes/_chat.index.tsx
+index adf2c71f..d0e741e5 100644
+--- a/apps/web/src/routes/_chat.index.tsx
++++ b/apps/web/src/routes/_chat.index.tsx
+@@ -12,3 +12,3 @@ import { Button } from "../components/ui/button";
+ import { HostedEmptyState } from "../components/HostedEmptyState";
+-import { Empty, EmptyHeader, EmptyTitle } from "../components/ui/empty";
++import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../components/ui/empty";
+ import { SidebarInset } from "../components/ui/sidebar";
+@@ -47,5 +47,8 @@ function DesktopDraftLanding() {
+   const [retry, setRetry] = useState(0);
+-  const [failedAttempt, setFailedAttempt] = useState<number | null>(null);
+-  const openDraft = useEffectEvent(async (target: NonNullable<typeof environmentId>) => {
+-    const project = await openScratchProject(target);
++  const [failure, setFailure] = useState<{ attempt: number; message: string } | null>(null);
++  const openDraft = useEffectEvent(async (
++    target: NonNullable<typeof environmentId>,
++    onFailure: (message: string) => void,
++  ) => {
++    const project = await openScratchProject(target, onFailure);
+     if (router.state.location.pathname !== "/") return true;
+@@ -63,8 +66,12 @@ function DesktopDraftLanding() {
+     let active = true;
+-    void openDraft(environmentId).then(
++    let message = "";
++    const captureFailure = (reason: string) => {
++      message = reason;
++    };
++    void openDraft(environmentId, captureFailure).then(
+       (opened) => {
+-        if (active && !opened) setFailedAttempt(retry);
++        if (active && !opened) setFailure({ attempt: retry, message });
+       },
+       () => {
+-        if (active) setFailedAttempt(retry);
++        if (active) setFailure({ attempt: retry, message });
+       },
+@@ -76,4 +83,6 @@ function DesktopDraftLanding() {
+
+-  if (failedAttempt === retry) {
+-    return <DraftStartError onRetry={() => setRetry((attempt) => attempt + 1)} />;
++  if (failure?.attempt === retry) {
++    return (
++      <DraftStartError message={failure.message} onRetry={() => setRetry((attempt) => attempt + 1)} />
++    );
+   }
+@@ -143,3 +152,9 @@ function IndexDraftLanding() {
+
+-function DraftStartError({ onRetry }: { readonly onRetry: () => void }) {
++function DraftStartError({
++  message,
++  onRetry,
++}: {
++  readonly message?: string;
++  readonly onRetry: () => void;
++}) {
+   const gt = useGT();
+@@ -154,3 +169,3 @@ function DraftStartError({ onRetry }: { readonly onRetry: () => void }) {
+       <Empty className="flex-1">
+-        <EmptyHeader className="max-w-md">
++        <EmptyHeader className={message ? "w-full max-w-md" : "max-w-md"}>
+           <EmptyTitle>
+@@ -158,2 +173,10 @@ function DraftStartError({ onRetry }: { readonly onRetry: () => void }) {
+           </EmptyTitle>
++          {message && (
++            <EmptyDescription
++              role="alert"
++              className="max-h-[40dvh] max-w-full overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere]"
++            >
++              {message}
++            </EmptyDescription>
++          )}
+           <div className="mt-5 flex justify-center">
