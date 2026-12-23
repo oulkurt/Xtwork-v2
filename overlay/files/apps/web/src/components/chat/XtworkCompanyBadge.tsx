@@ -18,7 +18,7 @@ import {
 } from "../xtwork/modelChannelsApi";
 import { emitModelChannelsChanged } from "../xtwork/modelChannelsStore";
 import { ComposerControl } from "./ComposerControl";
-import { companyChannel, firstCompanyModel } from "./companyBadge";
+import { companyChannel, firstCompanyModel, hasCompanyAccess } from "./companyBadge";
 import { attachBadgeMotion } from "./companyBadgeMotion";
 import "./companyBadge.css";
 
@@ -256,6 +256,14 @@ export function XtworkCompanyBadge(props: {
         next = await loadModelChannels(signal);
       }
       while (!signal.aborted) {
+        if (!hasCompanyAccess(next)) {
+          ownedLogin.current = undefined;
+          setOwnsLogin(false);
+          setBusy(false);
+          emitModelChannelsChanged();
+          close();
+          return;
+        }
         setState(next);
         setBusy(false);
         const auth = next.companyAuth;
@@ -291,6 +299,14 @@ export function XtworkCompanyBadge(props: {
       }
     } catch (cause) {
       if (signal.aborted) return;
+      if (cause instanceof Error && cause.cause === "COMPANY_ACCESS_REQUIRED") {
+        ownedLogin.current = undefined;
+        setOwnsLogin(false);
+        setBusy(false);
+        emitModelChannelsChanged();
+        close();
+        return;
+      }
       setBusy(false);
       setError({
         message: cause instanceof Error ? cause.message : en ? "Verification failed." : "验证失败，请重试。",

@@ -17,6 +17,7 @@ import {
 } from "../xtwork/modelChannelsStore";
 import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import "../xtwork/xtworkMotion.css";
+import { hasCompanyAccess } from "./companyBadge";
 
 export function isXtworkZeroChannelStatus(status: ServerProvider | null): boolean {
   if (!status || status.instanceId !== BUILT_IN_ASSISTANT_ID || status.status === "disabled") {
@@ -48,13 +49,18 @@ export const XtworkZeroChannelBanner = memo(function XtworkZeroChannelBanner({
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const isPrimaryDesktop = primaryEnvironmentId === null || environmentId === primaryEnvironmentId;
   const channelsStore = useModelChannelsState(isPrimaryDesktop, status.checkedAt);
-  const companyAuth = channelsStore.state?.companyAuth;
-  const syncing = isRefreshing || channelsStore.syncingCompany;
+  const companyEligible = hasCompanyAccess(channelsStore.state);
+  const companyAuth = companyEligible ? channelsStore.state?.companyAuth : undefined;
+  const syncing = isRefreshing || (companyEligible && channelsStore.syncingCompany);
   const isSignedInNoModel =
-    companyAuth?.phase === "signed-in" && !companyAuth.error && !channelsStore.lastSyncError;
-  const syncError = syncing
-    ? null
-    : companyAuth?.error?.trim() || channelsStore.lastSyncError?.trim() || null;
+    companyEligible &&
+    companyAuth?.phase === "signed-in" &&
+    !companyAuth.error &&
+    !channelsStore.lastSyncError;
+  const syncError =
+    !companyEligible || syncing
+      ? null
+      : companyAuth?.error?.trim() || channelsStore.lastSyncError?.trim() || null;
   const isSyncFailed = Boolean(syncError);
 
   const handleRefresh = async () => {
@@ -62,7 +68,7 @@ export const XtworkZeroChannelBanner = memo(function XtworkZeroChannelBanner({
     refreshingRef.current = true;
     setIsRefreshing(true);
     try {
-      if (isPrimaryDesktop && companyAuth?.phase === "signed-in") {
+      if (isPrimaryDesktop && companyEligible && companyAuth?.phase === "signed-in") {
         await syncCompanyModelsFromClient();
       }
       await refreshProviders({
@@ -81,25 +87,29 @@ export const XtworkZeroChannelBanner = memo(function XtworkZeroChannelBanner({
     }
   };
 
-  const titleText = syncing
-    ? "正在同步公司模型…"
-    : isSyncFailed
-      ? "已验证，模型同步失败"
-      : isSignedInNoModel
-        ? "已验证企业微信，暂无可用公司模型"
-        : isPrimaryDesktop
-          ? "欢迎使用小瞳，请先配置模型渠道"
-          : "当前远端环境暂无可用模型";
+  const titleText =
+    companyEligible && syncing
+      ? "正在同步公司模型…"
+      : isSyncFailed
+        ? "已验证，模型同步失败"
+        : isSignedInNoModel
+          ? "已验证企业微信，暂无可用公司模型"
+          : isPrimaryDesktop
+            ? "欢迎使用小瞳，请先配置模型渠道"
+            : "当前远端环境暂无可用模型";
 
-  const bodyText = syncing
-    ? "正在更新可用模型列表，草稿与附件已保留，不会自动发送。"
-    : isSyncFailed
-      ? `${syncError} 你可以重新同步，或前往「模型渠道」查看并配置个人渠道；草稿与附件已保留，不会自动发送。`
-      : isSignedInNoModel
-        ? "当前账号下还没有已启用的公司模型，暂时不能发送消息。你可以重新同步，或前往「模型渠道」查看与配置个人渠道。"
-        : isPrimaryDesktop
-          ? "小瞳当前尚未配置可用模型渠道。你可以前往「模型渠道」使用企业微信扫码登录公司团队账号，或添加你的个人 API 密钥与订阅账号。"
-          : "当前连接的远端环境尚未配置可用模型，请先在对应环境中配置模型渠道。";
+  const bodyText =
+    companyEligible && syncing
+      ? "正在更新可用模型列表，草稿与附件已保留，不会自动发送。"
+      : isSyncFailed
+        ? `${syncError} 你可以重新同步，或前往「模型渠道」查看并配置个人渠道；草稿与附件已保留，不会自动发送。`
+        : isSignedInNoModel
+          ? "当前账号下还没有已启用的公司模型，暂时不能发送消息。你可以重新同步，或前往「模型渠道」查看与配置个人渠道。"
+          : isPrimaryDesktop
+            ? companyEligible
+              ? "小瞳当前尚未配置可用模型渠道。你可以前往「模型渠道」使用企业微信扫码登录公司团队账号，或添加你的个人 API 密钥与订阅账号。"
+              : "小瞳当前尚未配置可用模型渠道。你可以前往「模型渠道」添加你的个人 API 密钥或订阅账号。"
+            : "当前连接的远端环境尚未配置可用模型，请先在对应环境中配置模型渠道。";
 
   return (
     <div

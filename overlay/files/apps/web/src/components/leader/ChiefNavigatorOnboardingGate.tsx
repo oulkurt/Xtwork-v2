@@ -19,6 +19,7 @@ import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { useScratchProject } from "../../hooks/useScratchProject";
 import { useProjects } from "../../state/entities";
 import { usePrimaryEnvironmentId } from "../../state/environments";
+import { setAppModalReturnTarget } from "../sidebar/mainAppLocation";
 import {
   CHIEF_ROLE_PRESETS,
   XtworkChiefPersonalizeDialog,
@@ -466,6 +467,11 @@ export function ChiefNavigatorOnboardingGate({
       const draftStagedForRecovery =
         preserved.kind === "staged-in-reopen" || preserved.kind === "kept-in-onboarding";
       if (target.kind !== "chief") {
+        if (target.kind === "channels" && preserved.kind === "chief" && threadId) {
+          const chiefRef = scopeThreadRef(options.targetEnvId, threadId as ThreadId);
+          const chiefHref = `/${encodeURIComponent(options.targetEnvId)}/${encodeURIComponent(threadId)}`;
+          setAppModalReturnTarget(chiefHref, { kind: "server", threadRef: chiefRef });
+        }
         const navigated = await tryOnboardingNavigate(() =>
           target.kind === "channels"
             ? navigate({ to: "/settings/channels", replace: true })

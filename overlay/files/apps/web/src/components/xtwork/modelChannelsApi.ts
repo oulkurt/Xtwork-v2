@@ -1,6 +1,7 @@
 import * as desktopAuth from "../../environments/primary/desktopAuth";
 import type {
   ChannelModelView,
+  CompanyAccessSnapshotView,
   CompanyAuthStateView,
   ModelChannelsStateView,
 } from "../settings/XtworkModelChannelsSettings";
@@ -69,6 +70,18 @@ export function revealDesktopWindow(): void {
 
 export function loadModelChannels(signal: AbortSignal) {
   return channelsApi<ModelChannelsStateView>("state", { signal });
+}
+
+export function claimCompanyAccess(invitation: string, signal?: AbortSignal) {
+  return channelsApi<{
+    readonly accepted: boolean;
+    readonly companyAccess: CompanyAccessSnapshotView;
+    readonly state: ModelChannelsStateView;
+  }>("company/claim", {
+    method: "POST",
+    body: { invitation },
+    ...(signal ? { signal } : {}),
+  });
 }
 
 export function startCompanyLogin() {

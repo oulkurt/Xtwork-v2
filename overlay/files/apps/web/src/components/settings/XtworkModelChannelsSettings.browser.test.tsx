@@ -189,7 +189,8 @@ it("shows Model channels in the settings sidebar in ordinary mode and navigates 
 
 it("handles Company WeCom login, port-49160 conflict guidance, team channel lock, and honest logout dialog", async () => {
   const { openExternal, revealWindow } = stubDesktopBridge();
-  let state = makeBaseState();
+  const eligible = { eligible: true, revision: 1 };
+  let state = makeBaseState({ companyAccess: eligible });
   let loginAttempts = 0;
   let statePollsAfterWaiting = 0;
 
@@ -209,6 +210,7 @@ it("handles Company WeCom login, port-49160 conflict guidance, team channel lock
           statePollsAfterWaiting += 1;
           if (statePollsAfterWaiting >= 1) {
             state = makeBaseState({
+              companyAccess: eligible,
               companyAuth: {
                 revision: 3,
                 phase: "signed-in",
@@ -265,7 +267,10 @@ it("handles Company WeCom login, port-49160 conflict guidance, team channel lock
       }
 
       if (path === "company/logout" && init?.method === "POST") {
-        state = makeBaseState();
+        state = makeBaseState({
+          companyAccess: { eligible: false, revision: 2 },
+          catalog: SAMPLE_CATALOG.filter((spec) => spec.category !== "company"),
+        });
         return json({ loggedOut: true, state });
       }
 
@@ -278,17 +283,14 @@ it("handles Company WeCom login, port-49160 conflict guidance, team channel lock
     router: "/settings/channels",
   });
 
-  // Zero-channel onboarding card is visible initially
   await expect.element(page.getByTestId("zero-channel-onboarding-card")).toBeVisible();
   await expect.element(page.getByRole("button", { name: "添加个人渠道" })).toBeVisible();
 
-  // First click hits port 49160 conflict -> actionable guidance displayed
   await page.getByRole("button", { name: "企业微信扫码登录" }).click();
   await expect.element(page.getByTestId("company-auth-error")).toBeVisible();
   await expect.element(page.getByText("端口 49160 已被占用，请关闭占用程序后重试。")).toBeVisible();
   await expect.element(page.getByText(/关闭旧版 Electron 小瞳 Work/)).toBeVisible();
 
-  // Retry succeeds -> opens external browser -> polls -> signs in -> reveals window
   await page.getByRole("button", { name: "企业微信扫码登录" }).click();
   await vi.waitFor(() => {
     expect(openExternal).toHaveBeenCalledTimes(1);
@@ -297,16 +299,16 @@ it("handles Company WeCom login, port-49160 conflict guidance, team channel lock
   await expect.element(page.getByText("张小明（zhangxm）")).toBeVisible();
   expect(revealWindow).toHaveBeenCalledTimes(1);
 
-  // Team channel card has NO delete button
   await expect.element(page.getByRole("button", { name: "删除渠道 小瞳 Work 团队模型" })).not.toBeInTheDocument();
 
-  // Logout opens honest confirmation dialog explaining keychain delete + refresh_token vs server sk- key
   await page.getByRole("button", { name: "退出登录" }).click();
   await expect.element(page.getByText("确认退出公司团队账号？")).toBeVisible();
   await expect.element(page.getByText(/sk- API Key/)).toBeVisible();
   await page.getByRole("button", { name: "确认退出登录" }).click();
 
   await expect.element(page.getByTestId("zero-channel-onboarding-card")).toBeVisible();
+  await expect.element(page.getByText("公司团队渠道")).not.toBeInTheDocument();
+  await expect.element(page.getByRole("button", { name: "企业微信扫码登录" })).not.toBeInTheDocument();
 });
 
 it("supports member channel CRUD (write-only key), OAuth device-code UX, and quota display", async () => {
@@ -558,18 +560,18 @@ it("prevents an older slow loadState response from overwriting newer settings st
       if (path === "state") {
         stateCallCount += 1;
         if (stateCallCount === 1) {
-          // Initial load succeeds quickly in waiting phase so polling starts
           return json(
             makeBaseState({
+              companyAccess: { eligible: true, revision: 1 },
               companyAuth: { revision: 1, phase: "waiting", authUrl: "https://llm-api.sci-it.com/auth" },
             }),
           );
         }
         if (stateCallCount === 2) {
-          // Second poll (stale!) hangs until AFTER a newer mutation/state already updated the UI
           await slowInitialPoll;
           return json(
             makeBaseState({
+              companyAccess: { eligible: true, revision: 1 },
               companyAuth: { revision: 1, phase: "waiting", authUrl: "https://llm-api.sci-it.com/auth" },
               channels: [],
               zeroChannelState: true,
@@ -991,13 +993,17 @@ it("keeps signed-in error honest without fake sync success and lets manual sync 
     updatedAt: 1,
   };
   const syncedState = makeBaseState({
+    companyAccess: { eligible: true, revision: 1 },
     companyAuth: { revision: 3, phase: "signed-in", member },
     channels: [teamChannel],
     defaultModelSlug: "xiaotong-work-team/deepseek-flash",
     zeroChannelState: false,
     enabledModelCount: 1,
   });
-  let state = makeBaseState({ companyAuth: { revision: 1, phase: "connecting" } });
+  let state = makeBaseState({
+    companyAccess: { eligible: true, revision: 1 },
+    companyAuth: { revision: 1, phase: "connecting" },
+  });
   let stateCalls = 0;
   let syncCalls = 0;
   const pendingSyncs: Array<(res: Response) => void> = [];
@@ -1018,6 +1024,7 @@ it("keeps signed-in error honest without fake sync success and lets manual sync 
         stateCalls += 1;
         if (stateCalls >= 2 && state.companyAuth.phase === "connecting") {
           state = makeBaseState({
+            companyAccess: { eligible: true, revision: 1 },
             companyAuth: { revision: 2, phase: "signed-in", member, error: "模型列表同步失败，请稍后重试。" },
           });
         }
@@ -1079,4 +1086,39 @@ it("keeps signed-in error honest without fake sync success and lets manual sync 
   await expect.element(page.getByTestId("company-auth-notice")).not.toBeInTheDocument();
   await expect.element(page.getByTestId("company-auth-error")).toHaveTextContent("上游模型服务暂时不可用。");
   await expect.element(page.getByTestId("company-team-channel-card")).toBeVisible();
+});
+
+it("hides company team channel and WeCom QR login for ordinary users and on load failure", async () => {
+  stubDesktopBridge();
+  const requestedPaths: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const path = new URL(url, "http://localhost").pathname.replace(/^\/api\/xtwork\/channels\//, "");
+      requestedPaths.push(path);
+      return new Response(
+        JSON.stringify(
+          makeBaseState({
+            companyAccess: { eligible: false, revision: 0 },
+            catalog: SAMPLE_CATALOG.filter((spec) => spec.category !== "company"),
+          }),
+        ),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }),
+  );
+
+  await page.viewport(1280, 900);
+  await using _screen = await render(<XtworkModelChannelsSettings />, {
+    router: "/settings/channels",
+  });
+
+  await expect.element(page.getByTestId("zero-channel-onboarding-card")).toBeVisible();
+  await expect.element(page.getByText("个人模型渠道（19 类供应商与订阅登录）")).toBeVisible();
+  await expect.element(page.getByText("公司团队渠道")).not.toBeInTheDocument();
+  await expect.element(page.getByText("小瞳 Work 团队账号")).not.toBeInTheDocument();
+  await expect.element(page.getByRole("button", { name: "企业微信扫码登录" })).not.toBeInTheDocument();
+  expect(document.body.textContent ?? "").not.toMatch(/公司团队|企业微信|小瞳 Work 团队账号/);
+  expect(requestedPaths.some((path) => path.startsWith("company/"))).toBe(false);
 });

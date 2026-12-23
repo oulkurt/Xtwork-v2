@@ -6,6 +6,7 @@ import {
   useComposerDraftStore,
   type ComposerThreadTarget,
 } from "../../composerDraftStore";
+import { isCompanyInvitationText } from "../chat/companyBadge";
 import { toastManager } from "../ui/toast";
 
 export type OnboardingNavigationFailureKind =
@@ -293,7 +294,11 @@ export const closeLegacyImportModal = (restore = true) => closeModal("legacy", r
 export function scheduleOnboardingHandoffSend(
   input: Omit<OnboardingHandoffSend, "token" | "createdAt">,
 ): string {
-  if (!input.expectedModelSelection.model.trim() || input.expectedModelSelection.model === "default") {
+  if (
+    isCompanyInvitationText(input.expectedPrompt) ||
+    !input.expectedModelSelection.model.trim() ||
+    input.expectedModelSelection.model === "default"
+  ) {
     setHandoff(null);
     return "";
   }
@@ -371,7 +376,11 @@ export function transferOnboardingDraftToTarget(
   explicitModelSelection?: ModelSelection | null,
 ): TransferOnboardingDraftResult {
   const store = useComposerDraftStore.getState();
-  const sourceBefore = store.getComposerDraft(sourceTarget);
+  let sourceBefore = store.getComposerDraft(sourceTarget);
+  if (sourceBefore && isCompanyInvitationText(sourceBefore.prompt)) {
+    store.setPrompt(sourceTarget, "");
+    sourceBefore = store.getComposerDraft(sourceTarget);
+  }
   if (!composerDraftHasUserContent(sourceBefore) || !sourceBefore) {
     return {
       transferred: false,

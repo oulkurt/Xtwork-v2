@@ -28,6 +28,8 @@ import {
   syncCompanyModels,
 } from "../xtwork/modelChannelsApi";
 import { emitModelChannelsChanged } from "../xtwork/modelChannelsStore";
+import { hasCompanyAccess } from "../chat/companyBadge";
+import { toastManager } from "../ui/toast";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -141,11 +143,17 @@ export interface OAuthLoginSessionView {
   readonly updatedAt: number;
 }
 
+export interface CompanyAccessSnapshotView {
+  readonly eligible: boolean;
+  readonly revision: number;
+}
+
 export interface ModelChannelsStateView {
   readonly catalogVersion: string;
   readonly catalog: ReadonlyArray<ProviderCapabilitySpecView>;
   readonly channels: ReadonlyArray<RedactedChannelView>;
   readonly companyAuth: CompanyAuthStateView;
+  readonly companyAccess?: CompanyAccessSnapshotView;
   readonly oauthSessions: ReadonlyArray<OAuthLoginSessionView>;
   readonly defaultModelSlug: string | null;
   readonly zeroChannelState: boolean;
@@ -322,6 +330,14 @@ export function XtworkModelChannelsSettings() {
       }
       setState(next);
       setLoadError(null);
+      const eligible = hasCompanyAccess(next);
+      if (!eligible) {
+        prevCompanyPhaseRef.current = "signed-out";
+        setCompanyFeedback(null);
+        setCompanyLogoutOpen(false);
+        finishLoad();
+        return;
+      }
       const prevPhase = prevCompanyPhaseRef.current;
       prevCompanyPhaseRef.current = next.companyAuth.phase;
       const loginSettled =
@@ -356,16 +372,16 @@ export function XtworkModelChannelsSettings() {
     };
   }, [loadState]);
 
-  // Poll while company login is in progress
-  const companyPhase = state?.companyAuth.phase;
+  const companyEligible = hasCompanyAccess(state);
+  const companyPhase = companyEligible ? state?.companyAuth.phase : undefined;
   useEffect(() => {
-    if (companyPhase !== "waiting" && companyPhase !== "connecting") return;
+    if (!companyEligible || (companyPhase !== "waiting" && companyPhase !== "connecting")) return;
     const timer = window.setInterval(() => {
       if (loadAbortRef.current) return;
       void loadState(true);
     }, 1200);
     return () => window.clearInterval(timer);
-  }, [companyPhase, loadState]);
+  }, [companyEligible, companyPhase, loadState]);
 
   // Poll while an OAuth subscription login session is in progress
   useEffect(() => {
@@ -412,8 +428,8 @@ export function XtworkModelChannelsSettings() {
   );
 
   const teamChannel = useMemo(
-    () => state?.channels.find((ch) => ch.isTeamChannel) ?? null,
-    [state?.channels],
+    () => (companyEligible ? (state?.channels.find((ch) => ch.isTeamChannel) ?? null) : null),
+    [companyEligible, state?.channels],
   );
   const memberChannels = useMemo(
     () => (state?.channels ?? []).filter((ch) => !ch.isTeamChannel),
@@ -521,11 +537,20 @@ export function XtworkModelChannelsSettings() {
       });
       applyAuthoritativeState(res.state);
       setCompanyLogoutOpen(false);
-      setCompanyFeedback(
-        res.state.companyAuth.error
-          ? { tone: "error", message: res.state.companyAuth.error }
-          : { tone: "info", message: "已清除本机公司登录凭据并断开公司团队渠道。" },
-      );
+      if (!hasCompanyAccess(res.state)) {
+        setCompanyFeedback(null);
+        toastManager.add({
+          type: "info",
+          title: "已退出登录",
+          description: "已清除本机登录凭据并断开原渠道。",
+        });
+      } else {
+        setCompanyFeedback(
+          res.state.companyAuth.error
+            ? { tone: "error", message: res.state.companyAuth.error }
+            : { tone: "info", message: "已清除本机公司登录凭据并断开公司团队渠道。" },
+        );
+      }
     } catch (error) {
       setCompanyFeedback({
         tone: "error",
@@ -1011,8 +1036,11 @@ export function XtworkModelChannelsSettings() {
   const hasActiveTeamModels = Boolean(teamChannel && teamChannel.enabled && teamEnabledModels > 0);
   const hasMemberChannels = memberChannels.length > 0;
 
-  const zeroChannelDescription =
-    companyPhase === "waiting" || companyPhase === "connecting"
+  const zeroChannelDescription = !companyEligible
+    ? hasMemberChannels
+      ? "请开启下方个人渠道中的模型，或添加新的个人渠道。"
+      : "请添加个人 API 密钥或订阅渠道后开始对话。"
+    : companyPhase === "waiting" || companyPhase === "connecting"
       ? "正在完成公司账号登录，也可以先添加个人渠道。"
       : teamChannelDisabled || teamModelsAllOff
         ? "请打开下方团队渠道或模型开关，也可添加个人渠道。"
@@ -1080,7 +1108,8 @@ export function XtworkModelChannelsSettings() {
         </div>
       ) : null}
 
-      <SettingsSection id="company-team-channel" title="公司团队渠道" className="min-w-0">
+      {companyEligible ? (
+        <SettingsSection id="company-team-channel" title="公司团队渠道" className="min-w-0">
         <SettingsRow
           className="min-w-0 [&_h3]:min-w-0 [&_h3]:wrap-anywhere [&_p]:wrap-anywhere"
           title={
@@ -1256,11 +1285,9 @@ export function XtworkModelChannelsSettings() {
             ) : null}
           </div>
         ) : null}
-      </SettingsSection>
+        </SettingsSection>
+      ) : null}
 
-      {/* ================================================================== */}
-      {/* Section 2: Member Channels (19-Supplier Matrix + OAuth Subscriptions) */}
-      {/* ================================================================== */}
       <SettingsSection
         id="member-model-channels"
         title="个人模型渠道（19 类供应商与订阅登录）"
@@ -1540,32 +1567,31 @@ export function XtworkModelChannelsSettings() {
         )}
       </SettingsSection>
 
-      {/* ================================================================== */}
-      {/* Honest Company Logout Confirmation Dialog                          */}
-      {/* ================================================================== */}
-      <AlertDialog open={companyLogoutOpen} onOpenChange={setCompanyLogoutOpen}>
-        <AlertDialogPopup>
-          <AlertDialogHeader>
-            <AlertDialogTitle>确认退出公司团队账号？</AlertDialogTitle>
-            <AlertDialogDescription>
-              退出登录将按以下顺序执行：
-              {"\n"}1. 优先从本机系统钥匙串校验删除已保存的公司凭据（若钥匙串删除失败，将保留当前登录状态并报错）；
-              {"\n"}2. 立即从模型列表移除「小瞳 Work 团队模型」并尝试吊销本次 OIDC refresh_token；
-              {"\n"}3. 说明：公司网关签发的长期 sk- API Key 仍受服务端生命周期管理，如需在服务端彻底作废，请联系管理员。
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogClose render={<Button variant="outline">取消</Button>} />
-            <Button
-              variant="destructive"
-              disabled={companyBusy}
-              onClick={() => void handleConfirmCompanyLogout()}
-            >
-              {companyBusy ? "正在退出..." : "确认退出登录"}
-            </Button>
-          </AlertDialogFooter>
-        </AlertDialogPopup>
-      </AlertDialog>
+      {companyEligible ? (
+        <AlertDialog open={companyLogoutOpen} onOpenChange={setCompanyLogoutOpen}>
+          <AlertDialogPopup>
+            <AlertDialogHeader>
+              <AlertDialogTitle>确认退出公司团队账号？</AlertDialogTitle>
+              <AlertDialogDescription>
+                退出登录将按以下顺序执行：
+                {"\n"}1. 优先从本机系统钥匙串校验删除已保存的公司凭据（若钥匙串删除失败，将保留当前登录状态并报错）；
+                {"\n"}2. 立即从模型列表移除「小瞳 Work 团队模型」并尝试吊销本次 OIDC refresh_token；
+                {"\n"}3. 说明：公司网关签发的长期 sk- API Key 仍受服务端生命周期管理，如需在服务端彻底作废，请联系管理员。
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogClose render={<Button variant="outline">取消</Button>} />
+              <Button
+                variant="destructive"
+                disabled={companyBusy}
+                onClick={() => void handleConfirmCompanyLogout()}
+              >
+                {companyBusy ? "正在退出..." : "确认退出登录"}
+              </Button>
+            </AlertDialogFooter>
+          </AlertDialogPopup>
+        </AlertDialog>
+      ) : null}
 
       {/* ================================================================== */}
       {/* Delete Member Channel Confirmation Dialog                          */}

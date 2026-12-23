@@ -1,0 +1,290 @@
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index 78f22d0a..36c7786a 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -2,9 +2,16 @@ import { useDesktopDeveloperFeatures } from "../../hooks/useDeveloperFeatures";
+ import { showAssistantModelPicker, BUILT_IN_ASSISTANT_ID } from "../../desktopFeatureVisibility";
+ import { isPrimaryDesktopEnvironment, useLeaderDirectory } from "../leader/leaderDirectoryStore";
+ import { useNavigatorLang } from "../leader/leaderTypes";
+-import { useModelChannelsState } from "../xtwork/modelChannelsStore";
++import { claimCompanyAccess } from "../xtwork/modelChannelsApi";
++import { applyModelChannelsState, useModelChannelsState } from "../xtwork/modelChannelsStore";
+ import { CompanyBadgeControl, XtworkCompanyBadge } from "./XtworkCompanyBadge";
+-import { isCompanyInvitation, hasAssignedModel, useCompanySelection } from "./companyBadge";
++import {
++  hasAssignedModel,
++  hasCompanyAccess,
++  isCompanyInvitation,
++  isCompanyInvitationText,
++  useCompanySelection,
++} from "./companyBadge";
+ import { useOnboardingHandoffSendEffect } from "../onboarding/useOnboardingHandoffSend";
+ import { evaluateModelReadiness, isLocalOnlyComposerCommand } from "./xtworkModelReadiness";
+ import { XtworkComposerReadinessBar } from "./XtworkComposerReadinessBar";
+@@ -1058,6 +1065,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     freshSessionAvailable: props.freshSessionAvailable === true,
+     isLeaderThread,
+   });
++  const companyEligible = hasCompanyAccess(modelChannelsStore.state);
++  const canOpenBadge = badgeAvailable && companyEligible;
++  const companyInvitationPrompt =
++    badgeAvailable && !isEditingQueuedMessage && isCompanyInvitationText(prompt);
++  const bypassProviderReadiness = localOnlyCommand || companyInvitationPrompt;
+   const [badge, setBadge] = useState<{ target: string; empty: boolean } | null>(null);
+   const [modelBlockedAttemptNotice, setModelBlockedAttemptNotice] = useState<{
+     readonly targetKey: string;
+@@ -1065,7 +1077,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     readonly message: string;
+   } | null>(null);
+   const badgeEnterHeld = useRef(false);
+-  if (badge && (!badgeAvailable || badge.target !== composerDraftTargetKey)) setBadge(null);
++  const claimAbortRef = useRef<AbortController | null>(null);
++  const claimingCompanyRef = useRef(false);
++  useEffect(() => {
++    return () => {
++      claimAbortRef.current?.abort();
++      claimAbortRef.current = null;
++      claimingCompanyRef.current = false;
++    };
++  }, [composerDraftTargetKey]);
++  if (badge && (!canOpenBadge || badge.target !== composerDraftTargetKey)) setBadge(null);
+   const rawProviderBlockReason = !modelReadiness.ready
+     ? modelReadiness.shortReason
+     : legacyBoundaryBlockReason;
+@@ -1096,7 +1117,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+       }
+     };
+   }, [externalSendDisabledToastId, activeExternalSendDisabledReason]);
+-  const providerSendBlockReason = localOnlyCommand ? null : rawProviderBlockReason;
++  const providerSendBlockReason = bypassProviderReadiness ? null : rawProviderBlockReason;
+   const sendDisabledReason =
+     externalSendDisabledReason ??
+     (multipleModelSelections?.length === 0 ? gt("Select at least one model.") : null) ??
+@@ -2064,7 +2085,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+   const submissionTarget = activePendingProgress ? "pending-user-input" : "provider-turn";
+   const submissionBlocked = isComposerSubmissionBlocked({
+     submissionTarget,
+-    noProviderAvailable: localOnlyCommand ? false : noProviderAvailable,
++    noProviderAvailable: bypassProviderReadiness ? false : noProviderAvailable,
+     sendDisabledReason,
+     attachmentBlockReason,
+     environmentUnavailable: environmentUnavailable !== null,
+@@ -2073,14 +2094,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     attachmentTargetKey,
+     submissionBlocked,
+   );
+-  // The pending Submit button follows the answer's own blockers, matching submitComposer.
+   const isFeedbackSlashDraft =
+     !isEditingQueuedMessage && parseFeedbackSlashCommand(prompt) !== null;
+   const primaryActionSendDisabledReason =
+     (activePendingProgress ? attachmentBlockReason : sendDisabledReason) ??
+     (speechInput.preparing ? gt("Preparing voice input") : null);
+   const primaryActionEnvironmentUnavailable =
+-    !localOnlyCommand &&
++    !bypassProviderReadiness &&
+     (environmentUnavailable !== null ||
+       (!activePendingProgress && (noProviderAvailable || projectSelectionRequired)));
+   const dictationShortcutLabel = useDictationShortcut({
+@@ -2412,11 +2432,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+       submitAfterDictation(() => submitComposerRef.current(dispatchMode, submissionIntent));
+       return false;
+     }
++    if (!isEditingQueuedMessage && isCompanyInvitationText(promptRef.current)) {
++      event?.preventDefault();
++      const invitationText = promptRef.current;
++      promptRef.current = "";
++      setPrompt("");
++      if (badgeAvailable) {
++        void claimCompanyAndOpenBadge(invitationText);
++      }
++      return true;
++    }
+     if (submissionBlocked || !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
+       event?.preventDefault();
+       if (
+         !activePendingProgress &&
+-        !localOnlyCommand &&
++        !bypassProviderReadiness &&
+         multipleModelSelections === null &&
+         rawProviderBlockReason &&
+         (composerSendState.hasSendableContent || promptRef.current.trim().length > 0)
+@@ -2768,6 +2798,39 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+       empty: emptyForCompany && !showAssistantModelPicker(providerInstanceEntries, false),
+     });
+   };
++  const claimCompanyAndOpenBadge = useStableCallback(async (invitationText: string) => {
++    if (!badgeAvailable || claimingCompanyRef.current) return;
++    const targetKey = composerDraftTargetKey;
++    claimAbortRef.current?.abort();
++    const controller = new AbortController();
++    claimAbortRef.current = controller;
++    claimingCompanyRef.current = true;
++    try {
++      const result = await claimCompanyAccess(invitationText, controller.signal);
++      if (controller.signal.aborted || composerDraftTargetKeyRef.current !== targetKey) return;
++      applyModelChannelsState(result.state);
++      if (hasCompanyAccess(result.state)) {
++        openBadge();
++      }
++    } catch (cause) {
++      if (controller.signal.aborted) return;
++      toastManager.add({
++        type: "error",
++        title: badgeLang === "en" ? "Verification failed" : "验证未通过",
++        description:
++          cause instanceof Error && cause.message.trim()
++            ? cause.message
++            : badgeLang === "en"
++              ? "Could not activate access. Try again."
++              : "未能完成验证，请重试。",
++      });
++    } finally {
++      if (claimAbortRef.current === controller) {
++        claimAbortRef.current = null;
++      }
++      claimingCompanyRef.current = false;
++    }
++  });
+   const composerControls = (
+     <ComposerControlsBar
+       environmentId={environmentId}
+@@ -2813,7 +2876,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+       terminalOpen={terminalOpen}
+       showModelPicker={showModelPicker}
+       modelAccessory={
+-        company.active || (badge && connectModel) ? (
++        companyEligible && (company.active || (badge && connectModel)) ? (
+           <CompanyBadgeControl
+             threadId={activeThreadId ?? undefined}
+             connect={connectModel}
+@@ -2833,6 +2896,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+   const replyTo = composerDraft?.replyTo ?? null;
+   const draftRunsLocally =
+     isFeedbackSlashDraft ||
++    companyInvitationPrompt ||
+     composerRunsDraftLocally({
+       text: prompt,
+       holdsOnlyText:
+@@ -3139,7 +3203,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+       event.stopPropagation();
+       if (!badge) {
+         composerEditorRef.current?.syncSelectionFromDOM();
+-        openBadge();
++        void claimCompanyAndOpenBadge(plainText);
+       }
+       return;
+     }
+@@ -3902,7 +3966,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+           hideReadinessActions={Boolean(
+             activeBlockedAttemptNotice && !activePendingProgress && multipleModelSelections === null,
+           )}
+-          canOpenBadge={badgeAvailable}
++          canOpenBadge={canOpenBadge}
+           syncingCompany={modelChannelsStore.syncingCompany}
+           onStartFreshTopic={() => props.onFreshSession?.()}
+           onCancelFreshTopic={() => props.onDisarmFreshSession?.()}
+@@ -3923,7 +3987,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+           blockedAttemptNotice={activeBlockedAttemptNotice}
+           hideCompactBar={showLegacyContinuationBar}
+           badgeOpen={badge !== null}
+-          canOpenBadge={badgeAvailable}
++          canOpenBadge={canOpenBadge}
+           syncingCompany={modelChannelsStore.syncingCompany}
+           onOpenBadge={openBadge}
+           onOpenProviderSetup={
+diff --git a/apps/web/src/composerDraftStore.ts b/apps/web/src/composerDraftStore.ts
+index 0577bb3d..f85192e8 100644
+--- a/apps/web/src/composerDraftStore.ts
++++ b/apps/web/src/composerDraftStore.ts
+@@ -1,3 +1,4 @@
++import { isCompanyInvitationText } from "@t3tools/shared/xtworkCompanyInvitation";
+ import {
+   composerFileAttachmentMimeType,
+   composerImageDedupKey,
+@@ -541,9 +542,10 @@ function overlayDesktopPendingAttachments(
+       continue;
+     }
+     nextDrafts ??= { ...persisted.draftsByThreadKey };
++    const safeLivePrompt = isCompanyInvitationText(liveDraft.prompt) ? "" : liveDraft.prompt;
+     nextDrafts[threadKey] = existingPersisted
+       ? { ...existingPersisted, attachments: mergedAttachments }
+-      : { prompt: liveDraft.prompt, attachments: mergedAttachments };
++      : { prompt: safeLivePrompt, attachments: mergedAttachments };
+   }
+   let nextPendingSends: Record<string, ReadonlyArray<PersistedPendingSendRecord>> | null = null;
+   if (desktopPendingSendAttachmentsByRecordId.size > 0 && persisted.pendingSendsByThreadKey) {
+@@ -3775,10 +3777,11 @@ function migratePersistedComposerDraftStoreState(
+ function partializeSingleThreadDraft(
+   draft: ComposerThreadDraftState,
+ ): DeepMutable<PersistedComposerThreadDraftState> | null {
++  const safePrompt = isCompanyInvitationText(draft.prompt) ? "" : draft.prompt;
+   const hasModelData =
+     Object.keys(draft.modelSelectionByProvider).length > 0 || draft.activeProvider !== null;
+   if (
+-    draft.prompt.length === 0 &&
++    safePrompt.length === 0 &&
+     draft.persistedAttachments.length === 0 &&
+     draft.files.length === 0 &&
+     draft.terminalContexts.length === 0 &&
+@@ -3797,7 +3800,7 @@ function partializeSingleThreadDraft(
+     return null;
+   }
+   return {
+-    prompt: draft.prompt,
++    prompt: safePrompt,
+     attachments: [...draft.persistedAttachments],
+     ...(draft.files.length > 0
+       ? {
+diff --git a/packages/shared/package.json b/packages/shared/package.json
+index 947cde6c..f3678ccb 100644
+--- a/packages/shared/package.json
++++ b/packages/shared/package.json
+@@ -175,6 +175,10 @@
+       "types": "./src/xtworkCodingAgentBlocked.ts",
+       "import": "./src/xtworkCodingAgentBlocked.ts"
+     },
++    "./xtworkCompanyInvitation": {
++      "types": "./src/xtworkCompanyInvitation.ts",
++      "import": "./src/xtworkCompanyInvitation.ts"
++    },
+     "./toolOutput": {
+       "types": "./src/toolOutput.ts",
+       "import": "./src/toolOutput.ts"
+diff --git a/apps/web/src/components/sidebar/mainAppLocation.ts b/apps/web/src/components/sidebar/mainAppLocation.ts
+index daa18b61..afbf1527 100644
+--- a/apps/web/src/components/sidebar/mainAppLocation.ts
++++ b/apps/web/src/components/sidebar/mainAppLocation.ts
+@@ -51,6 +51,19 @@ export function getAppModalReturnThreadTarget() {
+   return appModalReturnThreadTarget;
+ }
+ 
++export function setAppModalReturnTarget(
++  href: string,
++  threadTarget: ThreadRouteTarget | null,
++): void {
++  const cleanHref = withoutAssistantCitationHash(href);
++  appModalReturnHref = cleanHref;
++  appModalReturnHistoryIndex = null;
++  appModalReturnThreadTarget = threadTarget;
++  if (!isSidebarUtilityPage(cleanHref)) {
++    mainAppHref = cleanHref;
++  }
++}
++
+ export function useNavigateToMainApp() {
+   const navigate = useNavigate();
+   return () => navigate({ href: mainAppHref ?? "/" });
+diff --git a/apps/web/src/hooks/useShownThreadRouteTarget.ts b/apps/web/src/hooks/useShownThreadRouteTarget.ts
+index 754b53f5..6779d27a 100644
+--- a/apps/web/src/hooks/useShownThreadRouteTarget.ts
++++ b/apps/web/src/hooks/useShownThreadRouteTarget.ts
+@@ -27,5 +27,8 @@ export function useShownThreadRouteTarget() {
+   if (!modalOpen && threadRouteTargetKey(backgroundTarget) !== threadRouteTargetKey(routeTarget)) {
+     setBackgroundTarget(routeTarget);
+   }
+-  return { shownTarget: modalOpen ? backgroundTarget : routeTarget, modalOpen };
++  return {
++    shownTarget: modalOpen ? (getAppModalReturnThreadTarget() ?? backgroundTarget) : routeTarget,
++    modalOpen,
++  };
+ }

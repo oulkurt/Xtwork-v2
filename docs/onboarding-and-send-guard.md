@@ -15,7 +15,12 @@
    - 模型状态区分 `checking`、`error`（带原地重试）、`waiting`、`ready`、`sync-failed`、`signed-in-no-model`、`selected-model-unavailable`、`model-unselected` 与 `disconnected`。未就绪时左下仅保留添加附件，右下仅保留唯一连接动作「连接模型」（有草稿内容时提高对比度）。点击后先弹出轻量模型来源选择，用户主动选择「公司模型」才展示独立态 `XtworkCompanyBadge`，选择「个人渠道」进入 `/settings/channels`，不自动扫码、不自动扫盘、不自动发送。独立态工牌完成验证后直接使用工牌完成态、无障碍状态播报与模型选择器反馈，不再弹出遮挡窄屏首行输入的顶部全局成功 toast；同步完成后仅关闭弹窗并把焦点还回输入框，原话与附件保持不动，由用户自行决定是否发送；取消或按 `Esc` 时将焦点归还发起该弹窗的原控件（输入框 `Enter` 发起则归还输入框并保留光标位置，点击「连接模型」发起则归还按钮）。
    - 模型就绪时在工具行标明实际来源与模型，右侧显示明确发送按钮。旧默认模型失效、已选模型被停用、桌面渠道状态未读到或存在多个可用模型且无默认时，均不跨来源自动回落，明确提示用户重新选择并保留草稿。`xtwork/standard` 仅在真实开发回退（`zeroChannelState === false` 且无已配置渠道和企业微信登录）时显示。
    - 从首屏发起真实发送时，先完成总主管初始化，再通过 `composerDraftStore.moveComposerContent(from, to)` 原子迁移正文、图片与文件附件并单独应用已选模型，确认目标草稿完整转移且未发生 409 并发抢占或目标被占用时，才经由 `useOnboardingHandoffSendEffect`（通过 `overlay/patches/081-xtwork-onboarding-handoff-send.patch` 接入 `ChatComposer`）在完成目录、渠道、工牌与附件上传校验后精确核对内容与模型并触发一次正式发送。环境、身份、路由变化或状态不一致时自动撤销待发标记并完整保留双方草稿。
-   - 点击「自定义小瞳」打开个性化弹窗（`XtworkChiefPersonalizeDialog`），取消或按 `Esc` 放弃修改，空名称禁用保存并给出错误提示。
+   - 首次上手引导下，未取得公司渠道入口资格的普通用户点击「连接模型」直接进入个人渠道配置（`/settings/channels`），不展示公司模型选项、企业微信扫码或工牌提示；若首次引导时已输入正文或附件并直达个人渠道，会登记原总主管对话作为设置弹窗返回目标，按 `Esc` 关闭设置后直接回到原总主管对话并完整保留原句与附件，不出现空白草稿也不自动发送（空草稿与常规设置保持原返回行为）。取得入口资格后，点击「连接模型」才弹出轻量的「公司模型 / 个人渠道」来源选择。
+   - **公司渠道入口资格门槛与隐藏口令路径（`xtworkCompanyInvitation.ts` + `companyAccess.ts` + `086-company-access-gate.patch`）**：
+     - 资格状态由服务端持久化于 `<dataDir>/channels/company-access.json`（严格校验 `version === 1`、布尔 `eligible` 与安全非负整数 `revision`，损坏或未知记录一律 fail-closed 保持关闭），并与 `ChannelManager`、网关编译及 `/api/xtwork/channels/*` 路由共享同一份判断。
+     - 既有工牌口令仅在本地与服务端做精确比对，无独立远端邀请码校验接口；口令只用于解锁公司入口可见性与允许发起企业认证，绝不能绕过企业微信 OIDC 认证、成员校验、模型目录或发送权限。
+     - 历史已授权用户（无 `company-access.json` 但本机系统钥匙串中已存有有效公司登录凭据）启动时自动平滑迁移为已解锁；仅残留旧 `channels.json` 记录、旧模型选择或钥匙串读取报错回落均不会解锁。退出公司登录或认证失效（401/403）会同步撤销资格并清除本机凭据与网关路由，重启后保持未解锁，需重新通过隐藏路径输入口令并再次完成企业微信认证方可恢复。
+     - 引导页与主桌面普通聊天输入框均支持隐藏输入或粘贴独立口令：粘贴时保留原有草稿与附件，手打提交时（忽略 IME 组字）立即清空口令文本并保留附件，均不发送给模型、不写入消息记录、不进入 `composerDraftStore` 持久化与草稿转移，通过 `POST /api/xtwork/channels/company/claim` 校验后复用既有工牌验证交互。
 2. **旧版回归首屏入口（`XtworkLegacyImportDialog`）**
    - 首屏底部提供「导入旧版对话」入口，弹窗标题采用「好久不见。要把以前的对话一起带过来吗？」，直接复用正式 `XtworkLegacyImportSection` 的说明与流程（无 Proma，未点检测不后台扫盘，确认预览后才写入「无项目工作区」，未配模型也能直接回看）。
    - 跨弹窗动作（打开已导入对话、已归档列表、前往个人渠道或发送首条消息）初始化总主管时若 `POST /api/xtwork/im/leaders/primary` 失败（如 503），欢迎页会保留原目标、草稿与个性化输入并提供就地重试按钮（复用同一幂等 `clientRequestId`，不重复写入旧版导入，409 命中既有总主管时不覆写已有草稿与附件且不自动发送）、展示慢请求状态并同步防双击，窄屏自动将错误与重试按钮滚入视口。已导入场景提示「旧版对话已导入，暂时打不开。无需重新导入。」，不误报草稿。
@@ -49,7 +54,7 @@
 
 ## 涉及代码位置
 
-- 服务端只读策略接口与回归测试：`overlay/files/apps/server/src/xtwork/legacyConversationImporter.ts`、`overlay/files/apps/server/src/xtwork/legacyImportRoutes.ts`、`overlay/files/apps/server/src/xtwork/xtworkQueuedModelGuard.test.ts`
+- 服务端只读策略与资格门控：`overlay/files/packages/shared/src/xtworkCompanyInvitation.ts`、`overlay/files/apps/server/src/xtwork/companyAccess.ts`、`overlay/files/apps/server/src/xtwork/modelChannelsRoutes.ts`、`runtime/channelManager.ts`、`overlay/files/apps/server/src/xtwork/legacyConversationImporter.ts`、`overlay/files/apps/server/src/xtwork/legacyImportRoutes.ts`、`overlay/files/apps/server/src/xtwork/xtworkQueuedModelGuard.test.ts`
 - 前端模型就绪与提示条：`overlay/files/apps/web/src/components/xtwork/modelChannelsStore.ts`、`overlay/files/apps/web/src/components/xtwork/modelChannelsApi.ts`、`overlay/files/apps/web/src/components/chat/xtworkModelReadiness.ts`、`overlay/files/apps/web/src/components/chat/XtworkComposerReadinessBar.tsx`、`overlay/files/apps/web/src/components/chat/XtworkLegacyContinuationBar.tsx`、`overlay/files/apps/web/src/components/chat/XtworkZeroChannelBanner.tsx`、`overlay/files/apps/web/src/components/chat/XtworkCompanyBadge.tsx`、`overlay/files/apps/web/src/components/chat/companyBadge.css`、`overlay/files/apps/web/src/components/settings/XtworkModelChannelsSettings.tsx`、`overlay/files/apps/web/src/components/settings/legacyImportClient.ts`
 - 前端引导、个性化、新版变化与帮助入口：`overlay/files/apps/web/src/components/leader/ChiefNavigatorOnboardingGate.tsx`、`overlay/files/apps/web/src/components/onboarding/`、`overlay/files/apps/web/src/components/sidebar/XtworkHelpMenu.tsx`
-- 上游最小补丁：`overlay/patches/076-xtwork-onboarding-and-send-guard.patch`、`overlay/patches/079-xtwork-send-guard-hardening.patch`、`overlay/patches/081-xtwork-onboarding-handoff-send.patch`
+- 上游最小补丁：`overlay/patches/076-xtwork-onboarding-and-send-guard.patch`、`overlay/patches/079-xtwork-send-guard-hardening.patch`、`overlay/patches/081-xtwork-onboarding-handoff-send.patch`、`overlay/patches/086-company-access-gate.patch`

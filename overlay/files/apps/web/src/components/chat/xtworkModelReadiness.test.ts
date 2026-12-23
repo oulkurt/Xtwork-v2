@@ -109,7 +109,7 @@ describe("evaluateModelReadiness", () => {
     expect(result.kind).toBe("no-channel");
   });
 
-  it("distinguishes signed-in-no-model and company-sync-failed states", () => {
+  it("distinguishes signed-in-no-model and company-sync-failed states when eligible and stays neutral otherwise", () => {
     const entry = makeProviderEntry({
       status: "warning",
       authStatus: "unauthenticated",
@@ -120,6 +120,7 @@ describe("evaluateModelReadiness", () => {
       selectedModel: "default",
       providerCatalogKnown: true,
       channelsState: makeChannelsState({
+        companyAccess: { eligible: true, revision: 1 },
         companyAuth: {
           phase: "signed-in",
           revision: 2,
@@ -137,6 +138,7 @@ describe("evaluateModelReadiness", () => {
       selectedModel: "default",
       providerCatalogKnown: true,
       channelsState: makeChannelsState({
+        companyAccess: { eligible: true, revision: 1 },
         companyAuth: {
           phase: "signed-in",
           revision: 3,
@@ -150,6 +152,62 @@ describe("evaluateModelReadiness", () => {
     expect(syncFailed.ready).toBe(false);
     expect(syncFailed.kind).toBe("company-sync-failed");
     expect(syncFailed.detailMessage).toContain("503");
+
+    const ineligibleNoChannel = evaluateModelReadiness({
+      selectedProviderEntry: entry,
+      selectedModel: "default",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState({
+        companyAccess: { eligible: false, revision: 0 },
+      }),
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+    });
+    expect(ineligibleNoChannel.ready).toBe(false);
+    expect(ineligibleNoChannel.kind).toBe("no-channel");
+    expect(ineligibleNoChannel.action).toBe("channels");
+    expect(ineligibleNoChannel.shortReason).not.toMatch(/企业微信|工牌|公司/);
+
+    const staleCompanySelection = evaluateModelReadiness({
+      selectedProviderEntry: makeProviderEntry({
+        status: "ready",
+        models: [
+          makeModel("default", "小瞳 默认"),
+          makeModel("personal-b/deepseek-r1", "DeepSeek R1", "personal-b"),
+        ],
+      }),
+      selectedModel: "xiaotong-work-team/deepseek-flash",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState({
+        companyAccess: { eligible: false, revision: 2 },
+        channels: [
+          {
+            id: "personal-b",
+            name: "个人 DeepSeek",
+            provider: "deepseek",
+            baseUrl: "https://api.deepseek.com/v1",
+            enabled: true,
+            hasCredentials: true,
+            isTeamChannel: false,
+            mixEnabled: false,
+            immutableFields: [],
+            createdAt: 1,
+            updatedAt: 1,
+            models: [{ id: "deepseek-r1", name: "DeepSeek R1", enabled: true }],
+          },
+        ],
+        defaultModelSlug: "personal-b/deepseek-r1",
+        enabledModelCount: 1,
+        zeroChannelState: false,
+      }),
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+    });
+    expect(staleCompanySelection.ready).toBe(false);
+    expect(staleCompanySelection.kind).toBe("selected-model-unavailable");
+    expect(staleCompanySelection.action).toBe("pick-model");
+    expect(staleCompanySelection.shortReason).not.toMatch(/企业微信|工牌|公司/);
+    expect(staleCompanySelection.activeSourceLabel).not.toMatch(/公司模型/);
   });
 
   it("blocks a deleted personal model even when another personal or company model is available", () => {

@@ -1,9 +1,18 @@
+import { COMPANY_INVITATION } from "@t3tools/shared/xtworkCompanyInvitation";
 import { expect, it } from "vite-plus/test";
+import { DraftId, partializeComposerDraftStoreState, useComposerDraftStore } from "../../composerDraftStore";
 import type { ModelChannelsStateView } from "../settings/XtworkModelChannelsSettings";
-import { companyModelGranted, firstCompanyModel, hasAssignedModel, isCompanyInvitation } from "./companyBadge";
+import {
+  companyChannel,
+  companyModelGranted,
+  firstCompanyModel,
+  hasAssignedModel,
+  hasCompanyAccess,
+  isCompanyInvitation,
+} from "./companyBadge";
 
 it("recognizes one invitation line and leaves mixed text and file pastes alone", () => {
-  const token = "【小瞳工牌·XTWORK】";
+  const token = COMPANY_INVITATION;
   const data = new DataTransfer();
   for (const suffix of ["", "\n", "\r\n"]) {
     expect(isCompanyInvitation(token + suffix, data)).toBe(true);
@@ -15,7 +24,7 @@ it("recognizes one invitation line and leaves mixed text and file pastes alone",
   expect(isCompanyInvitation(token, data)).toBe(false);
 });
 
-it("only adopts an authorized company model for a draft that stays empty", () => {
+it("only adopts an authorized company model when company access is eligible and draft stays empty", () => {
   const state: ModelChannelsStateView = {
     catalogVersion: "test",
     catalog: [],
@@ -29,12 +38,22 @@ it("only adopts an authorized company model for a draft that stays empty", () =>
       phase: "signed-in", revision: 3,
       member: { subject: "test", userId: 1, name: "Test", username: "test" },
     },
+    companyAccess: { eligible: true, revision: 1 },
     oauthSessions: [],
     defaultModelSlug: "xiaotong-work-team/a",
     enabledModelCount: 2,
     zeroChannelState: false,
   };
+  const { companyAccess: _omittedCompanyAccess, ...restState } = state;
+  const stateWithoutAccess: ModelChannelsStateView = restState;
+  expect(hasCompanyAccess(state)).toBe(true);
+  expect(hasCompanyAccess({ ...state, companyAccess: { eligible: false, revision: 2 } })).toBe(false);
+  expect(hasCompanyAccess(stateWithoutAccess)).toBe(false);
   expect(firstCompanyModel(state, true, true)).toBe(state.defaultModelSlug);
+  expect(firstCompanyModel({ ...state, companyAccess: { eligible: false, revision: 2 } }, true, true)).toBeNull();
+  expect(firstCompanyModel(stateWithoutAccess, true, true)).toBeNull();
+  expect(companyChannel({ ...state, companyAccess: { eligible: false, revision: 2 } })).toBeUndefined();
+  expect(companyModelGranted({ ...state, companyAccess: { eligible: false, revision: 2 } }, "xiaotong-work-team/a")).toBe(false);
   expect(firstCompanyModel(state, true, false)).toBeNull();
   expect(firstCompanyModel(state, false, true)).toBeNull();
   expect(firstCompanyModel({ ...state, channels: [] }, true, true)).toBeNull();
@@ -44,4 +63,30 @@ it("only adopts an authorized company model for a draft that stays empty", () =>
   expect(companyModelGranted(state, "xiaotong-work-team/c")).toBe(false);
   expect(hasAssignedModel({ instanceId: "xtworkPi", model: "personal/mix" })).toBe(true);
   expect(hasAssignedModel({ instanceId: "personal", model: "default" })).toBe(true);
+});
+
+it("never persists a standalone company invitation in composer drafts", () => {
+  const draftId = DraftId.make("draft-invitation-persist-check");
+  const store = useComposerDraftStore.getState();
+  store.setPrompt(draftId, COMPANY_INVITATION);
+  const persisted = partializeComposerDraftStoreState(useComposerDraftStore.getState());
+  expect(JSON.stringify(persisted)).not.toContain(COMPANY_INVITATION);
+  expect(persisted.draftsByThreadKey[draftId]).toBeUndefined();
+
+  const file = new File(["keep"], "keep.txt", { type: "text/plain" });
+  store.addFiles(draftId, [
+    {
+      type: "file",
+      id: "file-keep-1",
+      name: "keep.txt",
+      mimeType: "text/plain",
+      sizeBytes: file.size,
+      file,
+    },
+  ]);
+  const persistedWithFile = partializeComposerDraftStoreState(useComposerDraftStore.getState());
+  expect(JSON.stringify(persistedWithFile)).not.toContain(COMPANY_INVITATION);
+  expect(persistedWithFile.draftsByThreadKey[draftId]?.prompt).toBe("");
+  expect(persistedWithFile.draftsByThreadKey[draftId]?.files).toHaveLength(1);
+  store.clearComposerContent(draftId);
 });

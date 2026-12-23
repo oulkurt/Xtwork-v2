@@ -66,7 +66,7 @@ export function XtworkReadinessActions({
     }
   };
 
-  if (readiness.action === "sync") {
+  if (readiness.action === "sync" && canOpenBadge) {
     return (
       <>
         <Button
@@ -292,29 +292,42 @@ export const XtworkComposerReadinessBar = memo(function XtworkComposerReadinessB
 
   const renderConnectActions = (includeDismissCompact: boolean) => (
     <>
-      <Button
-        type="button"
-        size="xs"
-        variant="default"
-        data-testid="readiness-toggle-setup"
-        aria-expanded={expanded}
-        onClick={() => setExpanded((prev) => !prev)}
-      >
-        <span>
-          {expanded
-            ? isEn
-              ? "Collapse"
-              : "收起"
-            : isEn
-              ? "Connect model"
-              : "连接模型"}
-        </span>
-        {expanded ? (
-          <ChevronDownIcon className="size-3" aria-hidden="true" />
-        ) : (
-          <ChevronRightIcon className="size-3" aria-hidden="true" />
-        )}
-      </Button>
+      {canOpenBadge ? (
+        <Button
+          type="button"
+          size="xs"
+          variant="default"
+          data-testid="readiness-toggle-setup"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((prev) => !prev)}
+        >
+          <span>
+            {expanded
+              ? isEn
+                ? "Collapse"
+                : "收起"
+              : isEn
+                ? "Connect model"
+                : "连接模型"}
+          </span>
+          {expanded ? (
+            <ChevronDownIcon className="size-3" aria-hidden="true" />
+          ) : (
+            <ChevronRightIcon className="size-3" aria-hidden="true" />
+          )}
+        </Button>
+      ) : (
+        <Button
+          type="button"
+          size="xs"
+          variant="default"
+          data-testid="readiness-open-channels-btn"
+          onClick={() => void navigate({ to: "/settings/channels" })}
+        >
+          <KeyRoundIcon className="size-3" aria-hidden="true" />
+          <span>{isEn ? "Connect model" : "配置模型渠道"}</span>
+        </Button>
+      )}
       {includeDismissCompact ? (
         <Button
           type="button"
@@ -419,7 +432,9 @@ export const XtworkComposerReadinessBar = memo(function XtworkComposerReadinessB
             </div>
           </div>
 
-          {expanded && readiness.kind === "no-channel" ? renderConnectExpandedPanel() : null}
+          {expanded && canOpenBadge && readiness.kind === "no-channel"
+            ? renderConnectExpandedPanel()
+            : null}
 
           {!syncingCompany &&
           readiness.kind === "company-sync-failed" &&
@@ -475,7 +490,7 @@ export const XtworkComposerReadinessBar = memo(function XtworkComposerReadinessB
               </Button>
             </div>
           </div>
-          {expanded && readiness.kind === "no-channel"
+          {expanded && canOpenBadge && readiness.kind === "no-channel"
             ? renderConnectExpandedPanel()
             : null}
         </div>

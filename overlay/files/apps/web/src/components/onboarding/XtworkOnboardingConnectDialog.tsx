@@ -42,6 +42,8 @@ export interface XtworkOnboardingConnectDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly chiefDraft: ChiefProfileDraft;
+  readonly companyEligible: boolean;
+  readonly initialStep?: "choose" | "company" | undefined;
   readonly modelStatusKind?: OnboardingModelStatusKind | undefined;
   readonly submitting?: boolean | undefined;
   readonly onOpenChannels: () => void;
@@ -55,6 +57,8 @@ export function XtworkOnboardingConnectDialog({
   open,
   onOpenChange,
   chiefDraft,
+  companyEligible,
+  initialStep = "choose",
   modelStatusKind = "disconnected",
   submitting = false,
   onOpenChannels,
@@ -64,15 +68,24 @@ export function XtworkOnboardingConnectDialog({
   cancelFocusRef,
 }: XtworkOnboardingConnectDialogProps) {
   const isEn = useNavigatorLang() === "en";
-  const [step, setStep] = useState<"choose" | "company">("choose");
+  const [step, setStep] = useState<"choose" | "company">(() =>
+    companyEligible && initialStep === "company" ? "company" : "choose",
+  );
   const closeReasonRef = useRef<"dismiss" | "synced" | "channels">("dismiss");
 
   useEffect(() => {
     if (open) {
       closeReasonRef.current = "dismiss";
-      setStep("choose");
+      setStep(companyEligible && initialStep === "company" ? "company" : "choose");
     }
-  }, [open]);
+  }, [open, companyEligible, initialStep]);
+
+  useEffect(() => {
+    if (open && !companyEligible && step === "company") {
+      setStep("choose");
+      onOpenChange(false);
+    }
+  }, [open, companyEligible, step, onOpenChange]);
 
   const companyDescription =
     modelStatusKind === "waiting"
@@ -113,7 +126,7 @@ export function XtworkOnboardingConnectDialog({
         }}
       >
         <DialogHeader className="shrink-0 pr-8">
-          {step === "company" ? (
+          {companyEligible && step === "company" ? (
             <div className="flex items-center gap-2">
               <Button
                 type="button"
@@ -141,7 +154,7 @@ export function XtworkOnboardingConnectDialog({
         </DialogHeader>
 
         <DialogPanel className="min-h-0 flex-1 space-y-3 overflow-y-auto">
-          {open && step === "company" ? (
+          {open && companyEligible && step === "company" ? (
             <XtworkCompanyBadge
               standalone
               avatar={chiefDraft.avatar}
@@ -163,31 +176,33 @@ export function XtworkOnboardingConnectDialog({
             />
           ) : (
             <div className="flex flex-col gap-2.5">
-              <button
-                type="button"
-                disabled={submitting}
-                data-testid="onboarding-choose-company-btn"
-                onClick={() => {
-                  if (submitting) return;
-                  setStep("company");
-                }}
-                className="flex w-full items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3.5 text-left transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
-              >
-                <div className="flex min-w-0 flex-1 items-start gap-3">
-                  <span className="mt-0.5 inline-flex size-9 shrink-0 items-center justify-center rounded-lg border border-border bg-background text-foreground">
-                    <Building2Icon className="size-4" aria-hidden="true" />
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="text-sm font-medium text-foreground">
-                      {isEn ? "Company models" : "公司模型"}
+              {companyEligible ? (
+                <button
+                  type="button"
+                  disabled={submitting}
+                  data-testid="onboarding-choose-company-btn"
+                  onClick={() => {
+                    if (submitting) return;
+                    setStep("company");
+                  }}
+                  className="flex w-full items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3.5 text-left transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                >
+                  <div className="flex min-w-0 flex-1 items-start gap-3">
+                    <span className="mt-0.5 inline-flex size-9 shrink-0 items-center justify-center rounded-lg border border-border bg-background text-foreground">
+                      <Building2Icon className="size-4" aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-sm font-medium text-foreground">
+                        {isEn ? "Company models" : "公司模型"}
+                      </div>
+                      <p className="xtwork-cjk-prose mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                        {companyDescription}
+                      </p>
                     </div>
-                    <p className="xtwork-cjk-prose mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                      {companyDescription}
-                    </p>
                   </div>
-                </div>
-                <ArrowRightIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-              </button>
+                  <ArrowRightIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                </button>
+              ) : null}
 
               <button
                 type="button"

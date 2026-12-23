@@ -2,7 +2,7 @@ import { ProviderInstanceId, type ModelSelection } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
 import { BUILT_IN_ASSISTANT_ID } from "../../desktopFeatureVisibility";
 import type { ProviderInstanceEntry } from "../../providerInstances";
-import { companyChannel, companyModelGranted } from "../chat/companyBadge";
+import { companyChannel, companyModelGranted, hasCompanyAccess } from "../chat/companyBadge";
 import { evaluateModelReadiness } from "../chat/xtworkModelReadiness";
 import type { ModelChannelsStateView } from "../settings/XtworkModelChannelsSettings";
 import type { ModelChannelsStoreSnapshot } from "../xtwork/modelChannelsStore";
@@ -170,11 +170,12 @@ export function resolveOnboardingModelOptions(input: {
   };
 
   if (!piHardDisabled && channelsState !== null) {
-    const grantedCompany = companyChannel(channelsState);
+    const companyEligible = hasCompanyAccess(channelsState);
+    const grantedCompany = companyEligible ? companyChannel(channelsState) : undefined;
     for (const channel of channelsState.channels) {
       if (!channel.enabled || !channel.hasCredentials) continue;
       const isCompany = channel.id === "xiaotong-work-team" || channel.isTeamChannel;
-      if (isCompany && (!grantedCompany || grantedCompany.id !== channel.id)) continue;
+      if (isCompany && (!companyEligible || !grantedCompany || grantedCompany.id !== channel.id)) continue;
       const sourceLabel = isCompany
         ? isEn
           ? "Company"
@@ -436,15 +437,21 @@ export function resolveOnboardingModelStatus(
       detailError: null,
     };
   }
-  if (validState.companyAuth.phase === "waiting" || validState.companyAuth.phase === "connecting") {
+  const companyEligible = hasCompanyAccess(validState);
+  if (
+    companyEligible &&
+    (validState.companyAuth.phase === "waiting" || validState.companyAuth.phase === "connecting")
+  ) {
     return {
       kind: "waiting",
       summaryText: isEn ? "Waiting for WeCom verification…" : "正在等待企业微信扫码验证…",
       detailError: null,
     };
   }
-  const syncError = validState.companyAuth.error?.trim() || store.lastSyncError?.trim() || null;
-  if (validState.companyAuth.phase === "signed-in" && syncError) {
+  const syncError = companyEligible
+    ? validState.companyAuth.error?.trim() || store.lastSyncError?.trim() || null
+    : null;
+  if (companyEligible && validState.companyAuth.phase === "signed-in" && syncError) {
     return {
       kind: "sync-failed",
       summaryText: store.syncingCompany
@@ -457,7 +464,7 @@ export function resolveOnboardingModelStatus(
       detailError: store.syncingCompany ? null : syncError,
     };
   }
-  if (validState.companyAuth.phase === "signed-in") {
+  if (companyEligible && validState.companyAuth.phase === "signed-in") {
     return {
       kind: "signed-in-no-model",
       summaryText: isEn

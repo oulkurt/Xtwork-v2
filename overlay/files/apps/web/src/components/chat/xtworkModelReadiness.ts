@@ -7,7 +7,7 @@ import type { ProviderInstanceEntry } from "../../providerInstances";
 import { getAntigravitySendBlockReason } from "../ChatView.logic";
 import { parseRememberCommand } from "../leader/leaderMentionParser";
 import type { ModelChannelsStateView } from "../settings/XtworkModelChannelsSettings";
-import { companyChannel, companyModelGranted } from "./companyBadge";
+import { companyChannel, companyModelGranted, hasCompanyAccess } from "./companyBadge";
 import { isXtworkZeroChannelStatus } from "./XtworkZeroChannelBanner";
 
 const COMPANY_CHANNEL_ID = "xiaotong-work-team";
@@ -87,6 +87,9 @@ function resolveSlugLabel(
           ? "Mix (Auto)"
           : "混合（自动选择）"
         : slug.slice(COMPANY_CHANNEL_PREFIX.length);
+    if (!hasCompanyAccess(channelsState)) {
+      return matchedName || fallback;
+    }
     return en ? `Company · ${matchedName || fallback}` : `公司模型 · ${matchedName || fallback}`;
   }
   if (slug === "xtwork/standard") {
@@ -235,8 +238,9 @@ export function evaluateModelReadiness(
 
   const realModels = snapshot.models.filter((item) => item.slug !== "default");
   const hasDevFallback = realModels.some((item) => item.slug === "xtwork/standard");
-  const companyAuth = channelsState?.companyAuth;
-  const syncError = companyAuth?.error?.trim() || lastSyncError?.trim() || null;
+  const companyEligible = hasCompanyAccess(channelsState);
+  const companyAuth = companyEligible ? channelsState?.companyAuth : undefined;
+  const syncError = companyEligible ? (companyAuth?.error?.trim() || lastSyncError?.trim() || null) : null;
   const hasOtherUserChannel =
     channelsState !== null &&
     (channelsState.enabledModelCount > 0 ||
@@ -297,11 +301,15 @@ export function evaluateModelReadiness(
     }
     return blocked(
       "no-channel",
-      isPrimaryDesktop ? "connect" : "provider-setup",
+      isPrimaryDesktop ? (companyEligible ? "connect" : "channels") : "provider-setup",
       isPrimaryDesktop
-        ? en
-          ? "No model connected yet. Connect WeCom badge or a personal channel before sending."
-          : "尚未连接模型，请先领取企业微信工牌或配置个人渠道后再发送。"
+        ? companyEligible
+          ? en
+            ? "No model connected yet. Connect WeCom badge or a personal channel before sending."
+            : "尚未连接模型，请先领取企业微信工牌或配置个人渠道后再发送。"
+          : en
+            ? "No model connected yet. Configure a personal model channel before sending."
+            : "尚未连接模型，请先配置个人模型渠道后再发送。"
         : en
           ? "No model is available on this environment yet. Configure a model there before sending."
           : "当前远端环境暂无可用模型，请先在对应环境配置模型后再发送。",
@@ -342,11 +350,12 @@ export function evaluateModelReadiness(
 
   if (slug.startsWith(COMPANY_CHANNEL_PREFIX)) {
     const granted =
+      companyEligible &&
       Boolean(matchedCatalogModel) &&
       !input.companyBlocked &&
       (channelsState === null || companyModelGranted(channelsState, slug));
     if (!granted) {
-      if (companyAuth?.phase === "signed-in" && syncError) {
+      if (companyEligible && companyAuth?.phase === "signed-in" && syncError) {
         return blocked(
           "company-sync-failed",
           "sync",
@@ -357,13 +366,23 @@ export function evaluateModelReadiness(
           syncError,
         );
       }
-      if (companyAuth?.phase === "signed-in" && channelsState && !companyChannel(channelsState)) {
+      if (companyEligible && companyAuth?.phase === "signed-in" && channelsState && !companyChannel(channelsState)) {
         return blocked(
           "signed-in-no-model",
           "sync",
           en
             ? "Verified with WeCom, but no company models are enabled yet."
             : "已验证企业微信，但账号下暂无可用公司模型。",
+          activeSourceLabel,
+        );
+      }
+      if (!companyEligible) {
+        return blocked(
+          "selected-model-unavailable",
+          "pick-model",
+          en
+            ? "The previously selected model is no longer available. Choose an available model below or configure a personal channel before sending."
+            : "当前对话原选模型已不可用。为避免把历史误发给其他渠道，请先在下方选择可用模型或配置个人渠道后再发送。",
           activeSourceLabel,
         );
       }

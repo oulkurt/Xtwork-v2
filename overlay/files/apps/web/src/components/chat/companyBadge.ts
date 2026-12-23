@@ -1,11 +1,19 @@
+import { isCompanyInvitationText } from "@t3tools/shared/xtworkCompanyInvitation";
 import { useEffect, useState } from "react";
 import { BUILT_IN_ASSISTANT_ID } from "../../desktopFeatureVisibility";
 import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "../../providerInstances";
 import type { ModelChannelsStateView } from "../settings/XtworkModelChannelsSettings";
 import { loadModelChannels } from "../xtwork/modelChannelsApi";
 
-const invitation = "【小瞳工牌·XTWORK】";
 const teamId = "xiaotong-work-team";
+
+export { isCompanyInvitationText };
+
+export function hasCompanyAccess(
+  state: Pick<ModelChannelsStateView, "companyAccess"> | null | undefined,
+): boolean {
+  return state?.companyAccess?.eligible === true;
+}
 
 export function hasAssignedModel(selection: { instanceId: string; model: string } | null | undefined) {
   return Boolean(selection?.model && (
@@ -16,13 +24,16 @@ export function hasAssignedModel(selection: { instanceId: string; model: string 
 
 export function isCompanyInvitation(text: string, clipboard: Pick<DataTransfer, "files" | "items">) {
   return (
-    (text === invitation || text === invitation + "\n" || text === invitation + "\r\n") &&
+    isCompanyInvitationText(text) &&
     !clipboard.files.length &&
     !Array.from(clipboard.items).some((item) => item.kind === "file")
   );
 }
 
-export function companyChannel(state: Pick<ModelChannelsStateView, "channels" | "companyAuth">) {
+export function companyChannel(
+  state: Pick<ModelChannelsStateView, "channels" | "companyAuth" | "companyAccess">,
+) {
+  if (!hasCompanyAccess(state)) return;
   if (state.companyAuth.phase !== "signed-in" || !state.companyAuth.member) return;
   return state.channels.find(
     (channel) =>
@@ -36,7 +47,7 @@ export function companyChannel(state: Pick<ModelChannelsStateView, "channels" | 
 }
 
 export function companyModelGranted(
-  state: Pick<ModelChannelsStateView, "channels" | "companyAuth">,
+  state: Pick<ModelChannelsStateView, "channels" | "companyAuth" | "companyAccess">,
   slug: string,
 ) {
   const team = companyChannel(state);
