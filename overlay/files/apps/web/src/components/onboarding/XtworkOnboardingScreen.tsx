@@ -68,6 +68,7 @@ import {
   isCompanyInvitation,
   isCompanyInvitationText,
 } from "../chat/companyBadge";
+import { stripCompanyInvitationIgnoringContextReferences } from "../chat/companyInvitationSanitizer";
 import { useNavigatorLang } from "../leader/leaderTypes";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { XtworkBrandWordmark } from "../xtwork/XtworkBrandWordmark";
@@ -718,6 +719,10 @@ export function XtworkOnboardingScreen({
       void handleClaimInvitation(invitationText, inputRef.current);
       return;
     }
+    if (stripCompanyInvitationIgnoringContextReferences(prompt).matched) {
+      useComposerDraftStore.getState().setPrompt(draftId, "");
+      return;
+    }
     if (!hasUserContent || isPreparingAttachments || !chiefDraft.name.trim()) {
       return;
     }
@@ -1087,6 +1092,10 @@ export function XtworkOnboardingScreen({
                         const invitationText = prompt;
                         useComposerDraftStore.getState().setPrompt(draftId, "");
                         void handleClaimInvitation(invitationText, connectButtonRef.current);
+                        return;
+                      }
+                      if (stripCompanyInvitationIgnoringContextReferences(prompt).matched) {
+                        useComposerDraftStore.getState().setPrompt(draftId, "");
                         return;
                       }
                       handleOpenModelSetup(connectButtonRef.current);

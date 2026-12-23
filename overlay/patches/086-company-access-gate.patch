@@ -1,5 +1,5 @@
 diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
-index 78f22d0a..039290b3 100644
+index 78f22d0a..aa2f00ab 100644
 --- a/apps/web/src/components/chat/ChatComposer.tsx
 +++ b/apps/web/src/components/chat/ChatComposer.tsx
 @@ -2,9 +2,17 @@ import { useDesktopDeveloperFeatures } from "../../hooks/useDeveloperFeatures";
@@ -97,7 +97,7 @@ index 78f22d0a..039290b3 100644
      (environmentUnavailable !== null ||
        (!activePendingProgress && (noProviderAvailable || projectSelectionRequired)));
    const dictationShortcutLabel = useDictationShortcut({
-@@ -2412,11 +2431,74 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2412,11 +2431,92 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        submitAfterDictation(() => submitComposerRef.current(dispatchMode, submissionIntent));
        return false;
      }
@@ -164,6 +164,24 @@ index 78f22d0a..039290b3 100644
 +      }
 +      return true;
 +    }
++    if (
++      !isEditingQueuedMessage &&
++      stripCompanyInvitationIgnoringContextReferences(promptRef.current).matched
++    ) {
++      event?.preventDefault();
++      const cleaned = stripCompanyInvitationIgnoringContextReferences(promptRef.current).cleaned;
++      promptRef.current = cleaned;
++      setPrompt(cleaned);
++      toastManager.add({
++        type: "warning",
++        title: badgeLang === "en" ? "Invitation code not sent" : "未发送口令",
++        description:
++          badgeLang === "en"
++            ? "Invitation codes aren't sent as chat messages."
++            : "口令不会作为普通消息发送，已清空输入。",
++      });
++      return false;
++    }
      if (submissionBlocked || !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
        event?.preventDefault();
        if (
@@ -173,7 +191,7 @@ index 78f22d0a..039290b3 100644
          multipleModelSelections === null &&
          rawProviderBlockReason &&
          (composerSendState.hasSendableContent || promptRef.current.trim().length > 0)
-@@ -2768,6 +2850,39 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2768,6 +2868,39 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        empty: emptyForCompany && !showAssistantModelPicker(providerInstanceEntries, false),
      });
    };
@@ -213,7 +231,7 @@ index 78f22d0a..039290b3 100644
    const composerControls = (
      <ComposerControlsBar
        environmentId={environmentId}
-@@ -2813,7 +2928,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2813,7 +2946,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        terminalOpen={terminalOpen}
        showModelPicker={showModelPicker}
        modelAccessory={
@@ -222,7 +240,7 @@ index 78f22d0a..039290b3 100644
            <CompanyBadgeControl
              threadId={activeThreadId ?? undefined}
              connect={connectModel}
-@@ -2833,6 +2948,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2833,6 +2966,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
    const replyTo = composerDraft?.replyTo ?? null;
    const draftRunsLocally =
      isFeedbackSlashDraft ||
@@ -230,7 +248,7 @@ index 78f22d0a..039290b3 100644
      composerRunsDraftLocally({
        text: prompt,
        holdsOnlyText:
-@@ -3139,7 +3255,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -3139,7 +3273,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        event.stopPropagation();
        if (!badge) {
          composerEditorRef.current?.syncSelectionFromDOM();
@@ -239,7 +257,7 @@ index 78f22d0a..039290b3 100644
        }
        return;
      }
-@@ -3155,10 +3271,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -3155,10 +3289,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
    const onComposerPasteStable = useStableCallback(onComposerPaste);
    const insertContextReferencesAtCaret = (
      references: ReadonlyArray<ComposerContextReference>,
@@ -259,7 +277,7 @@ index 78f22d0a..039290b3 100644
    const insertContextReferencesAtCaretStable = useStableCallback(insertContextReferencesAtCaret);
    const setContextInsertionHandler = useComposerDraftStore(
      (store) => store.setContextInsertionHandler,
-@@ -3902,7 +4025,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -3902,7 +4043,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
            hideReadinessActions={Boolean(
              activeBlockedAttemptNotice && !activePendingProgress && multipleModelSelections === null,
            )}
@@ -268,7 +286,7 @@ index 78f22d0a..039290b3 100644
            syncingCompany={modelChannelsStore.syncingCompany}
            onStartFreshTopic={() => props.onFreshSession?.()}
            onCancelFreshTopic={() => props.onDisarmFreshSession?.()}
-@@ -3923,7 +4046,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -3923,7 +4064,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
            blockedAttemptNotice={activeBlockedAttemptNotice}
            hideCompactBar={showLegacyContinuationBar}
            badgeOpen={badge !== null}
@@ -278,19 +296,52 @@ index 78f22d0a..039290b3 100644
            onOpenBadge={openBadge}
            onOpenProviderSetup={
 diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
-index 9df4bfe7..c72795b2 100644
+index 9df4bfe7..fa045794 100644
 --- a/apps/web/src/components/chat/useComposerSend.ts
 +++ b/apps/web/src/components/chat/useComposerSend.ts
-@@ -7,6 +7,8 @@ import { msg } from "gt-react";
+@@ -7,6 +7,10 @@ import { msg } from "gt-react";
  import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
  import { m } from "~/i18n/messages";
  import { isClearComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
-+import { isCompanyInvitationText } from "@t3tools/shared/xtworkCompanyInvitation";
-+import { stripCompanyInvitationIgnoringContextReferences } from "./companyInvitationSanitizer";
++import {
++  isStandaloneCompanyInvitationForGuard,
++  stripCompanyInvitationIgnoringContextReferences,
++} from "./companyInvitationSanitizer";
  import { parseFeedbackSlashCommand } from "@t3tools/shared/xtworkFeedback";
  import { openFeedbackComposer } from "../feedback/feedbackComposerHost";
  import { armFreshSession, disarmFreshSession, readFreshSessionArm } from "./freshSessionArms";
-@@ -1119,18 +1121,33 @@ export function useComposerSend(input: ComposerSendInput) {
+@@ -463,6 +467,30 @@ export function useComposerSend(input: ComposerSendInput) {
+     // What the user pressed send on; uploads below can take a while, and a redirect must not
+     // decline approvals for a draft that changed meanwhile.
+     const promptAtSend = promptRef.current;
++    const earlySendCtx = composerRef.current?.getSendContext();
++    const answeringEarly =
++      Boolean(activePendingUserInput) && earlySendCtx?.answeringPendingUserInput !== false;
++    if (
++      !directAnnotation &&
++      !queuedRunEdit.isEditing &&
++      !answeringEarly &&
++      isStandaloneCompanyInvitationForGuard(promptAtSend)
++    ) {
++      promptRef.current = "";
++      setComposerDraftPrompt(composerDraftTarget, "");
++      composerRef.current?.resetCursorState();
++      toastManager.add(
++        stackedThreadToast({
++          type: "warning",
++          title: navigatorLang === "en" ? "Invitation code not sent" : "未发送口令",
++          description:
++            navigatorLang === "en"
++              ? "Invitation codes aren't sent as chat messages."
++              : "口令不会作为普通消息发送，已清空输入。",
++        }),
++      );
++      return;
++    }
+     const originThreadIdAtSend = activeThread?.id ?? null;
+     const isPrimaryDesktop = isPrimaryDesktopEnvironment(environmentId, primaryEnvironmentId);
+     const replyQuoteAtSend = isPrimaryDesktop
+@@ -1119,18 +1147,33 @@ export function useComposerSend(input: ComposerSendInput) {
          previewAnnotations: sendContextPreviewAnnotations,
          direct: directAnnotation,
        });
@@ -328,12 +379,13 @@ index 9df4bfe7..c72795b2 100644
        if (!directAnnotation && parseFeedbackSlashCommand(promptAtSend) !== null) {
          toastManager.add(
            stackedThreadToast({
-@@ -1184,6 +1201,11 @@ export function useComposerSend(input: ComposerSendInput) {
+@@ -1184,6 +1227,12 @@ export function useComposerSend(input: ComposerSendInput) {
        );
        return;
      }
-+    if (!directAnnotation && isCompanyInvitationText(rawPromptAtSend)) {
++    if (!directAnnotation && isStandaloneCompanyInvitationForGuard(rawPromptAtSend)) {
 +      promptRef.current = "";
++      setComposerDraftPrompt(composerDraftTarget, "");
 +      composerRef.current?.resetCursorState();
 +      return;
 +    }
@@ -378,6 +430,147 @@ index b574b8a7..f6ed459a 100644
      const trimmedPrompt = promptRef.current.trim();
      // A trailing chip only parses with whitespace after it, so keep one space to restore it.
      const endsWithChip =
+diff --git a/apps/web/src/components/chat/usePendingThreadRequests.ts b/apps/web/src/components/chat/usePendingThreadRequests.ts
+index 61ad0efb..3cca9e60 100644
+--- a/apps/web/src/components/chat/usePendingThreadRequests.ts
++++ b/apps/web/src/components/chat/usePendingThreadRequests.ts
+@@ -64,6 +64,11 @@ import { threadEnvironment } from "../../state/threads";
+ import { useAtomCommand } from "../../state/use-atom-command";
+ import { useOrchestrationCommand } from "../../state/use-orchestration-command";
+ import { toastManager } from "../ui/toast";
++import { useNavigatorLang } from "../leader/leaderTypes";
++import {
++  findCompanyInvitationAnswerQuestionIds,
++  stripCompanyInvitationIgnoringContextReferences,
++} from "./companyInvitationSanitizer";
+ 
+ import type { ChatComposerHandle } from "./ChatComposer";
+ 
+@@ -303,6 +308,7 @@ export function usePendingThreadRequests(input: {
+   const dismissThreadUserInput = useAtomCommand(threadEnvironment.dismissUserInput, {
+     reportFailure: false,
+   });
++  const navigatorLang = useNavigatorLang();
+   const userInputResponsesInFlight = useRef(new Set<string>());
+   // In the order the text went into the thread draft, which is how a copy is found again.
+   const displacedAnswers = useRef<
+@@ -396,11 +402,48 @@ export function usePendingThreadRequests(input: {
+       return;
+     const pendingInput = pendingUserInputs.find((input) => input.requestId === requestId);
+     if (!pendingInput || pendingInput.responseCapability === "not_resumable") return;
++    const answerDraftKey = userInputDraftKey(environmentId, activeThreadId, requestId);
++    const answerDraftBeforePreparation = usePendingUserInputAnswers.getState()[answerDraftKey];
++    const blockedQuestionIds = findCompanyInvitationAnswerQuestionIds(
++      answers,
++      answerDraftBeforePreparation,
++    );
++    if (blockedQuestionIds.length > 0) {
++      const blockedSet = new Set(blockedQuestionIds);
++      setPendingUserInputAnswersByRequestId((existing) => {
++        const current = existing[answerDraftKey];
++        if (!current) return existing;
++        const next = { ...current };
++        for (const question of pendingInput.questions) {
++          if (blockedSet.has(question.id) && question.id in next) {
++            next[question.id] = setPendingUserInputCustomAnswer(question, next[question.id], "");
++          }
++        }
++        return { ...existing, [answerDraftKey]: next };
++      });
++      if (activePendingUserInput?.requestId === requestId) {
++        const currentProgress = readPendingUserInputDraft(draftScope).activePendingProgress;
++        if (
++          currentProgress?.activeQuestion &&
++          blockedSet.has(currentProgress.activeQuestion.id)
++        ) {
++          promptRef.current = "";
++          composerRef.current?.resetCursorState({ cursor: 0 });
++        }
++      }
++      toastManager.add({
++        type: "warning",
++        title: navigatorLang === "en" ? "Invitation code not sent" : "未发送口令",
++        description:
++          navigatorLang === "en"
++            ? "Invitation codes aren't sent in answers."
++            : "待答中不能发送口令，已清空对应输入。",
++      });
++      return;
++    }
+     const responseKey = JSON.stringify([environmentId, activeThreadId, requestId]);
+     if (userInputResponsesInFlight.current.has(responseKey)) return;
+     userInputResponsesInFlight.current.add(responseKey);
+-    const answerDraftKey = userInputDraftKey(environmentId, activeThreadId, requestId);
+-    const answerDraftBeforePreparation = usePendingUserInputAnswers.getState()[answerDraftKey];
+     setRespondingUserInputRequestIds((existing) =>
+       existing.includes(requestId) ? existing : [...existing, requestId],
+     );
+@@ -536,15 +579,20 @@ export function usePendingThreadRequests(input: {
+     // user's text, so it goes back to the thread draft instead of vanishing.
+     const displacedAnswer =
+       readPendingUserInputDraft(draftScope).activePendingDraftAnswers[questionId]?.customAnswer;
++    const safeDisplacedAnswer = stripCompanyInvitationIgnoringContextReferences(
++      displacedAnswer ?? "",
++    ).cleaned;
+     const currentPrompt =
+       useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.prompt ?? "";
+     const nextPrompt = carryDisplacedCustomAnswerIntoPrompt(currentPrompt, displacedAnswer);
+     if (nextPrompt !== currentPrompt) {
+       setComposerDraftPrompt(composerDraftTarget, nextPrompt);
++    }
++    if (safeDisplacedAnswer.trim().length > 0 && nextPrompt !== currentPrompt) {
+       displacedAnswers.current.push({
+         draft: displacedDraftKey,
+         key: `${activePendingRequestKey}:${questionId}`,
+-        text: displacedAnswer ?? "",
++        text: safeDisplacedAnswer,
+       });
+       toastManager.add({
+         type: "info",
+@@ -563,7 +611,7 @@ export function usePendingThreadRequests(input: {
+         store.addThreadContexts(
+           composerDraftTarget,
+           threadContextsReferencedByAnswer(
+-            displacedAnswer ?? "",
++            safeDisplacedAnswer,
+             store.getComposerDraft(questionTarget)?.threadContexts ?? [],
+           ),
+           { appendReference: false },
+@@ -639,6 +687,34 @@ export function usePendingThreadRequests(input: {
+     const { activePendingProgress, activePendingResolvedAnswers } =
+       readPendingUserInputDraft(draftScope);
+     if (!activePendingProgress) return;
++    if (
++      activePendingProgress.activeQuestion &&
++      stripCompanyInvitationIgnoringContextReferences(activePendingProgress.customAnswer).matched
++    ) {
++      const blockedQuestion = activePendingProgress.activeQuestion;
++      setPendingUserInputAnswersByRequestId((existing) => ({
++        ...existing,
++        [activePendingRequestKey]: {
++          ...existing[activePendingRequestKey],
++          [blockedQuestion.id]: setPendingUserInputCustomAnswer(
++            blockedQuestion,
++            existing[activePendingRequestKey]?.[blockedQuestion.id],
++            "",
++          ),
++        },
++      }));
++      promptRef.current = "";
++      composerRef.current?.resetCursorState({ cursor: 0 });
++      toastManager.add({
++        type: "warning",
++        title: navigatorLang === "en" ? "Invitation code not sent" : "未发送口令",
++        description:
++          navigatorLang === "en"
++            ? "Invitation codes aren't sent in answers."
++            : "待答中不能发送口令，已清空输入。",
++      });
++      return;
++    }
+     if (activePendingProgress.isLastQuestion) {
+       if (activePendingResolvedAnswers) {
+         void onRespondToUserInput(activePendingUserInput.requestId, activePendingResolvedAnswers);
 diff --git a/apps/web/src/components/sidebar/mainAppLocation.ts b/apps/web/src/components/sidebar/mainAppLocation.ts
 index daa18b61..afbf1527 100644
 --- a/apps/web/src/components/sidebar/mainAppLocation.ts
@@ -495,6 +688,39 @@ index 754b53f5..6779d27a 100644
 +    modalOpen,
 +  };
  }
+diff --git a/apps/web/src/pendingUserInput.ts b/apps/web/src/pendingUserInput.ts
+index d3569780..56949b40 100644
+--- a/apps/web/src/pendingUserInput.ts
++++ b/apps/web/src/pendingUserInput.ts
+@@ -24,6 +24,7 @@ import {
+   reviewCommentContextRecord,
+ } from "./lib/composerContextRecords";
+ import type { ReviewCommentContext } from "./reviewCommentContext";
++import { stripCompanyInvitationIgnoringContextReferences } from "./components/chat/companyInvitationSanitizer";
+ 
+ type AnswerContextRecord =
+   | ThreadContextRecord
+@@ -94,14 +95,16 @@ export function carryDisplacedCustomAnswerIntoPrompt(
+   prompt: string,
+   customAnswer: string | undefined,
+ ): string {
+-  const displaced = customAnswer?.trim() ?? "";
++  const safePrompt = stripCompanyInvitationIgnoringContextReferences(prompt).cleaned;
++  const safeAnswer = stripCompanyInvitationIgnoringContextReferences(customAnswer ?? "").cleaned;
++  const displaced = safeAnswer.trim();
+   if (displaced.length === 0) {
+-    return prompt;
++    return safePrompt;
+   }
+-  if (prompt.trim().length === 0) {
++  if (safePrompt.trim().length === 0) {
+     return displaced;
+   }
+-  return `${prompt.trimEnd()}${DISPLACED_ANSWER_SEPARATOR}${displaced}`;
++  return `${safePrompt.trimEnd()}${DISPLACED_ANSWER_SEPARATOR}${displaced}`;
+ }
+ 
+ /**
 diff --git a/apps/web/src/promptStashStore.ts b/apps/web/src/promptStashStore.ts
 index 0afb52eb..396a6663 100644
 --- a/apps/web/src/promptStashStore.ts
@@ -566,6 +792,54 @@ index 0afb52eb..396a6663 100644
      const evicted = nextEntries.length > MAX_STASH_ENTRIES ? (nextEntries.pop() ?? null) : null;
      const { written, durable } = persistEntries(nextEntries);
      // Failed writes must not duplicate the intact composer; eviction also commits only on success.
+diff --git a/apps/web/src/questionAttachments.ts b/apps/web/src/questionAttachments.ts
+index b024a390..6f881960 100644
+--- a/apps/web/src/questionAttachments.ts
++++ b/apps/web/src/questionAttachments.ts
+@@ -20,6 +20,7 @@ import {
+   carryDisplacedCustomAnswerIntoPrompt,
+   threadContextsReferencedByAnswer,
+ } from "./pendingUserInput";
++import { stripCompanyInvitationIgnoringContextReferences } from "./components/chat/companyInvitationSanitizer";
+ 
+ /** Edited question answers, keyed by `userInputDraftKey`; suggested answers are not stored. */
+ export const usePendingUserInputAnswers = create<
+@@ -153,12 +154,15 @@ function returnUnsentAnswersToThreadDraft(
+   const store = useComposerDraftStore.getState();
+   const target = scopeThreadRef(environmentId, threadId);
+   const currentPrompt = store.getComposerDraft(target)?.prompt ?? "";
+-  let prompt = currentPrompt;
++  let prompt = stripCompanyInvitationIgnoringContextReferences(currentPrompt).cleaned;
+   const threadContexts: ThreadContextRecord[] = [];
+   for (const requestId of unansweredRequestIds) {
+     const drafts = answers[userInputDraftKey(environmentId, threadId, requestId)] ?? {};
+     for (const [questionId, { customAnswer }] of Object.entries(drafts)) {
+-      const nextPrompt = carryDisplacedCustomAnswerIntoPrompt(prompt, customAnswer);
++      const safeAnswer = stripCompanyInvitationIgnoringContextReferences(
++        customAnswer ?? "",
++      ).cleaned;
++      const nextPrompt = carryDisplacedCustomAnswerIntoPrompt(prompt, safeAnswer);
+       if (nextPrompt === prompt) continue;
+       prompt = nextPrompt;
+       const questionDraft = store.getComposerDraft(
+@@ -166,7 +170,7 @@ function returnUnsentAnswersToThreadDraft(
+       );
+       threadContexts.push(
+         ...threadContextsReferencedByAnswer(
+-          customAnswer ?? "",
++          safeAnswer,
+           questionDraft?.threadContexts ?? [],
+         ),
+       );
+@@ -174,6 +178,8 @@ function returnUnsentAnswersToThreadDraft(
+   }
+   if (prompt !== currentPrompt) {
+     store.setPrompt(target, prompt);
++  }
++  if (threadContexts.length > 0) {
+     store.addThreadContexts(target, threadContexts, { appendReference: false });
+   }
+ 
 diff --git a/packages/shared/package.json b/packages/shared/package.json
 index 947cde6c..f3678ccb 100644
 --- a/packages/shared/package.json

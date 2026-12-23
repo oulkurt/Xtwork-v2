@@ -6,7 +6,7 @@ import {
   useComposerDraftStore,
   type ComposerThreadTarget,
 } from "../../composerDraftStore";
-import { isCompanyInvitationText } from "../chat/companyBadge";
+import { stripCompanyInvitationIgnoringContextReferences } from "../chat/companyInvitationSanitizer";
 import { toastManager } from "../ui/toast";
 
 export type OnboardingNavigationFailureKind =
@@ -295,7 +295,7 @@ export function scheduleOnboardingHandoffSend(
   input: Omit<OnboardingHandoffSend, "token" | "createdAt">,
 ): string {
   if (
-    isCompanyInvitationText(input.expectedPrompt) ||
+    stripCompanyInvitationIgnoringContextReferences(input.expectedPrompt).matched ||
     !input.expectedModelSelection.model.trim() ||
     input.expectedModelSelection.model === "default"
   ) {
@@ -377,9 +377,12 @@ export function transferOnboardingDraftToTarget(
 ): TransferOnboardingDraftResult {
   const store = useComposerDraftStore.getState();
   let sourceBefore = store.getComposerDraft(sourceTarget);
-  if (sourceBefore && isCompanyInvitationText(sourceBefore.prompt)) {
-    store.setPrompt(sourceTarget, "");
-    sourceBefore = store.getComposerDraft(sourceTarget);
+  if (sourceBefore) {
+    const sanitized = stripCompanyInvitationIgnoringContextReferences(sourceBefore.prompt);
+    if (sanitized.matched) {
+      store.setPrompt(sourceTarget, sanitized.cleaned);
+      sourceBefore = store.getComposerDraft(sourceTarget);
+    }
   }
   if (!composerDraftHasUserContent(sourceBefore) || !sourceBefore) {
     return {

@@ -1,13 +1,31 @@
 import { COMPANY_INVITATION, isCompanyInvitationText } from "@t3tools/shared/xtworkCompanyInvitation";
+import {
+  makeThreadRequestsResolvedAnnouncer,
+  userInputDraftKey,
+} from "@t3tools/client-runtime/state/thread-requests";
+import { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
 import { expect, it } from "vite-plus/test";
 import { DraftId, partializeComposerDraftStoreState, useComposerDraftStore } from "../../composerDraftStore";
 import { formatInlineContextReference } from "../../lib/composerContextReferences";
 import { previewAnnotationContextReference } from "../../lib/composerContextRecords";
 import {
+  carryDisplacedCustomAnswerIntoPrompt,
+  withdrawDisplacedCustomAnswerFromPrompt,
+} from "../../pendingUserInput";
+import {
+  questionAttachmentDraftId,
+  usePendingUserInputAnswers,
+} from "../../questionAttachments";
+import {
   PROMPT_STASH_STORAGE_KEY,
   usePromptStashStore,
   writePromptStashStorageForTest,
 } from "../../promptStashStore";
+import {
+  clearReplyQuote,
+  setReplyQuote,
+} from "../leader/leaderWorkCardsStore";
+import { interceptWorkCardReplyQuoteSend } from "../leader/useLeaderComposerIntercept";
 import type { ModelChannelsStateView } from "../settings/XtworkModelChannelsSettings";
 import {
   companyChannel,
@@ -17,7 +35,11 @@ import {
   hasCompanyAccess,
   isCompanyInvitation,
 } from "./companyBadge";
-import { stripCompanyInvitationIgnoringContextReferences } from "./companyInvitationSanitizer";
+import {
+  findCompanyInvitationAnswerQuestionIds,
+  isStandaloneCompanyInvitationForGuard,
+  stripCompanyInvitationIgnoringContextReferences,
+} from "./companyInvitationSanitizer";
 
 it("recognizes one invitation line and leaves mixed text and file pastes alone", () => {
   const token = COMPANY_INVITATION;
@@ -189,4 +211,147 @@ it("strips standalone invitation before and alongside system preview-annotation 
   const persisted = partializeComposerDraftStoreState(useComposerDraftStore.getState());
   expect(JSON.stringify(persisted)).not.toContain(COMPANY_INVITATION);
   store.clearComposerContent(draftId);
+});
+
+it("blocks whitespace-padded invitations across guards, persistence, multi-question answers, and reply-quote", async () => {
+  const padded = `  ${COMPANY_INVITATION}  `;
+  const multilinePadded = `\n${COMPANY_INVITATION}\t`;
+  const partialWord = COMPANY_INVITATION.slice(0, Math.max(1, Math.floor(COMPANY_INVITATION.length / 2)));
+
+  expect(isCompanyInvitationText(padded)).toBe(false);
+  expect(isStandaloneCompanyInvitationForGuard(padded)).toBe(true);
+  expect(isStandaloneCompanyInvitationForGuard(multilinePadded)).toBe(true);
+  expect(stripCompanyInvitationIgnoringContextReferences(padded)).toEqual({
+    matched: true,
+    cleaned: "",
+  });
+  expect(stripCompanyInvitationIgnoringContextReferences(multilinePadded)).toEqual({
+    matched: true,
+    cleaned: "",
+  });
+
+  const draftId = DraftId.make("draft-padded-invitation-check");
+  const store = useComposerDraftStore.getState();
+  store.setPrompt(draftId, padded);
+  const persisted = partializeComposerDraftStoreState(useComposerDraftStore.getState());
+  expect(JSON.stringify(persisted)).not.toContain(COMPANY_INVITATION);
+  store.clearComposerContent(draftId);
+
+  expect(
+    findCompanyInvitationAnswerQuestionIds(
+      { q1: padded, q2: `普通回答含 ${partialWord}` },
+      { q1: { customAnswer: padded }, q2: { customAnswer: `普通回答含 ${partialWord}` } },
+    ),
+  ).toEqual(["q1"]);
+  expect(
+    findCompanyInvitationAnswerQuestionIds(
+      { q1: "Option A", q2: `普通回答含 ${partialWord}` },
+      { q1: { customAnswer: "" }, q2: { customAnswer: `普通回答含 ${partialWord}` } },
+    ),
+  ).toEqual([]);
+
+  const envId = EnvironmentId.make("env-reply-quote-guard");
+  const threadId = ThreadId.make("thread-reply-quote-guard");
+  const prevDesktopBridge = window.desktopBridge;
+  window.desktopBridge = {} as Window["desktopBridge"];
+  setReplyQuote({
+    environmentId: envId,
+    originThreadId: threadId,
+    taskId: "task-guard-1",
+    threadId: "work-thread-guard-1",
+    title: "Work Task",
+    assigneeName: "小瞳",
+  });
+  try {
+    const intercepted = await interceptWorkCardReplyQuoteSend({
+      prompt: padded,
+      activeThreadId: threadId,
+      environmentId: envId,
+      primaryEnvironmentId: envId,
+      hasAttachments: false,
+      isServerThread: true,
+      isEn: false,
+    });
+    expect(intercepted).toEqual({ handled: true, clearComposer: true });
+  } finally {
+    clearReplyQuote(envId, threadId);
+    window.desktopBridge = prevDesktopBridge;
+  }
+});
+
+it("sanitizes displaced custom answers and stop/timeout returns in both directions while keeping attachments and withdraw", () => {
+  const padded = `  ${COMPANY_INVITATION}  `;
+  const partialWord = COMPANY_INVITATION.slice(0, Math.max(1, Math.floor(COMPANY_INVITATION.length / 2)));
+
+  expect(carryDisplacedCustomAnswerIntoPrompt("已有草稿", padded)).toBe("已有草稿");
+  expect(carryDisplacedCustomAnswerIntoPrompt(padded, "正常回答")).toBe("正常回答");
+  expect(carryDisplacedCustomAnswerIntoPrompt(padded, padded)).toBe("");
+
+  const combined = carryDisplacedCustomAnswerIntoPrompt("已有草稿", `包含 ${partialWord} 的正常回答`);
+  expect(combined).toBe(`已有草稿\n\n包含 ${partialWord} 的正常回答`);
+  expect(withdrawDisplacedCustomAnswerFromPrompt(combined, `包含 ${partialWord} 的正常回答`)).toBe(
+    "已有草稿",
+  );
+
+  const envId = EnvironmentId.make("env-stop-return-guard");
+  const threadId = ThreadId.make("thread-stop-return-guard");
+  const store = useComposerDraftStore.getState();
+
+  const reqNormalDraft = RuntimeRequestId.make("req-normal-draft-inv-answer");
+  store.setPrompt({ environmentId: envId, threadId }, "原有草稿");
+  const qNormal = questionAttachmentDraftId(envId, threadId, reqNormalDraft, "q1");
+  store.addFiles(qNormal, [
+    {
+      type: "file",
+      id: "att-keep-1",
+      name: "keep.txt",
+      mimeType: "text/plain",
+      sizeBytes: 4,
+      file: new File(["keep"], "keep.txt", { type: "text/plain" }),
+    },
+  ]);
+  usePendingUserInputAnswers.setState({
+    [userInputDraftKey(envId, threadId, reqNormalDraft)]: {
+      q1: { customAnswer: padded },
+    },
+  });
+  makeThreadRequestsResolvedAnnouncer(envId, threadId)([
+    { id: reqNormalDraft, status: "cancelled" },
+  ]);
+  const draftAfterCancel = useComposerDraftStore
+    .getState()
+    .getComposerDraft({ environmentId: envId, threadId });
+  expect(draftAfterCancel?.prompt).toBe("原有草稿");
+  expect(draftAfterCancel?.prompt).not.toContain(COMPANY_INVITATION);
+  expect(draftAfterCancel?.files.map((file) => file.name)).toEqual(["keep.txt"]);
+  store.clearComposerContent({ environmentId: envId, threadId });
+
+  const reqReverse = RuntimeRequestId.make("req-inv-draft-normal-answer");
+  store.setPrompt({ environmentId: envId, threadId }, padded);
+  const qReverse = questionAttachmentDraftId(envId, threadId, reqReverse, "q1");
+  store.addFiles(qReverse, [
+    {
+      type: "file",
+      id: "att-keep-2",
+      name: "report.txt",
+      mimeType: "text/plain",
+      sizeBytes: 6,
+      file: new File(["report"], "report.txt", { type: "text/plain" }),
+    },
+  ]);
+  usePendingUserInputAnswers.setState({
+    [userInputDraftKey(envId, threadId, reqReverse)]: {
+      q1: { customAnswer: "正常补充回答" },
+    },
+  });
+  makeThreadRequestsResolvedAnnouncer(envId, threadId)([
+    { id: reqReverse, status: "expired" },
+  ]);
+  const draftAfterExpire = useComposerDraftStore
+    .getState()
+    .getComposerDraft({ environmentId: envId, threadId });
+  expect(draftAfterExpire?.prompt).toBe("正常补充回答");
+  expect(draftAfterExpire?.prompt).not.toContain(COMPANY_INVITATION);
+  expect(draftAfterExpire?.files.map((file) => file.name)).toEqual(["report.txt"]);
+  store.clearComposerContent({ environmentId: envId, threadId });
 });

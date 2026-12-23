@@ -1,6 +1,7 @@
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts";
 import { readPrimaryEnvironmentId } from "../../state/environments";
 import { toastManager } from "../ui/toast";
+import { stripCompanyInvitationIgnoringContextReferences } from "../chat/companyInvitationSanitizer";
 import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import {
   isPrimaryDesktopEnvironment,
@@ -86,6 +87,18 @@ export async function interceptWorkCardReplyQuoteSend(input: {
       description: message,
     });
     return { handled: true, clearComposer: false };
+  }
+
+  const strippedInvitation = stripCompanyInvitationIgnoringContextReferences(input.prompt);
+  if (strippedInvitation.matched) {
+    toastManager.add({
+      type: "warning",
+      title: input.isEn ? "Invitation code not sent" : "未发送口令",
+      description: input.isEn
+        ? "Invitation codes aren't sent to work threads."
+        : "口令不会发送到工作线程，已拦截。",
+    });
+    return { handled: true, clearComposer: strippedInvitation.cleaned.length === 0 };
   }
 
   const trimmed = input.prompt.trim();
