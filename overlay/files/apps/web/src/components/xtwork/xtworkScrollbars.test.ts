@@ -128,18 +128,37 @@ describe("xtworkScrollbars core calculations", () => {
       { kind: "label", label: "丙" },
       { kind: "label", label: "丁" },
     ];
-    const positions = new Map([
-      [0, 0],
-      [1, 250],
-      [2, 500],
-      [3, 750],
-    ]);
-    const state = { scroll: 412.5, scrollLength: 1000, positions };
+    const offsets = [0, 250, 500, 750];
+    const state = {
+      scroll: 412.5,
+      contentLength: 1000,
+      scrollLength: 200,
+      positionAtIndex: (i: number) => offsets[i] ?? 0,
+      sizeAtIndex: () => 250,
+    };
     expect(
       resolveVirtualizedGroupLabel(rows, state, (row) => row.label, 514.9),
     ).toBe("丙");
     expect(resolveVirtualizedRowTop(state, 2, rows.length, 1000)).toBe(500);
-    expect(resolveVirtualizedRowRatio(state, 2, rows.length, 0)).toBeCloseTo(0.5, 4);
+    expect(resolveVirtualizedRowRatio(state, 2, rows.length, 0, 1000)).toBeCloseTo(0.5, 4);
+
+    const mixedOffsets = [0, 150, 1920, 2120, 2320, 2520, 2950];
+    const mixedSizes = [150, 1770, 200, 200, 200, 430, 315];
+    const mixedState = {
+      scroll: 550,
+      contentLength: 3265,
+      scrollLength: 602,
+      positionAtIndex: (i: number) => mixedOffsets[i] ?? 0,
+      sizeAtIndex: (i: number) => mixedSizes[i] ?? 100,
+    };
+    const landmarks = mixedOffsets.map((_, i) => ({
+      position: resolveVirtualizedRowTop(mixedState, i, mixedOffsets.length, 3265),
+      ratio: resolveVirtualizedRowRatio(mixedState, i, mixedOffsets.length, 0, 3265),
+    }));
+    expect(landmarks[1]!.ratio).toBeCloseTo(150 / 3265, 4);
+    expect(landmarks[2]!.ratio).toBeCloseTo(1920 / 3265, 4);
+    expect(landmarks[2]!.ratio - landmarks[1]!.ratio).toBeGreaterThan(0.5);
+    expect(resolveActiveLandmarkIndex(landmarks, 550 + 602 * 0.3)).toBe(1);
 
     const occ = findTextOccurrenceSnippet("第一处海棠在前面，第二处海棠在很宽的表格右侧列里", "海棠", 1);
     expect(occ.match).toBe("海棠");

@@ -2,23 +2,82 @@ import { extractWordBoundarySnippet } from "./xtworkScrollbars";
 
 export interface LegendListMetricsLike {
   readonly scroll?: number;
+  readonly contentLength?: number;
   readonly scrollLength?: number;
   readonly start?: number;
+  readonly positionAtIndex?: (index: number) => number;
+  readonly sizeAtIndex?: (index: number) => number;
   readonly positions?: ReadonlyMap<number, number> | Record<number, number>;
-  readonly sizes?: ReadonlyMap<number, number> | Record<number, number>;
+  readonly sizes?:
+    | ReadonlyMap<string, number>
+    | ReadonlyMap<number, number>
+    | Record<number, number>;
 }
 
 function readIndexedNumber(
-  source: ReadonlyMap<number, number> | Record<number, number> | undefined,
+  source:
+    | ReadonlyMap<string, number>
+    | ReadonlyMap<number, number>
+    | Record<number, number>
+    | undefined,
   index: number,
 ): number | null {
   if (!source) return null;
   if (typeof (source as ReadonlyMap<number, number>).get === "function") {
-    const val = (source as ReadonlyMap<number, number>).get(index);
+    const map = source as ReadonlyMap<number | string, number>;
+    const val = map.get(index) ?? map.get(String(index));
     return typeof val === "number" && Number.isFinite(val) ? val : null;
   }
   const val = (source as Record<number, number>)[index];
   return typeof val === "number" && Number.isFinite(val) ? val : null;
+}
+
+function readRowPosition(
+  state: LegendListMetricsLike | null | undefined,
+  rowIndex: number,
+): number | null {
+  if (!state) return null;
+  if (typeof state.positionAtIndex === "function") {
+    const pos = state.positionAtIndex(rowIndex);
+    if (typeof pos === "number" && Number.isFinite(pos) && pos >= 0) return pos;
+  }
+  return readIndexedNumber(state.positions, rowIndex);
+}
+
+function readRowSize(
+  state: LegendListMetricsLike | null | undefined,
+  rowIndex: number,
+  rowCount: number,
+  totalHeight: number,
+): number | null {
+  if (!state) return null;
+  if (typeof state.sizeAtIndex === "function") {
+    const size = state.sizeAtIndex(rowIndex);
+    if (typeof size === "number" && Number.isFinite(size) && size > 0) return size;
+  }
+  const mapped = readIndexedNumber(state.sizes, rowIndex);
+  if (mapped !== null && mapped > 0) return mapped;
+  const pos = readRowPosition(state, rowIndex);
+  if (pos !== null) {
+    if (rowIndex + 1 < rowCount) {
+      const nextPos = readRowPosition(state, rowIndex + 1);
+      if (nextPos !== null && nextPos > pos) return nextPos - pos;
+    } else if (totalHeight > pos) {
+      return totalHeight - pos;
+    }
+  }
+  return null;
+}
+
+export function resolveVirtualizedTotalHeight(
+  state: LegendListMetricsLike | null | undefined,
+  fallbackTotalHeight = 1,
+): number {
+  const contentLen =
+    typeof state?.contentLength === "number" && Number.isFinite(state.contentLength)
+      ? state.contentLength
+      : 0;
+  return Math.max(1, contentLen, fallbackTotalHeight);
 }
 
 export function resolveVirtualizedRowTop(
@@ -28,9 +87,9 @@ export function resolveVirtualizedRowTop(
   fallbackTotalHeight = 1,
 ): number {
   const safeCount = Math.max(1, rowCount);
-  const pos = readIndexedNumber(state?.positions, rowIndex);
+  const pos = readRowPosition(state, rowIndex);
   if (pos !== null) return Math.max(0, pos);
-  const total = Math.max(1, state?.scrollLength ?? fallbackTotalHeight);
+  const total = resolveVirtualizedTotalHeight(state, fallbackTotalHeight);
   return (Math.max(0, rowIndex) / safeCount) * total;
 }
 
@@ -39,11 +98,12 @@ export function resolveVirtualizedRowRatio(
   rowIndex: number,
   rowCount: number,
   subRatio = 0,
+  fallbackTotalHeight = 1,
 ): number {
   const safeCount = Math.max(1, rowCount);
-  const total = Math.max(1, state?.scrollLength ?? safeCount * 90);
-  const pos = readIndexedNumber(state?.positions, rowIndex);
-  const size = readIndexedNumber(state?.sizes, rowIndex) ?? total / safeCount;
+  const total = resolveVirtualizedTotalHeight(state, Math.max(fallbackTotalHeight, safeCount * 90));
+  const pos = readRowPosition(state, rowIndex);
+  const size = readRowSize(state, rowIndex, safeCount, total) ?? total / safeCount;
   if (pos !== null) {
     return Math.max(0, Math.min(1, (pos + size * subRatio) / total));
   }
@@ -105,19 +165,20 @@ export function resolveVirtualizedGroupLabel<T>(
   state: LegendListMetricsLike | null | undefined,
   getGroupName: (row: T, index: number) => string | null,
   sampleContentY?: number,
+  fallbackTotalHeight = 1,
 ): string | null {
   if (rows.length === 0) return null;
   const targetY = Math.max(0, sampleContentY ?? state?.scroll ?? 0);
-  const total = Math.max(1, state?.scrollLength ?? rows.length * 40);
+  const total = resolveVirtualizedTotalHeight(state, Math.max(fallbackTotalHeight, rows.length * 40));
   const approxIdx = Math.min(
     rows.length - 1,
     Math.max(0, Math.floor((targetY / total) * rows.length)),
   );
   let anchorIdx = approxIdx;
-  if (state?.positions) {
+  if (typeof state?.positionAtIndex === "function" || state?.positions) {
     let matched = false;
     for (let i = 0; i < rows.length; i += 1) {
-      const pos = readIndexedNumber(state.positions, i);
+      const pos = readRowPosition(state, i);
       if (pos === null) continue;
       if (pos <= targetY) {
         anchorIdx = i;

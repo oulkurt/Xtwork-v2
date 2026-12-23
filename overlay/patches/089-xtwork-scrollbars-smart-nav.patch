@@ -1,5 +1,5 @@
 diff --git a/apps/web/src/components/CommandPaletteResults.tsx b/apps/web/src/components/CommandPaletteResults.tsx
-index 0ed0a723..9e014e53 100644
+index 0ed0a723..e9d06d0a 100644
 --- a/apps/web/src/components/CommandPaletteResults.tsx
 +++ b/apps/web/src/components/CommandPaletteResults.tsx
 @@ -3,9 +3,11 @@ import { useLegendListRef } from "~/hooks/useLegendListRef";
@@ -7,7 +7,7 @@ index 0ed0a723..9e014e53 100644
  import { LegendList, type LegendListRef } from "@legendapp/list/react";
  import { ChevronRightIcon } from "lucide-react";
 -import { type ReactNode, type RefObject, useState } from "react";
-+import { type ReactNode, type RefObject, useRef, useState } from "react";
++import { type ReactNode, type RefObject, useEffect, useRef, useState } from "react";
  import { T } from "gt-react";
  import { cn } from "~/lib/utils";
 +import { registerScrollProvider } from "./xtwork/xtworkScrollbars";
@@ -15,13 +15,15 @@ index 0ed0a723..9e014e53 100644
  import { textDirection } from "~/textDirection";
  import { shortcutLabelForCommand } from "../keybindings";
  import {
-@@ -116,7 +118,31 @@ export function CommandPaletteVirtualizedResults(props: CommandPaletteVirtualize
+@@ -116,7 +118,34 @@ export function CommandPaletteVirtualizedResults(props: CommandPaletteVirtualize
        current.top === top && current.bottom === bottom ? current : { top, bottom },
      );
    };
 -  const scrollRef = useLegendListRef(listRef, updateScrollFade);
 +  const rowsRef = useRef(props.rows);
-+  rowsRef.current = props.rows;
++  useEffect(() => {
++    rowsRef.current = props.rows;
++  }, [props.rows]);
 +  const scrollRef = useLegendListRef(listRef, () => {
 +    updateScrollFade();
 +    const scrollNode = listRef.current?.getScrollableNode() ?? null;
@@ -32,7 +34,7 @@ index 0ed0a723..9e014e53 100644
 +        if (!state) return null;
 +        return {
 +          scrollTop: state.scroll,
-+          scrollHeight: Math.max(scrollNode.scrollHeight, state.scrollLength),
++          scrollHeight: Math.max(scrollNode.scrollHeight, state.contentLength),
 +          clientHeight: scrollNode.clientHeight,
 +        };
 +      },
@@ -42,6 +44,7 @@ index 0ed0a723..9e014e53 100644
 +          listRef.current?.getState?.(),
 +          (row) => (row.kind === "label" ? row.label : null),
 +          sampleContentY,
++          scrollNode.scrollHeight,
 +        ),
 +    });
 +  });
@@ -71,7 +74,7 @@ index 54ae776e..fa09dfa7 100644
                    <TerminalSidebarGroup
                      key={terminalGroup.id}
 diff --git a/apps/web/src/components/chat/MessagesTimeline.tsx b/apps/web/src/components/chat/MessagesTimeline.tsx
-index 9f157b74..9a899a83 100644
+index 9f157b74..16016289 100644
 --- a/apps/web/src/components/chat/MessagesTimeline.tsx
 +++ b/apps/web/src/components/chat/MessagesTimeline.tsx
 @@ -10,7 +10,11 @@ import { useChatCanvas } from "./ChatCanvasContext";
@@ -108,7 +111,7 @@ index 9f157b74..9a899a83 100644
    latestRun,
    announcedRun = null,
    detailBehindShell = false,
-@@ -1249,6 +1260,48 @@ const ConversationTimeline = memo(function ConversationTimeline({
+@@ -1249,6 +1260,50 @@ const ConversationTimeline = memo(function ConversationTimeline({
      </>
    );
  
@@ -124,19 +127,19 @@ index 9f157b74..9a899a83 100644
 +    contentInsetEndAdjustment,
 +    navigateTimeline,
 +  });
-+  timelineScrollStateRef.current = {
-+    rows,
-+    minimapItems,
-+    findOpen,
-+    findQuery: normalizedFindQuery,
-+    findNavigation,
-+    findActiveIndex,
-+    onSelectFindMatchIndex,
-+    contentInsetEndAdjustment,
-+    navigateTimeline,
-+  };
 +
 +  useEffect(() => {
++    timelineScrollStateRef.current = {
++      rows,
++      minimapItems,
++      findOpen,
++      findQuery: normalizedFindQuery,
++      findNavigation,
++      findActiveIndex,
++      onSelectFindMatchIndex,
++      contentInsetEndAdjustment,
++      navigateTimeline,
++    };
 +    const scrollNode = listRef.current?.getScrollableNode() ?? null;
 +    if (!scrollNode) return;
 +    scrollNode.setAttribute(
@@ -150,14 +153,16 @@ index 9f157b74..9a899a83 100644
 +    findNavigation,
 +    findOpen,
 +    minimapItems,
++    navigateTimeline,
 +    normalizedFindQuery,
++    onSelectFindMatchIndex,
 +    rows,
 +  ]);
 +
    const canvas = useChatCanvas();
    const registerTimeline = canvas?.registerTimeline;
    // Stable so the list attaches once per mount, not on every render.
-@@ -1256,6 +1309,124 @@ const ConversationTimeline = memo(function ConversationTimeline({
+@@ -1256,6 +1311,132 @@ const ConversationTimeline = memo(function ConversationTimeline({
      listRef.current = list;
      const scrollNode: HTMLElement | null = list?.getScrollableNode() ?? null;
      registerTimeline?.(scrollNode);
@@ -169,7 +174,7 @@ index 9f157b74..9a899a83 100644
 +            if (!state) return null;
 +            return {
 +              scrollTop: state.scroll,
-+              scrollHeight: Math.max(scrollNode.scrollHeight, state.scrollLength),
++              scrollHeight: Math.max(scrollNode.scrollHeight, state.contentLength),
 +              clientHeight: scrollNode.clientHeight,
 +            };
 +          },
@@ -191,6 +196,7 @@ index 9f157b74..9a899a83 100644
 +              return [];
 +            }
 +            const state = listRef.current?.getState?.();
++            const totalHeight = Math.max(1, state?.contentLength ?? 0, scrollNode.scrollHeight);
 +            const rowIndexById = new Map<string, number>();
 +            for (let i = 0; i < current.rows.length; i += 1) {
 +              rowIndexById.set(current.rows[i]!.id, i);
@@ -217,6 +223,7 @@ index 9f157b74..9a899a83 100644
 +                  rowIdx,
 +                  current.rows.length,
 +                  subRatio,
++                  totalHeight,
 +                );
 +                const snippet = findTextOccurrenceSnippet(text, current.findQuery, occ);
 +                ticks.push({
@@ -241,7 +248,7 @@ index 9f157b74..9a899a83 100644
 +            const current = timelineScrollStateRef.current;
 +            if (current.minimapItems.length < 2) return [];
 +            const state = listRef.current?.getState?.();
-+            const totalHeight = Math.max(1, state?.scrollLength ?? scrollNode.scrollHeight);
++            const totalHeight = Math.max(1, state?.contentLength ?? 0, scrollNode.scrollHeight);
 +            return current.minimapItems.map((item) => {
 +              const preview = resolveTimelineMinimapPreview(item);
 +              const pos = resolveVirtualizedRowTop(
@@ -252,7 +259,13 @@ index 9f157b74..9a899a83 100644
 +              );
 +              return {
 +                id: item.id,
-+                ratio: resolveVirtualizedRowRatio(state, item.rowIndex, current.rows.length, 0),
++                ratio: resolveVirtualizedRowRatio(
++                  state,
++                  item.rowIndex,
++                  current.rows.length,
++                  0,
++                  totalHeight,
++                ),
 +                position: pos,
 +                primary: preview?.userText || item.userText || "",
 +                secondary: preview?.assistantText || item.assistantText || "",
@@ -282,7 +295,7 @@ index 9f157b74..9a899a83 100644
      const viewport = scrollNode
        ? attachTimelineViewport(scrollNode, (frame) => {
            const rowId = frame.closest<HTMLElement>("[data-timeline-row-id]")?.dataset.timelineRowId;
-@@ -1301,6 +1472,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
+@@ -1301,6 +1482,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
          cancelAnimationFrame(disclosureRevealFrameRef.current);
          disclosureRevealFrameRef.current = null;
        }
@@ -290,7 +303,7 @@ index 9f157b74..9a899a83 100644
        detachViewport?.();
        viewport?.dispose();
        if (viewportRef.current === viewport) viewportRef.current = null;
-@@ -1341,6 +1513,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
+@@ -1341,6 +1523,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
      rowIndex: activeFindMatch ? rows.findIndex((row) => row.id === activeFindMatch.entryId) : -1,
      listRef,
      contentInsetEndAdjustment,
@@ -299,7 +312,7 @@ index 9f157b74..9a899a83 100644
  
    // LegendList moves rows one commit late; per-row providers prevent thread context leaks.
 diff --git a/apps/web/src/components/chat/ModelPickerContent.tsx b/apps/web/src/components/chat/ModelPickerContent.tsx
-index 9bd5e050..0cff30c1 100644
+index 9bd5e050..2845f2aa 100644
 --- a/apps/web/src/components/chat/ModelPickerContent.tsx
 +++ b/apps/web/src/components/chat/ModelPickerContent.tsx
 @@ -57,6 +57,8 @@ import {
@@ -311,7 +324,7 @@ index 9bd5e050..0cff30c1 100644
  import { getVirtualizedScrollFadeClassName } from "../ui/scroll-area";
  import { TooltipProvider } from "../ui/tooltip";
  import { InlineButton } from "../ui/button";
-@@ -263,21 +265,49 @@ function ModelPickerList({
+@@ -263,21 +265,52 @@ function ModelPickerList({
    itemKeys,
    extraData,
    renderItem,
@@ -326,9 +339,11 @@ index 9bd5e050..0cff30c1 100644
    const [showTopScrollFade, setShowTopScrollFade] = useState(false);
    const [showBottomScrollFade, setShowBottomScrollFade] = useState(false);
 +  const itemKeysRef = useRef(itemKeys);
-+  itemKeysRef.current = itemKeys;
 +  const resolveGroupRef = useRef(resolveGroupLabel);
-+  resolveGroupRef.current = resolveGroupLabel;
++  useEffect(() => {
++    itemKeysRef.current = itemKeys;
++    resolveGroupRef.current = resolveGroupLabel;
++  }, [itemKeys, resolveGroupLabel]);
    const updateScrollFades = () => {
      const metrics = listRef.current?.getState();
      if (!metrics) return;
@@ -346,7 +361,7 @@ index 9bd5e050..0cff30c1 100644
 +        if (!state) return null;
 +        return {
 +          scrollTop: state.scroll,
-+          scrollHeight: Math.max(scrollNode.scrollHeight, state.scrollLength),
++          scrollHeight: Math.max(scrollNode.scrollHeight, state.contentLength),
 +          clientHeight: scrollNode.clientHeight,
 +        };
 +      },
@@ -356,13 +371,14 @@ index 9bd5e050..0cff30c1 100644
 +          listRef.current?.getState?.(),
 +          (key) => resolveGroupRef.current?.(key) ?? null,
 +          sampleContentY,
++          scrollNode.scrollHeight,
 +        ),
 +    });
 +  });
  
    return (
      <div
-@@ -1033,6 +1063,15 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
+@@ -1033,6 +1066,15 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                listRef={modelListRef}
                itemKeys={filteredItemKeys}
                extraData={modelListExtraData}
@@ -379,7 +395,7 @@ index 9bd5e050..0cff30c1 100644
                  if (legacySection?.key === modelKey) {
                    return (
 diff --git a/apps/web/src/components/chat/useThreadFind.ts b/apps/web/src/components/chat/useThreadFind.ts
-index ada7955e..96431dc0 100644
+index ada7955e..84e7028f 100644
 --- a/apps/web/src/components/chat/useThreadFind.ts
 +++ b/apps/web/src/components/chat/useThreadFind.ts
 @@ -18,6 +18,7 @@ import {
@@ -437,7 +453,7 @@ index ada7955e..96431dc0 100644
        const entry = remote.data?.navigation?.find(
          (entry) => nextIndex >= entry.startIndex && nextIndex < entry.startIndex + entry.count,
        );
-@@ -149,6 +159,16 @@ export function useThreadFind({
+@@ -149,6 +159,20 @@ export function useThreadFind({
        };
      });
    };
@@ -446,15 +462,19 @@ index ada7955e..96431dc0 100644
 +      (currentIdx) => stepThreadFindIndex(currentIdx, count, delta),
 +      () => delta,
 +    );
-+  selectMatchIndexRef.current = (targetIndex: number) =>
++  const selectMatchIndexEvent = useEffectEvent((targetIndex: number) =>
 +    navigateTo(
 +      () => ((targetIndex % count) + count) % count,
 +      (currentIdx, nextIdx) => nextIdx - currentIdx,
-+    );
++    ),
++  );
++  useEffect(() => {
++    selectMatchIndexRef.current = selectMatchIndexEvent;
++  }, []);
  
    // Runs from the refresh timer and after a coalesced search settles, against
    // the results and selection showing by then.
-@@ -230,12 +250,41 @@ export function useThreadFind({
+@@ -230,12 +254,41 @@ export function useThreadFind({
    };
  }
  
@@ -496,7 +516,7 @@ index ada7955e..96431dc0 100644
  }
  
  function sameTimeline(a: TimelineFields, b: TimelineFields) {
-@@ -246,6 +295,9 @@ function sameTimeline(a: TimelineFields, b: TimelineFields) {
+@@ -246,6 +299,9 @@ function sameTimeline(a: TimelineFields, b: TimelineFields) {
      a.findExpanded === b.findExpanded &&
      a.findQuery === b.findQuery &&
      a.findNavigationId === b.findNavigationId &&
@@ -507,7 +527,7 @@ index ada7955e..96431dc0 100644
        ? aMatch === bMatch
        : aMatch.entryId === bMatch.entryId &&
 diff --git a/apps/web/src/components/chat/useThreadFindNavigation.ts b/apps/web/src/components/chat/useThreadFindNavigation.ts
-index 054faa23..c9ad275e 100644
+index 054faa23..79f572bd 100644
 --- a/apps/web/src/components/chat/useThreadFindNavigation.ts
 +++ b/apps/web/src/components/chat/useThreadFindNavigation.ts
 @@ -2,6 +2,8 @@ import type { LegendListRef } from "@legendapp/list/react";
@@ -523,11 +543,66 @@ index 054faa23..c9ad275e 100644
    readonly historyError: string | null;
    readonly contentInsetEndAdjustment: number;
    readonly container: HTMLElement | null;
-+  readonly smoothTickJumpRef?: RefObject<boolean>;
++  readonly smoothTickJumpRef?: RefObject<boolean> | undefined;
  }
  
  /** Positioning bookkeeping that outlives a render: pending jumps and the pinned match during paging. */
-@@ -124,24 +127,25 @@ function revealThreadFindMatch(
+@@ -26,6 +29,8 @@ interface RevealState {
+   pagingPosition: { key: string; entries: FindEntries; top: number } | null;
+   revealedMatch: string | null;
+   positionedEntries: FindEntries | null;
++  tickJumpMatchKey: string | null;
++  cancelSmoothScroll: (() => void) | null;
+ }
+ 
+ /**
+@@ -54,12 +59,26 @@ function revealThreadFindMatch(
+   } = inputs;
+   state.activeRange = range;
+   if (!matchKey) {
++    state.cancelSmoothScroll?.();
++    state.cancelSmoothScroll = null;
++    state.tickJumpMatchKey = null;
+     state.positioning = null;
+     state.settledMatch = null;
+     state.revealedMatch = null;
+     state.pagingPosition = null;
+     return;
+   }
++  if (state.tickJumpMatchKey !== matchKey) {
++    state.cancelSmoothScroll?.();
++    state.cancelSmoothScroll = null;
++    if (inputs.smoothTickJumpRef?.current) {
++      state.tickJumpMatchKey = matchKey;
++      inputs.smoothTickJumpRef.current = false;
++    } else {
++      state.tickJumpMatchKey = null;
++    }
++  }
++  const isTickJump = state.tickJumpMatchKey === matchKey;
+   const list = listRef.current;
+   const stillCurrent = () =>
+     list !== null && listRef.current === list && readInputs().matchKey === matchKey;
+@@ -105,11 +124,17 @@ function revealThreadFindMatch(
+     const request = { key: matchKey, rowIndex, entries };
+     state.positioning = request;
+ 
++    state.cancelSmoothScroll?.();
++    state.cancelSmoothScroll = null;
++    const containerRect = container?.getBoundingClientRect();
++    const materializeUsable = containerRect
++      ? Math.max(1, containerRect.height - contentInsetEndAdjustment)
++      : 400;
+     void list
+       .scrollToIndex({
+         index: rowIndex,
+         animated: false,
+-        viewOffset: FIND_MATCH_VIEW_MARGIN,
++        viewOffset: isTickJump ? Math.round(materializeUsable * 0.35) : FIND_MATCH_VIEW_MARGIN,
+       })
+       .then(() => {
+         if (state.positioning !== request || !stillCurrent()) return;
+@@ -124,24 +149,24 @@ function revealThreadFindMatch(
      return;
    }
  
@@ -544,7 +619,6 @@ index 054faa23..c9ad275e 100644
    const viewport = container?.getBoundingClientRect();
    if (!viewport || rect.height === 0) return;
 +  const usableHeight = Math.max(1, viewport.height - contentInsetEndAdjustment);
-+  const isTickJump = Boolean(inputs.smoothTickJumpRef?.current);
    const margin = Math.min(
      FIND_MATCH_VIEW_MARGIN,
 -    Math.max(0, (viewport.height - contentInsetEndAdjustment - rect.height) / 2),
@@ -563,23 +637,53 @@ index 054faa23..c9ad275e 100644
    // DOM text can precede settled row sizes; wait before measuring offscreen matches.
    if (
      Math.abs(delta) >= 1 &&
-@@ -157,7 +161,14 @@ function revealThreadFindMatch(
+@@ -157,6 +182,36 @@ function revealThreadFindMatch(
    state.revealedMatch = matchKey;
    if (historyLoading) state.pagingPosition = { key: matchKey, entries, top: rect.top - delta };
    if (Math.abs(delta) >= 1 && typeof scroll === "number") {
--    list?.scrollToOffset({ offset: scroll + delta, animated: false });
++    state.cancelSmoothScroll?.();
++    state.cancelSmoothScroll = null;
 +    const scrollNode = list?.getScrollableNode?.();
 +    if (isTickJump && scrollNode) {
-+      if (inputs.smoothTickJumpRef) inputs.smoothTickJumpRef.current = false;
-+      smoothScrollElementTo(scrollNode, "y", scroll + delta, 420);
-+    } else {
-+      if (inputs.smoothTickJumpRef) inputs.smoothTickJumpRef.current = false;
-+      list?.scrollToOffset({ offset: scroll + delta, animated: false });
++      state.cancelSmoothScroll = smoothScrollElementTo(
++        scrollNode,
++        "y",
++        scroll + delta,
++        420,
++        undefined,
++        () => {
++          state.cancelSmoothScroll = null;
++          if (!stillCurrent()) return;
++          const activeRange = state.activeRange;
++          const currentInputs = readInputs();
++          const vp = currentInputs.container?.getBoundingClientRect();
++          if (activeRange?.startContainer.isConnected && vp) {
++            revealRangeHorizontally(activeRange, currentInputs.container);
++            const settledUsable = Math.max(1, vp.height - currentInputs.contentInsetEndAdjustment);
++            const drift = activeRange.getBoundingClientRect().top - (vp.top + settledUsable * 0.35);
++            const curScroll = listRef.current?.getState?.().scroll;
++            if (Math.abs(drift) > 4 && typeof curScroll === "number") {
++              listRef.current?.scrollToOffset({ offset: curScroll + drift, animated: false });
++            }
++          }
++          if (state.tickJumpMatchKey === matchKey) state.tickJumpMatchKey = null;
++        },
++      );
++      return;
 +    }
+     list?.scrollToOffset({ offset: scroll + delta, animated: false });
      requestAnimationFrame(() => {
        if (!stillCurrent()) return;
-       if (
-@@ -182,6 +193,7 @@ export function useThreadFindNavigation({
+@@ -168,6 +223,8 @@ function revealThreadFindMatch(
+       state.revealedMatch = null;
+       revealAgain();
+     });
++  } else if (isTickJump && state.tickJumpMatchKey === matchKey) {
++    state.tickJumpMatchKey = null;
+   }
+ }
+ 
+@@ -182,6 +239,7 @@ export function useThreadFindNavigation({
    contentInsetEndAdjustment,
    listReady,
    historyControls,
@@ -587,15 +691,29 @@ index 054faa23..c9ad275e 100644
  }: {
    container: HTMLElement | null;
    query: string;
-@@ -192,6 +204,7 @@ export function useThreadFindNavigation({
+@@ -192,6 +250,7 @@ export function useThreadFindNavigation({
    listRef: RefObject<LegendListRef | null>;
    contentInsetEndAdjustment: number;
    listReady: boolean;
-+  smoothTickJumpRef?: RefObject<boolean>;
++  smoothTickJumpRef?: RefObject<boolean> | undefined;
    historyControls?:
      | {
          readonly hasMoreHistory: boolean;
-@@ -221,6 +234,7 @@ export function useThreadFindNavigation({
+@@ -211,7 +270,13 @@ export function useThreadFindNavigation({
+     pagingPosition: null,
+     revealedMatch: null,
+     positionedEntries: null,
++    tickJumpMatchKey: null,
++    cancelSmoothScroll: null,
+   });
++  useEffect(() => () => {
++    stateRef.current.cancelSmoothScroll?.();
++    stateRef.current.cancelSmoothScroll = null;
++  }, []);
+   const readInputs = useEffectEvent((): RevealInputs => ({
+     matchKey,
+     rowIndex,
+@@ -221,6 +286,7 @@ export function useThreadFindNavigation({
      historyError,
      contentInsetEndAdjustment,
      container,
@@ -603,7 +721,7 @@ index 054faa23..c9ad275e 100644
    }));
    // H/Z: stays an effect. The listener compares against the entries rendered at
    // scroll time; the viewport ref callback in MessagesTimeline cannot read
-@@ -295,6 +309,7 @@ export function useThreadFindNavigation({
+@@ -295,6 +361,7 @@ export function useThreadFindNavigation({
        historyError,
        contentInsetEndAdjustment,
        container,

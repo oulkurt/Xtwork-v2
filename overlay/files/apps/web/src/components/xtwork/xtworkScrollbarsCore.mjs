@@ -231,32 +231,40 @@ function findNearestMarkerIndex(items, trackTop, trackHeight, pad, clientY, tole
   return bestIdx;
 }
 
-export function smoothScrollElementTo(el, axis, target, durationMs, onCancelRef) {
+export function smoothScrollElementTo(el, axis, target, durationMs, onCancelRef, onComplete) {
   const win = el.ownerDocument.defaultView;
   const prop = axis === "x" ? "scrollLeft" : "scrollTop";
   const max = axis === "x" ? Math.max(0, el.scrollWidth - el.clientWidth) : Math.max(0, el.scrollHeight - el.clientHeight);
   const clamped = Math.max(0, Math.min(max, target));
   if (isReducedMotion(win) || durationMs <= 0 || !win) {
     el[prop] = clamped;
+    onComplete?.();
     return () => {};
   }
   const start = el[prop];
   const delta = clamped - start;
   if (Math.abs(delta) < 1) {
     el[prop] = clamped;
+    onComplete?.();
     return () => {};
   }
   let rafId = 0;
   let cancelled = false;
   const startTime = win.performance.now();
-  const cancel = () => {
-    if (cancelled) return;
-    cancelled = true;
-    if (rafId) win.cancelAnimationFrame(rafId);
+  const detach = () => {
+    if (rafId) {
+      win.cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
     el.removeEventListener("wheel", cancel);
     el.removeEventListener("touchstart", cancel);
     el.removeEventListener("pointerdown", cancel);
     win.removeEventListener("keydown", cancel);
+  };
+  const cancel = () => {
+    if (cancelled) return;
+    cancelled = true;
+    detach();
   };
   el.addEventListener("wheel", cancel, { passive: true, once: true });
   el.addEventListener("touchstart", cancel, { passive: true, once: true });
@@ -266,8 +274,13 @@ export function smoothScrollElementTo(el, axis, target, durationMs, onCancelRef)
     if (cancelled) return;
     const p = Math.min(1, (now - startTime) / durationMs);
     el[prop] = start + delta * (1 - Math.pow(1 - p, 3));
-    if (p < 1) rafId = win.requestAnimationFrame(step);
-    else cancel();
+    if (p < 1) {
+      rafId = win.requestAnimationFrame(step);
+    } else {
+      cancelled = true;
+      detach();
+      onComplete?.();
+    }
   };
   rafId = win.requestAnimationFrame(step);
   if (onCancelRef) onCancelRef.cancel = cancel;

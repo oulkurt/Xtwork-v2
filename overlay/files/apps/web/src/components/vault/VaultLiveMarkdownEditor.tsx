@@ -121,6 +121,16 @@ function extractMarkdownHeadings(docValue: string): ReadonlyArray<{ from: number
   return headings;
 }
 
+function readEditorLineBlockTop(view: EditorView, pos: number): number | null {
+  const withLineBlock = view as EditorView & {
+    lineBlockAt?: (offset: number) => { top: number };
+  };
+  if (typeof withLineBlock.lineBlockAt === "function") {
+    return withLineBlock.lineBlockAt(pos).top;
+  }
+  return null;
+}
+
 function detectLineSeparator(docValue: string): "\r\n" | "\n" {
   return docValue.includes("\r\n") ? "\r\n" : "\n";
 }
@@ -502,10 +512,12 @@ export const VaultLiveMarkdownEditor = forwardRef<
       });
       if (smoothToReadingBand && scrollContainerRef.current) {
         const scroller = scrollContainerRef.current;
-        const block = view.lineBlockAt(from);
-        const hostOffset = hostRef.current ? hostRef.current.offsetTop : 0;
-        const targetTop = hostOffset + block.top - scroller.clientHeight * 0.35;
-        smoothScrollElementTo(scroller, "y", targetTop, 420);
+        const blockTop = readEditorLineBlockTop(view, from);
+        if (blockTop !== null) {
+          const hostOffset = hostRef.current ? hostRef.current.offsetTop : 0;
+          const targetTop = hostOffset + blockTop - scroller.clientHeight * 0.35;
+          smoothScrollElementTo(scroller, "y", targetTop, 420);
+        }
       }
     },
     [findMatches],
@@ -554,10 +566,12 @@ export const VaultLiveMarkdownEditor = forwardRef<
           let ratio = range.from / docLen;
           let targetTop = ratio * Math.max(0, totalHeight - scroller.clientHeight);
           if (view && range.from <= view.state.doc.length) {
-            const block = view.lineBlockAt(range.from);
-            const pos = hostOffset + block.top;
-            ratio = Math.max(0, Math.min(1, pos / totalHeight));
-            targetTop = pos - scroller.clientHeight * 0.35;
+            const blockTop = readEditorLineBlockTop(view, range.from);
+            if (blockTop !== null) {
+              const pos = hostOffset + blockTop;
+              ratio = Math.max(0, Math.min(1, pos / totalHeight));
+              targetTop = pos - scroller.clientHeight * 0.35;
+            }
           }
           const snippet = extractWordBoundarySnippet(
             current.normalizedDocForFind,
@@ -590,7 +604,8 @@ export const VaultLiveMarkdownEditor = forwardRef<
         return current.markdownHeadings.map((heading, idx) => {
           let pos = (heading.from / docLen) * totalHeight;
           if (view && heading.from <= view.state.doc.length) {
-            pos = hostOffset + view.lineBlockAt(heading.from).top;
+            const blockTop = readEditorLineBlockTop(view, heading.from);
+            if (blockTop !== null) pos = hostOffset + blockTop;
           }
           return {
             id: `vault-heading-${idx}-${heading.from}`,
