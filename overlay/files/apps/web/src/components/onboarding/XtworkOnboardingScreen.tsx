@@ -110,7 +110,7 @@ export interface XtworkOnboardingScreenProps {
   readonly onOpenLegacyImport: () => void;
   readonly onOpenChannels?: (() => void) | undefined;
   readonly onSendDraft: (selection: ModelSelection) => void;
-  readonly onPrimaryAction: () => void;
+  readonly onPrimaryAction: (selection?: ModelSelection | null) => void;
   readonly textareaRef?: RefObject<HTMLTextAreaElement | null> | undefined;
 }
 
@@ -792,7 +792,7 @@ export function XtworkOnboardingScreen({
           disabled={submitting || (mode === "initial" && !chiefDraft.name.trim())}
           onClick={() => {
             latchQuiet();
-            onPrimaryAction();
+            onPrimaryAction(resolvedModels.selectedModelSelection);
           }}
         >
           <span className="truncate">

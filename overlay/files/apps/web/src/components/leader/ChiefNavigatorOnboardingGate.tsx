@@ -73,7 +73,11 @@ export interface ChiefNavigatorOnboardingGateProps {
 }
 
 type PostOnboardingTarget =
-  | { readonly kind: "chief"; readonly intent: "enter" }
+  | {
+      readonly kind: "chief";
+      readonly intent: "enter";
+      readonly modelSelection?: ModelSelection | null | undefined;
+    }
   | { readonly kind: "chief"; readonly intent: "send"; readonly modelSelection: ModelSelection }
   | { readonly kind: "channels" }
   | { readonly kind: "thread"; readonly threadId: string }
@@ -615,6 +619,8 @@ export function ChiefNavigatorOnboardingGate({
         : null;
       try {
         await waitForOnboardingAttachmentTasks(startedDraftId);
+        const submittedModelSelection =
+          target.kind === "chief" ? (target.modelSelection ?? null) : null;
         const created = await leaderApiRequest<CreatePrimaryLeaderResponse>("leaders/primary", {
           method: "POST",
           body: {
@@ -623,6 +629,7 @@ export function ChiefNavigatorOnboardingGate({
             avatar: submittedAvatar,
             role: submittedRole,
             defaultProjectId: submittedDefaultProjectId,
+            ...(submittedModelSelection ? { modelSelection: submittedModelSelection } : {}),
           },
         });
         if (primaryEnvironmentIdRef.current !== startedEnvId) {
@@ -795,8 +802,12 @@ export function ChiefNavigatorOnboardingGate({
         onSendDraft={(modelSelection) => {
           void finalizeOnboarding({ kind: "chief", intent: "send", modelSelection });
         }}
-        onPrimaryAction={() => {
-          void finalizeOnboarding({ kind: "chief", intent: "enter" });
+        onPrimaryAction={(modelSelection) => {
+          void finalizeOnboarding({
+            kind: "chief",
+            intent: "enter",
+            ...(modelSelection ? { modelSelection } : {}),
+          });
         }}
       />
 

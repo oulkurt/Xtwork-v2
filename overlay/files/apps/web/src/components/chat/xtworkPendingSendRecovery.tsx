@@ -663,7 +663,7 @@ export function usePendingSendRecoveryBanners(input: {
                   ? activeThreadWorktreePath
                   : null,
             envMode: record.envMode ?? (sameEnv ? activeThreadEnvMode : "local"),
-            runtimeMode: record.runtimeMode ?? activeThreadRuntimeMode,
+            runtimeMode: record.runtimeMode ?? null,
           });
         if (result.status !== "restored") {
           return;

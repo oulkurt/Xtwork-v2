@@ -1,5 +1,19 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
-import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope, CommandId, MessageId, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  CommandId,
+  isRuntimeModeAbove,
+  MessageId,
+  ModelSelection,
+  ProjectId,
+  resolveDefaultRuntimeModeForAgent,
+  type RuntimeMode,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
+import { PI_SUPPORTED_RUNTIME_MODES } from "@t3tools/provider-pi/server";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as ByteSize from "effect/ByteSize";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -12,6 +26,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { Headers, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
@@ -23,9 +38,11 @@ import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { ThreadLaunchService } from "../orchestration-v2/ThreadLaunchService.ts";
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
 import { ProjectService } from "../project/ProjectService.ts";
+import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import { XtworkPlugins } from "../mcp/XtworkPluginService.ts";
 import { forkParked } from "../serverActivation.ts";
-import { PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
+import { PI_DRIVER, PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
 import { MODEL_PROVIDER, STANDARD_MODEL } from "../xtwork/gateway.ts";
 import {
   makeCheckoutScheduler,
@@ -296,6 +313,8 @@ interface ImService {
   readonly projection?: ProjectionStoreV2["Service"];
   readonly orchestrator?: OrchestratorV2["Service"];
   readonly projects?: ManagedProjectFolders["Service"];
+  readonly serverSettings?: ServerSettingsService["Service"];
+  readonly providerRegistry?: ProviderRegistry["Service"];
   readonly approvals: ImApprovals;
   readonly pendingBindingSyncs?: Map<string, string>;
   readonly navigatorCardsHeartbeatMs?: number;
@@ -843,6 +862,8 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
   );
   const projects = Option.getOrUndefined(yield* Effect.serviceOption(ManagedProjectFolders));
   const projectService = Option.getOrUndefined(yield* Effect.serviceOption(ProjectService));
+  const serverSettings = Option.getOrUndefined(yield* Effect.serviceOption(ServerSettingsService));
+  const providerRegistry = Option.getOrUndefined(yield* Effect.serviceOption(ProviderRegistry));
   const scratchPromotion = yield* Effect.promise(() => import("../project/ScratchThreadPromotion.ts")).pipe(
     Effect.flatMap((mod) => Effect.serviceOption(mod.ScratchThreadPromotion)),
     Effect.map(Option.getOrUndefined),
@@ -869,6 +890,8 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     ...(projection ? { projection } : {}),
     ...(orchestrator ? { orchestrator } : {}),
     ...(projects ? { projects } : {}),
+    ...(serverSettings ? { serverSettings } : {}),
+    ...(providerRegistry ? { providerRegistry } : {}),
     markReplySucceeded: (turnId: string) => {
       if (repliedTurns.has(turnId)) {
         repliedTurns.delete(turnId);
@@ -1525,11 +1548,116 @@ const parseOptionalDefaultProjectId = (
   return { ok: false, error: "无效的默认项目标识。" };
 };
 
+const decodeOptionalModelSelection = Schema.decodeUnknownOption(ModelSelection);
+
+const resolvePrimaryLeaderLaunchDefaults = Effect.fnUntraced(function* (
+  service: ImService,
+  leader: { readonly id: string; readonly defaultProjectId?: string | null | undefined },
+  requestedModelSelection: ModelSelection | null,
+) {
+  const fallbackModelSelection: ModelSelection = {
+    instanceId: PI_INSTANCE_ID,
+    model: `${MODEL_PROVIDER}/${STANDARD_MODEL}`,
+  };
+  const modelSelection = requestedModelSelection ?? fallbackModelSelection;
+  if (!service.leaders || !service.projects) {
+    return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
+  }
+  const bindingsResult = yield* service.leaders.listBindings(leader.id).pipe(Effect.result);
+  if (bindingsResult._tag === "Failure" || bindingsResult.success.length > 0) {
+    return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
+  }
+  const settingsResult = service.serverSettings
+    ? yield* service.serverSettings.getSettings.pipe(Effect.result)
+    : undefined;
+  if (settingsResult !== undefined && settingsResult._tag === "Failure") {
+    return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
+  }
+  const settings = settingsResult?._tag === "Success" ? settingsResult.success : undefined;
+  const providersResult = service.providerRegistry
+    ? yield* service.providerRegistry.getProviders.pipe(Effect.result)
+    : undefined;
+  if (providersResult !== undefined && providersResult._tag === "Failure") {
+    return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
+  }
+  const providers = providersResult?._tag === "Success" ? providersResult.success : undefined;
+
+  let configuredDefault: RuntimeMode | null = settings?.defaultRuntimeMode ?? null;
+  if (settings !== undefined) {
+    const scratchResult = yield* service.projects.ensureScratchProject.pipe(Effect.result);
+    if (scratchResult._tag === "Failure") {
+      return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
+    }
+    const scratchDefault = resolveProjectSettings(settings, scratchResult.success.projectId)
+      .settings.defaultRuntimeMode;
+    const leaderProjectDefault = leader.defaultProjectId
+      ? resolveProjectSettings(settings, ProjectId.make(leader.defaultProjectId)).settings
+          .defaultRuntimeMode
+      : null;
+    if (scratchDefault !== null && leaderProjectDefault !== null) {
+      configuredDefault = isRuntimeModeAbove(scratchDefault, leaderProjectDefault)
+        ? leaderProjectDefault
+        : scratchDefault;
+    } else {
+      configuredDefault = leaderProjectDefault ?? scratchDefault;
+    }
+  }
+
+  let driver: string | null = null;
+  let supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined;
+  if (providers !== undefined) {
+    const providerSnapshot = providers.find(
+      (provider) => provider.instanceId === modelSelection.instanceId,
+    );
+    if (providerSnapshot === undefined) {
+      return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
+    }
+    driver = providerSnapshot.driver;
+    supportedRuntimeModes = providerSnapshot.supportedRuntimeModes;
+    if (modelSelection.instanceId === PI_INSTANCE_ID) {
+      const piUsable =
+        providerSnapshot.driver === PI_DRIVER &&
+        providerSnapshot.enabled &&
+        providerSnapshot.availability !== "unavailable" &&
+        providerSnapshot.models.some((candidate) => candidate.slug !== "default");
+      if (!piUsable) {
+        return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
+      }
+    }
+  } else {
+    if (settings === undefined) {
+      return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
+    }
+    driver = settings.providerInstances[modelSelection.instanceId]?.driver ?? null;
+    if (driver === null) {
+      return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
+    }
+    if (modelSelection.instanceId === PI_INSTANCE_ID && driver !== PI_DRIVER) {
+      return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
+    }
+    supportedRuntimeModes =
+      modelSelection.instanceId === PI_INSTANCE_ID ? PI_SUPPORTED_RUNTIME_MODES : undefined;
+  }
+
+  const runtimeMode = resolveDefaultRuntimeModeForAgent({
+    configuredDefault,
+    instanceId: modelSelection.instanceId,
+    driver,
+    supportedRuntimeModes,
+    maxRuntimeMode: service.serverSettings?.managedPolicy?.limits?.maxRuntimeMode,
+  });
+  return { modelSelection, runtimeMode };
+});
+
 const ensureLeaderDesktopThread = Effect.fnUntraced(function* (
   service: ImService,
   leaderId: string,
   forceNew: boolean,
   deterministicKey?: string,
+  initialLaunch?: {
+    readonly modelSelection?: ModelSelection;
+    readonly runtimeMode?: RuntimeMode;
+  },
 ) {
   return yield* withLeaderLock(
     service,
@@ -1565,10 +1693,13 @@ const ensureLeaderDesktopThread = Effect.fnUntraced(function* (
           threadId,
           projectId,
           title: leader.name,
-          modelSelection: { instanceId: PI_INSTANCE_ID, model: `${MODEL_PROVIDER}/${STANDARD_MODEL}` },
+          modelSelection: initialLaunch?.modelSelection ?? {
+            instanceId: PI_INSTANCE_ID,
+            model: `${MODEL_PROVIDER}/${STANDARD_MODEL}`,
+          },
           worktreePath: null,
           branch: null,
-          runtimeMode: "approval-required",
+          runtimeMode: initialLaunch?.runtimeMode ?? "approval-required",
           interactionMode: "default",
           createdBy: "user",
           creationSource: "server",
@@ -2397,6 +2528,14 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
         if (!parsedProject.ok) {
           return failure(parsedProject.error, 400);
         }
+        let requestedModelSelection: ModelSelection | null = null;
+        if (params.modelSelection !== undefined && params.modelSelection !== null) {
+          const decodedSelection = decodeOptionalModelSelection(params.modelSelection);
+          if (Option.isNone(decodedSelection)) {
+            return failure("无效的模型选择。", 400, "INVALID_MODEL_SELECTION");
+          }
+          requestedModelSelection = decodedSelection.value;
+        }
         const created = yield* service.leaders
           .createPrimaryLeader({
             clientRequestId,
@@ -2416,11 +2555,17 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             Effect.ignore,
           );
         }
+        const primaryLaunchDefaults = yield* resolvePrimaryLeaderLaunchDefaults(
+          service,
+          created.success.leader,
+          requestedModelSelection,
+        );
         const threadOutcome = yield* ensureLeaderDesktopThread(
           service,
           created.success.leader.id,
           false,
           `primary:${clientRequestId}`,
+          primaryLaunchDefaults,
         ).pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
         if (threadOutcome._tag === "Failure") {
           return failure(threadOutcome.failure.message, 503, threadOutcome.failure.code);
