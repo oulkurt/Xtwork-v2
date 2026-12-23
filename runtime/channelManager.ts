@@ -1151,27 +1151,7 @@ export class ChannelManager {
           conflict.code = "COMPANY_AUTH_STATE_CHANGED";
           throw conflict;
         }
-        this.channels = this.channels.filter((ch) => ch.id !== COMPANY_CHANNEL_ID);
-        this.credentialsPresence.delete(COMPANY_CHANNEL_ID);
-        let persistError: unknown;
-        try {
-          await this.companyAccess.revoke();
-        } catch (err) {
-          const revokeError = new Error("未能保存交还状态，请重试交还工牌。", {
-            cause: err,
-          }) as Error & { code?: string };
-          revokeError.code = "COMPANY_ACCESS_REVOKE_FAILED";
-          persistError = revokeError;
-        }
-        try {
-          await this.persistToDisk();
-        } catch (err) {
-          persistError ??= err;
-        }
-        await this.syncGatewayAndNotify();
-        if (persistError !== undefined) {
-          throw persistError;
-        }
+        await this.revokeCompanyChannelLocked("未能保存交还状态，请重试交还工牌。");
         this.companyAuth.clearSignedOutError();
         return this.getState();
       });
@@ -1194,29 +1174,33 @@ export class ChannelManager {
     });
   }
 
+  private async revokeCompanyChannelLocked(revokeFailureMessage: string): Promise<void> {
+    this.channels = this.channels.filter((ch) => ch.id !== COMPANY_CHANNEL_ID);
+    this.credentialsPresence.delete(COMPANY_CHANNEL_ID);
+    let persistError: unknown;
+    try {
+      await this.companyAccess.revoke();
+    } catch (err) {
+      const revokeError = new Error(revokeFailureMessage, {
+        cause: err,
+      }) as Error & { code?: string };
+      revokeError.code = "COMPANY_ACCESS_REVOKE_FAILED";
+      persistError = revokeError;
+    }
+    try {
+      await this.persistToDisk();
+    } catch (err) {
+      persistError ??= err;
+    }
+    await this.syncGatewayAndNotify();
+    if (persistError !== undefined) {
+      throw persistError;
+    }
+  }
+
   private async applyCompanyLoggedOut(): Promise<void> {
     await this.runSerialized(async () => {
-      this.channels = this.channels.filter((ch) => ch.id !== COMPANY_CHANNEL_ID);
-      this.credentialsPresence.delete(COMPANY_CHANNEL_ID);
-      let persistError: unknown;
-      try {
-        await this.companyAccess.revoke();
-      } catch (err) {
-        const revokeError = new Error("已清除本机凭据，但未能保存退出状态，请重试退出。", {
-          cause: err,
-        }) as Error & { code?: string };
-        revokeError.code = "COMPANY_ACCESS_REVOKE_FAILED";
-        persistError = revokeError;
-      }
-      try {
-        await this.persistToDisk();
-      } catch (err) {
-        persistError ??= err;
-      }
-      await this.syncGatewayAndNotify();
-      if (persistError !== undefined) {
-        throw persistError;
-      }
+      await this.revokeCompanyChannelLocked("已清除本机凭据，但未能保存退出状态，请重试退出。");
     });
   }
 
