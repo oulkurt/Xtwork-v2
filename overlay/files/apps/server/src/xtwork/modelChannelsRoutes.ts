@@ -138,6 +138,9 @@ function mapActionError(error: unknown): {
   if (message.includes("找不到模型渠道")) {
     return { status: 404, message, code: "CHANNEL_NOT_FOUND" };
   }
+  if (code === "COMPANY_AUTH_STATE_CHANGED") {
+    return { status: 409, message, code };
+  }
   if (code === "COMPANY_ACCESS_REVOKE_FAILED") {
     return { status: 500, message, code };
   }
@@ -594,7 +597,10 @@ export const serveModelChannels = Effect.fnUntraced(function* (service: ModelCha
   }
 
   if (action === "company/logout") {
-    return yield* tryPromiseAction(() => service.manager.logoutCompany()).pipe(
+    const onlyWhenSignedOut = body.onlyWhenSignedOut === true;
+    return yield* tryPromiseAction(() =>
+      service.manager.logoutCompany(onlyWhenSignedOut ? { onlyWhenSignedOut: true } : undefined),
+    ).pipe(
       Effect.ensuring(service.reconcileNow()),
       Effect.match({
         onSuccess: (state) => jsonResponse({ loggedOut: true, state }),

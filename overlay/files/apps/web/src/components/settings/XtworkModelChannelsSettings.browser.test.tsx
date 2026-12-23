@@ -6,7 +6,7 @@ import { render } from "../../../test/render";
 import { ProviderStatusBanner } from "../chat/ProviderStatusBanner";
 import { isXtworkZeroChannelStatus } from "../chat/XtworkZeroChannelBanner";
 import { SidebarProvider } from "../ui/sidebar";
-import { ToastProvider } from "../ui/toast";
+import { toastManager, ToastProvider } from "../ui/toast";
 import {
   resetModelChannelsStoreForTests,
   syncCompanyModelsFromClient,
@@ -1155,6 +1155,9 @@ it("refreshes authoritative state with retryable logout on revoke write failure 
     zeroChannelState: false,
   });
   let logoutAttempts = 0;
+  const logoutBodies: Array<Record<string, unknown>> = [];
+  let simulateConcurrentSignInOnReturn = false;
+  const toastAddSpy = vi.spyOn(toastManager, "add");
 
   vi.stubGlobal(
     "fetch",
@@ -1169,6 +1172,27 @@ it("refreshes authoritative state with retryable logout on revoke write failure 
       }
       if (path === "company/logout" && init?.method === "POST") {
         logoutAttempts += 1;
+        const body = typeof init.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        logoutBodies.push(body);
+        if (simulateConcurrentSignInOnReturn && body.onlyWhenSignedOut === true) {
+          simulateConcurrentSignInOnReturn = false;
+          currentState = makeBaseState({
+            companyAccess: { eligible: true, revision: 2 },
+            companyAuth: { revision: 6, phase: "signed-in", member },
+            channels: [teamChannel],
+            defaultModelSlug: "xiaotong-work-team/deepseek-flash",
+            enabledModelCount: 1,
+            zeroChannelState: false,
+          });
+          return new Response(
+            JSON.stringify({
+              error: "当前公司账号状态已变化，请确认后再退出登录。",
+              code: "COMPANY_AUTH_STATE_CHANGED",
+              state: currentState,
+            }),
+            { status: 409, headers: { "Content-Type": "application/json" } },
+          );
+        }
         if (logoutAttempts === 1) {
           currentState = makeBaseState({
             companyAccess: { eligible: true, revision: 1 },
@@ -1242,6 +1266,7 @@ it("refreshes authoritative state with retryable logout on revoke write failure 
     );
 
     await expect.element(page.getByTestId("company-team-channel-card")).toBeVisible();
+    expect(page.getByTestId("company-return-badge-btn").query()).toBeNull();
     await page.getByRole("button", { name: "退出登录" }).click();
     await page.getByRole("button", { name: "确认退出登录" }).click();
 
@@ -1249,11 +1274,52 @@ it("refreshes authoritative state with retryable logout on revoke write failure 
       "已清除本机凭据，但未能保存退出状态，请重试退出。",
     );
     await expect.element(page.getByTestId("company-team-channel-card")).not.toBeInTheDocument();
-    await expect.element(page.getByTestId("company-retry-logout-btn")).toBeVisible();
+    const returnBadgeBtn = page.getByTestId("company-return-badge-btn");
+    await expect.element(returnBadgeBtn).toBeVisible();
+    await expect.element(returnBadgeBtn).toHaveTextContent("交还工牌");
+    expect(returnBadgeBtn.element().querySelector("svg")).toBeNull();
+    expect(page.getByRole("button", { name: "重试退出" }).query()).toBeNull();
 
-    await page.getByTestId("company-retry-logout-btn").click();
+    await returnBadgeBtn.click();
     await expect.element(page.getByText("公司团队渠道")).not.toBeInTheDocument();
+    await expect.element(page.getByText("已交还工牌")).toBeVisible();
+    expect(toastAddSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "已交还工牌",
+        description: "已收起公司渠道入口。",
+      }),
+    );
+    expect(
+      toastAddSpy.mock.calls.some(([opts]) => String(opts?.title ?? "").includes("已退出登录")),
+    ).toBe(false);
     expect(logoutAttempts).toBe(2);
+    expect(logoutBodies).toEqual([{}, { onlyWhenSignedOut: true }]);
+  }
+
+  currentState = makeBaseState({
+    companyAccess: { eligible: true, revision: 2 },
+    companyAuth: { revision: 5, phase: "signed-out" },
+    channels: [],
+    defaultModelSlug: null,
+    enabledModelCount: 0,
+    zeroChannelState: true,
+  });
+  simulateConcurrentSignInOnReturn = true;
+  {
+    await using _screen = await render(
+      <ToastProvider>
+        <XtworkModelChannelsSettings />
+      </ToastProvider>,
+      { router: "/settings/channels" },
+    );
+
+    await expect.element(page.getByTestId("company-return-badge-btn")).toBeVisible();
+    await page.getByTestId("company-return-badge-btn").click();
+    await expect.element(page.getByTestId("company-auth-error")).toHaveTextContent(
+      "当前公司账号状态已变化，请确认后再退出登录。",
+    );
+    await expect.element(page.getByTestId("company-team-channel-card")).toBeVisible();
+    expect(page.getByTestId("company-return-badge-btn").query()).toBeNull();
   }
 
   currentState = makeBaseState({

@@ -624,6 +624,22 @@ export class CompanyAuthService {
     return Boolean(this.credentials?.member && this.credentials.apiKey);
   }
 
+  isBusyOrSignedIn(): boolean {
+    return Boolean(
+      this.credentials ||
+        this.starting ||
+        this.activeController ||
+        this.activeOperation ||
+        this.state.phase !== "signed-out",
+    );
+  }
+
+  clearSignedOutError(): void {
+    if (!this.credentials && this.state.phase === "signed-out" && this.state.error) {
+      this.publish("signed-out");
+    }
+  }
+
   private publish(phase: CompanyAuthPhase, opts: { error?: string; authUrl?: string } = {}): CompanyAuthState {
     this.state = {
       revision: this.state.revision + 1,

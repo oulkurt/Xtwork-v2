@@ -651,6 +651,13 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
         gateway: retryGw.coordinator,
       });
       await retryManager.initialize();
+      await assert.rejects(
+        () => retryManager.logoutCompany({ onlyWhenSignedOut: true }),
+        (error: Error & { code?: string }) => error.code === "COMPANY_AUTH_STATE_CHANGED",
+      );
+      assert.ok(await retrySecrets.get("company:xiaotong-work-team"));
+      assert.equal(retryManager.getState().companyAuth.phase, "signed-in");
+
       const channelsDir = join(retryDir, "channels");
       await chmod(channelsDir, 0o500);
       try {
@@ -677,10 +684,15 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
       } finally {
         await chmod(channelsDir, 0o700);
       }
-      const retried = await retryManager.logoutCompany();
+      const retried = await retryManager.logoutCompany({ onlyWhenSignedOut: true });
       assert.equal(retried.companyAccess.eligible, false);
       assert.equal(retried.companyAuth.phase, "signed-out");
       assert.equal(retried.zeroChannelState, true);
+      const reclaimedClean = await retryManager.claimCompanyAccess(COMPANY_INVITATION);
+      assert.equal(reclaimedClean.accepted, true);
+      assert.equal(reclaimedClean.state.companyAuth.error, undefined);
+      const returnedBadge = await retryManager.logoutCompany({ onlyWhenSignedOut: true });
+      assert.equal(returnedBadge.companyAccess.eligible, false);
       await retryManager.close();
 
       const afterRetryRestart = new ChannelManager({

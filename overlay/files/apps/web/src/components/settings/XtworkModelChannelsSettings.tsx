@@ -244,12 +244,7 @@ export function XtworkModelChannelsSettings() {
   const [companyFeedback, setCompanyFeedback] = useState<
     | { readonly tone: "success"; readonly message: string }
     | { readonly tone: "info"; readonly message: string }
-    | {
-        readonly tone: "error";
-        readonly message: string;
-        readonly portConflict?: boolean;
-        readonly retryLogout?: boolean;
-      }
+    | { readonly tone: "error"; readonly message: string; readonly portConflict?: boolean }
     | null
   >(null);
   const [companyLogoutOpen, setCompanyLogoutOpen] = useState(false);
@@ -353,11 +348,7 @@ export function XtworkModelChannelsSettings() {
         revealDesktopWindow();
       }
       if (next.companyAuth.error && next.companyAuth.phase !== "waiting") {
-        setCompanyFeedback({
-          tone: "error",
-          message: next.companyAuth.error,
-          retryLogout: next.companyAuth.phase === "signed-out",
-        });
+        setCompanyFeedback({ tone: "error", message: next.companyAuth.error });
       } else if (loginSettled) {
         setCompanyFeedback(null);
       }
@@ -557,21 +548,21 @@ export function XtworkModelChannelsSettings() {
       setCompanyFeedback({
         tone: "error",
         message,
-        retryLogout: Boolean(refreshed && refreshed.companyAuth.phase !== "signed-in"),
       });
     } finally {
       setCompanyBusy(false);
     }
   };
 
-  const handleConfirmCompanyLogout = async () => {
+  const runCompanyLogout = async (mode: "logout" | "return-badge") => {
     if (companyBusy) return;
+    const returningBadge = mode === "return-badge";
     setCompanyBusy(true);
     setCompanyFeedback(null);
     try {
       const res = await channelsApi<{ readonly state: ModelChannelsStateView }>("company/logout", {
         method: "POST",
-        body: {},
+        body: returningBadge ? { onlyWhenSignedOut: true } : {},
       });
       applyAuthoritativeState(res.state);
       setCompanyLogoutOpen(false);
@@ -579,18 +570,30 @@ export function XtworkModelChannelsSettings() {
         setCompanyFeedback(null);
         toastManager.add({
           type: "info",
-          title: "已退出登录",
-          description: "已清除本机登录凭据并断开原渠道。",
+          title: returningBadge ? "已交还工牌" : "已退出登录",
+          description: returningBadge
+            ? "已收起公司渠道入口。"
+            : "已清除本机登录凭据并断开原渠道。",
         });
       } else {
         setCompanyFeedback(
           res.state.companyAuth.error
             ? { tone: "error", message: res.state.companyAuth.error }
-            : { tone: "info", message: "已清除本机公司登录凭据并断开公司团队渠道。" },
+            : {
+                tone: "info",
+                message: returningBadge
+                  ? "已收起公司渠道入口。"
+                  : "已清除本机公司登录凭据并断开公司团队渠道。",
+              },
         );
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : "退出公司登录失败，请重试。";
+      const message =
+        error instanceof Error
+          ? error.message
+          : returningBadge
+            ? "交还工牌失败，请重试。"
+            : "退出公司登录失败，请重试。";
       setCompanyLogoutOpen(false);
       const refreshed = await loadModelChannels(new AbortController().signal).catch(() => null);
       if (refreshed) {
@@ -599,7 +602,7 @@ export function XtworkModelChannelsSettings() {
           setCompanyFeedback(null);
           toastManager.add({
             type: "error",
-            title: "退出登录未完全保存",
+            title: returningBadge ? "交还工牌未完全保存" : "退出登录未完全保存",
             description: message,
           });
           return;
@@ -608,12 +611,14 @@ export function XtworkModelChannelsSettings() {
       setCompanyFeedback({
         tone: "error",
         message,
-        retryLogout: true,
       });
     } finally {
       setCompanyBusy(false);
     }
   };
+
+  const handleConfirmCompanyLogout = () => runCompanyLogout("logout");
+  const handleReturnCompanyBadge = () => runCompanyLogout("return-badge");
 
   // ============================================================================
   // Channel Quick Actions (Toggle, Test, Quota, Delete, OAuth Logout)
@@ -1237,19 +1242,17 @@ export function XtworkModelChannelsSettings() {
                   <Building2Icon className="size-3.5" />
                   企业微信扫码登录
                 </Button>
-                {visibleCompanyFeedback?.tone === "error" && visibleCompanyFeedback.retryLogout ? (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    data-testid="company-retry-logout-btn"
-                    aria-busy={companyBusy}
-                    disabled={companyBusy}
-                    onClick={() => void handleConfirmCompanyLogout()}
-                  >
-                    <LogOutIcon className="size-3.5" />
-                    重试退出
-                  </Button>
-                ) : null}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="text-muted-foreground hover:text-foreground"
+                  data-testid="company-return-badge-btn"
+                  aria-busy={companyBusy}
+                  disabled={companyBusy}
+                  onClick={() => void handleReturnCompanyBadge()}
+                >
+                  交还工牌
+                </Button>
               </>
             )}
           </div>

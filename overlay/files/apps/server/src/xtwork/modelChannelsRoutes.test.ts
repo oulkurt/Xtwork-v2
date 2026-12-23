@@ -567,6 +567,17 @@ describe("Xtwork Model Channels HTTP routes (ADR-012 §2, §3.1–§3.4)", () =>
         }),
     };
     const retryChannelsDir = join(retryDir, "channels");
+    const conflictReturnBadge = await invokeRoute(retryService, {
+      method: "POST",
+      path: "/api/xtwork/channels/company/logout",
+      token: "desktop-tok",
+      body: { onlyWhenSignedOut: true },
+    });
+    expect(conflictReturnBadge.status).toBe(409);
+    expect(conflictReturnBadge.body.code).toBe("COMPANY_AUTH_STATE_CHANGED");
+    expect(conflictReturnBadge.body.state.companyAuth.phase).toBe("signed-in");
+    expect(conflictReturnBadge.body.state.companyAccess.eligible).toBe(true);
+
     chmodSync(retryChannelsDir, 0o500);
     try {
       const failedLogout = await invokeRoute(retryService, {
@@ -580,7 +591,7 @@ describe("Xtwork Model Channels HTTP routes (ADR-012 §2, §3.1–§3.4)", () =>
       expect(failedLogout.body.state.companyAccess.eligible).toBe(true);
       expect(failedLogout.body.state.companyAuth.phase).toBe("signed-out");
       expect(failedLogout.body.state.channels).toEqual([]);
-      expect(logoutReconciles).toBe(1);
+      expect(logoutReconciles).toBe(2);
     } finally {
       chmodSync(retryChannelsDir, 0o700);
     }
@@ -588,12 +599,12 @@ describe("Xtwork Model Channels HTTP routes (ADR-012 §2, §3.1–§3.4)", () =>
       method: "POST",
       path: "/api/xtwork/channels/company/logout",
       token: "desktop-tok",
-      body: {},
+      body: { onlyWhenSignedOut: true },
     });
     expect(retriedLogout.status).toBe(200);
     expect(retriedLogout.body.loggedOut).toBe(true);
     expect(retriedLogout.body.state.companyAccess.eligible).toBe(false);
-    expect(logoutReconciles).toBe(2);
+    expect(logoutReconciles).toBe(3);
     await retryManager.close();
   });
 });
