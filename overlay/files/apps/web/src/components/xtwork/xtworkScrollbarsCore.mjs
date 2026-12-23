@@ -653,6 +653,7 @@ export function installXtworkScrollbars(doc = document, options = {}) {
   const mutationObserver = new win.MutationObserver((mutations) => {
     if (disposed) return;
     let shouldUpdate = false;
+    let hadRemovedElement = false;
     for (let i = 0; i < mutations.length; i += 1) {
       const m = mutations[i];
       if (m.type === "characterData") {
@@ -676,7 +677,7 @@ export function installXtworkScrollbars(doc = document, options = {}) {
         for (let j = 0; j < m.removedNodes.length; j += 1) {
           const removed = m.removedNodes[j];
           if (removed instanceof Element) {
-            if (controllers.has(removed)) untrack(removed);
+            hadRemovedElement = true;
             shouldUpdate = true;
           }
         }
@@ -688,6 +689,11 @@ export function installXtworkScrollbars(doc = document, options = {}) {
         if (m.attributeName === "hidden" || m.attributeName === "class" || m.attributeName === "style") discoverInSubtree(m.target);
         discoverAncestors(m.target);
         shouldUpdate = true;
+      }
+    }
+    if (hadRemovedElement) {
+      for (const el of Array.from(controllers.keys())) {
+        if (!el.isConnected) untrack(el);
       }
     }
     if (shouldUpdate) requestUpdate();
