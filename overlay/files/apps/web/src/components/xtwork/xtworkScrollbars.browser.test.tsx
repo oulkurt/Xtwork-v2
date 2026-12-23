@@ -580,6 +580,13 @@ it("keeps thumb drag responsive under 220 dense search ticks, preserves flex-col
         defaultValue={"选中测试文本\n".repeat(60)}
         style={{ width: 240, height: 140, overflowY: "auto" }}
       />
+      <div
+        id="rtl-box"
+        dir="rtl"
+        style={{ width: 200, height: 120, overflow: "auto", direction: "rtl" }}
+      >
+        <div style={{ width: 600, height: 400 }}>RTL</div>
+      </div>
     </div>,
     { router: false },
   );
@@ -652,8 +659,26 @@ it("keeps thumb drag responsive under 220 dense search ticks, preserves flex-col
   const reverseBox = screen.container.querySelector<HTMLElement>("#reverse-transcript")!;
   expect(reverseBox.getAttribute("data-xtwork-scroll")).not.toBe("managed");
 
+  const rtlBox = screen.container.querySelector<HTMLElement>("#rtl-box")!;
+  expect(rtlBox.getAttribute("data-xtwork-scroll")).not.toBe("managed");
+
   const textarea = screen.container.querySelector<HTMLTextAreaElement>("#select-textarea")!;
   const taRect = textarea.getBoundingClientRect();
+  const edge8pxDown = new PointerEvent("pointerdown", {
+    button: 0,
+    buttons: 1,
+    detail: 1,
+    bubbles: true,
+    cancelable: true,
+    pointerId: 40,
+    clientX: taRect.right - 8,
+    clientY: taRect.top + 80,
+    pointerType: "mouse",
+  });
+  textarea.dispatchEvent(edge8pxDown);
+  expect(edge8pxDown.defaultPrevented).toBe(false);
+  expect(textarea.scrollTop).toBe(0);
+
   const dblDown = new PointerEvent("pointerdown", {
     button: 0,
     buttons: 1,
@@ -667,6 +692,30 @@ it("keeps thumb drag responsive under 220 dense search ticks, preserves flex-col
   });
   textarea.dispatchEvent(dblDown);
   expect(dblDown.defaultPrevented).toBe(false);
+
+  let fakeScrollTop = 0;
+  const origDesc = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
+  Object.defineProperty(denseScroller, "scrollTop", {
+    configurable: true,
+    get: () => fakeScrollTop,
+    set: (v: number) => {
+      fakeScrollTop = v;
+    },
+  });
+  for (const val of [0, -6, -34, 0, 46]) {
+    fakeScrollTop = val;
+    denseScroller.dispatchEvent(new Event("scroll", { bubbles: true }));
+    await waitFrames(3);
+    expect(denseScroller.getAttribute("data-xtwork-scroll")).toBe("managed");
+    expect(denseScroller.offsetWidth - denseScroller.clientWidth).toBe(0);
+    if (val <= 0) {
+      const thumbTop = Number.parseFloat(
+        thumb.style.transform.match(/translate3d\([^,]+,\s*([-\d.]+)px/)?.[1] ?? "0",
+      );
+      expect(thumbTop).toBe(0);
+    }
+  }
+  Object.defineProperty(denseScroller, "scrollTop", origDesc);
 
   await waitFrames(16);
   const holoIgnore = screen.container.querySelector<HTMLElement>("#holo-ignore")!;

@@ -150,11 +150,19 @@ function isExcludedElement(el) {
   return false;
 }
 
+function isReverseOrRtlScrollLayout(style) {
+  return (
+    style.flexDirection === "column-reverse" ||
+    style.flexDirection === "row-reverse" ||
+    style.direction === "rtl"
+  );
+}
+
 function hasScrollableStyle(el, win) {
   if (isExcludedElement(el) || el === el.ownerDocument.documentElement || el === el.ownerDocument.body) return false;
   const style = win.getComputedStyle(el);
   if (style.display === "none" || style.visibility === "hidden") return false;
-  if (style.flexDirection === "column-reverse" || style.flexDirection === "row-reverse") return false;
+  if (isReverseOrRtlScrollLayout(style)) return false;
   if (el.tagName === "TEXTAREA") return style.overflowY !== "hidden" || style.overflowX !== "hidden";
   return isScrollableOverflowValue(style.overflowY) || isScrollableOverflowValue(style.overflowX);
 }
@@ -792,7 +800,7 @@ export function installXtworkScrollbars(doc = document, options = {}) {
       }
       const rect = el.getBoundingClientRect();
       const style = win.getComputedStyle(el);
-      if (style.flexDirection === "column-reverse" || style.flexDirection === "row-reverse" || el.scrollTop < 0 || el.scrollLeft < 0) {
+      if (isReverseOrRtlScrollLayout(style)) {
         untrack(el);
         continue;
       }
@@ -802,9 +810,11 @@ export function installXtworkScrollbars(doc = document, options = {}) {
       }
       const provider = providersByElement.get(el);
       const vm = provider?.getVirtualMetrics?.();
-      const scrollTop = vm ? vm.scrollTop : el.scrollTop;
+      const rawScrollTop = vm ? vm.scrollTop : el.scrollTop;
       const scrollHeight = vm ? vm.scrollHeight : el.scrollHeight;
       const clientHeight = vm ? vm.clientHeight : el.clientHeight;
+      const scrollTop = Math.max(0, Math.min(Math.max(0, scrollHeight - clientHeight), rawScrollTop));
+      const scrollLeft = Math.max(0, Math.min(Math.max(0, el.scrollWidth - el.clientWidth), el.scrollLeft));
       const ownInsetAttr = Number(el.getAttribute("data-xtwork-bottom-inset"));
       const ownInset = Math.max(Number.isFinite(ownInsetAttr) ? ownInsetAttr : 0, provider?.getBottomInset?.() ?? 0);
       snapshots.push({
@@ -815,7 +825,7 @@ export function installXtworkScrollbars(doc = document, options = {}) {
         scrollTop,
         scrollHeight,
         clientHeight,
-        scrollLeft: el.scrollLeft,
+        scrollLeft,
         scrollWidth: el.scrollWidth,
         clientWidth: el.clientWidth,
         hasY: (isScrollableOverflowValue(style.overflowY) || el.tagName === "TEXTAREA") && scrollHeight > clientHeight + OVERFLOW_EPSILON,
@@ -978,7 +988,7 @@ export function installXtworkScrollbars(doc = document, options = {}) {
 
       const yRect = ctrl.lastYTrackRect;
       const isTextControl = ctrl.el.tagName === "TEXTAREA" || ctrl.el.isContentEditable;
-      const yHitLeft = isTextControl ? yRect?.left + 1 : yRect?.left - 2;
+      const yHitLeft = isTextControl ? yRect?.right - 6 : yRect?.left - 2;
       if (yRect && ctrl.lastY?.needed && clientX >= yHitLeft && clientX <= yRect.right + EDGE_INSET && clientY >= yRect.top && clientY <= yRect.bottom) {
         const pos = clientY - yRect.top;
         if (pos >= ctrl.lastY.offset - 4 && pos <= ctrl.lastY.offset + ctrl.lastY.renderedLength + 4) {
@@ -997,7 +1007,7 @@ export function installXtworkScrollbars(doc = document, options = {}) {
         if (idx >= 0) return { kind: "landmark", ctrl, index: idx };
       }
 
-      if (yRect && ctrl.lastY?.needed && clientX >= yHitLeft && clientX <= yRect.right + EDGE_INSET && clientY >= yRect.top && clientY <= yRect.bottom) {
+      if (!isTextControl && yRect && ctrl.lastY?.needed && clientX >= yHitLeft && clientX <= yRect.right + EDGE_INSET && clientY >= yRect.top && clientY <= yRect.bottom) {
         const pos = clientY - yRect.top;
         return { kind: "track", axis: "y", ctrl, pointerPos: pos };
       }

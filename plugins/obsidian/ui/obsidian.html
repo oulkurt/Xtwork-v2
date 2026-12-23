@@ -45,7 +45,8 @@
     --danger: #f87171;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 18px 20px 24px; display: grid; gap: 12px; background: var(--bg); color: var(--ink); }
+  html, body { height: 100%; margin: 0; padding: 0; background: var(--bg); color: var(--ink); overflow: hidden; }
+  .plugin-scroll { height: 100%; overflow-y: auto; overflow-x: hidden; padding: 18px 20px 24px; display: grid; align-content: start; gap: 12px; }
   input, button { box-sizing: border-box; font: inherit; border-radius: 8px; }
   input { min-width: 0; width: 100%; color: var(--ink); background: var(--bg); border: 1px solid var(--line); padding: 8px 10px; font-size: 13px; }
   input:focus, button:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 1px; }
@@ -135,12 +136,13 @@
     button { transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, opacity 120ms ease; }
   }
   @media (max-width: 620px) {
-    body { padding-inline: 14px; }
+    .plugin-scroll { padding-inline: 14px; }
     .workspace { grid-template-columns: 1fr; }
     .file-list { max-height: 36vh; }
   }
 </style>
 <body>
+  <main class="plugin-scroll">
   <section class="vault-bar" aria-label="笔记库连接状态">
     <div class="vault-info">
       <div id="vault-state" class="vault-state">未连接笔记库</div>
@@ -180,6 +182,7 @@
   <p id="privacy-foot" class="privacy-foot" hidden>
     出站提示：仅当你在对话中引用或检索笔记时，相关片段会随请求发送至当前云端模型服务商。
   </p>
+  </main>
 
 <script>
   const channel = "xtwork:plugin-view";
