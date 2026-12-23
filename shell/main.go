@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"syscall"
 	"time"
@@ -57,15 +58,17 @@ func run() error {
 		return err
 	}
 	defer server.stop()
-	ekBridge.attachBackend(server)
-	desktop := &Desktop{server: server, dataDir: cfg.dataDir, brand: cfg.brand}
+	desktop := &Desktop{
+		server: server, dataDir: cfg.dataDir, brand: cfg.brand,
+		clientDir: filepath.Join(filepath.Dir(cfg.serverEntry), "client"), starting: true,
+	}
 	desktop.updates = initialUpdateState(cfg.brand.Version)
 	mygo.Bind(desktop)
 	notifyCtx, stopNotifications := context.WithCancel(shutdown)
 	defer desktop.waitNotifications()
 	defer stopNotifications()
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
-		if e.SessionEnding || (shutdown.Err() != nil && desktop.exitGuard.isRunning()) {
+		if desktop.starting || desktop.opening || e.SessionEnding || (shutdown.Err() != nil && desktop.exitGuard.isRunning()) {
 			desktop.exitGuard.markQuitApproved()
 			ctx, cancel := context.WithTimeout(context.Background(), sessionEndingWriteTimeout)
 			desktop.waitClientStateWrites(ctx)
@@ -101,8 +104,10 @@ func run() error {
 	mygo.App.OnNotificationClick(func(string) { desktop.RevealWindow() })
 
 	mygo.App.WhenReady(func() {
-		desktop.openWindow(cfg.brand)
-		desktop.startNotificationSubscriber(notifyCtx)
+		if desktop.currentWindow() == nil {
+			desktop.openWindow(cfg.brand)
+		}
+		go desktop.awaitBackend(notifyCtx, ekBridge)
 		go func() {
 			<-shutdown.Done()
 			mygo.App.Quit()
@@ -145,19 +150,32 @@ func windowOptions(brand branding, goos string) mygo.WindowOptions {
 }
 
 func (d *Desktop) openWindow(brand branding) {
-	init, err := json.Marshal(d.preloadInit(brand, mygo.App.PreferredLanguages()))
+	startup := d.startupHint()
+	values := d.preloadInit(brand, mygo.App.PreferredLanguages())
+	values["startup"] = startup
+	init, err := json.Marshal(values)
 	if err != nil {
 		panic(err) // All values above are JSON strings or string arrays.
 	}
 	opts := windowOptions(brand, runtime.GOOS)
+	opts.Hidden = true
 	opts.Page = mygo.PageOptions{
 		TrustedOrigins: []string{d.server.origin},
 		PreloadScript:  "(" + preload + ")(" + string(init) + ");",
 	}
-	d.brand = brand
 	win := mygo.NewWindow(opts)
 	d.setWindow(win)
+	d.opening = true
+	win.OnReadyToShow(func() {
+		if d.currentWindow() == win {
+			d.opening = false
+			win.Show()
+		}
+	})
 	win.OnClose(func(e *mygo.CloseEvent) {
+		if d.starting || d.opening {
+			return
+		}
 		if !d.exitGuard.handle(
 			win,
 			false,
@@ -177,6 +195,16 @@ func (d *Desktop) openWindow(brand branding) {
 		d.clearWindow(win)
 	})
 	page := win.Page()
+	offFailure := page.OnDidFailLoad(func(failure *mygo.LoadError) {
+		if failure.URL == d.server.origin+"/" && d.currentWindow() == win {
+			page.LoadHTML(`<meta charset="utf-8"><meta name="color-scheme" content="light dark"><main role="alert">工作区加载失败。<a href="`+d.server.origin+`/">重试</a></main>`, "mygo://localhost/")
+		}
+	})
+	page.OnDidNavigate(func(url string) {
+		if isSameOrigin(url, d.server.origin) {
+			offFailure()
+		}
+	})
 	page.OnWillNavigate(func(e *mygo.NavigateEvent) {
 		if isSameOrigin(e.URL, d.server.origin) {
 			return
@@ -200,7 +228,20 @@ func (d *Desktop) openWindow(brand branding) {
 	win.OnLeaveFullScreen(func() { _ = fullscreenEvent.Emit(win, false) })
 	win.OnMaximize(func() { _ = windowStateEvent.Emit(win, "maximize") })
 	win.OnUnmaximize(func() { _ = windowStateEvent.Emit(win, "unmaximize") })
-	page.LoadURL(d.server.origin + "/")
+	if !d.starting {
+		page.LoadURL(d.server.origin + "/")
+	} else if startup.Returning {
+		go func() {
+			html := startupDocument(d.clientDir, startup)
+			if html != "" {
+				mygo.RunOnMain(func() {
+					if d.starting && d.currentWindow() == win {
+						page.LoadHTML(html, "mygo://localhost/")
+					}
+				})
+			}
+		}()
+	}
 }
 
 func isSameOrigin(rawURL, origin string) bool {

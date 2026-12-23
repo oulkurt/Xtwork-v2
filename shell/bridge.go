@@ -16,10 +16,13 @@ import (
 
 // Desktop is the native bridge. MyGo allows calls from the T3 loopback origin.
 type Desktop struct {
-	server  *backend
-	window  *mygo.Window
-	dataDir string
-	brand   branding
+	server    *backend
+	window    *mygo.Window
+	dataDir   string
+	brand     branding
+	clientDir string
+	starting  bool
+	opening   bool
 
 	windowMu          sync.Mutex
 	clientStateMu     sync.Mutex
@@ -64,16 +67,13 @@ func (d *Desktop) GetLocalEnvironmentBearerToken(ctx context.Context) (string, e
 }
 
 func (d *Desktop) RevealWindow() {
-	if win := d.currentWindow(); win != nil {
-		win.Show()
-		win.Focus()
-		return
-	}
 	if d.server != nil && mygo.App.IsReady() {
 		mygo.RunOnMain(func() {
 			if win := d.currentWindow(); win != nil {
-				win.Show()
-				win.Focus()
+				if !d.opening {
+					win.Show()
+					win.Focus()
+				}
 				return
 			}
 			d.openWindow(d.brand)
@@ -510,7 +510,7 @@ func (d *Desktop) WriteClientState(kind, value string) error {
 
 func (d *Desktop) clientStatePath(kind string) (string, error) {
 	switch kind {
-	case "client-settings", "connection-catalog", "composer-drafts":
+	case "client-settings", "connection-catalog", "composer-drafts", "startup":
 		return filepath.Join(d.dataDir, kind+".json"), nil
 	default:
 		return "", errors.New("unknown desktop state file")

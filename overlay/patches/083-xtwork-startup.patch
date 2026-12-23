@@ -1,0 +1,105 @@
+diff --git a/apps/web/index.html b/apps/web/index.html
+index 17c6247a..3bf9cd3f 100644
+--- a/apps/web/index.html
++++ b/apps/web/index.html
+@@ -13,3 +13,7 @@
+     <script>
+-      (() => {
++      (function applyBootTheme() {
++        const read = (key) => window.__xtworkStartup?.early
++          ? window.__xtworkStartup.theme?.[key] ?? null
++          : window.localStorage.getItem(key);
++        window.applyBootTheme = applyBootTheme;
+         const LIGHT_BACKGROUND = "#f6f6f7";
+@@ -102,3 +106,3 @@
+           try {
+-            const parsed = JSON.parse(window.localStorage.getItem(storageKey) ?? "null");
++            const parsed = JSON.parse(read(storageKey) ?? "null");
+             if (!Array.isArray(parsed)) return null;
+@@ -121,3 +125,3 @@
+         try {
+-          const storedTheme = window.localStorage.getItem("t3code:theme");
++          const storedTheme = read("t3code:theme");
+           const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+@@ -152,6 +156,6 @@
+           const systemMode = prefersDark ? "dark" : "light";
+-          const storedAppearanceMode = window.localStorage.getItem(
++          const storedAppearanceMode = read(
+             THEME_APPEARANCE_MODE_STORAGE_KEY,
+           );
+-          const storedFollowSystem = window.localStorage.getItem(THEME_FOLLOW_SYSTEM_STORAGE_KEY);
++          const storedFollowSystem = read(THEME_FOLLOW_SYSTEM_STORAGE_KEY);
+           const preferenceMode =
+@@ -175,3 +179,3 @@
+             const halvesRaw = JSON.parse(
+-              window.localStorage.getItem(THEME_HALVES_STORAGE_KEY) ?? "null",
++              read(THEME_HALVES_STORAGE_KEY) ?? "null",
+             );
+@@ -278,3 +282,3 @@
+           setThemeColor(chromeColor);
+-          if (window.localStorage.getItem("xtwork:icon-style:v1") === "outline") {
++          if (read("xtwork:icon-style:v1") === "outline") {
+             document.documentElement.dataset.xtworkIconStyle = "outline";
+@@ -319,3 +323,6 @@
+       #boot-shell {
+-        position: relative;
++        position: fixed;
++        inset: 0;
++        isolation: isolate;
++        z-index: 2147483647;
+         overflow: hidden;
+@@ -328,3 +335,22 @@
+       }
++
++      #boot-shell:not(:has(> #boot-error)) {
++        pointer-events: none;
++      }
++
++      #boot-shell > :is(video, img) {
++        position: absolute;
++        width: min(80vw, 80vh, clamp(220px, 37vmin, 324px));
++        height: auto;
++        aspect-ratio: 1;
++        object-fit: contain;
++        filter: grayscale(1) invert(1);
++        mix-blend-mode: multiply;
++      }
++
++      html.dark #boot-shell > :is(video, img) {
++        filter: grayscale(1);
++        mix-blend-mode: screen;
++      }
+
+       #boot-shell-card {
+@@ -591,2 +613,3 @@
+     </div>
++    <script>__XTWORK_BOOT_MEDIA__</script>
+     <script type="module" src="/src/bootstrap.ts"></script>
+diff --git a/apps/web/src/hooks/useTheme.ts b/apps/web/src/hooks/useTheme.ts
+index 31d7f862..09ec0feb 100644
+--- a/apps/web/src/hooks/useTheme.ts
++++ b/apps/web/src/hooks/useTheme.ts
+@@ -277,2 +277,3 @@ function applyTheme(theme: Theme, { suppressTransitions = false, preservePreview
+   syncBrowserChromeTheme();
++  window.dispatchEvent?.(new Event("xtwork:theme"));
+   syncDesktopTheme(theme, followSystem, appearanceMode);
+diff --git a/apps/web/src/routes/_chat.index.tsx b/apps/web/src/routes/_chat.index.tsx
+index 62d5a3d5..917469da 100644
+--- a/apps/web/src/routes/_chat.index.tsx
++++ b/apps/web/src/routes/_chat.index.tsx
+@@ -23,3 +23,3 @@
+ } from "../state/entities";
+-import { useEnvironments } from "../state/environments";
++import { useEnvironments, usePrimaryEnvironment } from "../state/environments";
+
+@@ -40,2 +40,3 @@ function DesktopDraftLanding() {
+   const environmentId = primaryScratchEnvironmentId();
++  const phase = usePrimaryEnvironment()?.connection.phase;
+   const bootstrapped = useAllEnvironmentShellsBootstrapped();
+@@ -76,3 +77,5 @@ function DesktopDraftLanding() {
+   }
+-  return environmentId === null && bootstrapped ? <NoProjectsHero /> : null;
++  if (environmentId === null && bootstrapped) return <NoProjectsHero />;
++  if (phase && !["available", "connecting", "connected"].includes(phase)) return null;
++  return <span hidden data-xtwork-startup-pending="" />;
+ }

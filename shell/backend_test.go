@@ -69,6 +69,28 @@ func TestBackendEnvironmentAppendsBundledNodeBinAsFallbackPath(t *testing.T) {
 	}
 }
 
+func TestDesktopBackendQuitBeforeReady(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node is needed for the desktop backend integration test")
+	}
+	dir := t.TempDir()
+	entry := filepath.Join(dir, "pending.mjs")
+	if err := os.WriteFile(entry, []byte("setInterval(() => {}, 1000)"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	server, err := startBackend(ctx, config{node: node, serverEntry: entry, dataDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.stop()
+	if ctx.Err() != nil {
+		t.Fatal("quit waited for backend readiness")
+	}
+}
+
 func TestDesktopBackendBootstrapAndRestart(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -89,6 +111,14 @@ func TestDesktopBackendBootstrapAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(b.stop)
+	select {
+	case err := <-b.ready:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 	firstToken, err := b.bearerToken(ctx)
 	if err != nil {
 		t.Fatal(err)

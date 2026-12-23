@@ -1,0 +1,89 @@
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo"
+)
+
+func (d *Desktop) awaitBackend(ctx context.Context, bridge *eventKitBridge) {
+	select {
+	case <-ctx.Done():
+		return
+	case err := <-d.server.ready:
+		mygo.RunOnMain(func() {
+			if ctx.Err() != nil {
+				return
+			}
+			win := d.currentWindow()
+			if err != nil {
+				detail := fmt.Sprintf("%v (log: %s)", err, backendLogPath(d.dataDir))
+				log.Print(detail)
+				if win != nil {
+					win.Hide()
+				}
+				result, failure := mygo.Dialog.Message(mygo.MessageOptions{
+					Type: mygo.MessageError, Title: d.brand.DisplayName, Message: "本地服务启动失败", Detail: detail,
+					Buttons: []string{"重试", "退出"}, CancelButton: 1,
+				})
+				if failure == nil && result.Button == 0 && ctx.Err() == nil {
+					mygo.App.Relaunch()
+				} else {
+					mygo.App.Quit()
+				}
+				return
+			}
+			d.starting = false
+			bridge.attachBackend(d.server)
+			d.startNotificationSubscriber(ctx)
+			if win != nil {
+				win.Page().LoadURL(d.server.origin + "/")
+			}
+		})
+	}
+}
+
+type startupHint struct {
+	Returning bool              `json:"returning"`
+	Theme     map[string]string `json:"theme"`
+	StartedAt int64             `json:"startedAt"`
+}
+
+func (d *Desktop) startupHint() startupHint {
+	var hint startupHint
+	if raw, err := d.ReadClientState("startup"); err == nil && raw != nil {
+		if json.Unmarshal([]byte(*raw), &hint) != nil {
+			hint = startupHint{}
+		}
+	}
+	hint.StartedAt = time.Now().UnixMilli()
+	return hint
+}
+
+func startupDocument(dir string, hint startupHint) string {
+	template, err := os.ReadFile(filepath.Join(dir, "xtwork-startup.html"))
+	if err != nil {
+		return ""
+	}
+	asset := func(name, mime string) string {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return ""
+		}
+		return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
+	}
+	state, _ := json.Marshal(hint)
+	return strings.NewReplacer(
+		"__XTWORK_STARTUP__", string(state),
+		"/xtwork-startup.webp", asset("xtwork-startup.webp", "image/webp"),
+		"/xtwork-startup.mp4", asset("xtwork-startup.mp4", "video/mp4"),
+	).Replace(string(template))
+}

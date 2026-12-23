@@ -4,6 +4,55 @@
 
   const native = window.mygo;
   const call = (method, ...args) => native.call(`Desktop.${method}`, ...args);
+  if (init.startup) {
+    const { theme, startedAt } = init.startup;
+    const keys = [
+      "t3code:theme", "t3code:theme-appearance-mode", "t3code:theme-follow-system",
+      "t3code:theme-halves:v1", "t3code:themes:v1", "t3code:environment-themes:v1",
+    ];
+    let returning = init.startup.returning;
+    const launch = String(startedAt);
+    let firstPage = true;
+    try {
+      firstPage = sessionStorage.getItem("xtwork:startup") !== launch;
+      sessionStorage.setItem("xtwork:startup", launch);
+    } catch {
+      firstPage = performance.getEntriesByType("navigation")[0]?.type === "navigate";
+    }
+    if (firstPage) {
+      if (location.pathname === "/" && !location.search && (!location.hash || location.hash === "#/")) {
+        window.__xtworkStartup = { startedAt, returning };
+      }
+      try {
+        for (const key of keys) {
+          if (typeof theme?.[key] === "string" && localStorage.getItem(key) === null) {
+            localStorage.setItem(key, theme[key]);
+          }
+        }
+      } catch {}
+    }
+    let previous = JSON.stringify({ returning, theme });
+    const save = () => {
+      const current = {};
+      try {
+        for (const key of keys) {
+          const value = localStorage.getItem(key);
+          if (value !== null) current[key] = value;
+        }
+      } catch {
+        Object.assign(current, theme);
+      }
+      const next = JSON.stringify({ returning, theme: current });
+      if (next === previous) return;
+      previous = next;
+      void call("WriteClientState", "startup", next).catch(console.error);
+    };
+    window.addEventListener("xtwork:theme", save);
+    window.addEventListener("xtwork:onboarding", ({ detail }) => {
+      returning = detail === false;
+      save();
+    });
+  }
   const noop = async () => {};
   const no = async () => false;
   const nothing = async () => null;

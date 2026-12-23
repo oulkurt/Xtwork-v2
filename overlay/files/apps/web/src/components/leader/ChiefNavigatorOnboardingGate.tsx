@@ -178,6 +178,11 @@ export function ChiefNavigatorOnboardingGate({
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const storeProjects = useProjects();
   const { onboardingRequired } = useLeaderDirectory();
+  useLayoutEffect(() => {
+    if (active && onboardingRequired !== null) {
+      window.dispatchEvent(new CustomEvent("xtwork:onboarding", { detail: onboardingRequired }));
+    }
+  }, [active, onboardingRequired]);
   const { openScratchProject, primaryScratchEnvironmentId } = useScratchProject();
   const handleNewThread = useNewThreadHandler();
 
@@ -751,9 +756,14 @@ export function ChiefNavigatorOnboardingGate({
     return (
       <div
         data-testid="chief-navigator-onboarding-loading"
+        data-xtwork-startup-pending=""
         aria-busy="true"
-        className="h-dvh w-full bg-background"
-      />
+        role="status"
+        aria-label={isEn ? "Checking workspace" : "正在检查工作区"}
+        className="grid h-dvh w-full place-items-center bg-background"
+      >
+        <img src="/apple-touch-icon.png" alt="" className="size-16" />
+      </div>
     );
   }
 

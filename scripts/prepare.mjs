@@ -168,9 +168,20 @@ overlayFile("apps/web/vite.config.ts", [
   ],
 ]);
 overlayFile("apps/web/index.html", [
+  ["__XTWORK_BOOT_MEDIA__", readFileSync(join(overlay, "startup.js"), "utf8")],
   ["T3 Code", safeHtml(brand.displayName)],
   ['href="/favicon.ico" sizes="48x48"', 'href="/favicon-32x32.png" type="image/png" sizes="32x32"'],
 ]);
+const bootHtml = readFileSync(join(t3, "apps/web/index.html"), "utf8");
+const [earlyHtml, entry] = bootHtml.split('<script type="module" src="/src/bootstrap.ts"></script>');
+if (!entry) throw new Error("Missing desktop boot entry");
+writeFileSync(
+  join(t3, "apps/web/public/xtwork-startup.html"),
+  earlyHtml.replace(/<link [^>]+>/g, "").replace(
+    "<script>",
+    "<script>window.__xtworkStartup = { ...__XTWORK_STARTUP__, early: true };</script><script>",
+  ) + entry,
+);
 const sidebarPath = "apps/web/src/components/sidebar/SidebarChrome.tsx";
 const sidebarSource = readFileSync(join(t3, sidebarPath), "utf8");
 const wordmark = sidebarSource.match(/      <T3Wordmark[\s\S]+?\n      <\/span>/)?.[0];

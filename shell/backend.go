@@ -43,6 +43,7 @@ type backend struct {
 	name   string
 	cancel context.CancelFunc
 	done   <-chan struct{}
+	ready  <-chan error
 
 	authMu    sync.Mutex
 	token     string
@@ -82,19 +83,7 @@ func startBackend(parent context.Context, cfg config) (*backend, error) {
 		}
 		superviseBackend(ctx, cfg, bootstrap, origin, log, ready)
 	}()
-	select {
-	case err := <-ready:
-		if err == nil {
-			return &backend{origin: origin, secret: secret, name: cfg.brand.DisplayName, cancel: cancel, done: done}, nil
-		}
-		cancel()
-		<-done
-		return nil, fmt.Errorf("start local server: %w (log: %s)", err, logPath)
-	case <-ctx.Done():
-		cancel()
-		<-done
-		return nil, ctx.Err()
-	}
+	return &backend{origin: origin, secret: secret, name: cfg.brand.DisplayName, cancel: cancel, done: done, ready: ready}, nil
 }
 
 func superviseBackend(ctx context.Context, cfg config, bootstrap desktopBootstrap, origin string, log io.Writer, ready chan<- error) {

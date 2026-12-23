@@ -956,9 +956,11 @@ const vm = require("vm");
 const assert = require("assert");
 const source = fs.readFileSync(0, "utf8");
 
-function mountPreload({ origin, locationOrigin, topMatchesWindow, handler }) {
+function mountPreload({ origin, locationOrigin, topMatchesWindow, handler, startup, sessionStorage, localStorage }) {
+  const listeners = new Map();
   const win = {
-    addEventListener: () => {},
+    addEventListener: (event, fn) => listeners.set(event, fn),
+    emit: (event, detail) => listeners.get(event)?.({ detail }),
     mygo: {
       call: (method, ...args) => handler(method, ...args),
       on: () => () => {},
@@ -968,7 +970,9 @@ function mountPreload({ origin, locationOrigin, topMatchesWindow, handler }) {
   class FakeCSSStyleSheet { replaceSync() {} }
   const sandbox = {
     window: win,
-    location: { origin: locationOrigin },
+    location: { origin: locationOrigin, pathname: "/" },
+    sessionStorage,
+    localStorage,
     navigator: { language: "zh-CN" },
     document: { documentElement: null, adoptedStyleSheets: [], addEventListener: () => {} },
     CSSStyleSheet: FakeCSSStyleSheet,
@@ -979,6 +983,7 @@ function mountPreload({ origin, locationOrigin, topMatchesWindow, handler }) {
   };
   const fn = vm.runInNewContext("(" + source + ")", sandbox);
   fn({
+    startup,
     origin,
     wsOrigin: origin.replace(/^http/, "ws"),
     bootstrapToken: "tok",
@@ -1021,6 +1026,38 @@ function mountPreload({ origin, locationOrigin, topMatchesWindow, handler }) {
   assert.strictEqual(await win.desktopBridge.setComposerDrafts(null), true);
   assert.strictEqual(store.get("composer-drafts"), "null");
   assert.strictEqual(await win.desktopBridge.getComposerDrafts(), null);
+
+  const storage = () => {
+    const values = new Map();
+    return { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
+  };
+  const launch = (port, startedAt, localStorage, sessionStorage) => {
+    const origin = "http://127.0.0.1:" + port;
+    return mountPreload({
+      origin, locationOrigin: origin, topMatchesWindow: true, localStorage, sessionStorage,
+      startup: { returning: false, ...JSON.parse(store.get("startup") ?? "{}"), startedAt },
+      handler: async (method, key, value) => {
+        if (method === "Desktop.WriteClientState") store.set(key, value);
+      },
+    });
+  };
+  const firstStorage = storage();
+  const first = launch(43123, 1, firstStorage, storage());
+  assert.strictEqual(first.__xtworkStartup.returning, false);
+  firstStorage.setItem("t3code:theme", "ocean");
+  firstStorage.setItem("unrelated", "private");
+  first.emit("xtwork:onboarding", false);
+  const nextStorage = storage();
+  const session = storage();
+  const next = launch(49999, 2, nextStorage, session);
+  assert.strictEqual(next.__xtworkStartup.returning, true);
+  assert.strictEqual(nextStorage.getItem("t3code:theme"), "ocean");
+  assert.strictEqual(nextStorage.getItem("unrelated"), null);
+  assert.strictEqual(launch(49999, 2, nextStorage, session).__xtworkStartup, undefined);
+  const reopened = launch(49999, 3, nextStorage, storage());
+  assert.strictEqual(reopened.__xtworkStartup.returning, true);
+  reopened.emit("xtwork:onboarding", true);
+  assert.strictEqual(launch(50000, 4, storage(), storage()).__xtworkStartup.returning, false);
 
   failRead = true;
   await assert.rejects(() => win.desktopBridge.getComposerDrafts(), /read failed/);
