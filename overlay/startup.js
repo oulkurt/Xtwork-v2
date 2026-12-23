@@ -1,7 +1,11 @@
 (() => {
   const startup = window.__xtworkStartup;
-  if (!startup) return;
   const shell = document.getElementById("boot-shell");
+  if (!startup?.returning) {
+    const fallback = shell.querySelector("template");
+    fallback.replaceWith(fallback.content);
+  }
+  if (!startup) return;
   const root = document.getElementById("root");
   const scheme = matchMedia("(prefers-color-scheme: dark)");
   const motion = matchMedia("(prefers-reduced-motion: reduce)");

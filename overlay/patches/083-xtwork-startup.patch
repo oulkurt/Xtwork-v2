@@ -71,7 +71,14 @@ index 17c6247a..3bf9cd3f 100644
 +      }
 
        #boot-shell-card {
-@@ -591,2 +613,3 @@
+@@ -586,7 +608,10 @@
+       <div id="boot-shell">
++        <template>
+         <div id="boot-shell-card" aria-label="T3 Code splash screen">
+           <img id="boot-shell-logo" src="/apple-touch-icon.png" alt="T3 Code" />
+         </div>
++        </template>
+       </div>
      </div>
 +    <script>__XTWORK_BOOT_MEDIA__</script>
      <script type="module" src="/src/bootstrap.ts"></script>
