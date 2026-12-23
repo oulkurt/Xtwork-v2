@@ -1,0 +1,985 @@
+diff --git a/apps/server/src/provider/ProviderHostLive.ts b/apps/server/src/provider/ProviderHostLive.ts
+index fed07efc..70e9fdb5 100644
+--- a/apps/server/src/provider/ProviderHostLive.ts
++++ b/apps/server/src/provider/ProviderHostLive.ts
+@@ -1,5 +1,6 @@
+ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+ import { ProviderCredentialError } from "@t3tools/provider-core/server/errors";
++import * as HostProcess from "@t3tools/shared/HostProcess";
+ import * as Digest from "effect/crypto/Digest";
+ import * as Effect from "effect/Effect";
+ import * as FileSystem from "effect/FileSystem";
+@@ -24,6 +25,11 @@ export const layer = Layer.effect(
+     const secrets = yield* ServerSecretStore.ServerSecretStore;
+     const digest = yield* Digest.Digest;
+     const fileSystem = yield* FileSystem.FileSystem;
++    const environment = yield* HostProcess.Environment;
++    const envBundledPiBinaryPath = environment.XTWORK_PI_BINARY?.trim();
++    const bundledPiBinaryPath =
++      serverSettings.bundledPi?.config.binaryPath ??
++      (envBundledPiBinaryPath ? envBundledPiBinaryPath : undefined);
+     // Optional so standalone provider layers in tests probe at once.
+     const lifecycleEvents = yield* Effect.serviceOption(
+       ServerLifecycleEvents.ServerLifecycleEvents,
+@@ -36,6 +42,7 @@ export const layer = Layer.effect(
+         providerStatusCacheDir: config.providerStatusCacheDir,
+         attachmentsDir: config.attachmentsDir,
+       },
++      ...(bundledPiBinaryPath ? { bundledPiBinaryPath } : {}),
+       settings: {
+         get: serverSettings.getSettings,
+         withSnapshot: serverSettings.withSettingsSnapshot,
+diff --git a/apps/server/src/provider/ProviderRegistry.test.ts b/apps/server/src/provider/ProviderRegistry.test.ts
+index 000d4174..e4e5443e 100644
+--- a/apps/server/src/provider/ProviderRegistry.test.ts
++++ b/apps/server/src/provider/ProviderRegistry.test.ts
+@@ -4727,5 +4727,29 @@ it.layer(
+         ),
+       ),
+     );
++    it("does not resurrect cleared versionAdvisory on merge and keeps newer advisory for the same probe", () => {
++      const initial = codexUpdateSnapshot("behind_latest");
++      const { versionAdvisory: _omitted, ...cleared } = initial;
++      assert.strictEqual(
++        ProviderRegistry.mergeProviderSnapshot(initial, cleared).versionAdvisory,
++        undefined,
++      );
++      assert.strictEqual(
++        ProviderRegistry.mergeProviderSnapshot(initial, codexUpdateSnapshot("unknown"))
++          .versionAdvisory?.status,
++        "unknown",
++      );
++      const newerCurrent: ServerProvider = {
++        ...codexUpdateSnapshot("current"),
++        versionAdvisory: {
++          ...codexUpdateSnapshot("current").versionAdvisory!,
++          checkedAt: "2026-06-10T00:01:00.000Z",
++        },
++      };
++      assert.strictEqual(
++        ProviderRegistry.mergeProviderSnapshot(newerCurrent, initial).versionAdvisory?.status,
++        "current",
++      );
++    });
+   });
+ });
+diff --git a/apps/server/src/provider/ProviderRegistry.ts b/apps/server/src/provider/ProviderRegistry.ts
+index ed51584b..8ed2c96e 100644
+--- a/apps/server/src/provider/ProviderRegistry.ts
++++ b/apps/server/src/provider/ProviderRegistry.ts
+@@ -322,6 +322,15 @@ export const mergeProviderSnapshot = (
+   const savedAccount = carrySavedAntigravityAccount(previousProvider, nextProvider);
+   const { message: _uncheckedMessage, ...nextWithoutMessage } = nextProvider;
+   const models = mergeProviderModels(nextProvider, previousProvider.models, nextProvider.models);
++  const keepNewerAdvisory =
++    previousProvider.instanceId === nextProvider.instanceId &&
++    previousProvider.driver === nextProvider.driver &&
++    previousProvider.checkedAt === nextProvider.checkedAt &&
++    previousProvider.versionAdvisory !== undefined &&
++    nextProvider.versionAdvisory !== undefined &&
++    previousProvider.versionAdvisory.checkedAt !== null &&
++    nextProvider.versionAdvisory.checkedAt !== null &&
++    nextProvider.versionAdvisory.checkedAt < previousProvider.versionAdvisory.checkedAt;
+   // Folder catalogs were compared with the old machine catalog, so every folder rescans.
+   const previousWorkspaceSnapshots = Equal.equals(models, previousProvider.models)
+     ? previousProvider.workspaceSnapshots
+@@ -333,6 +342,7 @@ export const mergeProviderSnapshot = (
+     ...(savedAccount?.status === "ready" ? nextWithoutMessage : nextProvider),
+     ...savedAccount,
+     models,
++    ...(keepNewerAdvisory ? { versionAdvisory: previousProvider.versionAdvisory } : {}),
+     ...(nextProvider.workspaceSnapshots !== undefined
+       ? { workspaceSnapshots: nextProvider.workspaceSnapshots }
+       : previousWorkspaceSnapshots !== undefined
+@@ -948,7 +958,11 @@ export const layer = Layer.effect(
+             (previousProviders) => {
+               const providers = previousProviders.map((provider) => {
+                 if (!rebuiltInstanceIds.has(provider.instanceId)) return provider;
+-                const { workspaceSnapshots: _workspaceSnapshots, ...machineSnapshot } = provider;
++                const {
++                  workspaceSnapshots: _workspaceSnapshots,
++                  versionAdvisory: _versionAdvisory,
++                  ...machineSnapshot
++                } = provider;
+                 return machineSnapshot;
+               });
+               return [[previousProviders, providers] as const, providers];
+diff --git a/apps/server/src/provider/providerMaintenanceRunner.test.ts b/apps/server/src/provider/providerMaintenanceRunner.test.ts
+index d99d0ea9..35b55fc2 100644
+--- a/apps/server/src/provider/providerMaintenanceRunner.test.ts
++++ b/apps/server/src/provider/providerMaintenanceRunner.test.ts
+@@ -1576,3 +1576,40 @@ it.effect("refuses incompatible latest versions and unapproved or unpinnable tar
+     ),
+   );
+ });
++
++it.effect("rejects bundled pi update requests without spawning a command", () => {
++  const calls: string[] = [];
++  const piDriver = ProviderDriverKind.make("pi");
++  return Effect.gen(function* () {
++    const { registry } = yield* makeRegistry();
++    const updater = yield* makeTestRunner({
++      ...registry,
++      getProviderMaintenanceCapabilitiesForInstance: () =>
++        Effect.succeed({
++          provider: piDriver,
++          packageName: null,
++          update: null,
++          latestVersion: null,
++        }),
++    });
++    const error = yield* Effect.flip(
++      updater.updateProvider({
++        provider: piDriver,
++        instanceId: ProviderInstanceId.make("xtworkPi"),
++      }),
++    );
++    assert.strictEqual(error._tag, "ServerProviderUpdateError");
++    assert.deepStrictEqual(calls, []);
++  }).pipe(
++    Effect.provide(
++      Layer.mergeAll(
++        layerNonWindowsPlatform,
++        layerLatestVersionHttpClient("1.12.0"),
++        layerMockSpawner((command, args) => {
++          calls.push([command, ...args].join(" "));
++          return { stdout: "" };
++        }),
++      ),
++    ),
++  );
++});
+diff --git a/apps/web/src/components/ProviderUpdateLaunchNotification.logic.test.ts b/apps/web/src/components/ProviderUpdateLaunchNotification.logic.test.ts
+index 764a76ba..f28e6311 100644
+--- a/apps/web/src/components/ProviderUpdateLaunchNotification.logic.test.ts
++++ b/apps/web/src/components/ProviderUpdateLaunchNotification.logic.test.ts
+@@ -10,6 +10,7 @@ import { AsyncResult } from "effect/reactivity";
+ 
+ import {
+   canOneClickUpdateProviderCandidate,
++  collectProviderUpdateCandidates,
+   getProviderUpdateRunToastView,
+   getProviderUpdateSidebarPillView,
+   hasOneClickUpdateProviderCandidate,
+@@ -389,4 +390,29 @@ describe("getProviderUpdateRunToastView", () => {
+       description: "Mac Studio · Claude: npm exited with code 1.\nLaptop · Codex: WebSocket closed",
+     });
+   });
++
++  it("excludes bundled pi without blocking a coexisting upgradable independent pi instance", () => {
++    const bundledPi = provider({
++      driver: driver("pi"),
++      instanceId: instanceId("xtworkPi"),
++      advisoryStatus: "unknown",
++      latestVersion: null,
++      canUpdate: false,
++      updateCommand: null,
++    });
++    const independentPi = provider({
++      driver: driver("pi"),
++      instanceId: instanceId("externalPi"),
++      advisoryStatus: "behind_latest",
++      latestVersion: "1.12.0",
++      canUpdate: true,
++      updateCommand: "npm install -g @earendil-works/pi-coding-agent@latest",
++    });
++    const providers = [bundledPi, independentPi];
++    const candidates = collectProviderUpdateCandidates(providers);
++    expect(candidates.map((candidate) => candidate.instanceId)).toEqual([instanceId("externalPi")]);
++    expect(canOneClickUpdateProviderCandidate(candidates[0]!, providers)).toBe(true);
++    expect(isProviderSettingsUpdateCandidate(bundledPi)).toBe(false);
++    expect(isProviderSettingsUpdateCandidate(independentPi)).toBe(true);
++  });
+ });
+diff --git a/apps/web/src/components/sidebar/SidebarUpdatePill.browser.test.tsx b/apps/web/src/components/sidebar/SidebarUpdatePill.browser.test.tsx
+index 13cf79a3..48431da5 100644
+--- a/apps/web/src/components/sidebar/SidebarUpdatePill.browser.test.tsx
++++ b/apps/web/src/components/sidebar/SidebarUpdatePill.browser.test.tsx
+@@ -167,4 +167,29 @@ describe("SidebarUpdatePill update everything", () => {
+     await expect.element(row.getByRole("cell", { name: label, exact: true })).toBeVisible();
+     await expect.element(row.getByRole("cell", { name: "Claude", exact: true })).toBeVisible();
+   });
++
++  it("omits the empty app column for provider-only updates and disables confirmation with no rows", async () => {
++    const label = "Local";
++    setup(null, {
++      hasUpdates: true,
++      rows: [{ environmentId: null, label, app: null, skipped: null, providers: ["Codex"] }],
++    });
++    await using screen = await render(<SidebarUpdatePill />);
++    await userEvent.click(screen.getByRole("button", { name: "Update everything" }));
++
++    const table = page.getByRole("table");
++    await expect.element(table.getByRole("columnheader", { name: "Machine" })).toBeVisible();
++    await expect.element(table.getByRole("columnheader", { name: "Providers" })).toBeVisible();
++    expect(document.querySelectorAll('[role="columnheader"]').length).toBe(2);
++    expect(table.element().textContent).not.toContain("小瞳 Work");
++    const row = table.getByRole("row", { name: new RegExp(label) });
++    expect(row.element().querySelectorAll('[role="cell"]').length).toBe(2);
++    await expect.element(page.getByRole("button", { name: "Update" })).toBeEnabled();
++
++    await userEvent.keyboard("{Escape}");
++    setup(null, { hasUpdates: true, rows: [] });
++    await publish(null);
++    await userEvent.click(screen.getByRole("button", { name: "Update everything" }));
++    await expect.element(page.getByRole("button", { name: "Update" })).toBeDisabled();
++  });
+ });
+diff --git a/apps/web/src/components/sidebar/UpdateEverythingDialog.tsx b/apps/web/src/components/sidebar/UpdateEverythingDialog.tsx
+index f3067c24..714c7568 100644
+--- a/apps/web/src/components/sidebar/UpdateEverythingDialog.tsx
++++ b/apps/web/src/components/sidebar/UpdateEverythingDialog.tsx
+@@ -129,6 +129,18 @@ function UpdateEverythingDialogContent({
+   const restarting = new Set(restarts.map((machine) => machine.environmentId));
+   const updating = rows.filter((row) => row.app !== null || row.providers.length > 0);
+   const skipped = rows.filter((row) => row.skipped !== null);
++  const showAppColumn =
++    version !== null || updating.some((row) => row.app !== null || row.skipped !== null);
++  const showRunningColumn = updating.some(
++    (row) => row.environmentId !== null && restarting.has(row.environmentId),
++  );
++  const tableGridClass = showAppColumn
++    ? showRunningColumn
++      ? "grid-cols-[minmax(4rem,max-content)_max-content_minmax(min-content,1fr)_max-content]"
++      : "grid-cols-[minmax(4rem,max-content)_max-content_minmax(min-content,1fr)]"
++    : showRunningColumn
++      ? "grid-cols-[minmax(4rem,max-content)_minmax(min-content,1fr)_max-content]"
++      : "grid-cols-[minmax(4rem,max-content)_minmax(min-content,1fr)]";
+ 
+   return (
+     <>
+@@ -165,10 +177,7 @@ function UpdateEverythingDialogContent({
+             </p>
+           ))}
+           {/* Machine names truncate first. Provider lists wrap between names, never inside one. */}
+-          <div
+-            role="table"
+-            className="grid grid-cols-[minmax(4rem,max-content)_max-content_minmax(min-content,1fr)_max-content] gap-x-4 text-sm"
+-          >
++          <div role="table" className={`grid ${tableGridClass} gap-x-4 text-sm`}>
+             <div
+               role="row"
+               className="col-span-full grid grid-cols-subgrid border-b pb-1.5 text-muted-foreground text-xs"
+@@ -176,11 +185,11 @@ function UpdateEverythingDialogContent({
+               <span role="columnheader">
+                 <T>Machine</T>
+               </span>
+-              <span role="columnheader">T3 Code</span>
++              {showAppColumn ? <span role="columnheader">T3 Code</span> : null}
+               <span role="columnheader">
+                 <T>Providers</T>
+               </span>
+-              <span role="columnheader" />
++              {showRunningColumn ? <span role="columnheader" /> : null}
+             </div>
+             {updating.map((row) => (
+               <div
+@@ -192,19 +201,21 @@ function UpdateEverythingDialogContent({
+                   <span className="sr-only">{row.label}</span>
+                   <MiddleTruncate value={row.label} aria-hidden />
+                 </span>
+-                <span role="cell">
+-                  {row.app !== null ? m(APP_LABELS[row.app]) : null}
+-                  {row.app === null && row.skipped !== null ? (
+-                    <span className="text-muted-foreground">
+-                      <T>Skipped</T>
+-                    </span>
+-                  ) : null}
+-                  {row.app === "this-app" ? (
+-                    <span className="block text-muted-foreground text-xs">
+-                      <T>restarts last</T>
+-                    </span>
+-                  ) : null}
+-                </span>
++                {showAppColumn ? (
++                  <span role="cell">
++                    {row.app !== null ? m(APP_LABELS[row.app]) : null}
++                    {row.app === null && row.skipped !== null ? (
++                      <span className="text-muted-foreground">
++                        <T>Skipped</T>
++                      </span>
++                    ) : null}
++                    {row.app === "this-app" ? (
++                      <span className="block text-muted-foreground text-xs">
++                        <T>restarts last</T>
++                      </span>
++                    ) : null}
++                  </span>
++                ) : null}
+                 <span role="cell">
+                   {row.providers.map((provider, index) => (
+                     <Fragment key={provider}>
+@@ -213,11 +224,13 @@ function UpdateEverythingDialogContent({
+                     </Fragment>
+                   ))}
+                 </span>
+-                <span role="cell" className="text-right">
+-                  {row.environmentId !== null && restarting.has(row.environmentId) ? (
+-                    <RunningThreads environmentId={row.environmentId} />
+-                  ) : null}
+-                </span>
++                {showRunningColumn ? (
++                  <span role="cell" className="text-right">
++                    {row.environmentId !== null && restarting.has(row.environmentId) ? (
++                      <RunningThreads environmentId={row.environmentId} />
++                    ) : null}
++                  </span>
++                ) : null}
+               </div>
+             ))}
+           </div>
+@@ -274,7 +287,7 @@ function UpdateEverythingDialogContent({
+         <AlertDialogClose ref={cancelRef} render={<Button variant="outline" disabled={busy} />}>
+           <T>Cancel</T>
+         </AlertDialogClose>
+-        <Button disabled={disabledReason !== null || busy} onClick={onConfirm}>
++        <Button disabled={disabledReason !== null || busy || updating.length === 0} onClick={onConfirm}>
+           {confirmLabel ?? gt("Update", { $context: "verb, confirms the update" })}
+         </Button>
+       </AlertDialogFooter>
+diff --git a/packages/provider-core/src/server/ProviderHost.ts b/packages/provider-core/src/server/ProviderHost.ts
+index 804e8ff4..84e21452 100644
+--- a/packages/provider-core/src/server/ProviderHost.ts
++++ b/packages/provider-core/src/server/ProviderHost.ts
+@@ -33,6 +33,7 @@ export class ProviderHost extends Context.Service<
+   ProviderHost,
+   {
+     readonly paths: ProviderHostPaths;
++    readonly bundledPiBinaryPath?: string | undefined;
+     readonly settings: {
+       readonly get: Effect.Effect<ServerSettings, ServerSettingsError>;
+       /** Runs `use` on a settings snapshot that no settings write can change until it finishes. */
+diff --git a/packages/provider-core/src/server/managedProvider.test.ts b/packages/provider-core/src/server/managedProvider.test.ts
+index f878b2f4..8eb5b57f 100644
+--- a/packages/provider-core/src/server/managedProvider.test.ts
++++ b/packages/provider-core/src/server/managedProvider.test.ts
+@@ -1029,4 +1029,102 @@ describe("makeManagedServerProvider", () => {
+       }),
+     ).pipe(Effect.provide(layerAlwaysRunTest)),
+   );
++
++  it.effect(
++    "carries versionAdvisory across same-version refresh and clears on failure, install switch, or version change",
++    () =>
++      Effect.scoped(
++        Effect.gen(function* () {
++          const capabilitiesRef = yield* Ref.make({
++            ...maintenanceCapabilities,
++            packageName: "@openai/codex",
++            update: {
++              command: "npm install -g @openai/codex@latest",
++              executable: "npm",
++              args: ["install", "-g", "@openai/codex@latest"],
++              lockKey: "npm-global:/usr/local",
++            },
++          });
++          const versionRef = yield* Ref.make("0.301.0");
++          const modeRef = yield* Ref.make<
++            | { readonly kind: "behind" }
++            | { readonly kind: "fail" }
++            | { readonly kind: "hold"; readonly gate: Deferred.Deferred<void> }
++          >({ kind: "behind" });
++          const provider = yield* makeManagedServerProvider<TestSettings>({
++            resolveMaintenance: () => Ref.get(capabilitiesRef),
++            getSettings: Effect.succeed({ enabled: true }),
++            streamSettings: Stream.empty,
++            haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
++            initialSnapshot: () => Effect.succeed(initialSnapshot),
++            checkProvider: Ref.get(versionRef).pipe(
++              Effect.map((version) => ({ ...refreshedSnapshot, version })),
++            ),
++            enrichSnapshot: ({ snapshot, publishSnapshot }) =>
++              Effect.gen(function* () {
++                const mode = yield* Ref.get(modeRef);
++                if (mode.kind === "fail") return yield* Effect.fail(new Error("registry down"));
++                if (mode.kind === "hold") yield* Deferred.await(mode.gate);
++                yield* publishSnapshot({
++                  ...snapshot,
++                  versionAdvisory: {
++                    status: "behind_latest",
++                    currentVersion: snapshot.version,
++                    latestVersion: "0.302.0",
++                    updateCommand: "npm install -g @openai/codex@latest",
++                    canUpdate: true,
++                    checkedAt: "2026-04-10T00:00:05.000Z",
++                    message: "Update available.",
++                  },
++                });
++              }),
++            refreshOnInterval: false,
++          });
++          yield* Stream.take(provider.streamChanges, 2).pipe(Stream.runDrain);
++          assert.strictEqual((yield* provider.getSnapshot).versionAdvisory?.status, "behind_latest");
++
++          const holdGate = yield* Deferred.make<void>();
++          yield* Ref.set(modeRef, { kind: "hold", gate: holdGate });
++          const duringRefresh = yield* provider.refresh;
++          assert.strictEqual(duringRefresh.versionAdvisory?.status, "behind_latest");
++          yield* Deferred.succeed(holdGate, undefined);
++
++          const failEvents = yield* Stream.take(provider.streamChanges, 2).pipe(
++            Stream.runCollect,
++            Effect.forkChild,
++          );
++          yield* Effect.yieldNow;
++          yield* Ref.set(modeRef, { kind: "fail" });
++          yield* provider.refresh;
++          yield* Fiber.join(failEvents);
++          assert.strictEqual((yield* provider.getSnapshot).versionAdvisory?.status, "unknown");
++          assert.strictEqual((yield* provider.getSnapshot).versionAdvisory?.latestVersion, null);
++
++          const reBehind = yield* Stream.take(provider.streamChanges, 2).pipe(
++            Stream.runCollect,
++            Effect.forkChild,
++          );
++          yield* Effect.yieldNow;
++          yield* Ref.set(modeRef, { kind: "behind" });
++          yield* provider.refresh;
++          yield* Fiber.join(reBehind);
++
++          const switchGate = yield* Deferred.make<void>();
++          yield* Ref.set(capabilitiesRef, {
++            ...maintenanceCapabilities,
++            packageName: "@openai/codex",
++            update: null,
++          });
++          yield* Ref.set(modeRef, { kind: "hold", gate: switchGate });
++          assert.strictEqual((yield* provider.refresh).versionAdvisory, undefined);
++          yield* Deferred.succeed(switchGate, undefined);
++
++          const nextVersionGate = yield* Deferred.make<void>();
++          yield* Ref.set(versionRef, "0.302.0");
++          yield* Ref.set(modeRef, { kind: "hold", gate: nextVersionGate });
++          assert.strictEqual((yield* provider.refresh).versionAdvisory, undefined);
++          yield* Deferred.succeed(nextVersionGate, undefined);
++        }),
++      ).pipe(Effect.provide(layerAlwaysRunTest)),
++  );
+ });
+diff --git a/packages/provider-core/src/server/managedProvider.ts b/packages/provider-core/src/server/managedProvider.ts
+index 33a82733..bd5eec90 100644
+--- a/packages/provider-core/src/server/managedProvider.ts
++++ b/packages/provider-core/src/server/managedProvider.ts
+@@ -4,6 +4,8 @@ import {
+   ServerSettingsError,
+ } from "@t3tools/contracts";
+ import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
++import * as Cause from "effect/Cause";
++import * as DateTime from "effect/DateTime";
+ import * as Duration from "effect/Duration";
+ import * as Effect from "effect/Effect";
+ import * as Equal from "effect/Equal";
+@@ -16,6 +18,11 @@ import * as Stream from "effect/Stream";
+ import * as Semaphore from "effect/Semaphore";
+ 
+ import * as ProviderHost from "./ProviderHost.ts";
++import {
++  createProviderVersionAdvisory,
++  resolveLatestProviderUpdateAction,
++  type ProviderMaintenanceCapabilities,
++} from "./maintenanceResolver.ts";
+ import {
+   applyUsageLimitsUpdate,
+   makeUsageLimits,
+@@ -29,6 +36,95 @@ interface ProviderSnapshotState {
+   // null preserves an explicitly cleared plan across probes and enrichment.
+   readonly usageAuthLabel: string | null | undefined;
+   readonly checked: boolean;
++  readonly maintenanceCapabilities: ProviderMaintenanceCapabilities | undefined;
++  readonly carriedAdvisory: boolean;
++}
++
++function sameMaintenanceCapabilities(
++  left: ProviderMaintenanceCapabilities,
++  right: ProviderMaintenanceCapabilities,
++): boolean {
++  return (
++    left.provider === right.provider &&
++    left.packageName === right.packageName &&
++    left.installPath === right.installPath &&
++    left.manualCommand === right.manualCommand &&
++    left.update?.lockKey === right.update?.lockKey &&
++    left.update?.executable === right.update?.executable &&
++    left.update?.command === right.update?.command &&
++    (left.update?.args.length ?? 0) === (right.update?.args.length ?? 0) &&
++    (left.update?.args.every((arg, index) => arg === right.update?.args[index]) ?? true)
++  );
++}
++
++function effectiveProviderVersion(provider: ServerProvider): string | null {
++  return provider.installedVersion !== undefined ? provider.installedVersion : provider.version;
++}
++
++function resolveCarriedVersionAdvisory(input: {
++  readonly previous: ServerProvider;
++  readonly next: ServerProvider;
++  readonly previousCapabilities: ProviderMaintenanceCapabilities | undefined;
++  readonly nextCapabilities: ProviderMaintenanceCapabilities | undefined;
++  readonly updateChecksDisabled: boolean;
++}): ServerProvider["versionAdvisory"] {
++  if (input.next.versionAdvisory !== undefined) {
++    return input.next.versionAdvisory;
++  }
++  const previousAdvisory = input.previous.versionAdvisory;
++  if (input.updateChecksDisabled || !previousAdvisory) {
++    return undefined;
++  }
++  if (
++    input.previous.instanceId !== input.next.instanceId ||
++    input.previous.driver !== input.next.driver ||
++    !input.previous.enabled ||
++    !input.next.enabled ||
++    !input.previous.installed ||
++    !input.next.installed
++  ) {
++    return undefined;
++  }
++  const previousVersion = effectiveProviderVersion(input.previous);
++  const nextVersion = effectiveProviderVersion(input.next);
++  if (
++    previousVersion === null ||
++    nextVersion === null ||
++    previousVersion !== nextVersion ||
++    previousAdvisory.currentVersion !== nextVersion
++  ) {
++    return undefined;
++  }
++  if (input.previousCapabilities !== undefined && input.nextCapabilities !== undefined) {
++    if (!sameMaintenanceCapabilities(input.previousCapabilities, input.nextCapabilities)) {
++      return undefined;
++    }
++  } else if (input.nextCapabilities !== undefined && previousAdvisory.status !== "unknown") {
++    const expectedCanUpdate = input.nextCapabilities.update !== null;
++    const expectedCommand =
++      resolveLatestProviderUpdateAction(input.nextCapabilities, previousAdvisory.latestVersion)
++        ?.command ??
++      input.nextCapabilities.manualCommand ??
++      null;
++    if (
++      previousAdvisory.canUpdate !== expectedCanUpdate ||
++      previousAdvisory.updateCommand !== expectedCommand
++    ) {
++      return undefined;
++    }
++  }
++  return previousAdvisory;
++}
++
++function withVersionAdvisory(
++  snapshot: ServerProvider,
++  versionAdvisory: ServerProvider["versionAdvisory"],
++): ServerProvider {
++  if (snapshot.versionAdvisory === versionAdvisory) {
++    return snapshot;
++  }
++  const { versionAdvisory: _previous, ...rest } = snapshot;
++  return versionAdvisory ? { ...rest, versionAdvisory } : rest;
+ }
+ 
+ function withUsageLimits(
+@@ -83,6 +179,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+     enrichmentGeneration: 0,
+     usageAuthLabel: undefined,
+     checked: false,
++    maintenanceCapabilities: undefined,
++    carriedAdvisory: false,
+   });
+   const settingsRef = yield* Ref.make(initialSettings);
+   const recheckPendingRef = yield* Ref.make(false);
+@@ -108,9 +206,12 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+         state.snapshot.usageLimits,
+       );
+       if (Equal.equals(state.snapshot, merged)) {
+-        return [null, state] as const;
++        return [
++          null,
++          state.carriedAdvisory ? { ...state, carriedAdvisory: false } : state,
++        ] as const;
+       }
+-      return [merged, { ...state, snapshot: merged }] as const;
++      return [merged, { ...state, snapshot: merged, carriedAdvisory: false }] as const;
+     });
+     if (snapshotToPublish === null) {
+       return;
+@@ -118,6 +219,34 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+     yield* PubSub.publish(changesPubSub, snapshotToPublish);
+   });
+ 
++  const settleUnpublishedCarriedAdvisory = Effect.fn("settleUnpublishedCarriedAdvisory")(
++    function* (generation: number) {
++      const checkedAt = DateTime.formatIso(yield* DateTime.now);
++      const snapshotToPublish = yield* Ref.modify(snapshotStateRef, (state) => {
++        if (state.enrichmentGeneration !== generation || !state.carriedAdvisory) {
++          return [null, state] as const;
++        }
++        const currentVersion = effectiveProviderVersion(state.snapshot);
++        const nextSnapshot = withVersionAdvisory(
++          state.snapshot,
++          createProviderVersionAdvisory({
++            driver: state.snapshot.driver,
++            currentVersion,
++            latestVersion: null,
++            checkedAt,
++          }),
++        );
++        return [
++          nextSnapshot,
++          { ...state, snapshot: nextSnapshot, carriedAdvisory: false },
++        ] as const;
++      });
++      if (snapshotToPublish !== null) {
++        yield* PubSub.publish(changesPubSub, snapshotToPublish);
++      }
++    },
++  );
++
+   const restartSnapshotEnrichment = Effect.fn("restartSnapshotEnrichment")(function* (
+     settings: Settings,
+     snapshot: ServerProvider,
+@@ -139,14 +268,28 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+         getSnapshot: Ref.get(snapshotStateRef).pipe(Effect.map((state) => state.snapshot)),
+         publishSnapshot: (nextSnapshot) => publishEnrichedSnapshot(generation, nextSnapshot),
+       })
+-      .pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(scope));
++      .pipe(
++        Effect.andThen(settleUnpublishedCarriedAdvisory(generation)),
++        Effect.catchCause((cause) =>
++          Cause.hasInterruptsOnly(cause)
++            ? Effect.void
++            : Effect.logError(cause).pipe(
++                Effect.andThen(settleUnpublishedCarriedAdvisory(generation)),
++              ),
++        ),
++        Effect.forkIn(scope),
++      );
+ 
+     yield* Ref.set(enrichmentFiberRef, fiber);
+   });
+ 
+   const applySnapshotBase = Effect.fn("applySnapshot")(function* (
+     nextSettings: Settings,
+-    options?: { readonly forceRefresh?: boolean; readonly deferFailure?: boolean },
++    options?: {
++      readonly forceRefresh?: boolean;
++      readonly deferFailure?: boolean;
++      readonly maintenanceCapabilities?: ProviderMaintenanceCapabilities;
++    },
+   ) {
+     const previousSettings = yield* Ref.get(settingsRef);
+     const settingsChanged =
+@@ -227,15 +370,42 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+                 ...probedSnapshot,
+                 auth: { ...probedSnapshot.auth, label: usageAuthLabel ?? undefined },
+               };
+-        const snapshot = withUsageLimits(
+-          workspaceId && !probedSnapshot.auth.workspaceId
+-            ? { ...labeledProbe, auth: { ...labeledProbe.auth, workspaceId } }
+-            : labeledProbe,
+-          usageLimits,
++        const nextMaintenanceCapabilities =
++          options?.maintenanceCapabilities ?? state.maintenanceCapabilities;
++        const updateChecksDisabled =
++          typeof nextSettings === "object" &&
++          nextSettings !== null &&
++          "enableProviderUpdateChecks" in nextSettings &&
++          (nextSettings as { readonly enableProviderUpdateChecks?: unknown })
++            .enableProviderUpdateChecks === false;
++        const versionAdvisory = resolveCarriedVersionAdvisory({
++          previous: state.snapshot,
++          next: probedSnapshot,
++          previousCapabilities: state.maintenanceCapabilities,
++          nextCapabilities: options?.maintenanceCapabilities,
++          updateChecksDisabled,
++        });
++        const carriedAdvisory =
++          probedSnapshot.versionAdvisory === undefined && versionAdvisory !== undefined;
++        const snapshot = withVersionAdvisory(
++          withUsageLimits(
++            workspaceId && !probedSnapshot.auth.workspaceId
++              ? { ...labeledProbe, auth: { ...labeledProbe.auth, workspaceId } }
++              : labeledProbe,
++            usageLimits,
++          ),
++          versionAdvisory,
+         );
+         return [
+           { snapshot, generation },
+-          { snapshot, enrichmentGeneration: generation, usageAuthLabel, checked: true },
++          {
++            snapshot,
++            enrichmentGeneration: generation,
++            usageAuthLabel,
++            checked: true,
++            maintenanceCapabilities: nextMaintenanceCapabilities,
++            carriedAdvisory,
++          },
+         ] as const;
+       },
+     );
+@@ -244,8 +414,13 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+     yield* restartSnapshotEnrichment(nextSettings, nextSnapshot, nextGeneration);
+     return nextSnapshot;
+   });
+-  const applySnapshot = (nextSettings: Settings, options?: { readonly forceRefresh?: boolean }) =>
+-    refreshSemaphore.withPermits(1)(applySnapshotBase(nextSettings, options));
++  const applySnapshot = (
++    nextSettings: Settings,
++    options?: {
++      readonly forceRefresh?: boolean;
++      readonly maintenanceCapabilities?: ProviderMaintenanceCapabilities;
++    },
++  ) => refreshSemaphore.withPermits(1)(applySnapshotBase(nextSettings, options));
+ 
+   // Providers call this on every token-usage tick, usually without changing the snapshot.
+   const applyUsageLimits: ManagedServerProvider["applyUsageLimits"] = Effect.fnUntraced(
+@@ -286,9 +461,14 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+     },
+   );
+ 
+-  const refreshSnapshot = Effect.fn("refreshSnapshot")(function* () {
++  const refreshSnapshot = Effect.fn("refreshSnapshot")(function* (
++    maintenanceCapabilities?: ProviderMaintenanceCapabilities,
++  ) {
+     const nextSettings = yield* input.getSettings;
+-    return yield* applySnapshot(nextSettings, { forceRefresh: true });
++    return yield* applySnapshot(nextSettings, {
++      forceRefresh: true,
++      ...(maintenanceCapabilities ? { maintenanceCapabilities } : {}),
++    });
+   });
+ 
+   const refreshUsage = Effect.fn("ManagedServerProvider.refreshUsage")(function* () {
+@@ -457,7 +637,11 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
+     isAwaitingFirstCheck: Ref.get(snapshotStateRef).pipe(Effect.map((state) => !state.checked)),
+     refresh: input
+       .resolveMaintenance({ fresh: true })
+-      .pipe(Effect.andThen(refreshSnapshot), Effect.tapError(Effect.logError), Effect.orDie),
++      .pipe(
++        Effect.flatMap((capabilities) => refreshSnapshot(capabilities)),
++        Effect.tapError(Effect.logError),
++        Effect.orDie,
++      ),
+     applyUsageLimits,
+     refreshUsage: refreshUsage(),
+     get streamChanges() {
+diff --git a/packages/provider-pi/src/server/driver.test.ts b/packages/provider-pi/src/server/driver.test.ts
+index 974ea0b7..a2000625 100644
+--- a/packages/provider-pi/src/server/driver.test.ts
++++ b/packages/provider-pi/src/server/driver.test.ts
+@@ -1,6 +1,10 @@
++import * as NodeFs from "node:fs";
++import * as NodeOs from "node:os";
++import * as NodePath from "node:path";
+ import * as NodeServices from "@effect/platform-node/NodeServices";
+ import { assert, it } from "@effect/vitest";
+ import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts";
++import * as HostProcess from "@t3tools/shared/HostProcess";
+ import * as Deferred from "effect/Deferred";
+ import * as Effect from "effect/Effect";
+ import * as Layer from "effect/Layer";
+@@ -260,4 +264,80 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
+         );
+       }),
+   );
++
++  it.effect(
++    "excludes bundled pi and its path aliases from maintenance while keeping independent pi upgradable",
++    () =>
++      Effect.scoped(
++        Effect.gen(function* () {
++          const root = NodeFs.mkdtempSync(NodePath.join(NodeOs.tmpdir(), "xtwork-pi-driver-"));
++          yield* Effect.addFinalizer(() =>
++            Effect.sync(() => NodeFs.rmSync(root, { recursive: true, force: true })),
++          );
++          const makeExec = (filePath: string) => {
++            NodeFs.mkdirSync(NodePath.dirname(filePath), { recursive: true });
++            NodeFs.writeFileSync(filePath, "#!/bin/sh\nexit 0\n", "utf8");
++            NodeFs.chmodSync(filePath, 0o755);
++          };
++          const bundledBin = NodePath.join(root, "resources", "runtime", "pi", "pi");
++          makeExec(bundledBin);
++          const aliasBin = NodePath.join(root, "aliases", "pi-link");
++          NodeFs.mkdirSync(NodePath.dirname(aliasBin), { recursive: true });
++          NodeFs.symlinkSync(bundledBin, aliasBin);
++
++          const externalPrefix = NodePath.join(root, "external");
++          const externalPkgBin = NodePath.join(
++            externalPrefix,
++            "lib",
++            "node_modules",
++            "@earendil-works",
++            "pi-coding-agent",
++            "cli.js",
++          );
++          makeExec(externalPkgBin);
++          const externalBin = NodePath.join(externalPrefix, "bin", "pi");
++          NodeFs.mkdirSync(NodePath.dirname(externalBin), { recursive: true });
++          NodeFs.symlinkSync(externalPkgBin, externalBin);
++
++          const { spawner } = yield* makePiSpawner();
++          const hostEnv: NodeJS.ProcessEnv = {
++            PATH: `${NodePath.join(externalPrefix, "bin")}${NodePath.delimiter}/usr/bin:/bin`,
++            XTWORK_PI_BINARY: bundledBin,
++          };
++          const runCreate = (instanceId: string, binaryPath: string) =>
++            PiDriver.create({
++              instanceId: ProviderInstanceId.make(instanceId),
++              displayName: instanceId,
++              accentColor: undefined,
++              environment: undefined,
++              enabled: true,
++              config: { enabled: true, binaryPath, launchArgs: "", customModels: [] },
++            }).pipe(
++              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
++              Effect.provideService(HostProcess.Environment, hostEnv),
++            );
++
++          const bundledCaps = yield* (yield* runCreate("xtworkPi", bundledBin)).snapshot.resolveMaintenance({
++            fresh: true,
++          });
++          assert.isNull(bundledCaps.update);
++          assert.isNull(bundledCaps.packageName);
++          assert.isNull(bundledCaps.latestVersion);
++
++          const aliasCaps = yield* (yield* runCreate("pi-alias", aliasBin)).snapshot.resolveMaintenance({
++            fresh: true,
++          });
++          assert.isNull(aliasCaps.update);
++          assert.isNull(aliasCaps.packageName);
++          assert.isNull(aliasCaps.latestVersion);
++
++          const externalCaps = yield* (yield* runCreate("pi-ext", externalBin)).snapshot.resolveMaintenance({
++            fresh: true,
++          });
++          assert.strictEqual(externalCaps.packageName, "@earendil-works/pi-coding-agent");
++          assert.isNotNull(externalCaps.update);
++          assert.strictEqual(externalCaps.update?.executable, "npm");
++        }),
++      ),
++  );
+ });
+diff --git a/packages/provider-pi/src/server/driver.ts b/packages/provider-pi/src/server/driver.ts
+index 4190e1d6..749bfcaf 100644
+--- a/packages/provider-pi/src/server/driver.ts
++++ b/packages/provider-pi/src/server/driver.ts
+@@ -1,5 +1,7 @@
+ // User-wide ~/.pi/agent state makes continuation identity use default instance grouping.
+ import { ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
++import * as HostProcess from "@t3tools/shared/HostProcess";
++import { resolveCommandPath } from "@t3tools/shared/shell";
+ import { PiSettings } from "../settings.ts";
+ import * as Effect from "effect/Effect";
+ import * as FileSystem from "effect/FileSystem";
+@@ -32,6 +34,9 @@ import {
+   makeCachedProviderMaintenanceResolution,
+   makePackageManagedProviderMaintenanceResolver,
+   resolveProviderMaintenanceCapabilitiesEffect,
++  type ProviderMaintenanceCapabilities,
++  type ProviderMaintenanceCapabilitiesResolver,
++  type ProviderMaintenanceResolutionContext,
+ } from "@t3tools/provider-core/server/maintenanceResolver";
+ import {
+   haveProviderSnapshotSettingsChanged,
+@@ -42,6 +47,7 @@ import {
+ const decodePiSettings = Schema.decodeSync(PiSettings);
+ 
+ const DRIVER_KIND = ProviderDriverKind.make("pi");
++const BUNDLED_PI_INSTANCE_ID = "xtworkPi";
+ const UPDATE = makePackageManagedProviderMaintenanceResolver({
+   provider: DRIVER_KIND,
+   npmPackageName: "@earendil-works/pi-coding-agent",
+@@ -49,6 +55,66 @@ const UPDATE = makePackageManagedProviderMaintenanceResolver({
+   nativeUpdate: { args: ["update", "--self"] },
+ });
+ 
++const BUNDLED_PI_MAINTENANCE_CAPABILITIES: ProviderMaintenanceCapabilities = {
++  provider: DRIVER_KIND,
++  packageName: null,
++  update: null,
++  latestVersion: null,
++};
++
++function nonEmptyBinaryPath(value: string | undefined): string | null {
++  const trimmed = value?.trim();
++  return trimmed && trimmed.length > 0 ? trimmed : null;
++}
++
++function canonicalBinaryPathKey(target: string, platform: NodeJS.Platform): string {
++  const slashed = target.replaceAll("\\", "/");
++  const trimmed =
++    slashed.length > 1 && !/^[a-z]:\/$/i.test(slashed) ? slashed.replace(/\/+$/, "") : slashed;
++  return platform === "win32" || platform === "darwin" ? trimmed.toLowerCase() : trimmed;
++}
++
++function makePiMaintenanceResolver(input: {
++  readonly instanceId: ProviderInstance["instanceId"];
++  readonly bundledPiBinaryPath: string | null;
++  readonly cwd: string;
++}): ProviderMaintenanceCapabilitiesResolver {
++  return {
++    resolve: Effect.fn("PiDriver.resolveMaintenance")(function* (
++      context: ProviderMaintenanceResolutionContext | null,
++    ) {
++      if (input.bundledPiBinaryPath !== null) {
++        if (context === null) {
++          if (String(input.instanceId) === BUNDLED_PI_INSTANCE_ID) {
++            return BUNDLED_PI_MAINTENANCE_CAPABILITIES;
++          }
++          return yield* UPDATE.resolve(null);
++        }
++        const pathService = yield* Path.Path;
++        const fileSystem = yield* FileSystem.FileSystem;
++        const bundledResolved =
++          (yield* resolveCommandPath(input.bundledPiBinaryPath, { env: context.env })) ??
++          pathService.resolve(input.cwd, input.bundledPiBinaryPath);
++        const bundledReal = yield* fileSystem
++          .realPath(bundledResolved)
++          .pipe(Effect.orElseSucceed(() => bundledResolved));
++        const bundledKeys = new Set([
++          canonicalBinaryPathKey(bundledResolved, context.platform),
++          canonicalBinaryPathKey(bundledReal, context.platform),
++        ]);
++        const candidateKeys = [
++          canonicalBinaryPathKey(context.resolvedCommandPath, context.platform),
++          canonicalBinaryPathKey(context.realCommandPath, context.platform),
++        ];
++        if (candidateKeys.some((key) => bundledKeys.has(key))) {
++          return BUNDLED_PI_MAINTENANCE_CAPABILITIES;
++        }
++      }
++      return yield* UPDATE.resolve(context);
++    }),
++  };
++}
++
+ export type PiDriverEnv =
+   | PiAdapterV2DriverEnv
+   | ProviderHost.ProviderHost
+@@ -99,7 +165,11 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
+     const host = yield* ProviderHost.ProviderHost;
+     // Pi runs extensions' session_start in its cwd; the server's cwd is $HOME on packaged desktop.
+     const probeCwd = pathService.join(host.paths.providerStatusCacheDir, "pi-status-probe");
+-    const processEnv = yield* mergeProviderInstanceEnvironment(environment);
++    const hostEnvironment = yield* HostProcess.Environment;
++    const processEnv = yield* mergeProviderInstanceEnvironment(environment, hostEnvironment);
++    const configuredBundledPiBinaryPath =
++      nonEmptyBinaryPath(host.bundledPiBinaryPath) ??
++      nonEmptyBinaryPath(hostEnvironment.XTWORK_PI_BINARY);
+     const continuationIdentity = defaultProviderContinuationIdentity({
+       driverKind: DRIVER_KIND,
+       instanceId,
+@@ -111,8 +181,13 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
+       continuationGroupKey: continuationIdentity.continuationKey,
+     });
+     const effectiveConfig = { ...config, enabled } satisfies PiSettings;
++    const maintenanceResolver = makePiMaintenanceResolver({
++      instanceId,
++      bundledPiBinaryPath: configuredBundledPiBinaryPath,
++      cwd: host.paths.cwd,
++    });
+     const resolveMaintenance = yield* makeCachedProviderMaintenanceResolution(
+-      resolveProviderMaintenanceCapabilitiesEffect(UPDATE, {
++      resolveProviderMaintenanceCapabilitiesEffect(maintenanceResolver, {
+         binaryPath: effectiveConfig.binaryPath,
+         env: processEnv,
+       }).pipe(
