@@ -43,8 +43,8 @@ import {
   type LeaderOverview,
 } from "./leaderTypes";
 import {
+  fetchLeaderDirectory,
   isPrimaryDesktopEnvironment,
-  setLeaderDirectorySnapshot,
   setPrimaryLeaderState,
   useLeaderDirectory,
 } from "./leaderDirectoryStore";
@@ -366,14 +366,12 @@ export function LeaderSupervisoryBar({
       };
       inFlight = true;
       try {
-        const listRes = await leaderRequest<{ leaders?: LeaderListItem[] }>("leaders", undefined, controller.signal);
+        const list = await fetchLeaderDirectory(controller.signal);
         if (controller.signal.aborted) {
           finishSync();
           return;
         }
-        const list = Array.isArray(listRes.leaders) ? listRes.leaders : [];
         setAllLeaders(list);
-        setLeaderDirectorySnapshot(list);
         const match = list.find((item) => item.leader.pinnedThreadId === threadId);
         if (!match) {
           setMatchedLeaderId(null);

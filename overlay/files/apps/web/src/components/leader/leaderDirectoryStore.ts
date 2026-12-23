@@ -30,6 +30,7 @@ export interface LeaderDirectorySnapshot {
   readonly items: readonly LeaderListItem[];
   readonly leaders: readonly LeaderProfile[];
   readonly pinnedThreadIds: ReadonlySet<string>;
+  readonly pendingThreadMatches: readonly ((threadId: string) => boolean)[];
   readonly leaderByPinnedThreadId: ReadonlyMap<string, LeaderProfile>;
   readonly primaryLeaderId: string | null;
   readonly onboardingRequired: boolean | null;
@@ -39,11 +40,13 @@ export interface LeaderDirectorySnapshot {
 }
 
 export const WORK_THREAD_ID_PREFIX = "xtwork-work-";
+const LEADER_THREAD_ID_PREFIX = "xtwork-leader-";
 
 const EMPTY_SNAPSHOT: LeaderDirectorySnapshot = {
   items: [],
   leaders: [],
   pinnedThreadIds: new Set(),
+  pendingThreadMatches: [],
   leaderByPinnedThreadId: new Map(),
   primaryLeaderId: null,
   onboardingRequired: null,
@@ -53,6 +56,8 @@ const EMPTY_SNAPSHOT: LeaderDirectorySnapshot = {
 };
 
 let directorySnapshot: LeaderDirectorySnapshot = EMPTY_SNAPSHOT;
+let directoryRequest = 0;
+let appliedDirectoryRequest = 0;
 let promoteDialogTarget: PromoteNavigatorTarget | null = null;
 let assignTaskDialogTarget: AssignTaskDialogTarget | null = null;
 let leadersLoadPromise: Promise<void> | null = null;
@@ -163,7 +168,20 @@ function leaderTaskToDispatchedSummary(
   };
 }
 
-export function setLeaderDirectorySnapshot(items: readonly LeaderListItem[]): void {
+export async function fetchLeaderDirectory(signal?: AbortSignal): Promise<readonly LeaderListItem[]> {
+  const request = ++directoryRequest;
+  const res = await leaderRequest<{ leaders: LeaderListItem[] }>("leaders", undefined, signal);
+  if (!signal?.aborted && request > appliedDirectoryRequest && Array.isArray(res.leaders)) {
+    setLeaderDirectorySnapshot(res.leaders, request);
+  }
+  return directorySnapshot.items;
+}
+
+export function setLeaderDirectorySnapshot(
+  items: readonly LeaderListItem[],
+  request = ++directoryRequest,
+): void {
+  appliedDirectoryRequest = request;
   const leaders = items.map((item) => item.leader);
   const pinnedThreadIds = new Set<string>();
   const leaderByPinnedThreadId = new Map<string, LeaderProfile>();
@@ -182,6 +200,44 @@ export function setLeaderDirectorySnapshot(items: readonly LeaderListItem[]): vo
     loaded: true,
   };
   notifyDirectory();
+}
+
+export function upsertDirectoryLeader(leader: LeaderProfile): void {
+  const { items } = directorySnapshot;
+  const current = items.find((item) => item.leader.id === leader.id);
+  if (current) {
+    setLeaderDirectorySnapshot(items.map((item) => (item === current ? { ...item, leader } : item)));
+    return;
+  }
+  setLeaderDirectorySnapshot([
+    ...items,
+    {
+      leader,
+      bindings: [],
+      connections: [],
+      needsYouCount: 0,
+      runningCount: 0,
+      pendingApprovalCount: 0,
+      pausedPendingCount: 0,
+    },
+  ]);
+}
+
+export function beginLeaderThreadOpen(leaderId: string | null, existing: ReadonlyMap<string, unknown>) {
+  const prefix = leaderId ? `${LEADER_THREAD_ID_PREFIX}${leaderId}-` : LEADER_THREAD_ID_PREFIX;
+  const matches = (threadId: string) => threadId.startsWith(prefix) && !existing.has(threadId);
+  directorySnapshot = {
+    ...directorySnapshot,
+    pendingThreadMatches: [...directorySnapshot.pendingThreadMatches, matches],
+  };
+  notifyDirectory();
+  return () => {
+    directorySnapshot = {
+      ...directorySnapshot,
+      pendingThreadMatches: directorySnapshot.pendingThreadMatches.filter((match) => match !== matches),
+    };
+    notifyDirectory();
+  };
 }
 
 export function setPrimaryLeaderState(state: {
@@ -205,6 +261,7 @@ export function setPrimaryLeaderState(state: {
 export async function fetchPrimaryLeaderState(
   signal?: AbortSignal,
 ): Promise<PrimaryLeaderResponse | null> {
+  const previousId = directorySnapshot.primaryLeaderId;
   const raw = await leaderApiRequest<Partial<PrimaryLeaderResponse>>("leaders/primary", {
     method: "GET",
     ...(signal ? { signal } : {}),
@@ -227,10 +284,12 @@ export async function fetchPrimaryLeaderState(
     leader: raw.leader ?? null,
     onboardingRequired,
   };
-  setPrimaryLeaderState({
-    primaryLeaderId: normalized.primaryLeaderId,
-    onboardingRequired: normalized.onboardingRequired,
-  });
+  if (!signal?.aborted && previousId === directorySnapshot.primaryLeaderId) {
+    setPrimaryLeaderState({
+      primaryLeaderId: normalized.primaryLeaderId,
+      onboardingRequired: normalized.onboardingRequired,
+    });
+  }
   return normalized;
 }
 
@@ -470,6 +529,7 @@ export function canPromoteThreadToNavigator(input: {
 }
 
 export function resetLeaderDirectorySnapshotForTests(): void {
+  appliedDirectoryRequest = ++directoryRequest;
   directorySnapshot = EMPTY_SNAPSHOT;
   promoteDialogTarget = null;
   assignTaskDialogTarget = null;
@@ -488,7 +548,7 @@ export function readLeaderDirectorySnapshot(): LeaderDirectorySnapshot {
 
 export function isLeaderPinnedThreadId(threadId: string | null | undefined): boolean {
   if (!threadId) return false;
-  return directorySnapshot.pinnedThreadIds.has(threadId) || threadId.startsWith("xtwork-leader-");
+  return directorySnapshot.pinnedThreadIds.has(threadId) || threadId.startsWith(LEADER_THREAD_ID_PREFIX);
 }
 
 export function getLeaderByPinnedThreadId(threadId: string | null | undefined): LeaderProfile | null {
@@ -500,11 +560,7 @@ export function ensureLeaderDirectoryLoaded(): void {
   if (typeof window === "undefined" || !window.desktopBridge) return;
   if (!directorySnapshot.loaded && !leadersLoadPromise) {
     leadersLoadPromise = Promise.allSettled([
-      leaderRequest<{ leaders?: LeaderListItem[] }>("leaders").then((res) => {
-        if (Array.isArray(res.leaders)) {
-          setLeaderDirectorySnapshot(res.leaders);
-        }
-      }),
+      fetchLeaderDirectory(),
       fetchPrimaryLeaderState(),
     ])
       .then(() => undefined)
