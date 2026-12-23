@@ -3,7 +3,7 @@ index 2bf2b341..4ea661e5 100644
 --- a/apps/web/src/hooks/useScratchProject.ts
 +++ b/apps/web/src/hooks/useScratchProject.ts
 @@ -68,7 +68,7 @@ export function createScratchProjectActions(input: {
- 
+
    const openScratchProject = async (
      environmentId: EnvironmentId,
 -    failureTitle = m(msg("Could not start without a project")),

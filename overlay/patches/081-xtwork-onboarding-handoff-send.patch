@@ -13,7 +13,7 @@ index 611b97d1..c8b1489c 100644
 @@ -3668,6 +3669,53 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
      ],
    );
- 
+
 +  const readOnboardingHandoffContext = useStableCallback(() => ({
 +    prompt: promptRef.current,
 +    images: composerImagesRef.current,
