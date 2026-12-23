@@ -405,7 +405,7 @@ index 8ed2c96e..537c693d 100644
        } = provider;
        yield* writeProviderStatusCache({ filePath, provider: machineProvider }).pipe(
 diff --git a/apps/server/src/scheduledTasks/ScheduledTaskService.ts b/apps/server/src/scheduledTasks/ScheduledTaskService.ts
-index 50df4491..a57c1f45 100644
+index 50df4491..25149c04 100644
 --- a/apps/server/src/scheduledTasks/ScheduledTaskService.ts
 +++ b/apps/server/src/scheduledTasks/ScheduledTaskService.ts
 @@ -53,6 +53,10 @@ import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts
@@ -451,7 +451,7 @@ index 50df4491..a57c1f45 100644
                );
  
          const runSucceeded = result._tag === "Success";
-@@ -1497,6 +1516,101 @@ export const layer = Layer.effect(
+@@ -1497,6 +1516,102 @@ export const layer = Layer.effect(
        },
      );
  
@@ -501,6 +501,7 @@ index 50df4491..a57c1f45 100644
 +      readonly creationSource: ScheduledTask["creationSource"];
 +    }) =>
 +      task.creationSource === "web" ||
++      task.creationSource === "mobile" ||
 +      (task.creationSource === "mcp" && task.createdBy === "agent");
 +
 +    const resolveLeaderBoundDispatchModes = (task: {
@@ -553,7 +554,7 @@ index 50df4491..a57c1f45 100644
      const upsert: ScheduledTaskService["Service"]["upsert"] = Effect.fn(
        "ScheduledTaskService.upsert",
      )(function* (input) {
-@@ -1563,11 +1677,30 @@ export const layer = Layer.effect(
+@@ -1563,11 +1678,30 @@ export const layer = Layer.effect(
        // stored above the ceiling can be turned off before its mode is lowered. A task bound to a
        // thread runs in that thread's mode, which the orchestrator checks instead. Checked before
        // the save consumes a webhook secret.
@@ -584,7 +585,7 @@ index 50df4491..a57c1f45 100644
        // Keep the existing next_run_at when the schedule itself is untouched:
        // editing a title or prompt must not postpone (or resurrect) a due
        // run — only schedule/enabled changes restart the clock.
-@@ -1662,10 +1795,10 @@ export const layer = Layer.effect(
+@@ -1662,10 +1796,10 @@ export const layer = Layer.effect(
          threadMode,
          workspaceStrategy,
          modelSelection: input.modelSelection,
@@ -598,7 +599,7 @@ index 50df4491..a57c1f45 100644
          createdAt: existingTask?.createdAt ?? iso(now),
          updatedAt: iso(now),
          nextRunAt: scheduleUnchanged
-@@ -1710,6 +1843,18 @@ export const layer = Layer.effect(
+@@ -1710,6 +1844,18 @@ export const layer = Layer.effect(
        if (modeDenial !== undefined) {
          return yield* taskError(modeDenial, { taskId: input.id });
        }
@@ -1018,10 +1019,10 @@ index deaa5966..bb790fd9 100644
          />
        </MenuPopup>
 diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
-index 3f476ead..eb84913e 100644
+index 039290b3..6310cb8c 100644
 --- a/apps/web/src/components/chat/ChatComposer.tsx
 +++ b/apps/web/src/components/chat/ChatComposer.tsx
-@@ -28,6 +28,7 @@ import type { ComposerAttachmentInsertion } from "../composerAttachmentInsertion
+@@ -29,6 +29,7 @@ import type { ComposerAttachmentInsertion } from "../composerAttachmentInsertion
  import { DESKTOP_PASTE_AS_TEXT_EVENT } from "../../lib/desktopPasteAsText";
  import { BackgroundThreadContext, HiddenThreadContext } from "./backgroundThread";
  import {
@@ -1029,7 +1030,7 @@ index 3f476ead..eb84913e 100644
    resolveCompatibleRuntimeMode,
    runtimeModeConfig,
    resolveRuntimeModeOptions,
-@@ -449,6 +450,8 @@ export interface ChatComposerProps {
+@@ -450,6 +451,8 @@ export interface ChatComposerProps {
  
    runtimeMode: RuntimeMode;
    defaultRuntimeMode?: RuntimeMode;
@@ -1038,7 +1039,7 @@ index 3f476ead..eb84913e 100644
  
    lockedProvider: ProviderDriverKind | null;
    providerStatuses: ServerProvider[];
-@@ -969,7 +972,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -970,7 +973,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
    const { modes: compatibleRuntimeModes, mode: compatibleRuntimeMode } =
      resolveCompatibleRuntimeMode(
        runtimeMode,
@@ -1049,7 +1050,7 @@ index 3f476ead..eb84913e 100644
      );
    // Modes above an administrator's ceiling stay listed, disabled with the reason.
    const compatibleRuntimeModeOptions = resolveRuntimeModeOptions(
-@@ -2897,6 +2902,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2901,6 +2906,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        compatibleRuntimeMode={compatibleRuntimeMode}
        defaultRuntimeMode={props.defaultRuntimeMode}
        compatibleRuntimeModeOptions={compatibleRuntimeModeOptions}
@@ -1468,10 +1469,10 @@ index 77fdd4a4..1ecc855e 100644
      if (isLocalDraftThread) {
        setDraftThreadContext(composerDraftTarget, { runtimeMode: mode });
 diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
-index c73bb08e..fa0684e1 100644
+index c72795b2..745babae 100644
 --- a/apps/web/src/components/chat/useComposerSend.ts
 +++ b/apps/web/src/components/chat/useComposerSend.ts
-@@ -240,6 +240,9 @@ interface ComposerSendInput {
+@@ -241,6 +241,9 @@ interface ComposerSendInput {
    readonly isGitRepo: boolean;
    readonly phase: SessionPhase;
    readonly runtimeMode: RuntimeMode;
@@ -1481,7 +1482,7 @@ index c73bb08e..fa0684e1 100644
    readonly sendEnvMode: DraftThreadEnvMode;
    readonly startFromOrigin: boolean;
    readonly localCheckoutBranchMismatch: {
-@@ -341,6 +344,9 @@ export function useComposerSend(input: ComposerSendInput) {
+@@ -342,6 +345,9 @@ export function useComposerSend(input: ComposerSendInput) {
      isGitRepo,
      phase,
      runtimeMode,
@@ -1491,7 +1492,7 @@ index c73bb08e..fa0684e1 100644
      sendEnvMode,
      startFromOrigin,
      localCheckoutBranchMismatch,
-@@ -435,6 +441,10 @@ export function useComposerSend(input: ComposerSendInput) {
+@@ -436,6 +442,10 @@ export function useComposerSend(input: ComposerSendInput) {
      composerRef,
      promptRef,
      runtimeMode,
@@ -1502,7 +1503,7 @@ index c73bb08e..fa0684e1 100644
      startFromOrigin,
      resetLocalDispatch,
      setThreadError,
-@@ -615,6 +625,15 @@ export function useComposerSend(input: ComposerSendInput) {
+@@ -616,6 +626,15 @@ export function useComposerSend(input: ComposerSendInput) {
        !draftHasNonPromptContent(composerDraftTarget) &&
        (isRememberCmd || sendCtx?.providerAvailable)
      ) {
@@ -1518,7 +1519,7 @@ index c73bb08e..fa0684e1 100644
        const intercepted = await interceptLeaderComposerSend({
          prompt: promptAtSend,
          activeThreadId: activeThread?.id ?? null,
-@@ -622,6 +641,8 @@ export function useComposerSend(input: ComposerSendInput) {
+@@ -623,6 +642,8 @@ export function useComposerSend(input: ComposerSendInput) {
          primaryEnvironmentId,
          isServerThread,
          isEn: navigatorLang === "en",
@@ -1527,7 +1528,7 @@ index c73bb08e..fa0684e1 100644
        });
        if (intercepted.handled) {
          if (intercepted.clearComposer) {
-@@ -1768,7 +1789,11 @@ export function useComposerSend(input: ComposerSendInput) {
+@@ -1770,7 +1791,11 @@ export function useComposerSend(input: ComposerSendInput) {
        freshContext: freshArm !== undefined,
        freshSessionArm: freshArm,
        modelSelection: ctxSelectedModelSelection,
@@ -1771,7 +1772,7 @@ index 18461f3c..72daebae 100644
                      const option = runtimeModeConfig[mode];
                      const Icon = option.icon;
 diff --git a/apps/web/src/composerDraftStore.ts b/apps/web/src/composerDraftStore.ts
-index 8c48dbb6..60ed33be 100644
+index 72301589..f2512ca3 100644
 --- a/apps/web/src/composerDraftStore.ts
 +++ b/apps/web/src/composerDraftStore.ts
 @@ -1672,7 +1672,7 @@ const PersistedDraftThreadState = Schema.Struct({

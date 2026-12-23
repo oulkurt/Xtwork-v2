@@ -658,6 +658,38 @@ it.effect(
           .pipe(Effect.flip);
         assert.isTrue(isScheduledTaskError(deniedImplicitWebWebhook));
 
+        const deniedImplicitMobileInterval = yield* tasks
+          .upsert(
+            baseInput({
+              enabled: true,
+              runtimeMode: "full-access",
+              creationSource: "mobile",
+            }),
+          )
+          .pipe(Effect.flip);
+        assert.isTrue(isScheduledTaskError(deniedImplicitMobileInterval));
+
+        const deniedImplicitMobileWebhook = yield* tasks
+          .upsert(
+            baseInput({
+              enabled: true,
+              schedule: { type: "webhook", signature: null },
+              runtimeMode: "full-access",
+              creationSource: "mobile",
+            }),
+          )
+          .pipe(Effect.flip);
+        assert.isTrue(isScheduledTaskError(deniedImplicitMobileWebhook));
+
+        const savedDisabledMobile = yield* tasks.upsert(
+          baseInput({ enabled: false, runtimeMode: "full-access", creationSource: "mobile" }),
+        );
+        assert.equal(savedDisabledMobile.task.runtimeMode, "approval-required");
+        const deniedMobileSetEnabled = yield* tasks
+          .setEnabled({ id: savedDisabledMobile.task.id, enabled: true })
+          .pipe(Effect.flip);
+        assert.isTrue(isScheduledTaskError(deniedMobileSetEnabled));
+
         const deniedOldInherentLeader = yield* tasks
           .upsert(
             baseInput({
