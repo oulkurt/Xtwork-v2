@@ -23,6 +23,8 @@ import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
 import "~/components/ChatView";
+import { resetModelChannelsStoreForTests } from "~/components/xtwork/modelChannelsStore";
+import { isCompanyInvitationText } from "@t3tools/shared/xtworkCompanyInvitation";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { __resetDesktopPrimaryAuthForTests } from "~/environments/primary/desktopAuth";
 import { __setClientSettingsForTests, getClientSettings } from "~/hooks/useSettings";
@@ -242,6 +244,7 @@ beforeEach(() => {
 
 afterEach(() => {
   __resetDesktopPrimaryAuthForTests();
+  resetModelChannelsStoreForTests();
   setDeveloperFeatures(false);
   __setClientSettingsForTests(previousSettings);
   vi.unstubAllGlobals();
@@ -261,16 +264,47 @@ it("keeps one Enter press on the company badge from cancelling or editing the dr
   Object.assign(window.desktopBridge!, { openExternal });
   const fetch = globalThis.fetch;
   const actions: string[] = [];
+  let claimed = false;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input).split("/api/xtwork/channels/")[1];
     if (!path) return fetch(input, init);
     const authUrl = "https://example.invalid/verify";
+    if (path === "company/claim") {
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+      const accepted =
+        typeof body?.invitation === "string" && isCompanyInvitationText(body.invitation);
+      if (accepted) claimed = true;
+      const companyAccess = { eligible: claimed, revision: claimed ? 1 : 0 };
+      const companyAuth = { phase: "signed-out", revision: actions.length };
+      return Response.json({
+        accepted,
+        companyAccess,
+        state: {
+          companyAccess,
+          companyAuth,
+          channels: [],
+          enabledModelCount: 0,
+          defaultModelSlug: "xtwork/standard",
+          zeroChannelState: false,
+        },
+      });
+    }
     if (path === "company/login" || path === "company/cancel") actions.push(path);
     const companyAuth = actions.at(-1) === "company/login"
       ? { phase: "waiting", revision: actions.length, authUrl }
       : { phase: "signed-out", revision: actions.length };
+    const companyAccess = { eligible: claimed, revision: claimed ? 1 : 0 };
     return Response.json(
-      path === "company/login" ? { state: companyAuth, authUrl } : { companyAuth, channels: [] },
+      path === "company/login"
+        ? { state: companyAuth, authUrl }
+        : {
+            companyAccess,
+            companyAuth,
+            channels: [],
+            enabledModelCount: 0,
+            defaultModelSlug: "xtwork/standard",
+            zeroChannelState: false,
+          },
     );
   });
   const router = getRouter(
