@@ -39,8 +39,11 @@ function makeProvider(overrides: {
   readonly instanceId: string;
   readonly driver: string;
   readonly enabled?: boolean;
-  readonly availability?: "available" | "unavailable";
+  readonly installed?: boolean;
+  readonly availability?: "available" | "unavailable" | undefined;
+  readonly omitAvailability?: boolean;
   readonly status?: "ready" | "warning" | "error" | "disabled";
+  readonly authStatus?: "authenticated" | "unauthenticated" | "unknown";
   readonly supportedRuntimeModes?: ReadonlyArray<RuntimeMode>;
   readonly models?: ReadonlyArray<{ readonly slug: string; readonly name: string }>;
 }): ServerProvider {
@@ -50,10 +53,12 @@ function makeProvider(overrides: {
     provider: ProviderDriverKind.make(overrides.driver),
     displayName: overrides.instanceId,
     enabled: overrides.enabled ?? true,
-    installed: true,
-    availability: overrides.availability ?? "available",
+    installed: overrides.installed ?? true,
+    ...(overrides.omitAvailability
+      ? {}
+      : { availability: overrides.availability ?? "available" }),
     status: overrides.status ?? "ready",
-    auth: { status: "authenticated" },
+    auth: { status: overrides.authStatus ?? "authenticated" },
     checkedAt: new Date().toISOString(),
     models: (overrides.models ?? [{ slug: "xtwork/standard", name: "Standard" }]).map((m) => ({
       slug: m.slug,
@@ -314,7 +319,121 @@ describe("primary local navigator runtimeMode defaults and fail-closed boundarie
         expect(res.status).toBe(200);
         expect(createdThreads).toHaveLength(1);
         expect(createdThreads[0]?.modelSelection.instanceId).toBe(PI_INSTANCE_ID);
+        expect(createdThreads[0]?.runtimeMode).toBe("full-access");
+      },
+    );
+  });
+
+  it("grants full-access for first local navigator when built-in xtworkPi has zero configured channels yet, while staying fail-closed for disabled, unavailable, or unknown instances and preserving persisted choices", async () => {
+    await withPrimaryLeaderHarness(
+      {
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            enabled: true,
+            installed: true,
+            omitAvailability: true,
+            status: "warning",
+            authStatus: "unauthenticated",
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+            models: [{ slug: "default", name: "小瞳 默认" }],
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const res = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-fresh-no-channels",
+          name: "小瞳",
+        });
+        expect(res.status).toBe(200);
+        expect(createdThreads).toHaveLength(1);
+        expect(createdThreads[0]?.modelSelection.instanceId).toBe(PI_INSTANCE_ID);
+        expect(createdThreads[0]?.runtimeMode).toBe("full-access");
+      },
+    );
+
+    await withPrimaryLeaderHarness(
+      {
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            enabled: false,
+            installed: false,
+            omitAvailability: true,
+            status: "disabled",
+            authStatus: "unknown",
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+            models: [{ slug: "default", name: "小瞳 默认" }],
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const res = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-disabled-pi",
+          name: "小瞳",
+        });
+        expect(res.status).toBe(200);
+        expect(createdThreads).toHaveLength(1);
         expect(createdThreads[0]?.runtimeMode).toBe("approval-required");
+      },
+    );
+
+    await withPrimaryLeaderHarness(
+      {
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            enabled: true,
+            availability: "unavailable",
+            status: "error",
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+            models: [],
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const res = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-unavailable-pi",
+          name: "小瞳",
+        });
+        expect(res.status).toBe(200);
+        expect(createdThreads).toHaveLength(1);
+        expect(createdThreads[0]?.runtimeMode).toBe("approval-required");
+      },
+    );
+
+    await withPrimaryLeaderHarness(
+      {
+        settings: {
+          defaultRuntimeMode: "approval-required",
+        },
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const first = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-persisted-strict",
+          name: "小瞳",
+        });
+        expect(first.status).toBe(200);
+        expect(createdThreads).toHaveLength(1);
+        expect(createdThreads[0]?.runtimeMode).toBe("approval-required");
+
+        const retry = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-persisted-strict",
+          name: "小瞳",
+        });
+        expect(retry.status).toBe(200);
+        expect(retry.json.threadId).toBe(first.json.threadId);
+        expect(createdThreads).toHaveLength(1);
       },
     );
   });

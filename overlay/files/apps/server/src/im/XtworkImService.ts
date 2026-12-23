@@ -8,6 +8,7 @@ import {
   ModelSelection,
   ProjectId,
   resolveDefaultRuntimeModeForAgent,
+  resolveProviderInstanceEnabled,
   type RuntimeMode,
   RunId,
   ThreadId,
@@ -1570,10 +1571,10 @@ const resolvePrimaryLeaderLaunchDefaults = Effect.fnUntraced(function* (
   const settingsResult = service.serverSettings
     ? yield* service.serverSettings.getSettings.pipe(Effect.result)
     : undefined;
-  if (settingsResult !== undefined && settingsResult._tag === "Failure") {
+  if (settingsResult === undefined || settingsResult._tag === "Failure") {
     return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
   }
-  const settings = settingsResult?._tag === "Success" ? settingsResult.success : undefined;
+  const settings = settingsResult.success;
   const providersResult = service.providerRegistry
     ? yield* service.providerRegistry.getProviders.pipe(Effect.result)
     : undefined;
@@ -1582,53 +1583,56 @@ const resolvePrimaryLeaderLaunchDefaults = Effect.fnUntraced(function* (
   }
   const providers = providersResult?._tag === "Success" ? providersResult.success : undefined;
 
-  let configuredDefault: RuntimeMode | null = settings?.defaultRuntimeMode ?? null;
-  if (settings !== undefined) {
-    const scratchResult = yield* service.projects.ensureScratchProject.pipe(Effect.result);
-    if (scratchResult._tag === "Failure") {
-      return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
-    }
-    const scratchDefault = resolveProjectSettings(settings, scratchResult.success.projectId)
-      .settings.defaultRuntimeMode;
-    const leaderProjectDefault = leader.defaultProjectId
-      ? resolveProjectSettings(settings, ProjectId.make(leader.defaultProjectId)).settings
-          .defaultRuntimeMode
-      : null;
-    if (scratchDefault !== null && leaderProjectDefault !== null) {
-      configuredDefault = isRuntimeModeAbove(scratchDefault, leaderProjectDefault)
-        ? leaderProjectDefault
-        : scratchDefault;
-    } else {
-      configuredDefault = leaderProjectDefault ?? scratchDefault;
-    }
+  let configuredDefault: RuntimeMode | null = settings.defaultRuntimeMode ?? null;
+  const scratchResult = yield* service.projects.ensureScratchProject.pipe(Effect.result);
+  if (scratchResult._tag === "Failure") {
+    return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
+  }
+  const scratchDefault = resolveProjectSettings(settings, scratchResult.success.projectId)
+    .settings.defaultRuntimeMode;
+  const leaderProjectDefault = leader.defaultProjectId
+    ? resolveProjectSettings(settings, ProjectId.make(leader.defaultProjectId)).settings
+        .defaultRuntimeMode
+    : null;
+  if (scratchDefault !== null && leaderProjectDefault !== null) {
+    configuredDefault = isRuntimeModeAbove(scratchDefault, leaderProjectDefault)
+      ? leaderProjectDefault
+      : scratchDefault;
+  } else {
+    configuredDefault = leaderProjectDefault ?? scratchDefault;
   }
 
   let driver: string | null = null;
   let supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined;
+  const configuredInstance = settings.providerInstances[modelSelection.instanceId];
+  if (
+    configuredInstance !== undefined &&
+    !resolveProviderInstanceEnabled(configuredInstance)
+  ) {
+    return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
+  }
   if (providers !== undefined) {
     const providerSnapshot = providers.find(
       (provider) => provider.instanceId === modelSelection.instanceId,
     );
-    if (providerSnapshot === undefined) {
+    if (
+      providerSnapshot === undefined ||
+      !providerSnapshot.enabled ||
+      providerSnapshot.status === "disabled" ||
+      providerSnapshot.availability === "unavailable"
+    ) {
       return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
     }
     driver = providerSnapshot.driver;
     supportedRuntimeModes = providerSnapshot.supportedRuntimeModes;
-    if (modelSelection.instanceId === PI_INSTANCE_ID) {
-      const piUsable =
-        providerSnapshot.driver === PI_DRIVER &&
-        providerSnapshot.enabled &&
-        providerSnapshot.availability !== "unavailable" &&
-        providerSnapshot.models.some((candidate) => candidate.slug !== "default");
-      if (!piUsable) {
-        return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
-      }
-    }
-  } else {
-    if (settings === undefined) {
+    if (modelSelection.instanceId === PI_INSTANCE_ID && driver !== PI_DRIVER) {
       return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
     }
-    driver = settings.providerInstances[modelSelection.instanceId]?.driver ?? null;
+  } else {
+    if (configuredInstance === undefined) {
+      return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
+    }
+    driver = configuredInstance.driver ?? null;
     if (driver === null) {
       return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
     }

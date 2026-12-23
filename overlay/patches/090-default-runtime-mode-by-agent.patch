@@ -83,7 +83,7 @@ index 0f873698..419f727d 100644
              }),
            );
 diff --git a/apps/server/src/serverRuntimeStartup.ts b/apps/server/src/serverRuntimeStartup.ts
-index 55abaef6..3c96affe 100644
+index 99961da4..13847aa5 100644
 --- a/apps/server/src/serverRuntimeStartup.ts
 +++ b/apps/server/src/serverRuntimeStartup.ts
 @@ -3,13 +3,16 @@ import {
@@ -412,27 +412,29 @@ index c0b7e737..b3bacf19 100644
                                            />
                                          ),
 diff --git a/apps/web/src/components/ComposerContextPermissions.tsx b/apps/web/src/components/ComposerContextPermissions.tsx
-index deaa5966..028beba0 100644
+index deaa5966..bb790fd9 100644
 --- a/apps/web/src/components/ComposerContextPermissions.tsx
 +++ b/apps/web/src/components/ComposerContextPermissions.tsx
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,6 @@
  import type { EnvironmentId, RuntimeMode } from "@t3tools/contracts";
  import { useAtomValue } from "@effect/atom-react";
 -import { T, useGT, useMessages } from "gt-react";
 +import { T, useGT, useLocale, useMessages } from "gt-react";
-+import { ShieldIcon } from "lucide-react";
  
  import { shortcutLabelForCommand } from "../keybindings";
  import { useManagedPolicy } from "../state/managedPolicy";
-@@ -9,6 +10,7 @@ import { ComposerControl } from "./chat/ComposerControl";
+@@ -9,7 +9,10 @@ import { ComposerControl } from "./chat/ComposerControl";
  import { ComposerPermissionsSection } from "./chat/ComposerFooterControls";
  import { useComposerMenuProps } from "./chat/composerEventScope";
  import {
++  FOLLOW_AGENT_PERMISSION_ICON,
 +  type FanoutPermissionEntry,
    resolveCompatibleRuntimeMode,
++  resolveFollowAgentPermissionCopy,
    resolveRuntimeModeOptions,
    runtimeModeConfig,
-@@ -21,22 +23,27 @@ export function ComposerContextPermissions(props: {
+ } from "./chat/runtimeModeConfig";
+@@ -21,22 +24,26 @@ export function ComposerContextPermissions(props: {
    environmentId: EnvironmentId | null;
    runtimeMode: RuntimeMode;
    supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined;
@@ -441,14 +443,13 @@ index deaa5966..028beba0 100644
  }) {
    const gt = useGT();
 +  const locale = useLocale();
-+  const isZh = locale.toLowerCase().startsWith("zh");
    const messages = useMessages();
    const shortcutLabel = shortcutLabelForCommand(
      useAtomValue(primaryServerKeybindingsAtom),
      "composer.mode",
    );
 +  const hasMixedFanout = (props.fanoutPerAgentPermissions?.length ?? 0) > 0;
-+  const followAgentLabel = isZh ? "跟随智能体" : "Follow agent";
++  const followAgentCopy = resolveFollowAgentPermissionCopy(locale);
    const { mode, modes } = resolveCompatibleRuntimeMode(
      props.runtimeMode,
      props.supportedRuntimeModes,
@@ -457,8 +458,8 @@ index deaa5966..028beba0 100644
    const composerMenuProps = useComposerMenuProps();
 -  const { icon: Icon } = runtimeModeConfig[mode];
 -  const label = messages(runtimeModeConfig[mode].label);
-+  const Icon = hasMixedFanout ? ShieldIcon : runtimeModeConfig[mode].icon;
-+  const label = hasMixedFanout ? followAgentLabel : messages(runtimeModeConfig[mode].label);
++  const Icon = hasMixedFanout ? FOLLOW_AGENT_PERMISSION_ICON : runtimeModeConfig[mode].icon;
++  const label = hasMixedFanout ? followAgentCopy.label : messages(runtimeModeConfig[mode].label);
    return (
      <Menu>
        <Tooltip>
@@ -598,32 +599,34 @@ index 9fea6b8f..cf945d7a 100644
              hidden={composerControlsHidden || hiddenRestingBlockIds.length === 0}
              // Permissions join the overflow only when their normal home is in it.
 diff --git a/apps/web/src/components/chat/ComposerFooterControls.tsx b/apps/web/src/components/chat/ComposerFooterControls.tsx
-index 1df9cdbd..43d3f5d0 100644
+index 1df9cdbd..3ca061e7 100644
 --- a/apps/web/src/components/chat/ComposerFooterControls.tsx
 +++ b/apps/web/src/components/chat/ComposerFooterControls.tsx
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,6 @@
  import type { ModelSelection, ProviderInstanceId, RuntimeMode } from "@t3tools/contracts";
  import { createModelSelection } from "@t3tools/shared/model";
 -import { T, useGT, useMessages } from "gt-react";
 +import { T, useGT, useLocale, useMessages } from "gt-react";
-+import { ShieldIcon } from "lucide-react";
  import { type ComponentProps, memo, useId, useRef, useState } from "react";
  
  import { Menu as MenuPrimitive } from "@base-ui/react/menu";
-@@ -11,7 +12,11 @@ import { focusRequestedPermission, useComposerMenuProps } from "./composerEventS
+@@ -11,7 +11,14 @@ import { focusRequestedPermission, useComposerMenuProps } from "./composerEventS
  import { ComposerPrimaryActions } from "./ComposerPrimaryActions";
  import { resolveModelPickerSelectedModel } from "./ModelPickerContent";
  import { ProviderModelPicker } from "./ProviderModelPicker";
 -import { resolveRuntimeModeOption, runtimeModeConfig } from "./runtimeModeConfig";
 +import {
++  FOLLOW_AGENT_PERMISSION_ICON,
 +  type FanoutPermissionEntry,
++  formatFanoutPermissionSummary,
++  resolveFollowAgentPermissionCopy,
 +  resolveRuntimeModeOption,
 +  runtimeModeConfig,
 +} from "./runtimeModeConfig";
  import { useComposerMenuState } from "./useComposerMenuState";
  
  export type RuntimeModeOption = {
-@@ -21,6 +26,7 @@ export type RuntimeModeOption = {
+@@ -21,6 +28,7 @@ export type RuntimeModeOption = {
  export const ComposerFooterModeControls = memo(function ComposerFooterModeControls(props: {
    runtimeMode: RuntimeMode;
    runtimeModeOptions: ReadonlyArray<RuntimeModeOption>;
@@ -631,12 +634,11 @@ index 1df9cdbd..43d3f5d0 100644
    size?: "sm" | "xs";
    hidden?: boolean;
    /** How the permissions chip shows: hidden while the thread matches the user's default. */
-@@ -30,21 +36,35 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
+@@ -30,21 +38,30 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
    onRuntimeModeChange: (mode: RuntimeMode) => void;
  }) {
    const gt = useGT();
 +  const locale = useLocale();
-+  const isZh = locale.toLowerCase().startsWith("zh");
    const messages = useMessages();
    const size = props.size ?? "sm";
    const accessDisplay = props.accessDisplay ?? "label";
@@ -644,12 +646,8 @@ index 1df9cdbd..43d3f5d0 100644
    const [open, setOpen] = useComposerMenuState(props.hidden);
    const permissionsChipRef = useRef<HTMLButtonElement>(null);
 +  const hasMixedFanout = (props.fanoutPerAgentPermissions?.length ?? 0) > 0;
-+  const followAgentLabel = isZh ? "跟随智能体" : "Follow agent";
-+  const fanoutSummary = hasMixedFanout
-+    ? props.fanoutPerAgentPermissions!
-+        .map((item) => `${item.label}: ${messages(runtimeModeConfig[item.mode].label)}`)
-+        .join(" · ")
-+    : "";
++  const followAgentCopy = resolveFollowAgentPermissionCopy(locale);
++  const fanoutSummary = formatFanoutPermissionSummary(props.fanoutPerAgentPermissions, messages);
    const runtimeModeOption =
      props.runtimeModeOptions.find((option) => option.mode === props.runtimeMode) ??
      resolveRuntimeModeOption("approval-required", messages);
@@ -659,11 +657,11 @@ index 1df9cdbd..43d3f5d0 100644
 -    mode: runtimeModeOption.label,
 -    description: runtimeModeOption.description,
 -  });
-+  const RuntimeModeIcon = hasMixedFanout ? ShieldIcon : runtimeModeOption.icon;
-+  const triggerLabel = hasMixedFanout ? followAgentLabel : runtimeModeOption.label;
++  const RuntimeModeIcon = hasMixedFanout ? FOLLOW_AGENT_PERMISSION_ICON : runtimeModeOption.icon;
++  const triggerLabel = hasMixedFanout ? followAgentCopy.label : runtimeModeOption.label;
 +  const permissionsTooltip = hasMixedFanout
 +    ? gt("Permissions: {mode}. {description}", {
-+        mode: followAgentLabel,
++        mode: followAgentCopy.label,
 +        description: fanoutSummary,
 +      })
 +    : gt("Permissions: {mode}. {description}", {
@@ -673,7 +671,7 @@ index 1df9cdbd..43d3f5d0 100644
    const permissionsChip = (
      <Menu
        open={open}
-@@ -64,7 +84,7 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
+@@ -64,7 +81,7 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
                    size={size}
                    // Mirrors the model trigger's trailing pe-1 so the gaps on both sides of the chip match.
                    className="ps-1.5"
@@ -682,7 +680,7 @@ index 1df9cdbd..43d3f5d0 100644
                  />
                }
              />
-@@ -80,7 +100,7 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
+@@ -80,7 +97,7 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
              data-composer-control-label
              className={accessDisplay === "icon" ? "sr-only" : undefined}
            >
@@ -691,7 +689,7 @@ index 1df9cdbd..43d3f5d0 100644
            </span>
          </TooltipTrigger>
          <TooltipPopup side="top">{permissionsTooltip}</TooltipPopup>
-@@ -89,6 +109,7 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
+@@ -89,6 +106,7 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
          <ComposerPermissionsSection
            runtimeMode={props.runtimeMode}
            runtimeModeOptions={props.runtimeModeOptions}
@@ -699,7 +697,7 @@ index 1df9cdbd..43d3f5d0 100644
            onRuntimeModeChange={props.onRuntimeModeChange}
          />
        </MenuPopup>
-@@ -107,16 +128,27 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
+@@ -107,16 +125,22 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
  export function ComposerPermissionsSection(props: {
    runtimeMode: RuntimeMode;
    runtimeModeOptions: ReadonlyArray<RuntimeModeOption>;
@@ -708,17 +706,12 @@ index 1df9cdbd..43d3f5d0 100644
  }) {
    const gt = useGT();
 +  const locale = useLocale();
-+  const isZh = locale.toLowerCase().startsWith("zh");
    const messages = useMessages();
    // Hover or keyboard focus previews a mode's name and description before a pick.
    const [previewMode, setPreviewMode] = useState<RuntimeMode | null>(null);
 +  const hasMixedFanout = (props.fanoutPerAgentPermissions?.length ?? 0) > 0;
-+  const followAgentLabel = isZh ? "跟随智能体" : "Follow agent";
-+  const fanoutSummary = hasMixedFanout
-+    ? props.fanoutPerAgentPermissions!
-+        .map((item) => `${item.label}: ${messages(runtimeModeConfig[item.mode].label)}`)
-+        .join(" · ")
-+    : "";
++  const followAgentCopy = resolveFollowAgentPermissionCopy(locale);
++  const fanoutSummary = formatFanoutPermissionSummary(props.fanoutPerAgentPermissions, messages);
    const shownMode = previewMode ?? props.runtimeMode;
    const shown =
      props.runtimeModeOptions.find((option) => option.mode === shownMode) ??
@@ -727,7 +720,7 @@ index 1df9cdbd..43d3f5d0 100644
    const descriptionId = useId();
    return (
      <div data-composer-permissions className="grid w-72 gap-1.5 px-2 py-1.5">
-@@ -125,9 +157,13 @@ export function ComposerPermissionsSection(props: {
+@@ -125,9 +149,13 @@ export function ComposerPermissionsSection(props: {
        </div>
        <MenuPrimitive.RadioGroup
          aria-label={gt("Permissions")}
@@ -744,7 +737,7 @@ index 1df9cdbd..43d3f5d0 100644
          }}
          className="flex rounded-lg bg-input/40 p-0.5"
          // Menus navigate with Up/Down only; the row reads horizontally, so Left/Right move too.
-@@ -175,16 +211,16 @@ export function ComposerPermissionsSection(props: {
+@@ -175,16 +203,16 @@ export function ComposerPermissionsSection(props: {
        <div className="grid gap-0.5" aria-hidden="true">
          <span
            className={
@@ -755,7 +748,7 @@ index 1df9cdbd..43d3f5d0 100644
            }
          >
 -          {shown.label}
-+          {showingMixedSummary ? followAgentLabel : shown.label}
++          {showingMixedSummary ? followAgentCopy.label : shown.label}
          </span>
          {/* Two lines reserved so the menu does not shift while you preview modes. */}
          <span className="min-h-8 text-muted-foreground text-xs leading-4">
@@ -765,29 +758,31 @@ index 1df9cdbd..43d3f5d0 100644
        </div>
      </div>
 diff --git a/apps/web/src/components/chat/ComposerModelEffort.tsx b/apps/web/src/components/chat/ComposerModelEffort.tsx
-index 1d0227c0..0e15ba6d 100644
+index 1d0227c0..1a50128f 100644
 --- a/apps/web/src/components/chat/ComposerModelEffort.tsx
 +++ b/apps/web/src/components/chat/ComposerModelEffort.tsx
-@@ -7,8 +7,8 @@ import {
+@@ -7,7 +7,7 @@ import {
  import type { ProviderOptionDescriptor, RuntimeMode } from "@t3tools/contracts";
  import type { EffortDisplay } from "@t3tools/contracts/settings";
  import { getProviderOptionCurrentLabel } from "@t3tools/shared/model";
 -import { msg, T, useGT, useMessages } from "gt-react";
--import { CheckIcon, ChevronRightIcon, ChevronUpIcon, WorkflowIcon } from "lucide-react";
 +import { msg, T, useGT, useLocale, useMessages } from "gt-react";
-+import { CheckIcon, ChevronRightIcon, ChevronUpIcon, ShieldIcon, WorkflowIcon } from "lucide-react";
+ import { CheckIcon, ChevronRightIcon, ChevronUpIcon, WorkflowIcon } from "lucide-react";
  import { type KeyboardEvent, type ReactNode, use, useRef, useState } from "react";
  
- import { m, type MessageResolver } from "~/i18n/messages";
-@@ -25,6 +25,7 @@ import { Switch } from "../ui/switch";
+@@ -25,6 +25,11 @@ import { Switch } from "../ui/switch";
  import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
  import type { ComposerControlSize } from "./ComposerControl";
  import { ComposerPermissionsSection, type RuntimeModeOption } from "./ComposerFooterControls";
-+import type { FanoutPermissionEntry } from "./runtimeModeConfig";
++import {
++  FOLLOW_AGENT_PERMISSION_ICON,
++  type FanoutPermissionEntry,
++  resolveFollowAgentPermissionCopy,
++} from "./runtimeModeConfig";
  import { composerFloatingLayerProps, focusCheckedPermission } from "./composerEventScope";
  import { EffortGlyph, FastBolt, resolveEffortGlyph } from "./EffortGlyph";
  import { DockedPickerContext } from "./ProviderModelPicker";
-@@ -666,13 +667,19 @@ function UltracodeControl(props: { traits: TraitsSelectionInput }) {
+@@ -666,13 +671,18 @@ function UltracodeControl(props: { traits: TraitsSelectionInput }) {
  function PermissionsMenu(props: {
    runtimeMode: RuntimeMode;
    options: ReadonlyArray<RuntimeModeOption>;
@@ -796,20 +791,19 @@ index 1d0227c0..0e15ba6d 100644
  }) {
    const gt = useGT();
 +  const locale = useLocale();
-+  const isZh = locale.toLowerCase().startsWith("zh");
    const triggerRef = useRef<HTMLButtonElement>(null);
 +  const hasMixedFanout = (props.fanoutPerAgentPermissions?.length ?? 0) > 0;
-+  const followAgentLabel = isZh ? "跟随智能体" : "Follow agent";
++  const followAgentCopy = resolveFollowAgentPermissionCopy(locale);
    const current = props.options.find((option) => option.mode === props.runtimeMode);
 -  if (!current) return null;
 -  const CurrentIcon = current.icon;
 +  if (!current && !hasMixedFanout) return null;
-+  const CurrentIcon = hasMixedFanout ? ShieldIcon : current!.icon;
-+  const label = hasMixedFanout ? followAgentLabel : current!.label;
++  const CurrentIcon = hasMixedFanout ? FOLLOW_AGENT_PERMISSION_ICON : current!.icon;
++  const label = hasMixedFanout ? followAgentCopy.label : current!.label;
    return (
      <Menu
        onOpenChangeComplete={(open) => {
-@@ -685,19 +692,20 @@ function PermissionsMenu(props: {
+@@ -685,19 +695,20 @@ function PermissionsMenu(props: {
              ref={triggerRef}
              type="button"
              data-composer-permissions-trigger
@@ -832,7 +826,7 @@ index 1d0227c0..0e15ba6d 100644
            onRuntimeModeChange={props.onChange}
          />
        </MenuPopup>
-@@ -710,6 +718,7 @@ export function ComposerPickerFooter(props: {
+@@ -710,6 +721,7 @@ export function ComposerPickerFooter(props: {
    traits: TraitsSelectionInput | null;
    runtimeMode: RuntimeMode;
    runtimeModeOptions: ReadonlyArray<RuntimeModeOption>;
@@ -840,7 +834,7 @@ index 1d0227c0..0e15ba6d 100644
    onRuntimeModeChange: (mode: RuntimeMode) => void;
  }) {
    return (
-@@ -719,6 +728,7 @@ export function ComposerPickerFooter(props: {
+@@ -719,6 +731,7 @@ export function ComposerPickerFooter(props: {
        <PermissionsMenu
          runtimeMode={props.runtimeMode}
          options={props.runtimeModeOptions}
@@ -849,10 +843,18 @@ index 1d0227c0..0e15ba6d 100644
        />
      </div>
 diff --git a/apps/web/src/components/chat/runtimeModeConfig.ts b/apps/web/src/components/chat/runtimeModeConfig.ts
-index b4f77f2c..249c31a4 100644
+index b4f77f2c..47343455 100644
 --- a/apps/web/src/components/chat/runtimeModeConfig.ts
 +++ b/apps/web/src/components/chat/runtimeModeConfig.ts
-@@ -39,7 +39,11 @@ export const runtimeModeConfig: Record<
+@@ -7,6 +7,7 @@ import {
+   LockIcon,
+   PenLineIcon,
+   ShieldCheckIcon,
++  ShieldIcon,
+   ShieldOffIcon,
+ } from "lucide-react";
+ 
+@@ -39,7 +40,36 @@ export const runtimeModeConfig: Record<
  
  export const runtimeModeOptions = Object.keys(runtimeModeConfig) as RuntimeMode[];
  
@@ -860,6 +862,31 @@ index b4f77f2c..249c31a4 100644
 +export interface FanoutPermissionEntry {
 +  readonly label: string;
 +  readonly mode: RuntimeMode;
++}
++
++export const FOLLOW_AGENT_PERMISSION_ICON: LucideIcon = ShieldIcon;
++
++export function resolveFollowAgentPermissionCopy(locale: string): {
++  readonly label: string;
++  readonly description: string;
++} {
++  const isZh = locale.toLowerCase().startsWith("zh");
++  return {
++    label: isZh ? "跟随智能体" : "Follow agent",
++    description: isZh
++      ? "内置小瞳默认完全访问，其他支持的智能体默认自动。"
++      : "Built-in Xiaotong uses full access; other supported agents use Auto.",
++  };
++}
++
++export function formatFanoutPermissionSummary(
++  entries: ReadonlyArray<FanoutPermissionEntry> | undefined,
++  resolve: MessageResolver = m,
++): string {
++  if (!entries || entries.length === 0) return "";
++  return entries
++    .map((item) => `${item.label}: ${resolve(runtimeModeConfig[item.mode].label)}`)
++    .join(" · ");
 +}
 +
  export function resolveCompatibleRuntimeMode(
@@ -1020,20 +1047,33 @@ index 3aeb80f1..731abb17 100644
        ...input,
      });
 diff --git a/apps/web/src/components/settings/ProjectDefaultsSettings.tsx b/apps/web/src/components/settings/ProjectDefaultsSettings.tsx
-index 18461f3c..2e57c0c7 100644
+index 18461f3c..72daebae 100644
 --- a/apps/web/src/components/settings/ProjectDefaultsSettings.tsx
 +++ b/apps/web/src/components/settings/ProjectDefaultsSettings.tsx
-@@ -8,7 +8,8 @@ import {
+@@ -8,7 +8,7 @@ import {
  import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
  import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
  import { useNavigate } from "@tanstack/react-router";
 -import { T, useGT, useMessages } from "gt-react";
 +import { T, useGT, useLocale, useMessages } from "gt-react";
-+import { ShieldIcon } from "lucide-react";
  
  import { useClientSettings } from "../../hooks/useSettings";
  import {
-@@ -46,6 +47,7 @@ import {
+@@ -21,7 +21,12 @@ import { firstManagedDenial } from "../../state/managedPolicy";
+ import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
+ import { resolveEnvModeLabel, WORKTREE_SUBMODULES_LABELS } from "../BranchToolbar.logic";
+ import { ProviderModelPicker } from "../chat/ProviderModelPicker";
+-import { runtimeModeConfig, runtimeModeOptions } from "../chat/runtimeModeConfig";
++import {
++  FOLLOW_AGENT_PERMISSION_ICON,
++  resolveFollowAgentPermissionCopy,
++  runtimeModeConfig,
++  runtimeModeOptions,
++} from "../chat/runtimeModeConfig";
+ import { PULL_REQUEST_MERGE_METHOD_LABELS } from "../pullRequest/pullRequestDetail.logic";
+ import { TraitsPicker } from "../chat/TraitsPicker";
+ import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+@@ -46,6 +51,7 @@ import {
  } from "./useScopedSettings";
  
  const WORKTREE_SUBMODULES_OPTIONS = ["recursive", "top-level", "none"] as const;
@@ -1041,32 +1081,29 @@ index 18461f3c..2e57c0c7 100644
  function isWorktreeSubmodules(value: string | null): value is WorktreeSubmodules {
    return value !== null && (WORKTREE_SUBMODULES_OPTIONS as readonly string[]).includes(value);
  }
-@@ -54,6 +56,12 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
+@@ -54,6 +60,9 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
    const developerFeatures = useDesktopDeveloperFeatures();
    const searchableSetting = useSearchableSetting();
    const gt = useGT();
 +  const locale = useLocale();
-+  const isZh = locale.toLowerCase().startsWith("zh");
-+  const followAgentLabel = isZh ? "跟随智能体" : "Follow agent";
-+  const followAgentDescription = isZh
-+    ? "内置小瞳默认完全访问，其他支持的智能体默认自动。"
-+    : "Built-in Xiaotong uses full access; other supported agents use Auto.";
++  const followAgentCopy = resolveFollowAgentPermissionCopy(locale);
++  const FollowAgentIcon = FOLLOW_AGENT_PERMISSION_ICON;
    const m = useMessages();
    const { scope, target, targets, connectedEnvironments } = useSettingsScope();
    const settings = useScopedSettings();
-@@ -108,7 +116,10 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
+@@ -108,7 +117,10 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
      fallbackSelection?.model,
    );
    const mixedPermissions = useScopedSettingsMixed(["defaultRuntimeMode"]);
 -  const PermissionIcon = runtimeModeConfig[settings.defaultRuntimeMode].icon;
 +  const PermissionIcon =
 +    settings.defaultRuntimeMode === null
-+      ? ShieldIcon
++      ? FollowAgentIcon
 +      : runtimeModeConfig[settings.defaultRuntimeMode].icon;
    const mixedWorkspace = useScopedSettingsMixed(["defaultThreadEnvMode"]);
    const mixedAutoPull = useScopedSettingsMixed(["defaultAutoPull"]);
    const mixedAgentCredits = useScopedSettingsMixed(["removeAgentCreditsOnMerge"]);
-@@ -386,6 +397,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
+@@ -386,6 +398,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
                  : gt("Default permissions for new threads. Projects can override them.")
              }
              resetAction={
@@ -1074,7 +1111,7 @@ index 18461f3c..2e57c0c7 100644
                settings.defaultRuntimeMode !== DEFAULT_SERVER_SETTINGS.defaultRuntimeMode ? (
                  <SettingResetButton
                    ariaLabel={gt("Reset default permissions to default")}
-@@ -399,9 +411,17 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
+@@ -399,9 +412,17 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
              }
              control={
                <Select
@@ -1094,13 +1131,13 @@ index 18461f3c..2e57c0c7 100644
                  }}
                >
                  <SelectTrigger size="sm" aria-label={gt("Default permissions")}>
-@@ -411,10 +431,23 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
+@@ -411,10 +432,23 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
                    <SelectValue>
                      {mixedPermissions
                        ? gt("Mixed", { $context: "values differ across targets" })
 -                      : m(runtimeModeConfig[settings.defaultRuntimeMode].label)}
 +                      : settings.defaultRuntimeMode === null
-+                        ? followAgentLabel
++                        ? followAgentCopy.label
 +                        : m(runtimeModeConfig[settings.defaultRuntimeMode].label)}
                    </SelectValue>
                  </SelectTrigger>
@@ -1108,11 +1145,11 @@ index 18461f3c..2e57c0c7 100644
 +                  <SelectItem value={FOLLOW_AGENT_RUNTIME_MODE} className="min-w-64">
 +                    <div className="grid gap-0.5">
 +                      <span className="inline-flex items-center gap-1.5 font-medium">
-+                        <ShieldIcon className="size-3.5 shrink-0 text-muted-foreground" />
-+                        {followAgentLabel}
++                        <FollowAgentIcon className="size-3.5 shrink-0 text-muted-foreground" />
++                        {followAgentCopy.label}
 +                      </span>
 +                      <span className="text-xs leading-4 text-muted-foreground">
-+                        {followAgentDescription}
++                        {followAgentCopy.description}
 +                      </span>
 +                    </div>
 +                  </SelectItem>
@@ -1395,7 +1432,7 @@ index a148be9a..1a437b43 100644
  export { PI_PROVIDER, PiAdapterV2Driver, type PiAdapterV2DriverEnv } from "./server/adapter.ts";
 +export { PI_SUPPORTED_RUNTIME_MODES } from "./server/status.ts";
 diff --git a/packages/provider-pi/src/server/status.ts b/packages/provider-pi/src/server/status.ts
-index 2746c8e6..7e88d096 100644
+index 770fcff6..7ea87359 100644
 --- a/packages/provider-pi/src/server/status.ts
 +++ b/packages/provider-pi/src/server/status.ts
 @@ -51,10 +51,16 @@ import {
