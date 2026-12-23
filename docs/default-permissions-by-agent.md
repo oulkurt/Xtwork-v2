@@ -1,0 +1,27 @@
+# 新建对话默认权限按智能体分档
+
+## 概述
+
+小瞳 Work 对新建对话默认权限（`defaultRuntimeMode`）采用「跟随智能体（`null`）」作为默认配置，由 `@t3tools/contracts` 中的单一真源 `resolveDefaultRuntimeModeForAgent` 按实际智能体原生权限能力解析，不新增自定义分类器、待办白名单或改写既有审批机制。
+
+## 权限解析规则
+
+- **内置小瞳（`xtworkPi` 且服务端核验 `driver === "pi"`）**：普通新对话（含无项目与项目对话）及首次创建的无 IM 绑定本地总领航员默认使用 `full-access`。未知 `driver`、外部 `pi` 实例或同名模型不会误判为内置小瞳。
+- **其他支持 `auto` 的智能体（如 Codex、Claude、Cursor、OpenCode、Grok、Fx）**：默认使用原生 `auto`（例如 Codex 在 `turn/start` 中对应 `approvalPolicy: "on-request"`、`approvalsReviewer: "auto_review"`、`sandboxPolicy: { type: "workspaceWrite" }`）。
+- **其余不支持 `auto` 的外部智能体（如外部 `pi`、Antigravity、Kiro、Muse）**：回落到各自支持的保守兼容模式 `approval-required`。
+- **不自动越级与上限约束**：若外部实例不支持目标低权限档或处于组织 `limits.maxRuntimeMode` 上限之下，解析结果绝不会越过目标档或组织上限提升权限。
+- **保持不变的边界**：手动选过的权限、已有具体权限的会话或草稿、只读会话、旧版历史导入、分叉对话、远程 IM、团队频道、领航员 `open-thread`/`reset-session`/@提及、被委派工作线程以及无人值守定时任务的既有约束均不提高。
+
+## 关键交互与实现落点
+
+- **协议与解析真源**：[090-default-runtime-mode-by-agent.patch](../overlay/patches/090-default-runtime-mode-by-agent.patch) 在 `packages/contracts/src/providerPolicy.ts` 与 `packages/contracts/src/settings.ts` 提供 `isBuiltInXtworkAssistant`、`resolveDefaultRuntimeModeForAgent`、`resolveFanoutPreviewRuntimeMode`、`resolveDraftEffectiveRuntimeMode`，并将 `ServerSettings.defaultRuntimeMode` 默认值调整为 `null`（同时兼容旧配置中已保存的具体模式）。
+- **未发送前切换与多模型扇出**：新建草稿默认不固化 `runtimeMode`（为 `null`），发送前切换智能体实时按当前目标解析默认权限；多模型扇出在 `useMultipleModelSend` 中按每个目标分别解析默认权限，混合权限且未手动覆盖时在权限入口以「跟随智能体」展示各目标实际权限，手选任意权限后立即覆盖优先。
+- **首次本地领航员与引导交接**：[XtworkImService.ts](../overlay/files/apps/server/src/im/XtworkImService.ts) 保留 `ensureLeaderDesktopThread` 默认 `approval-required` 给所有共享调用方，仅 `POST /api/xtwork/im/leaders/primary` 在核验无 IM 绑定、读取设置/绑定/提供方均成功且尊重项目显式默认与组织上限后传入解析结果；[ChiefNavigatorOnboardingGate.tsx](../overlay/files/apps/web/src/components/leader/ChiefNavigatorOnboardingGate.tsx) 与 [XtworkOnboardingScreen.tsx](../overlay/files/apps/web/src/components/onboarding/XtworkOnboardingScreen.tsx) 复用引导页已选模型透传给首领航员创建接口，使仅外部 Codex 可选时首条消息按 `auto` 发送。
+- **单智能体权限入口与设置页**：当普通模式隐藏模型选择器（`showModelPicker === false`）且未显示底部上下文条时，`ComposerControlsBar` 保留权限芯片菜单供调整权限；设置页 `ProjectDefaultsSettings` 新增「跟随智能体 / Follow agent」选项，点击重置返回 `null`。
+
+## 回归测试
+
+- 契约与矩阵单测：[xtworkDefaultRuntimeMode.test.ts](../overlay/files/packages/contracts/src/xtworkDefaultRuntimeMode.test.ts)
+- 服务端首次领航员与 fail-closed 测试：[XtworkPrimaryLeaderRuntimeMode.test.ts](../overlay/files/apps/server/src/im/XtworkPrimaryLeaderRuntimeMode.test.ts)
+- 单智能体权限入口与多模型扇出浏览器测试：[xtworkDefaultRuntimeMode.browser.test.tsx](../overlay/files/apps/web/src/components/chat/xtworkDefaultRuntimeMode.browser.test.tsx)
+- 设置页「跟随智能体」与重置浏览器测试：[xtworkDefaultPermissions.browser.test.tsx](../overlay/files/apps/web/src/components/settings/xtworkDefaultPermissions.browser.test.tsx)
