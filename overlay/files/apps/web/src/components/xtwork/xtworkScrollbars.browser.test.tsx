@@ -551,3 +551,135 @@ it("renders all 21 ordered search ticks, computes hover snippet lazily, and sele
   expect(selectedGlobal).toEqual([13]);
   unregister();
 });
+
+it("keeps thumb drag responsive under 220 dense search ticks, preserves flex-col-reverse native scrollbars, ignores opt-out animations, and lets textarea double-click pass through", async () => {
+  const selectedTicks: number[] = [];
+
+  await using screen = await render(
+    <div style={{ display: "flex", gap: 20, padding: 16 }}>
+      <div id="dense-scroller" style={{ width: 380, height: 320, overflowY: "auto" }}>
+        <div style={{ height: 6400 }} />
+      </div>
+      <div
+        id="reverse-transcript"
+        style={{
+          width: 240,
+          height: 160,
+          overflowY: "auto",
+          display: "flex",
+          flexDirection: "column-reverse",
+        }}
+      >
+        <div style={{ height: 600 }}>语音转写行</div>
+      </div>
+      <div id="holo-ignore" data-xtwork-scroll="ignore" style={{ width: 120, height: 80 }}>
+        卡面
+      </div>
+      <textarea
+        id="select-textarea"
+        defaultValue={"选中测试文本\n".repeat(60)}
+        style={{ width: 240, height: 140, overflowY: "auto" }}
+      />
+    </div>,
+    { router: false },
+  );
+
+  disposeScrollbars = installXtworkScrollbars(document, { forceMode: "classic" });
+  const denseScroller = screen.container.querySelector<HTMLElement>("#dense-scroller")!;
+  const unregister = registerScrollProvider(denseScroller, {
+    getSearchTicks: () =>
+      Array.from({ length: 220 }, (_, i) => ({
+        id: `dense-${i}`,
+        ratio: i / 219,
+        active: i === 0,
+        matchIndex: i,
+      })),
+    onSelectSearchTick: (tick, localIdx) => {
+      selectedTicks.push(typeof tick.matchIndex === "number" ? tick.matchIndex : localIdx);
+    },
+  });
+  await waitFrames(8);
+
+  const denseTrack = Array.from(
+    document.querySelectorAll<HTMLElement>('.xtwork-sb-track[data-axis="y"]'),
+  ).find((el) => {
+    const r = el.getBoundingClientRect();
+    const sr = denseScroller.getBoundingClientRect();
+    return Math.abs(r.right - sr.right) <= 4 && Math.abs(r.top - sr.top) <= 4;
+  })!;
+  const thumb = denseTrack.querySelector<HTMLElement>(".xtwork-sb-thumb")!;
+  const thumbRect = thumb.getBoundingClientRect();
+
+  denseScroller.dispatchEvent(
+    new PointerEvent("pointerdown", {
+      button: 0,
+      buttons: 1,
+      bubbles: true,
+      cancelable: true,
+      pointerId: 41,
+      clientX: thumbRect.left + thumbRect.width / 2,
+      clientY: thumbRect.top + thumbRect.height / 2,
+      pointerType: "mouse",
+    }),
+  );
+  window.dispatchEvent(
+    new PointerEvent("pointermove", {
+      button: 0,
+      buttons: 1,
+      bubbles: true,
+      pointerId: 41,
+      clientX: thumbRect.left + thumbRect.width / 2,
+      clientY: thumbRect.top + 160,
+      pointerType: "mouse",
+    }),
+  );
+  window.dispatchEvent(
+    new PointerEvent("pointerup", {
+      button: 0,
+      buttons: 0,
+      bubbles: true,
+      pointerId: 41,
+      clientX: thumbRect.left + thumbRect.width / 2,
+      clientY: thumbRect.top + 160,
+      pointerType: "mouse",
+    }),
+  );
+  await waitFrames(4);
+
+  expect(selectedTicks).toEqual([]);
+  expect(denseScroller.scrollTop).toBeGreaterThan(1000);
+
+  const reverseBox = screen.container.querySelector<HTMLElement>("#reverse-transcript")!;
+  expect(reverseBox.getAttribute("data-xtwork-scroll")).not.toBe("managed");
+
+  const textarea = screen.container.querySelector<HTMLTextAreaElement>("#select-textarea")!;
+  const taRect = textarea.getBoundingClientRect();
+  const dblDown = new PointerEvent("pointerdown", {
+    button: 0,
+    buttons: 1,
+    detail: 2,
+    bubbles: true,
+    cancelable: true,
+    pointerId: 42,
+    clientX: taRect.right - 3,
+    clientY: taRect.top + 18,
+    pointerType: "mouse",
+  });
+  textarea.dispatchEvent(dblDown);
+  expect(dblDown.defaultPrevented).toBe(false);
+
+  await waitFrames(16);
+  const holoIgnore = screen.container.querySelector<HTMLElement>("#holo-ignore")!;
+  let ignoredFrames = 0;
+  const origRaf = window.requestAnimationFrame.bind(window);
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+    ignoredFrames += 1;
+    return origRaf(cb);
+  }) as typeof window.requestAnimationFrame;
+  holoIgnore.style.transform = "rotateX(4deg) rotateY(-3deg)";
+  await new Promise((r) => setTimeout(r, 120));
+  window.requestAnimationFrame = origRaf;
+  expect(ignoredFrames).toBe(0);
+
+  unregister();
+});

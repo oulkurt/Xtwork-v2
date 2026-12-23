@@ -154,6 +154,7 @@ function hasScrollableStyle(el, win) {
   if (isExcludedElement(el) || el === el.ownerDocument.documentElement || el === el.ownerDocument.body) return false;
   const style = win.getComputedStyle(el);
   if (style.display === "none" || style.visibility === "hidden") return false;
+  if (style.flexDirection === "column-reverse" || style.flexDirection === "row-reverse") return false;
   if (el.tagName === "TEXTAREA") return style.overflowY !== "hidden" || style.overflowX !== "hidden";
   return isScrollableOverflowValue(style.overflowY) || isScrollableOverflowValue(style.overflowX);
 }
@@ -671,7 +672,11 @@ export function installXtworkScrollbars(doc = document, options = {}) {
             shouldUpdate = true;
           }
         }
-      } else if (m.type === "attributes" && m.target instanceof Element && !m.target.closest('[data-xtwork-scroll-host="true"]')) {
+      } else if (
+        m.type === "attributes" &&
+        m.target instanceof Element &&
+        !m.target.closest('[data-xtwork-scroll-host="true"],[data-xtwork-scroll="ignore"]')
+      ) {
         if (m.attributeName === "hidden" || m.attributeName === "class" || m.attributeName === "style") discoverInSubtree(m.target);
         discoverAncestors(m.target);
         shouldUpdate = true;
@@ -787,6 +792,10 @@ export function installXtworkScrollbars(doc = document, options = {}) {
       }
       const rect = el.getBoundingClientRect();
       const style = win.getComputedStyle(el);
+      if (style.flexDirection === "column-reverse" || style.flexDirection === "row-reverse" || el.scrollTop < 0 || el.scrollLeft < 0) {
+        untrack(el);
+        continue;
+      }
       if (rect.width <= 0 || rect.height <= 0 || el.closest("[inert]") || style.display === "none" || style.visibility === "hidden") {
         snapshots.push({ ctrl, hidden: true });
         continue;
@@ -968,6 +977,15 @@ export function installXtworkScrollbars(doc = document, options = {}) {
       if (interactive && interactive !== ctrl.el && !interactive.contains(ctrl.el)) continue;
 
       const yRect = ctrl.lastYTrackRect;
+      const isTextControl = ctrl.el.tagName === "TEXTAREA" || ctrl.el.isContentEditable;
+      const yHitLeft = isTextControl ? yRect?.left + 1 : yRect?.left - 2;
+      if (yRect && ctrl.lastY?.needed && clientX >= yHitLeft && clientX <= yRect.right + EDGE_INSET && clientY >= yRect.top && clientY <= yRect.bottom) {
+        const pos = clientY - yRect.top;
+        if (pos >= ctrl.lastY.offset - 4 && pos <= ctrl.lastY.offset + ctrl.lastY.renderedLength + 4) {
+          return { kind: "thumb", axis: "y", ctrl, pointerPos: pos };
+        }
+      }
+
       if (yRect && ctrl.ticks.length > 0 && clientX >= yRect.right - 18 && clientX <= yRect.right + 4) {
         const idx = findNearestMarkerIndex(ctrl.ticks, yRect.top, yRect.height, 2, clientY, TICK_HIT_TOLERANCE);
         if (idx >= 0) return { kind: "tick", ctrl, index: idx };
@@ -979,9 +997,9 @@ export function installXtworkScrollbars(doc = document, options = {}) {
         if (idx >= 0) return { kind: "landmark", ctrl, index: idx };
       }
 
-      if (yRect && ctrl.lastY?.needed && clientX >= yRect.left - 2 && clientX <= yRect.right + EDGE_INSET && clientY >= yRect.top && clientY <= yRect.bottom) {
+      if (yRect && ctrl.lastY?.needed && clientX >= yHitLeft && clientX <= yRect.right + EDGE_INSET && clientY >= yRect.top && clientY <= yRect.bottom) {
         const pos = clientY - yRect.top;
-        return { kind: pos >= ctrl.lastY.offset - 4 && pos <= ctrl.lastY.offset + ctrl.lastY.renderedLength + 4 ? "thumb" : "track", axis: "y", ctrl, pointerPos: pos };
+        return { kind: "track", axis: "y", ctrl, pointerPos: pos };
       }
 
       const xRect = ctrl.lastXTrackRect;
@@ -994,7 +1012,7 @@ export function installXtworkScrollbars(doc = document, options = {}) {
   };
 
   const onCapturePointerDown = (event) => {
-    if (event.button !== 0 || isCoarseTouchOnly(win) || isForcedColors(win)) return;
+    if (event.button !== 0 || event.detail > 1 || isCoarseTouchOnly(win) || isForcedColors(win)) return;
     const hit = findHitControllerAndAction(event.clientX, event.clientY, event.target);
     if (!hit) return;
     event.preventDefault();
@@ -1133,8 +1151,16 @@ export function installXtworkScrollbars(doc = document, options = {}) {
       if (inY || inRail || inX) nextHovered = ctrl;
 
       let bestTick = -1;
-      if (inY && ctrl.ticks.length > 0 && ctrl.lastYTrackRect && !passthroughMode) {
-        bestTick = findNearestMarkerIndex(ctrl.ticks, ctrl.lastYTrackRect.top, ctrl.lastYTrackRect.height, 2, pointerY, TICK_HIT_TOLERANCE);
+      const yRect = ctrl.lastYTrackRect;
+      const onThumbBody =
+        yRect !== null &&
+        ctrl.lastY?.needed &&
+        pointerX >= yRect.left - 2 &&
+        pointerX <= yRect.right + EDGE_INSET &&
+        pointerY >= yRect.top + ctrl.lastY.offset - 2 &&
+        pointerY <= yRect.top + ctrl.lastY.offset + ctrl.lastY.renderedLength + 2;
+      if (inY && !onThumbBody && ctrl.ticks.length > 0 && yRect && !passthroughMode) {
+        bestTick = findNearestMarkerIndex(ctrl.ticks, yRect.top, yRect.height, 2, pointerY, TICK_HIT_TOLERANCE);
         if (bestTick >= 0) nextHoveredTick = { ctrl, index: bestTick };
       }
       for (let i = 0; i < ctrl.tickButtons.length; i += 1) {

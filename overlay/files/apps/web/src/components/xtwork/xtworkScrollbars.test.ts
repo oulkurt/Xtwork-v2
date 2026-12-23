@@ -302,4 +302,34 @@ describe("xtworkScrollbars core calculations", () => {
     expect(unloadedTicks[3]!.ratio).toBeGreaterThan(unloadedTicks[2]!.ratio);
     expect(unloadedTicks[4]!.ratio).toBeGreaterThan(unloadedTicks[3]!.ratio);
   });
+
+  it("merges dense search ticks by track pixel bucket without dropping isolated marks or the active match", () => {
+    const denseTopEntries = Array.from({ length: 500 }, (_, i) => ({
+      entryId: `top-${i}`,
+      startIndex: i * 10,
+      count: 10,
+      documentIndex: i,
+    }));
+    const isolatedBottom = {
+      entryId: "bottom-isolated",
+      startIndex: 5000,
+      count: 1,
+      documentIndex: 9999,
+    };
+    const ticks = buildTimelineSearchTicks({
+      entries: [...denseTopEntries, isolatedBottom],
+      documentCount: 10000,
+      rowIndexById: new Map(),
+      rowCount: 100,
+      listState: null,
+      totalHeight: 20000,
+      trackHeight: 400,
+      activeIndex: 17,
+      resolveSnippet: () => null,
+    });
+    expect(ticks.length).toBeLessThanOrEqual(202);
+    expect(ticks.some((tick) => tick.matchIndex === 5000)).toBe(true);
+    const activeTick = ticks.find((tick) => tick.active);
+    expect(activeTick?.matchIndex).toBe(17);
+  });
 });

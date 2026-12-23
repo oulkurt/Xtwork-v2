@@ -218,8 +218,8 @@ export function buildTimelineSearchTicks<T extends TimelineSearchMatchEntryLike>
   readonly rowCount: number;
   readonly listState: LegendListMetricsLike | null | undefined;
   readonly totalHeight: number;
+  readonly trackHeight?: number;
   readonly activeIndex: number;
-  readonly maxTicks?: number;
   readonly resolveSnippet: (
     entry: T,
     occurrence: number,
@@ -333,26 +333,22 @@ export function buildTimelineSearchTicks<T extends TimelineSearchMatchEntryLike>
     return Math.max(0, Math.min(1, (meta.docIdx + subRatio) / totalDocs));
   };
 
-  const maxTicks = Math.max(1, input.maxTicks ?? 300);
-  const totalOccurrences = orderedEntries.reduce((sum, entry) => sum + Math.max(0, entry.count), 0);
-  const stride = totalOccurrences > maxTicks ? totalOccurrences / maxTicks : 1;
-
+  const trackPx = Math.max(1, Math.round(input.trackHeight ?? 400));
+  const bucketResolution = Math.max(1, Math.floor(trackPx / 2));
   const ticks: ScrollSearchTick[] = [];
-  let cursor = 0;
-  let nextSample = 0;
+  const bucketToTickIndex = new Map<number, number>();
 
   for (let metaIndex = 0; metaIndex < loadedMeta.length; metaIndex += 1) {
     const { entry } = loadedMeta[metaIndex]!;
     for (let occ = 0; occ < entry.count; occ += 1) {
       const matchIndex = entry.startIndex + occ;
       const isActive = matchIndex === input.activeIndex;
-      const take = stride <= 1 || isActive || cursor >= nextSample;
-      if (take) {
-        if (cursor >= nextSample) {
-          nextSample = Math.floor(cursor / stride + 1) * stride;
-        }
-        const subRatio = entry.count > 1 ? (occ + 0.5) / entry.count : 0.5;
-        const ratio = resolveEntryRatio(metaIndex, subRatio);
+      const subRatio = entry.count > 1 ? (occ + 0.5) / entry.count : 0.5;
+      const ratio = resolveEntryRatio(metaIndex, subRatio);
+      const bucket = Math.round(ratio * bucketResolution);
+      const existingIdx = bucketToTickIndex.get(bucket);
+      if (existingIdx === undefined) {
+        bucketToTickIndex.set(bucket, ticks.length);
         ticks.push({
           id: `${entry.entryId}:${occ}:${matchIndex}`,
           ratio,
@@ -360,8 +356,15 @@ export function buildTimelineSearchTicks<T extends TimelineSearchMatchEntryLike>
           matchIndex,
           getSnippet: () => input.resolveSnippet(entry, occ, matchIndex),
         });
+      } else if (isActive) {
+        ticks[existingIdx] = {
+          id: `${entry.entryId}:${occ}:${matchIndex}`,
+          ratio,
+          active: true,
+          matchIndex,
+          getSnippet: () => input.resolveSnippet(entry, occ, matchIndex),
+        };
       }
-      cursor += 1;
     }
   }
   return ticks;

@@ -131,7 +131,7 @@ index 54ae776e..fa09dfa7 100644
                    <TerminalSidebarGroup
                      key={terminalGroup.id}
 diff --git a/apps/web/src/components/chat/MessagesTimeline.tsx b/apps/web/src/components/chat/MessagesTimeline.tsx
-index 9f157b74..a7f12e6c 100644
+index 9f157b74..9187f2ef 100644
 --- a/apps/web/src/components/chat/MessagesTimeline.tsx
 +++ b/apps/web/src/components/chat/MessagesTimeline.tsx
 @@ -10,7 +10,12 @@ import { useChatCanvas } from "./ChatCanvasContext";
@@ -173,11 +173,28 @@ index 9f157b74..a7f12e6c 100644
    latestRun,
    announcedRun = null,
    detailBehindShell = false,
-@@ -1249,6 +1265,56 @@ const ConversationTimeline = memo(function ConversationTimeline({
+@@ -1249,6 +1265,73 @@ const ConversationTimeline = memo(function ConversationTimeline({
      </>
    );
  
 +  const smoothTickJumpRef = useRef(false);
++  const landmarkPreviewCacheRef = useRef<{
++    rows: ReadonlyArray<MessagesTimelineRow> | null;
++    byId: Map<
++      string,
++      {
++        readonly userText: string | null;
++        readonly assistantText: string | null;
++        readonly primary: string;
++        readonly secondary: string;
++      }
++    >;
++    previews: ReadonlyArray<{ readonly primary: string; readonly secondary: string }>;
++  }>({
++    rows: null,
++    byId: new Map(),
++    previews: [],
++  });
 +  const timelineScrollStateRef = useRef({
 +    rows,
 +    minimapItems,
@@ -230,7 +247,7 @@ index 9f157b74..a7f12e6c 100644
    const canvas = useChatCanvas();
    const registerTimeline = canvas?.registerTimeline;
    // Stable so the list attaches once per mount, not on every render.
-@@ -1256,6 +1322,138 @@ const ConversationTimeline = memo(function ConversationTimeline({
+@@ -1256,6 +1339,174 @@ const ConversationTimeline = memo(function ConversationTimeline({
      listRef.current = list;
      const scrollNode: HTMLElement | null = list?.getScrollableNode() ?? null;
      registerTimeline?.(scrollNode);
@@ -281,8 +298,9 @@ index 9f157b74..a7f12e6c 100644
 +              rowCount: current.rows.length,
 +              listState: state,
 +              totalHeight,
++              trackHeight: Math.max(1, scrollNode.clientHeight - current.contentInsetEndAdjustment),
 +              activeIndex: current.findActiveIndex,
-+              resolveSnippet: (entry, occ, matchIndex) => {
++              resolveSnippet: (entry, occ) => {
 +                const latest = timelineScrollStateRef.current;
 +                const row = latest.rows.find((candidate) => candidate.id === entry.entryId);
 +                let text = "";
@@ -296,7 +314,7 @@ index 9f157b74..a7f12e6c 100644
 +                }
 +                if (!text) {
 +                  return {
-+                    before: `#${matchIndex + 1} · `,
++                    before: "",
 +                    match: latest.findQuery,
 +                    after: "",
 +                  };
@@ -321,10 +339,45 @@ index 9f157b74..a7f12e6c 100644
 +          getLandmarks: (): readonly ScrollLandmarkItem[] => {
 +            const current = timelineScrollStateRef.current;
 +            if (current.minimapItems.length < 2) return [];
++            const cache = landmarkPreviewCacheRef.current;
++            if (cache.rows !== current.rows) {
++              const nextById = new Map<
++                string,
++                {
++                  readonly userText: string | null;
++                  readonly assistantText: string | null;
++                  readonly primary: string;
++                  readonly secondary: string;
++                }
++              >();
++              const nextPreviews = current.minimapItems.map((item) => {
++                const cached = cache.byId.get(item.id);
++                if (
++                  cached &&
++                  cached.userText === item.userText &&
++                  cached.assistantText === item.assistantText
++                ) {
++                  nextById.set(item.id, cached);
++                  return { primary: cached.primary, secondary: cached.secondary };
++                }
++                const preview = resolveTimelineMinimapPreview(item);
++                const entry = {
++                  userText: item.userText,
++                  assistantText: item.assistantText,
++                  primary: preview?.userText || item.userText || "",
++                  secondary: preview?.assistantText || item.assistantText || "",
++                };
++                nextById.set(item.id, entry);
++                return { primary: entry.primary, secondary: entry.secondary };
++              });
++              cache.rows = current.rows;
++              cache.byId = nextById;
++              cache.previews = nextPreviews;
++            }
 +            const state = listRef.current?.getState?.();
 +            const totalHeight = Math.max(1, state?.contentLength ?? 0, scrollNode.scrollHeight);
-+            return current.minimapItems.map((item) => {
-+              const preview = resolveTimelineMinimapPreview(item);
++            return current.minimapItems.map((item, idx) => {
++              const preview = cache.previews[idx];
 +              const pos = resolveVirtualizedRowTop(
 +                state,
 +                item.rowIndex,
@@ -341,8 +394,8 @@ index 9f157b74..a7f12e6c 100644
 +                  totalHeight,
 +                ),
 +                position: pos,
-+                primary: preview?.userText || item.userText || "",
-+                secondary: preview?.assistantText || item.assistantText || "",
++                primary: preview?.primary ?? item.userText ?? "",
++                secondary: preview?.secondary ?? item.assistantText ?? "",
 +                targetTop: Math.max(0, pos - 24),
 +              };
 +            });
@@ -369,7 +422,7 @@ index 9f157b74..a7f12e6c 100644
      const viewport = scrollNode
        ? attachTimelineViewport(scrollNode, (frame) => {
            const rowId = frame.closest<HTMLElement>("[data-timeline-row-id]")?.dataset.timelineRowId;
-@@ -1301,6 +1499,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
+@@ -1301,6 +1552,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
          cancelAnimationFrame(disclosureRevealFrameRef.current);
          disclosureRevealFrameRef.current = null;
        }
@@ -377,7 +430,7 @@ index 9f157b74..a7f12e6c 100644
        detachViewport?.();
        viewport?.dispose();
        if (viewportRef.current === viewport) viewportRef.current = null;
-@@ -1341,6 +1540,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
+@@ -1341,6 +1593,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
      rowIndex: activeFindMatch ? rows.findIndex((row) => row.id === activeFindMatch.entryId) : -1,
      listRef,
      contentInsetEndAdjustment,

@@ -449,6 +449,7 @@ export function RemoteImHoloCard({
   return (
     <div
       ref={sceneRef}
+      data-xtwork-scroll="ignore"
       data-testid={`holo-card-${channel}`}
       data-channel={channel}
       data-holo-card={channel}
