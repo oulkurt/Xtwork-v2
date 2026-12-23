@@ -25,3 +25,4 @@
 - 服务端首次领航员与 fail-closed 测试：[XtworkPrimaryLeaderRuntimeMode.test.ts](../overlay/files/apps/server/src/im/XtworkPrimaryLeaderRuntimeMode.test.ts)
 - 单智能体权限入口与多模型扇出浏览器测试：[xtworkDefaultRuntimeMode.browser.test.tsx](../overlay/files/apps/web/src/components/chat/xtworkDefaultRuntimeMode.browser.test.tsx)
 - 设置页「跟随智能体」与重置浏览器测试：[xtworkDefaultPermissions.browser.test.tsx](../overlay/files/apps/web/src/components/settings/xtworkDefaultPermissions.browser.test.tsx)
+- 仅外部 Codex 首次引导直发首句浏览器测试：[xtworkOnboardingCodexAuto.browser.test.tsx](../overlay/files/apps/web/src/components/onboarding/xtworkOnboardingCodexAuto.browser.test.tsx)
