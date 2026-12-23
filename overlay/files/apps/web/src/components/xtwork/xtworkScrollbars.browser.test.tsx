@@ -607,6 +607,18 @@ it("keeps thumb drag responsive under 220 dense search ticks, preserves flex-col
   });
   await waitFrames(8);
 
+  const holoIgnore = screen.container.querySelector<HTMLElement>("#holo-ignore")!;
+  let ignoredFrames = 0;
+  const origRaf = window.requestAnimationFrame.bind(window);
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+    ignoredFrames += 1;
+    return origRaf(cb);
+  }) as typeof window.requestAnimationFrame;
+  holoIgnore.style.transform = "rotateX(4deg) rotateY(-3deg)";
+  await new Promise((r) => setTimeout(r, 120));
+  window.requestAnimationFrame = origRaf;
+  expect(ignoredFrames).toBe(0);
+
   const denseTrack = Array.from(
     document.querySelectorAll<HTMLElement>('.xtwork-sb-track[data-axis="y"]'),
   ).find((el) => {
@@ -716,19 +728,6 @@ it("keeps thumb drag responsive under 220 dense search ticks, preserves flex-col
     }
   }
   Object.defineProperty(denseScroller, "scrollTop", origDesc);
-
-  await waitFrames(16);
-  const holoIgnore = screen.container.querySelector<HTMLElement>("#holo-ignore")!;
-  let ignoredFrames = 0;
-  const origRaf = window.requestAnimationFrame.bind(window);
-  window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
-    ignoredFrames += 1;
-    return origRaf(cb);
-  }) as typeof window.requestAnimationFrame;
-  holoIgnore.style.transform = "rotateX(4deg) rotateY(-3deg)";
-  await new Promise((r) => setTimeout(r, 120));
-  window.requestAnimationFrame = origRaf;
-  expect(ignoredFrames).toBe(0);
 
   unregister();
 });

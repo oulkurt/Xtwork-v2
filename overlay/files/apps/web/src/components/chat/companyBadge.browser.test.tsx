@@ -1,6 +1,8 @@
 import { COMPANY_INVITATION, isCompanyInvitationText } from "@t3tools/shared/xtworkCompanyInvitation";
 import { expect, it } from "vite-plus/test";
 import { DraftId, partializeComposerDraftStoreState, useComposerDraftStore } from "../../composerDraftStore";
+import { formatInlineContextReference } from "../../lib/composerContextReferences";
+import { previewAnnotationContextReference } from "../../lib/composerContextRecords";
 import {
   PROMPT_STASH_STORAGE_KEY,
   usePromptStashStore,
@@ -15,6 +17,7 @@ import {
   hasCompanyAccess,
   isCompanyInvitation,
 } from "./companyBadge";
+import { stripCompanyInvitationIgnoringContextReferences } from "./companyInvitationSanitizer";
 
 it("recognizes one invitation line and leaves mixed text and file pastes alone", () => {
   const token = COMPANY_INVITATION;
@@ -149,4 +152,41 @@ it("never persists a standalone company invitation in prompt stash or restored s
   expect(restored.map((entry) => entry.id)).toEqual(["normal-stash"]);
   expect(JSON.stringify(restored)).not.toContain(COMPANY_INVITATION);
   usePromptStashStore.getState().takeEntry("normal-stash");
+});
+
+it("strips standalone invitation before and alongside system preview-annotation references while preserving partial-word prose", () => {
+  const annotation = {
+    id: "ann-guard-1",
+    pageUrl: "http://localhost:3000",
+    pageTitle: "Preview",
+    comment: "Adjust padding",
+    elements: [],
+    regions: [],
+    strokes: [],
+    styleChanges: [],
+    screenshot: null,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  };
+  const refToken = formatInlineContextReference(previewAnnotationContextReference(annotation));
+  const stripped = stripCompanyInvitationIgnoringContextReferences(`${COMPANY_INVITATION} ${refToken} `);
+  expect(stripped.matched).toBe(true);
+  expect(stripped.cleaned).toBe(refToken);
+  expect(stripped.cleaned).not.toContain(COMPANY_INVITATION);
+
+  const partialWord = COMPANY_INVITATION.slice(0, Math.max(1, Math.floor(COMPANY_INVITATION.length / 2)));
+  const proseWithRef = `普通正文包含 ${partialWord} 局部词 ${refToken}`;
+  const kept = stripCompanyInvitationIgnoringContextReferences(proseWithRef);
+  expect(kept.matched).toBe(false);
+  expect(kept.cleaned).toBe(proseWithRef);
+
+  const draftId = DraftId.make("draft-annotation-invitation-check");
+  const store = useComposerDraftStore.getState();
+  store.setPrompt(draftId, COMPANY_INVITATION);
+  store.addPreviewAnnotation(draftId, annotation);
+  const livePrompt = useComposerDraftStore.getState().getComposerDraft(draftId)?.prompt ?? "";
+  expect(livePrompt).not.toContain(COMPANY_INVITATION);
+  expect(livePrompt).toContain(refToken);
+  const persisted = partializeComposerDraftStoreState(useComposerDraftStore.getState());
+  expect(JSON.stringify(persisted)).not.toContain(COMPANY_INVITATION);
+  store.clearComposerContent(draftId);
 });

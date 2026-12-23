@@ -1,8 +1,8 @@
 diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
-index 78f22d0a..3f476ead 100644
+index 78f22d0a..039290b3 100644
 --- a/apps/web/src/components/chat/ChatComposer.tsx
 +++ b/apps/web/src/components/chat/ChatComposer.tsx
-@@ -2,9 +2,16 @@ import { useDesktopDeveloperFeatures } from "../../hooks/useDeveloperFeatures";
+@@ -2,9 +2,17 @@ import { useDesktopDeveloperFeatures } from "../../hooks/useDeveloperFeatures";
  import { showAssistantModelPicker, BUILT_IN_ASSISTANT_ID } from "../../desktopFeatureVisibility";
  import { isPrimaryDesktopEnvironment, useLeaderDirectory } from "../leader/leaderDirectoryStore";
  import { useNavigatorLang } from "../leader/leaderTypes";
@@ -18,10 +18,11 @@ index 78f22d0a..3f476ead 100644
 +  isCompanyInvitationText,
 +  useCompanySelection,
 +} from "./companyBadge";
++import { stripCompanyInvitationIgnoringContextReferences } from "./companyInvitationSanitizer";
  import { useOnboardingHandoffSendEffect } from "../onboarding/useOnboardingHandoffSend";
  import { evaluateModelReadiness, isLocalOnlyComposerCommand } from "./xtworkModelReadiness";
  import { XtworkComposerReadinessBar } from "./XtworkComposerReadinessBar";
-@@ -996,9 +1003,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -996,9 +1004,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
      selectedModel,
    );
    const modelChannelsStore = useModelChannelsState(
@@ -32,7 +33,7 @@ index 78f22d0a..3f476ead 100644
      selectedProviderEntry?.snapshot.checkedAt,
    );
    const { leaderByPinnedThreadId } = useLeaderDirectory();
-@@ -1058,6 +1063,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -1058,6 +1064,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
      freshSessionAvailable: props.freshSessionAvailable === true,
      isLeaderThread,
    });
@@ -44,7 +45,7 @@ index 78f22d0a..3f476ead 100644
    const [badge, setBadge] = useState<{ target: string; empty: boolean } | null>(null);
    const [modelBlockedAttemptNotice, setModelBlockedAttemptNotice] = useState<{
      readonly targetKey: string;
-@@ -1065,7 +1075,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -1065,7 +1076,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
      readonly message: string;
    } | null>(null);
    const badgeEnterHeld = useRef(false);
@@ -62,7 +63,7 @@ index 78f22d0a..3f476ead 100644
    const rawProviderBlockReason = !modelReadiness.ready
      ? modelReadiness.shortReason
      : legacyBoundaryBlockReason;
-@@ -1096,7 +1115,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -1096,7 +1116,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        }
      };
    }, [externalSendDisabledToastId, activeExternalSendDisabledReason]);
@@ -71,7 +72,7 @@ index 78f22d0a..3f476ead 100644
    const sendDisabledReason =
      externalSendDisabledReason ??
      (multipleModelSelections?.length === 0 ? gt("Select at least one model.") : null) ??
-@@ -2064,7 +2083,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2064,7 +2084,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
    const submissionTarget = activePendingProgress ? "pending-user-input" : "provider-turn";
    const submissionBlocked = isComposerSubmissionBlocked({
      submissionTarget,
@@ -80,7 +81,7 @@ index 78f22d0a..3f476ead 100644
      sendDisabledReason,
      attachmentBlockReason,
      environmentUnavailable: environmentUnavailable !== null,
-@@ -2073,14 +2092,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2073,14 +2093,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
      attachmentTargetKey,
      submissionBlocked,
    );
@@ -96,13 +97,13 @@ index 78f22d0a..3f476ead 100644
      (environmentUnavailable !== null ||
        (!activePendingProgress && (noProviderAvailable || projectSelectionRequired)));
    const dictationShortcutLabel = useDictationShortcut({
-@@ -2412,11 +2430,71 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2412,11 +2431,74 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        submitAfterDictation(() => submitComposerRef.current(dispatchMode, submissionIntent));
        return false;
      }
 +    if (
 +      activePendingProgress?.activeQuestion &&
-+      isCompanyInvitationText(activePendingProgress.customAnswer)
++      stripCompanyInvitationIgnoringContextReferences(activePendingProgress.customAnswer).matched
 +    ) {
 +      event?.preventDefault();
 +      const invitationText = activePendingProgress.customAnswer;
@@ -115,7 +116,7 @@ index 78f22d0a..3f476ead 100644
 +      );
 +      setComposerCursor(0);
 +      setComposerTrigger(null);
-+      if (badgeAvailable) {
++      if (badgeAvailable && isCompanyInvitationText(invitationText)) {
 +        void claimCompanyAndOpenBadge(invitationText);
 +      } else {
 +        toastManager.add({
@@ -129,7 +130,10 @@ index 78f22d0a..3f476ead 100644
 +      }
 +      return true;
 +    }
-+    if (isEditingQueuedMessage && isCompanyInvitationText(promptRef.current)) {
++    if (
++      isEditingQueuedMessage &&
++      stripCompanyInvitationIgnoringContextReferences(promptRef.current).matched
++    ) {
 +      event?.preventDefault();
 +      toastManager.add({
 +        type: "warning",
@@ -169,7 +173,7 @@ index 78f22d0a..3f476ead 100644
          multipleModelSelections === null &&
          rawProviderBlockReason &&
          (composerSendState.hasSendableContent || promptRef.current.trim().length > 0)
-@@ -2768,6 +2846,39 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2768,6 +2850,39 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        empty: emptyForCompany && !showAssistantModelPicker(providerInstanceEntries, false),
      });
    };
@@ -209,7 +213,7 @@ index 78f22d0a..3f476ead 100644
    const composerControls = (
      <ComposerControlsBar
        environmentId={environmentId}
-@@ -2813,7 +2924,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2813,7 +2928,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        terminalOpen={terminalOpen}
        showModelPicker={showModelPicker}
        modelAccessory={
@@ -218,7 +222,7 @@ index 78f22d0a..3f476ead 100644
            <CompanyBadgeControl
              threadId={activeThreadId ?? undefined}
              connect={connectModel}
-@@ -2833,6 +2944,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2833,6 +2948,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
    const replyTo = composerDraft?.replyTo ?? null;
    const draftRunsLocally =
      isFeedbackSlashDraft ||
@@ -226,7 +230,7 @@ index 78f22d0a..3f476ead 100644
      composerRunsDraftLocally({
        text: prompt,
        holdsOnlyText:
-@@ -3139,7 +3251,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -3139,7 +3255,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        event.stopPropagation();
        if (!badge) {
          composerEditorRef.current?.syncSelectionFromDOM();
@@ -235,7 +239,27 @@ index 78f22d0a..3f476ead 100644
        }
        return;
      }
-@@ -3902,7 +4014,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -3155,10 +3271,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+   const onComposerPasteStable = useStableCallback(onComposerPaste);
+   const insertContextReferencesAtCaret = (
+     references: ReadonlyArray<ComposerContextReference>,
+-  ): boolean =>
+-    insertComposerText(`${references.map(formatInlineContextReference).join(" ")} `, "cursor", {
++  ): boolean => {
++    const formatted = `${references.map(formatInlineContextReference).join(" ")} `;
++    const stripped = stripCompanyInvitationIgnoringContextReferences(promptRef.current);
++    if (stripped.matched) {
++      const replacement = stripped.cleaned ? `${stripped.cleaned} ${formatted}` : formatted;
++      return applyPromptReplacement(0, promptRef.current.length, replacement);
++    }
++    return insertComposerText(formatted, "cursor", {
+       ensureLeadingBoundary: true,
+     });
++  };
+   const insertContextReferencesAtCaretStable = useStableCallback(insertContextReferencesAtCaret);
+   const setContextInsertionHandler = useComposerDraftStore(
+     (store) => store.setContextInsertionHandler,
+@@ -3902,7 +4025,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
            hideReadinessActions={Boolean(
              activeBlockedAttemptNotice && !activePendingProgress && multipleModelSelections === null,
            )}
@@ -244,7 +268,7 @@ index 78f22d0a..3f476ead 100644
            syncingCompany={modelChannelsStore.syncingCompany}
            onStartFreshTopic={() => props.onFreshSession?.()}
            onCancelFreshTopic={() => props.onDisarmFreshSession?.()}
-@@ -3923,7 +4035,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -3923,7 +4046,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
            blockedAttemptNotice={activeBlockedAttemptNotice}
            hideCompactBar={showLegacyContinuationBar}
            badgeOpen={badge !== null}
@@ -254,26 +278,28 @@ index 78f22d0a..3f476ead 100644
            onOpenBadge={openBadge}
            onOpenProviderSetup={
 diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
-index 9df4bfe7..c73bb08e 100644
+index 9df4bfe7..c72795b2 100644
 --- a/apps/web/src/components/chat/useComposerSend.ts
 +++ b/apps/web/src/components/chat/useComposerSend.ts
-@@ -7,6 +7,7 @@ import { msg } from "gt-react";
+@@ -7,6 +7,8 @@ import { msg } from "gt-react";
  import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
  import { m } from "~/i18n/messages";
  import { isClearComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
 +import { isCompanyInvitationText } from "@t3tools/shared/xtworkCompanyInvitation";
++import { stripCompanyInvitationIgnoringContextReferences } from "./companyInvitationSanitizer";
  import { parseFeedbackSlashCommand } from "@t3tools/shared/xtworkFeedback";
  import { openFeedbackComposer } from "../feedback/feedbackComposerHost";
  import { armFreshSession, disarmFreshSession, readFreshSessionArm } from "./freshSessionArms";
-@@ -1119,18 +1120,32 @@ export function useComposerSend(input: ComposerSendInput) {
+@@ -1119,18 +1121,33 @@ export function useComposerSend(input: ComposerSendInput) {
          previewAnnotations: sendContextPreviewAnnotations,
          direct: directAnnotation,
        });
 -    // A direct "send annotation" writes the draft and sends in the same tick; the reference
 -    // must be in the text now, not after the next render.
 +    const rawPromptAtSend = promptRef.current;
-+    const promptIsStandaloneInvitation = isCompanyInvitationText(rawPromptAtSend);
-+    const basePromptForSend = promptIsStandaloneInvitation ? "" : rawPromptAtSend;
++    const strippedInvitation = stripCompanyInvitationIgnoringContextReferences(rawPromptAtSend);
++    const promptIsStandaloneInvitation = strippedInvitation.matched;
++    const basePromptForSend = strippedInvitation.cleaned;
      const draftPrompt = directAnnotation
 -      ? ensureInlineContextReferences(promptRef.current, [
 +      ? ensureInlineContextReferences(basePromptForSend, [
@@ -302,11 +328,11 @@ index 9df4bfe7..c73bb08e 100644
        if (!directAnnotation && parseFeedbackSlashCommand(promptAtSend) !== null) {
          toastManager.add(
            stackedThreadToast({
-@@ -1184,6 +1199,11 @@ export function useComposerSend(input: ComposerSendInput) {
+@@ -1184,6 +1201,11 @@ export function useComposerSend(input: ComposerSendInput) {
        );
        return;
      }
-+    if (!directAnnotation && promptIsStandaloneInvitation) {
++    if (!directAnnotation && isCompanyInvitationText(rawPromptAtSend)) {
 +      promptRef.current = "";
 +      composerRef.current?.resetCursorState();
 +      return;
@@ -315,12 +341,12 @@ index 9df4bfe7..c73bb08e 100644
        trimmedPrompt: trimmed,
        sendableTerminalContexts: sendableComposerTerminalContexts,
 diff --git a/apps/web/src/components/chat/useComposerStash.ts b/apps/web/src/components/chat/useComposerStash.ts
-index b574b8a7..e41e0749 100644
+index b574b8a7..f6ed459a 100644
 --- a/apps/web/src/components/chat/useComposerStash.ts
 +++ b/apps/web/src/components/chat/useComposerStash.ts
 @@ -1,5 +1,7 @@
  import { msg } from "gt-react";
-+import { isCompanyInvitationText } from "@t3tools/shared/xtworkCompanyInvitation";
++import { stripCompanyInvitationIgnoringContextReferences } from "./companyInvitationSanitizer";
  import { m } from "~/i18n/messages";
 +import { useNavigatorLang } from "../leader/leaderTypes";
  import type { ChatComposerProps } from "./ChatComposer";
@@ -338,7 +364,7 @@ index b574b8a7..e41e0749 100644
        return;
      }
      const replyTo = getComposerDraft(composerDraftTarget)?.replyTo;
-+    if (isCompanyInvitationText(promptRef.current)) {
++    if (stripCompanyInvitationIgnoringContextReferences(promptRef.current).matched) {
 +      toastManager.add({
 +        type: "warning",
 +        title: stashLang === "en" ? "Invitation code not stashed" : "口令不能暂存",
@@ -377,11 +403,11 @@ index daa18b61..afbf1527 100644
    const navigate = useNavigate();
    return () => navigate({ href: mainAppHref ?? "/" });
 diff --git a/apps/web/src/composerDraftStore.ts b/apps/web/src/composerDraftStore.ts
-index 0577bb3d..8c48dbb6 100644
+index 0577bb3d..72301589 100644
 --- a/apps/web/src/composerDraftStore.ts
 +++ b/apps/web/src/composerDraftStore.ts
 @@ -1,3 +1,4 @@
-+import { isCompanyInvitationText } from "@t3tools/shared/xtworkCompanyInvitation";
++import { stripCompanyInvitationIgnoringContextReferences } from "./components/chat/companyInvitationSanitizer";
  import {
    composerFileAttachmentMimeType,
    composerImageDedupKey,
@@ -389,7 +415,7 @@ index 0577bb3d..8c48dbb6 100644
        continue;
      }
      nextDrafts ??= { ...persisted.draftsByThreadKey };
-+    const safeLivePrompt = isCompanyInvitationText(liveDraft.prompt) ? "" : liveDraft.prompt;
++    const safeLivePrompt = stripCompanyInvitationIgnoringContextReferences(liveDraft.prompt).cleaned;
      nextDrafts[threadKey] = existingPersisted
        ? { ...existingPersisted, attachments: mergedAttachments }
 -      : { prompt: liveDraft.prompt, attachments: mergedAttachments };
@@ -401,7 +427,7 @@ index 0577bb3d..8c48dbb6 100644
        if (existingAttachments.some((item) => item.id === attachment.id)) {
          continue;
        }
-+      const safeLivePrompt = isCompanyInvitationText(liveDraft.prompt) ? "" : liveDraft.prompt;
++      const safeLivePrompt = stripCompanyInvitationIgnoringContextReferences(liveDraft.prompt).cleaned;
        const candidateDraft: PersistedComposerThreadDraftState = existing
          ? { ...existing, attachments: [...existingAttachments, attachment] }
 -        : { prompt: liveDraft.prompt, attachments: [attachment] };
@@ -413,7 +439,7 @@ index 0577bb3d..8c48dbb6 100644
  function partializeSingleThreadDraft(
    draft: ComposerThreadDraftState,
  ): DeepMutable<PersistedComposerThreadDraftState> | null {
-+  const safePrompt = isCompanyInvitationText(draft.prompt) ? "" : draft.prompt;
++  const safePrompt = stripCompanyInvitationIgnoringContextReferences(draft.prompt).cleaned;
    const hasModelData =
      Object.keys(draft.modelSelectionByProvider).length > 0 || draft.activeProvider !== null;
    if (
@@ -431,6 +457,30 @@ index 0577bb3d..8c48dbb6 100644
      attachments: [...draft.persistedAttachments],
      ...(draft.files.length > 0
        ? {
+@@ -5679,7 +5683,10 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
+                   prompt:
+                     alreadyPresent || placedAtCaret || options?.appendReference === false
+                       ? existing.prompt
+-                      : appendInlineContextReference(existing.prompt, reference),
++                      : appendInlineContextReference(
++                          stripCompanyInvitationIgnoringContextReferences(existing.prompt).cleaned,
++                          reference,
++                        ),
+                   previewAnnotations: [...nextAnnotations, compactAnnotation],
+                 },
+               },
+@@ -5782,7 +5789,10 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
+                   prompt:
+                     !shouldPlaceReference || placedAtCaret
+                       ? existing.prompt
+-                      : appendInlineContextReference(existing.prompt, reference),
++                      : appendInlineContextReference(
++                          stripCompanyInvitationIgnoringContextReferences(existing.prompt).cleaned,
++                          reference,
++                        ),
+                   reviewComments: [...reviewComments, { ...comment }],
+                 },
+               },
 diff --git a/apps/web/src/hooks/useShownThreadRouteTarget.ts b/apps/web/src/hooks/useShownThreadRouteTarget.ts
 index 754b53f5..6779d27a 100644
 --- a/apps/web/src/hooks/useShownThreadRouteTarget.ts
@@ -446,12 +496,12 @@ index 754b53f5..6779d27a 100644
 +  };
  }
 diff --git a/apps/web/src/promptStashStore.ts b/apps/web/src/promptStashStore.ts
-index 0afb52eb..ac0b13ba 100644
+index 0afb52eb..396a6663 100644
 --- a/apps/web/src/promptStashStore.ts
 +++ b/apps/web/src/promptStashStore.ts
 @@ -1,4 +1,5 @@
  import { ComposerContextRecord, ForwardCompatibleArray } from "@t3tools/contracts";
-+import { isCompanyInvitationText } from "@t3tools/shared/xtworkCompanyInvitation";
++import { stripCompanyInvitationIgnoringContextReferences } from "./components/chat/companyInvitationSanitizer";
  import * as Schema from "effect/Schema";
  import { create } from "zustand";
  
@@ -460,7 +510,7 @@ index 0afb52eb..ac0b13ba 100644
  
  // Clear the composer only after a durable write; debounce cannot confirm durability.
 +function sanitizeStashEntry(entry: PromptStashEntry): PromptStashEntry | null {
-+  const safePrompt = isCompanyInvitationText(entry.prompt) ? "" : entry.prompt;
++  const safePrompt = stripCompanyInvitationIgnoringContextReferences(entry.prompt).cleaned;
 +  if (
 +    safePrompt.length === 0 &&
 +    entry.attachments.length === 0 &&
