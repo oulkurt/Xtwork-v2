@@ -253,7 +253,7 @@ it("blocks whitespace-padded invitations across guards, persistence, multi-quest
   const envId = EnvironmentId.make("env-reply-quote-guard");
   const threadId = ThreadId.make("thread-reply-quote-guard");
   const prevDesktopBridge = window.desktopBridge;
-  window.desktopBridge = {} as Window["desktopBridge"];
+  window.desktopBridge = {} as NonNullable<Window["desktopBridge"]>;
   setReplyQuote({
     environmentId: envId,
     originThreadId: threadId,
@@ -275,7 +275,11 @@ it("blocks whitespace-padded invitations across guards, persistence, multi-quest
     expect(intercepted).toEqual({ handled: true, clearComposer: true });
   } finally {
     clearReplyQuote(envId, threadId);
-    window.desktopBridge = prevDesktopBridge;
+    if (prevDesktopBridge === undefined) {
+      delete window.desktopBridge;
+    } else {
+      window.desktopBridge = prevDesktopBridge;
+    }
   }
 });
 
