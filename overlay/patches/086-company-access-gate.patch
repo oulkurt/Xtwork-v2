@@ -1,5 +1,5 @@
 diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
-index 78f22d0a..c23adeb1 100644
+index 78f22d0a..3f476ead 100644
 --- a/apps/web/src/components/chat/ChatComposer.tsx
 +++ b/apps/web/src/components/chat/ChatComposer.tsx
 @@ -2,9 +2,16 @@ import { useDesktopDeveloperFeatures } from "../../hooks/useDeveloperFeatures";
@@ -96,10 +96,51 @@ index 78f22d0a..c23adeb1 100644
      (environmentUnavailable !== null ||
        (!activePendingProgress && (noProviderAvailable || projectSelectionRequired)));
    const dictationShortcutLabel = useDictationShortcut({
-@@ -2412,11 +2430,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2412,11 +2430,71 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        submitAfterDictation(() => submitComposerRef.current(dispatchMode, submissionIntent));
        return false;
      }
++    if (
++      activePendingProgress?.activeQuestion &&
++      isCompanyInvitationText(activePendingProgress.customAnswer)
++    ) {
++      event?.preventDefault();
++      const invitationText = activePendingProgress.customAnswer;
++      onChangeActivePendingUserInputCustomAnswer(
++        activePendingProgress.activeQuestion.id,
++        "",
++        0,
++        0,
++        false,
++      );
++      setComposerCursor(0);
++      setComposerTrigger(null);
++      if (badgeAvailable) {
++        void claimCompanyAndOpenBadge(invitationText);
++      } else {
++        toastManager.add({
++          type: "warning",
++          title: badgeLang === "en" ? "Invitation code not sent" : "未发送口令",
++          description:
++            badgeLang === "en"
++              ? "Invitation codes aren't sent in answers."
++              : "待答中不能发送口令，已清空输入。",
++        });
++      }
++      return true;
++    }
++    if (isEditingQueuedMessage && isCompanyInvitationText(promptRef.current)) {
++      event?.preventDefault();
++      toastManager.add({
++        type: "warning",
++        title: badgeLang === "en" ? "Queued message not updated" : "未更新排队消息",
++        description:
++          badgeLang === "en"
++            ? "A queued message can't submit an invitation code. Your original message and attachments are preserved."
++            : "排队消息中不能提交口令，已保留原排队消息与附件。",
++      });
++      return false;
++    }
 +    if (!isEditingQueuedMessage && isCompanyInvitationText(promptRef.current)) {
 +      event?.preventDefault();
 +      const invitationText = promptRef.current;
@@ -107,6 +148,15 @@ index 78f22d0a..c23adeb1 100644
 +      setPrompt("");
 +      if (badgeAvailable) {
 +        void claimCompanyAndOpenBadge(invitationText);
++      } else {
++        toastManager.add({
++          type: "warning",
++          title: badgeLang === "en" ? "Invitation code not sent" : "未发送口令",
++          description:
++            badgeLang === "en"
++              ? "Invitation codes aren't sent as chat messages."
++              : "口令不会作为普通消息发送，已清空输入。",
++        });
 +      }
 +      return true;
 +    }
@@ -119,7 +169,7 @@ index 78f22d0a..c23adeb1 100644
          multipleModelSelections === null &&
          rawProviderBlockReason &&
          (composerSendState.hasSendableContent || promptRef.current.trim().length > 0)
-@@ -2768,6 +2796,39 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2768,6 +2846,39 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        empty: emptyForCompany && !showAssistantModelPicker(providerInstanceEntries, false),
      });
    };
@@ -159,7 +209,7 @@ index 78f22d0a..c23adeb1 100644
    const composerControls = (
      <ComposerControlsBar
        environmentId={environmentId}
-@@ -2813,7 +2874,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2813,7 +2924,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        terminalOpen={terminalOpen}
        showModelPicker={showModelPicker}
        modelAccessory={
@@ -168,7 +218,7 @@ index 78f22d0a..c23adeb1 100644
            <CompanyBadgeControl
              threadId={activeThreadId ?? undefined}
              connect={connectModel}
-@@ -2833,6 +2894,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2833,6 +2944,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
    const replyTo = composerDraft?.replyTo ?? null;
    const draftRunsLocally =
      isFeedbackSlashDraft ||
@@ -176,7 +226,7 @@ index 78f22d0a..c23adeb1 100644
      composerRunsDraftLocally({
        text: prompt,
        holdsOnlyText:
-@@ -3139,7 +3201,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -3139,7 +3251,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        event.stopPropagation();
        if (!badge) {
          composerEditorRef.current?.syncSelectionFromDOM();
@@ -185,7 +235,7 @@ index 78f22d0a..c23adeb1 100644
        }
        return;
      }
-@@ -3902,7 +3964,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -3902,7 +4014,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
            hideReadinessActions={Boolean(
              activeBlockedAttemptNotice && !activePendingProgress && multipleModelSelections === null,
            )}
@@ -194,7 +244,7 @@ index 78f22d0a..c23adeb1 100644
            syncingCompany={modelChannelsStore.syncingCompany}
            onStartFreshTopic={() => props.onFreshSession?.()}
            onCancelFreshTopic={() => props.onDisarmFreshSession?.()}
-@@ -3923,7 +3985,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -3923,7 +4035,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
            blockedAttemptNotice={activeBlockedAttemptNotice}
            hideCompactBar={showLegacyContinuationBar}
            badgeOpen={badge !== null}
@@ -204,7 +254,7 @@ index 78f22d0a..c23adeb1 100644
            onOpenBadge={openBadge}
            onOpenProviderSetup={
 diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
-index 9df4bfe7..2a35e3d6 100644
+index 9df4bfe7..c73bb08e 100644
 --- a/apps/web/src/components/chat/useComposerSend.ts
 +++ b/apps/web/src/components/chat/useComposerSend.ts
 @@ -7,6 +7,7 @@ import { msg } from "gt-react";
@@ -215,7 +265,7 @@ index 9df4bfe7..2a35e3d6 100644
  import { parseFeedbackSlashCommand } from "@t3tools/shared/xtworkFeedback";
  import { openFeedbackComposer } from "../feedback/feedbackComposerHost";
  import { armFreshSession, disarmFreshSession, readFreshSessionArm } from "./freshSessionArms";
-@@ -1119,18 +1120,29 @@ export function useComposerSend(input: ComposerSendInput) {
+@@ -1119,18 +1120,32 @@ export function useComposerSend(input: ComposerSendInput) {
          previewAnnotations: sendContextPreviewAnnotations,
          direct: directAnnotation,
        });
@@ -240,8 +290,11 @@ index 9df4bfe7..2a35e3d6 100644
 +        toastManager.add(
 +          stackedThreadToast({
 +            type: "warning",
-+            title: m(msg("Queued message not updated")),
-+            description: m(msg("A queued message can't submit an invitation code.")),
++            title: navigatorLang === "en" ? "Queued message not updated" : "未更新排队消息",
++            description:
++              navigatorLang === "en"
++                ? "A queued message can't submit an invitation code. Your original message and attachments are preserved."
++                : "排队消息中不能提交口令，已保留原排队消息与附件。",
 +          }),
 +        );
 +        return;
@@ -249,7 +302,7 @@ index 9df4bfe7..2a35e3d6 100644
        if (!directAnnotation && parseFeedbackSlashCommand(promptAtSend) !== null) {
          toastManager.add(
            stackedThreadToast({
-@@ -1184,6 +1196,11 @@ export function useComposerSend(input: ComposerSendInput) {
+@@ -1184,6 +1199,11 @@ export function useComposerSend(input: ComposerSendInput) {
        );
        return;
      }
@@ -262,24 +315,38 @@ index 9df4bfe7..2a35e3d6 100644
        trimmedPrompt: trimmed,
        sendableTerminalContexts: sendableComposerTerminalContexts,
 diff --git a/apps/web/src/components/chat/useComposerStash.ts b/apps/web/src/components/chat/useComposerStash.ts
-index b574b8a7..752badaa 100644
+index b574b8a7..e41e0749 100644
 --- a/apps/web/src/components/chat/useComposerStash.ts
 +++ b/apps/web/src/components/chat/useComposerStash.ts
-@@ -1,4 +1,5 @@
+@@ -1,5 +1,7 @@
  import { msg } from "gt-react";
 +import { isCompanyInvitationText } from "@t3tools/shared/xtworkCompanyInvitation";
  import { m } from "~/i18n/messages";
++import { useNavigatorLang } from "../leader/leaderTypes";
  import type { ChatComposerProps } from "./ChatComposer";
  import {
-@@ -516,6 +517,13 @@ export function useComposerStash(input: {
+   type ComposerContextRecord,
+@@ -131,6 +133,7 @@ export function useComposerStash(input: {
+     importContextRecords,
+     expandMobileComposer,
+   } = input;
++  const stashLang = useNavigatorLang();
+   const getComposerDraft = useComposerDraftStore((store) => store.getComposerDraft);
+   const setComposerDraftPrompt = useComposerDraftStore((store) => store.setPrompt);
+   const setComposerDraftReplyTo = useComposerDraftStore((store) => store.setReplyTo);
+@@ -516,6 +519,17 @@ export function useComposerStash(input: {
        return;
      }
      const replyTo = getComposerDraft(composerDraftTarget)?.replyTo;
 +    if (isCompanyInvitationText(promptRef.current)) {
-+      promptRef.current = "";
-+      setComposerDraftPrompt(composerDraftTarget, "");
-+      setComposerCursor(0);
-+      setComposerTrigger(null);
++      toastManager.add({
++        type: "warning",
++        title: stashLang === "en" ? "Invitation code not stashed" : "口令不能暂存",
++        description:
++          stashLang === "en"
++            ? "Invitation codes can't be stashed and remain in the composer."
++            : "口令不能暂存，已保留在输入框中。",
++      });
 +      return;
 +    }
      const trimmedPrompt = promptRef.current.trim();

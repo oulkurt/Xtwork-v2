@@ -1,7 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
 import {
   COMPANY_INVITATION,
   isCompanyInvitationText,
@@ -10,6 +6,11 @@ import {
 export { COMPANY_INVITATION, isCompanyInvitationText };
 
 export const COMPANY_ACCESS_REQUIRED_CODE = "COMPANY_ACCESS_REQUIRED";
+
+export interface CompanyAccessIo {
+  readonly readFile: (path: string) => Promise<string>;
+  readonly writeJson: (path: string, data: unknown) => Promise<void>;
+}
 
 export interface CompanyAccessSnapshot {
   readonly eligible: boolean;
@@ -56,34 +57,17 @@ function parseCompanyAccess(raw: string): CompanyAccessSnapshot {
   };
 }
 
-async function writeCompanyAccessFile(
-  filePath: string,
-  state: CompanyAccessSnapshot,
-  updatedAt: number,
-): Promise<void> {
-  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
-  const tmpPath = `${filePath}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(
-      tmpPath,
-      `${JSON.stringify({ version: 1, ...state, updatedAt }, null, 2)}\n`,
-      { mode: 0o600 },
-    );
-    await rename(tmpPath, filePath);
-  } finally {
-    await rm(tmpPath, { force: true }).catch(() => undefined);
-  }
-}
-
 export class CompanyAccessStore {
   readonly filePath: string;
+  private readonly io: CompanyAccessIo;
   private readonly now: () => number;
   private state: CompanyAccessSnapshot = initialCompanyAccess();
   private loaded = false;
   private queue: Promise<void> = Promise.resolve();
 
-  constructor(filePath: string, now: () => number = Date.now) {
+  constructor(filePath: string, io: CompanyAccessIo, now: () => number = Date.now) {
     this.filePath = filePath;
+    this.io = io;
     this.now = now;
   }
 
@@ -136,7 +120,7 @@ export class CompanyAccessStore {
   private async initializeLocked(legacySignedIn: boolean): Promise<CompanyAccessSnapshot> {
     this.loaded = true;
     try {
-      const raw = await readFile(this.filePath, "utf8");
+      const raw = await this.io.readFile(this.filePath);
       this.state = parseCompanyAccess(raw);
       return this.getState();
     } catch (error) {
@@ -158,7 +142,7 @@ export class CompanyAccessStore {
       eligible,
       revision: this.state.revision + 1,
     };
-    await writeCompanyAccessFile(this.filePath, next, this.now());
+    await this.io.writeJson(this.filePath, { version: 1, ...next, updatedAt: this.now() });
     this.state = next;
     return this.getState();
   }

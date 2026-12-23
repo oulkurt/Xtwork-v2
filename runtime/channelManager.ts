@@ -587,6 +587,10 @@ export class ChannelManager {
     this.channelsFilePath = join(options.dataDir, "channels", "channels.json");
     this.companyAccess = new CompanyAccessStore(
       join(options.dataDir, "channels", "company-access.json"),
+      {
+        readFile: (filePath) => readFile(filePath, "utf8"),
+        writeJson: atomicWriteJson0600,
+      },
       options.now ?? Date.now,
     );
     this.secretStore =

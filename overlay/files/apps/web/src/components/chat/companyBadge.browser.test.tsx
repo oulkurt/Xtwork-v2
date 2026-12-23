@@ -1,4 +1,4 @@
-import { COMPANY_INVITATION } from "@t3tools/shared/xtworkCompanyInvitation";
+import { COMPANY_INVITATION, isCompanyInvitationText } from "@t3tools/shared/xtworkCompanyInvitation";
 import { expect, it } from "vite-plus/test";
 import { DraftId, partializeComposerDraftStoreState, useComposerDraftStore } from "../../composerDraftStore";
 import {
@@ -21,7 +21,11 @@ it("recognizes one invitation line and leaves mixed text and file pastes alone",
   const data = new DataTransfer();
   for (const suffix of ["", "\n", "\r\n"]) {
     expect(isCompanyInvitation(token + suffix, data)).toBe(true);
+    expect(isCompanyInvitationText(token + suffix)).toBe(true);
   }
+  const partialWord = token.slice(0, Math.max(1, Math.floor(token.length / 2)));
+  expect(isCompanyInvitationText(`普通正文里包含 ${partialWord} 局部词`)).toBe(false);
+  expect(isCompanyInvitationText(`前缀 ${token} 后缀`)).toBe(false);
   for (const text of [" " + token, token + "\n\n", token + "\r", token + "\nnotes"]) {
     expect(isCompanyInvitation(text, data)).toBe(false);
   }
