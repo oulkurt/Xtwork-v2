@@ -23,6 +23,7 @@ import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
 import "~/components/ChatView";
+import { setAppModalReturnTarget } from "~/components/sidebar/mainAppLocation";
 import { resetModelChannelsStoreForTests } from "~/components/xtwork/modelChannelsStore";
 import { isCompanyInvitationText } from "@t3tools/shared/xtworkCompanyInvitation";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
@@ -677,4 +678,84 @@ it("keeps historical sent review-comment chips readable in ordinary mode", async
   await expect.element(chip).toBeVisible();
   await chip.click();
   await expect.element(page.getByText("Historic review detail")).toBeVisible();
+});
+
+it("restores focus to the end of the preserved Chief draft after closing channels settings opened from onboarding", async () => {
+  await page.viewport(1280, 900);
+  const thread = threadWithHistory("desktop-onboarding-channels-return", 1, {
+    instanceId: PI_PROVIDER.instanceId,
+    model: "xtwork/standard",
+  });
+  using _environment = installFakeEnvironment([thread], {
+    acceptCommands: true,
+    providers: [PI_PROVIDER, CURSOR_PROVIDER],
+  });
+  const chiefRef = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+  const chiefHref = `/${encodeURIComponent(ENVIRONMENT_ID)}/${encodeURIComponent(thread.id)}`;
+  const drafts = useComposerDraftStore.getState();
+  drafts.addFiles(
+    chiefRef,
+    [
+      {
+        type: "file",
+        id: "list-keep-1",
+        name: "list.txt",
+        mimeType: "text/plain",
+        sizeBytes: 4,
+        file: new File(["list"], "list.txt", { type: "text/plain" }),
+      },
+    ],
+    { appendReference: true },
+  );
+  const promptWithFile = useComposerDraftStore.getState().getComposerDraft(chiefRef)?.prompt ?? "";
+  drafts.setPrompt(chiefRef, `${promptWithFile}帮我整理这份清单`);
+
+  const fetch = globalThis.fetch;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input).split("/api/xtwork/channels/")[1];
+    if (!path) return fetch(input, init);
+    return Response.json({
+      companyAccess: { eligible: false, revision: 0 },
+      companyAuth: { phase: "signed-out", revision: 0 },
+      channels: [],
+      enabledModelCount: 0,
+      defaultModelSlug: "xtwork/standard",
+      zeroChannelState: false,
+    });
+  });
+
+  setAppModalReturnTarget(
+    chiefHref,
+    { kind: "server", threadRef: chiefRef },
+    { focusComposerOnReturn: true },
+  );
+  const router = getRouter(createMemoryHistory({ initialEntries: ["/settings/channels"] }));
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+
+  await expect.element(page.getByRole("dialog", { name: /Settings|设置/ })).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+
+  await expect.element(page.getByRole("dialog", { name: /Settings|设置/ })).not.toBeInTheDocument();
+  await vi.waitFor(() => {
+    expect(router.state.location.pathname).toBe(chiefHref);
+  });
+  const editor = page.getByTestId("composer-editor");
+  await expect.element(editor).toHaveFocus();
+  await userEvent.keyboard("a");
+
+  await vi.waitFor(() => {
+    expect(useComposerDraftStore.getState().getComposerDraft(chiefRef)?.prompt).toBe(
+      `${promptWithFile}帮我整理这份清单a`,
+    );
+  });
+  expect(
+    useComposerDraftStore
+      .getState()
+      .getComposerDraft(chiefRef)
+      ?.files.map((file) => file.name),
+  ).toEqual(["list.txt"]);
+  expect(dispatchedCommands().filter((command) => command.type === "message.dispatch")).toHaveLength(
+    0,
+  );
 });

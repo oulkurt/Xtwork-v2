@@ -470,7 +470,11 @@ export function ChiefNavigatorOnboardingGate({
         if (target.kind === "channels" && preserved.kind === "chief" && threadId) {
           const chiefRef = scopeThreadRef(options.targetEnvId, threadId as ThreadId);
           const chiefHref = `/${encodeURIComponent(options.targetEnvId)}/${encodeURIComponent(threadId)}`;
-          setAppModalReturnTarget(chiefHref, { kind: "server", threadRef: chiefRef });
+          setAppModalReturnTarget(
+            chiefHref,
+            { kind: "server", threadRef: chiefRef },
+            { focusComposerOnReturn: true },
+          );
         }
         const navigated = await tryOnboardingNavigate(() =>
           target.kind === "channels"

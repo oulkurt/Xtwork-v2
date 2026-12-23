@@ -1,3 +1,40 @@
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index c0b7e737..5b5a6b33 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -25,6 +25,7 @@ import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-e
+ import { ScrollToEndButton, WorkspaceFileDropOverlay } from "./chat/TimelineOverlays";
+ import { usePasteToFocusComposer } from "./chat/usePasteToFocusComposer";
+ import { useFocusComposerOnThreadOpen } from "./chat/useFocusComposerOnThreadOpen";
++import { consumeAppModalReturnFocusComposer } from "./sidebar/mainAppLocation";
+ import { configuredHostedAppUrl } from "../hostedPairing";
+ import {
+   announcedRun,
+@@ -2278,6 +2279,24 @@ export default function ChatView(props: ChatViewProps) {
+     isCoarsePointer ? ignoreComposerFocus : focusComposerStable,
+   );
+ 
++  useEffect(() => {
++    if (embedded || backgroundThread || !activeThreadRef || !composerMounted) return;
++    if (!consumeAppModalReturnFocusComposer(activeThreadRef)) return;
++    if (isCoarsePointer) return;
++    focusComposerStable();
++    if (document.activeElement?.getAttribute("data-testid") !== "composer-editor") {
++      scheduleComposerFocusStable();
++    }
++  }, [
++    activeThreadRef,
++    backgroundThread,
++    composerMounted,
++    embedded,
++    focusComposerStable,
++    isCoarsePointer,
++    scheduleComposerFocusStable,
++  ]);
++
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- window focus listener that refocuses the composer after the window regains focus on a fine pointer
+   useEffect(() => {
+     if (
 diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
 index 78f22d0a..aa2f00ab 100644
 --- a/apps/web/src/components/chat/ChatComposer.tsx
@@ -572,29 +609,109 @@ index 61ad0efb..3cca9e60 100644
        if (activePendingResolvedAnswers) {
          void onRespondToUserInput(activePendingUserInput.requestId, activePendingResolvedAnswers);
 diff --git a/apps/web/src/components/sidebar/mainAppLocation.ts b/apps/web/src/components/sidebar/mainAppLocation.ts
-index daa18b61..afbf1527 100644
+index daa18b61..4d74fd0c 100644
 --- a/apps/web/src/components/sidebar/mainAppLocation.ts
 +++ b/apps/web/src/components/sidebar/mainAppLocation.ts
-@@ -51,6 +51,19 @@ export function getAppModalReturnThreadTarget() {
+@@ -1,3 +1,4 @@
++import type { ScopedThreadRef } from "@t3tools/contracts";
+ import { useNavigate, useRouter, type AnyRouter } from "@tanstack/react-router";
+ 
+ import { GUEST_PAGE_PATH } from "../../guestPage";
+@@ -24,8 +25,23 @@ let mainAppHref: string | null = null;
+ let appModalReturnHref: string | null = null;
+ let appModalReturnHistoryIndex: number | null = null;
+ let appModalReturnThreadTarget: ThreadRouteTarget | null = null;
++let appModalReturnFocusComposerTarget: ThreadRouteTarget | null = null;
++let appModalReturnFocusComposerHref: string | null = null;
++let appModalReturnFocusArmed = false;
+ let initialHistoryIndex = 0;
+ 
++function isSameServerThreadTarget(
++  left: ThreadRouteTarget | null,
++  right: ThreadRouteTarget | null,
++): boolean {
++  return (
++    left?.kind === "server" &&
++    right?.kind === "server" &&
++    left.threadRef.environmentId === right.threadRef.environmentId &&
++    left.threadRef.threadId === right.threadRef.threadId
++  );
++}
++
+ /** Remembers where Settings, Usage, and the utility pages lead back to. */
+ export function startMainAppLocationTracking(router: AnyRouter): () => void {
+   initialHistoryIndex = router.state.location.state.__TSR_index;
+@@ -40,6 +56,15 @@ export function startMainAppLocationTracking(router: AnyRouter): () => void {
+     appModalReturnThreadTarget = resolveThreadRouteTarget(
+       router.state.matches.at(-1)?.params ?? {},
+     );
++    if (
++      !appModalReturnFocusArmed ||
++      (href !== appModalReturnFocusComposerHref &&
++        !isSameServerThreadTarget(appModalReturnFocusComposerTarget, appModalReturnThreadTarget))
++    ) {
++      appModalReturnFocusComposerTarget = null;
++      appModalReturnFocusComposerHref = null;
++      appModalReturnFocusArmed = false;
++    }
+     if (!isSidebarUtilityPage(pathname)) mainAppHref = href;
+   };
+   record();
+@@ -51,6 +76,44 @@ export function getAppModalReturnThreadTarget() {
    return appModalReturnThreadTarget;
  }
  
 +export function setAppModalReturnTarget(
 +  href: string,
 +  threadTarget: ThreadRouteTarget | null,
++  options?: { readonly focusComposerOnReturn?: boolean },
 +): void {
 +  const cleanHref = withoutAssistantCitationHash(href);
 +  appModalReturnHref = cleanHref;
 +  appModalReturnHistoryIndex = null;
 +  appModalReturnThreadTarget = threadTarget;
++  appModalReturnFocusComposerTarget =
++    options?.focusComposerOnReturn === true ? threadTarget : null;
++  appModalReturnFocusComposerHref = options?.focusComposerOnReturn === true ? cleanHref : null;
++  appModalReturnFocusArmed = false;
 +  if (!isSidebarUtilityPage(cleanHref)) {
 +    mainAppHref = cleanHref;
 +  }
 +}
 +
++export function consumeAppModalReturnFocusComposer(threadRef: ScopedThreadRef | null): boolean {
++  if (
++    !appModalReturnFocusArmed ||
++    appModalReturnFocusComposerTarget?.kind !== "server" ||
++    !threadRef
++  ) {
++    return false;
++  }
++  const matched =
++    appModalReturnFocusComposerTarget.threadRef.environmentId === threadRef.environmentId &&
++    appModalReturnFocusComposerTarget.threadRef.threadId === threadRef.threadId;
++  if (!matched) {
++    return false;
++  }
++  appModalReturnFocusComposerTarget = null;
++  appModalReturnFocusComposerHref = null;
++  appModalReturnFocusArmed = false;
++  return true;
++}
++
  export function useNavigateToMainApp() {
    const navigate = useNavigate();
    return () => navigate({ href: mainAppHref ?? "/" });
+@@ -61,6 +124,9 @@ export function useCloseAppModal() {
+   const navigate = useNavigate();
+   const router = useRouter();
+   return () => {
++    if (appModalReturnFocusComposerTarget !== null) {
++      appModalReturnFocusArmed = true;
++    }
+     const href = appModalReturnHref ?? mainAppHref ?? "/";
+     const returnIndex = appModalReturnHistoryIndex ?? 0;
+     const steps = router.state.location.state.__TSR_index - returnIndex;
 diff --git a/apps/web/src/composerDraftStore.ts b/apps/web/src/composerDraftStore.ts
 index 0577bb3d..72301589 100644
 --- a/apps/web/src/composerDraftStore.ts

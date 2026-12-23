@@ -44,6 +44,7 @@ import {
 } from "../leader/leaderDirectoryStore";
 import { DEFAULT_IM_DELEGATION_POLICY, type LeaderListItem } from "../leader/leaderTypes";
 import {
+  consumeAppModalReturnFocusComposer,
   getAppModalReturnThreadTarget,
   startMainAppLocationTracking,
 } from "../sidebar/mainAppLocation";
@@ -2783,7 +2784,9 @@ it("returns straight to the original Chief thread with draft and attachment on E
     fileInput.dispatchEvent(new Event("change", { bubbles: true }));
     await expect.element(page.getByTestId("onboarding-attachments-list")).toBeVisible();
 
-    await page.getByTestId("chief-onboarding-connect-btn").click();
+    const connectBtn = page.getByTestId("chief-onboarding-connect-btn");
+    (connectBtn.element() as HTMLElement).focus();
+    await userEvent.keyboard("{Enter}");
     await expect.element(page.getByTestId("channels-settings-modal")).toBeVisible();
     expect(getAppModalReturnThreadTarget()).toEqual({
       kind: "server",
@@ -2796,6 +2799,8 @@ it("returns straight to the original Chief thread with draft and attachment on E
     expect(peekOnboardingHandoffSend()).toBeNull();
 
     const chiefRef = scopeThreadRef(EnvironmentId.make("local"), ThreadId.make("xtwork-leader-esc"));
+    expect(consumeAppModalReturnFocusComposer(chiefRef)).toBe(true);
+    expect(consumeAppModalReturnFocusComposer(chiefRef)).toBe(false);
     const keptDraft = useComposerDraftStore.getState().getComposerDraft(chiefRef);
     expect(keptDraft?.prompt).toBe("回到领航员后还要保留这句");
     expect(keptDraft?.files.map((file) => file.name)).toEqual(["plan.txt"]);
