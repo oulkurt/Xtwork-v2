@@ -350,10 +350,18 @@ index 804e8ff4..84e21452 100644
        readonly get: Effect.Effect<ServerSettings, ServerSettingsError>;
        /** Runs `use` on a settings snapshot that no settings write can change until it finishes. */
 diff --git a/packages/provider-core/src/server/managedProvider.test.ts b/packages/provider-core/src/server/managedProvider.test.ts
-index f878b2f4..8eb5b57f 100644
+index f878b2f4..f1dbae76 100644
 --- a/packages/provider-core/src/server/managedProvider.test.ts
 +++ b/packages/provider-core/src/server/managedProvider.test.ts
-@@ -1029,4 +1029,102 @@ describe("makeManagedServerProvider", () => {
+@@ -18,6 +18,7 @@ import * as Stream from "effect/Stream";
+ import * as TestClock from "effect/testing/TestClock";
+ 
+ import * as ProviderHost from "./ProviderHost.ts";
++import type { ProviderMaintenanceCapabilities } from "./maintenance.ts";
+ import { makeManagedServerProvider } from "./managedProvider.ts";
+ 
+ const emptyCapabilities = createModelCapabilities({ optionDescriptors: [] });
+@@ -1029,4 +1030,102 @@ describe("makeManagedServerProvider", () => {
        }),
      ).pipe(Effect.provide(layerAlwaysRunTest)),
    );
@@ -363,7 +371,7 @@ index f878b2f4..8eb5b57f 100644
 +    () =>
 +      Effect.scoped(
 +        Effect.gen(function* () {
-+          const capabilitiesRef = yield* Ref.make({
++          const capabilitiesRef = yield* Ref.make<ProviderMaintenanceCapabilities>({
 +            ...maintenanceCapabilities,
 +            packageName: "@openai/codex",
 +            update: {
@@ -391,7 +399,7 @@ index f878b2f4..8eb5b57f 100644
 +            enrichSnapshot: ({ snapshot, publishSnapshot }) =>
 +              Effect.gen(function* () {
 +                const mode = yield* Ref.get(modeRef);
-+                if (mode.kind === "fail") return yield* Effect.fail(new Error("registry down"));
++                if (mode.kind === "fail") return yield* Effect.die("registry down");
 +                if (mode.kind === "hold") yield* Deferred.await(mode.gate);
 +                yield* publishSnapshot({
 +                  ...snapshot,
@@ -763,21 +771,22 @@ index 33a82733..bd5eec90 100644
      refreshUsage: refreshUsage(),
      get streamChanges() {
 diff --git a/packages/provider-pi/src/server/driver.test.ts b/packages/provider-pi/src/server/driver.test.ts
-index 974ea0b7..a2000625 100644
+index 974ea0b7..225af1dd 100644
 --- a/packages/provider-pi/src/server/driver.test.ts
 +++ b/packages/provider-pi/src/server/driver.test.ts
-@@ -1,6 +1,10 @@
-+import * as NodeFs from "node:fs";
-+import * as NodeOs from "node:os";
-+import * as NodePath from "node:path";
+@@ -1,8 +1,11 @@
  import * as NodeServices from "@effect/platform-node/NodeServices";
  import { assert, it } from "@effect/vitest";
  import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts";
 +import * as HostProcess from "@t3tools/shared/HostProcess";
  import * as Deferred from "effect/Deferred";
  import * as Effect from "effect/Effect";
++import * as FileSystem from "effect/FileSystem";
++import * as Path from "effect/Path";
  import * as Layer from "effect/Layer";
-@@ -260,4 +264,80 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
+ import * as Queue from "effect/Queue";
+ import * as Schema from "effect/Schema";
+@@ -260,4 +263,81 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
          );
        }),
    );
@@ -787,23 +796,23 @@ index 974ea0b7..a2000625 100644
 +    () =>
 +      Effect.scoped(
 +        Effect.gen(function* () {
-+          const root = NodeFs.mkdtempSync(NodePath.join(NodeOs.tmpdir(), "xtwork-pi-driver-"));
-+          yield* Effect.addFinalizer(() =>
-+            Effect.sync(() => NodeFs.rmSync(root, { recursive: true, force: true })),
-+          );
-+          const makeExec = (filePath: string) => {
-+            NodeFs.mkdirSync(NodePath.dirname(filePath), { recursive: true });
-+            NodeFs.writeFileSync(filePath, "#!/bin/sh\nexit 0\n", "utf8");
-+            NodeFs.chmodSync(filePath, 0o755);
-+          };
-+          const bundledBin = NodePath.join(root, "resources", "runtime", "pi", "pi");
-+          makeExec(bundledBin);
-+          const aliasBin = NodePath.join(root, "aliases", "pi-link");
-+          NodeFs.mkdirSync(NodePath.dirname(aliasBin), { recursive: true });
-+          NodeFs.symlinkSync(bundledBin, aliasBin);
++          const fs = yield* FileSystem.FileSystem;
++          const path = yield* Path.Path;
++          const root = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-pi-driver-" });
++          const makeExec = (filePath: string) =>
++            Effect.gen(function* () {
++              yield* fs.makeDirectory(path.dirname(filePath), { recursive: true });
++              yield* fs.writeFileString(filePath, "#!/bin/sh\nexit 0\n");
++              yield* fs.chmod(filePath, 0o755);
++            });
++          const bundledBin = path.join(root, "resources", "runtime", "pi", "pi");
++          yield* makeExec(bundledBin);
++          const aliasBin = path.join(root, "aliases", "pi-link");
++          yield* fs.makeDirectory(path.dirname(aliasBin), { recursive: true });
++          yield* fs.symlink(bundledBin, aliasBin);
 +
-+          const externalPrefix = NodePath.join(root, "external");
-+          const externalPkgBin = NodePath.join(
++          const externalPrefix = path.join(root, "external");
++          const externalPkgBin = path.join(
 +            externalPrefix,
 +            "lib",
 +            "node_modules",
@@ -811,14 +820,15 @@ index 974ea0b7..a2000625 100644
 +            "pi-coding-agent",
 +            "cli.js",
 +          );
-+          makeExec(externalPkgBin);
-+          const externalBin = NodePath.join(externalPrefix, "bin", "pi");
-+          NodeFs.mkdirSync(NodePath.dirname(externalBin), { recursive: true });
-+          NodeFs.symlinkSync(externalPkgBin, externalBin);
++          yield* makeExec(externalPkgBin);
++          const externalBin = path.join(externalPrefix, "bin", "pi");
++          yield* fs.makeDirectory(path.dirname(externalBin), { recursive: true });
++          yield* fs.symlink(externalPkgBin, externalBin);
 +
 +          const { spawner } = yield* makePiSpawner();
++          const delimiter = (yield* HostProcess.Platform) === "win32" ? ";" : ":";
 +          const hostEnv: NodeJS.ProcessEnv = {
-+            PATH: `${NodePath.join(externalPrefix, "bin")}${NodePath.delimiter}/usr/bin:/bin`,
++            PATH: `${path.join(externalPrefix, "bin")}${delimiter}/usr/bin:/bin`,
 +            XTWORK_PI_BINARY: bundledBin,
 +          };
 +          const runCreate = (instanceId: string, binaryPath: string) =>
@@ -826,7 +836,7 @@ index 974ea0b7..a2000625 100644
 +              instanceId: ProviderInstanceId.make(instanceId),
 +              displayName: instanceId,
 +              accentColor: undefined,
-+              environment: undefined,
++              environment: [],
 +              enabled: true,
 +              config: { enabled: true, binaryPath, launchArgs: "", customModels: [] },
 +            }).pipe(
