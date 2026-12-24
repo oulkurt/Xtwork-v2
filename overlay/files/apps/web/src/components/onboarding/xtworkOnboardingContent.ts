@@ -3,7 +3,7 @@ import { createModelSelection } from "@t3tools/shared/model";
 import { BUILT_IN_ASSISTANT_ID } from "../../desktopFeatureVisibility";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { companyChannel, companyModelGranted, hasCompanyAccess } from "../chat/companyBadge";
-import { evaluateModelReadiness } from "../chat/xtworkModelReadiness";
+import { evaluateModelReadiness, isPersonalMixModelAvailable } from "../chat/xtworkModelReadiness";
 import type { ModelChannelsStateView } from "../settings/XtworkModelChannelsSettings";
 import { isBuiltInAssistantSnapshot } from "../settings/xtworkProviderPresentation";
 import type { ModelChannelsStoreSnapshot } from "../xtwork/modelChannelsStore";
@@ -193,9 +193,12 @@ export function resolveOnboardingModelOptions(input: {
           ? "Company"
           : "公司模型"
         : channel.name.trim() || channel.id;
-      if (channel.mixEnabled) {
+      const mixAllowed = isCompany
+        ? channel.mixEnabled && companyModelGranted(channelsState, `${channel.id}/mix`)
+        : isPersonalMixModelAvailable(channel, channelsState.catalog);
+      if (mixAllowed) {
         const slug = `${channel.id}/mix`;
-        if ((!isCompany || companyModelGranted(channelsState, slug)) && isPiSlugReady(slug)) {
+        if (isPiSlugReady(slug)) {
           const modelLabel = isEn ? "Mix" : "混合";
           pushOption({
             key: `${piInstanceId}::${slug}`,

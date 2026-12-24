@@ -4820,3 +4820,157 @@ it("surfaces Pi discovery failure and channel revocation/disablement instead of 
   );
   expect(peekOnboardingHandoffSend()).toBeNull();
 });
+
+it("does not auto-select stale /mix when disabling all real models on a mix channel while another channel remains ready, and allows selecting a single real model", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  const catalog: ReadonlyArray<ProviderCapabilitySpecView> = [
+    makeTestCatalogSpec({
+      type: "deepseek",
+      labelZh: "DeepSeek",
+      category: "api",
+      api: "openai-completions",
+      defaultBaseUrl: "https://api.deepseek.com/v1",
+      presetModels: [
+        { id: "deepseek-chat", name: "DeepSeek Chat", enabled: true },
+        { id: "deepseek-reasoner", name: "DeepSeek Reasoner", enabled: true },
+      ],
+    }),
+    makeTestCatalogSpec({
+      type: "openai",
+      labelZh: "OpenAI",
+      category: "api",
+      api: "openai-responses",
+      defaultBaseUrl: "https://api.openai.com/v1",
+      presetModels: [{ id: "gpt-4o", name: "GPT-4o", enabled: true }],
+    }),
+  ];
+  const otherChannel = makeTestChannel({
+    id: "other-api",
+    name: "OpenAI",
+    provider: "openai",
+    baseUrl: "https://api.openai.com/v1",
+    mixEnabled: false,
+    models: [{ id: "gpt-4o", name: "GPT-4o", enabled: true }],
+  });
+  const initialMixChannel = makeTestChannel({
+    id: "deepseek-mix",
+    name: "DeepSeek",
+    provider: "deepseek",
+    baseUrl: "https://api.deepseek.com/v1",
+    mixEnabled: true,
+    models: [
+      { id: "deepseek-chat", name: "DeepSeek Chat", enabled: true },
+      { id: "deepseek-reasoner", name: "DeepSeek Reasoner", enabled: true },
+    ],
+  });
+  const makeState = (mixChannel: RedactedChannelView): ModelChannelsStateView => ({
+    catalogVersion: "pi-1.10.0-v1",
+    catalog,
+    channels: [mixChannel, otherChannel],
+    companyAccess: { eligible: false, revision: 0 },
+    companyAuth: { phase: "signed-out", revision: 1 },
+    oauthSessions: [],
+    defaultModelSlug: null,
+    enabledModelCount:
+      [mixChannel, otherChannel].reduce(
+        (sum, ch) => sum + (ch.enabled && ch.hasCredentials ? ch.models.filter((m) => m.enabled).length : 0),
+        0,
+      ),
+    zeroChannelState: false,
+  });
+
+  let currentState = makeState(initialMixChannel);
+  setBuiltInPiModels([
+    ["deepseek-mix/mix", "混合（自动选择）"],
+    ["deepseek-mix/deepseek-chat", "DeepSeek Chat"],
+    ["deepseek-mix/deepseek-reasoner", "DeepSeek Reasoner"],
+    ["other-api/gpt-4o", "GPT-4o"],
+  ]);
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && (!init?.method || init.method === "GET")) {
+        return jsonResponse({ primaryLeaderId: null, leader: null, onboardingRequired: true });
+      }
+      if (url.endsWith("/api/xtwork/channels/state")) {
+        return jsonResponse(currentState);
+      }
+      if (url.endsWith("/api/xtwork/channels/update") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        const updatedChannel = makeTestChannel({
+          id: "deepseek-mix",
+          name: String(body.name || "DeepSeek"),
+          provider: String(body.provider || "deepseek"),
+          baseUrl: String(body.baseUrl || "https://api.deepseek.com/v1"),
+          enabled: body.enabled !== false,
+          mixEnabled: Boolean(body.mixEnabled),
+          models: Array.isArray(body.models) ? body.models : [],
+        });
+        currentState = makeState(updatedChannel);
+        return jsonResponse({ channel: updatedChannel, state: currentState });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  await using _screen = await render(
+    <ToastProvider>
+      <ChiefNavigatorOnboardingGate enabled>
+        <div data-testid="workspace-stale-mix-guard">WORKSPACE</div>
+      </ChiefNavigatorOnboardingGate>
+    </ToastProvider>,
+    { router: "/" },
+  );
+
+  await expect.element(page.getByTestId("onboarding-composer-input")).toBeVisible();
+  await page.getByTestId("onboarding-composer-input").fill("旧目录残留 mix 不能抢先选中");
+  await page.getByTestId("onboarding-model-picker-btn").click();
+  await page.getByTestId("onboarding-model-manage-item").click();
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  await expect
+    .element(page.getByTestId("onboarding-select-model-deepseek-mix/mix"))
+    .toBeVisible();
+
+  await page.getByTestId("onboarding-edit-channel-deepseek-mix").click();
+  await page.getByRole("switch", { name: "选择模型 deepseek-chat" }).click();
+  await page.getByRole("switch", { name: "选择模型 deepseek-reasoner" }).click();
+  await page.getByTestId("onboarding-save-channel-btn").click();
+
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-personal-notice")).toHaveTextContent(
+    "渠道已保存，尚未启用可用模型，可点「编辑」开启。",
+  );
+  expect(page.getByTestId("onboarding-select-model-deepseek-mix/mix").query()).toBeNull();
+  await expect
+    .element(page.getByTestId("onboarding-select-model-other-api/gpt-4o"))
+    .toBeVisible();
+  expect(peekOnboardingHandoffSend()).toBeNull();
+
+  setBuiltInPiModels([["other-api/gpt-4o", "GPT-4o"]]);
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-personal-notice")).toHaveTextContent(
+    "渠道已保存，尚未启用可用模型，可点「编辑」开启。",
+  );
+
+  setBuiltInPiModels([
+    ["deepseek-mix/mix", "混合（自动选择）"],
+    ["deepseek-mix/deepseek-chat", "DeepSeek Chat"],
+    ["other-api/gpt-4o", "GPT-4o"],
+  ]);
+  await page.getByTestId("onboarding-edit-channel-deepseek-mix").click();
+  await page.getByRole("switch", { name: "选择模型 deepseek-chat" }).click();
+  await page.getByTestId("onboarding-save-channel-btn").click();
+
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
+  await expect.element(page.getByTestId("onboarding-model-picker-btn")).toHaveTextContent(
+    "DeepSeek · DeepSeek Chat",
+  );
+  await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue(
+    "旧目录残留 mix 不能抢先选中",
+  );
+  expect(peekOnboardingHandoffSend()).toBeNull();
+});

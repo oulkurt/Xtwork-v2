@@ -17,6 +17,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, 
 import { cn } from "../../lib/utils";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { XtworkCompanyBadge } from "../chat/XtworkCompanyBadge";
+import { hasEnabledPersonalChannelModel } from "../chat/xtworkModelReadiness";
 import { useNavigatorLang } from "../leader/leaderTypes";
 import {
   useChannelFormController,
@@ -127,11 +128,6 @@ function resolveExpectedOAuthChannelId(
   return sessionChannelId;
 }
 
-function channelHasEnabledModels(channel: RedactedChannelView | null): boolean {
-  if (!channel || !channel.enabled || !channel.hasCredentials) return false;
-  return channel.models.some((model) => model.enabled);
-}
-
 interface PersonalNotice {
   readonly tone: "info" | "error";
   readonly message: string;
@@ -184,7 +180,7 @@ function resolvePendingSavedChannelResolution(
       },
     };
   }
-  if (!channelHasEnabledModels(savedChannel)) {
+  if (!hasEnabledPersonalChannelModel(savedChannel)) {
     return {
       wait: false,
       notice: {
@@ -445,13 +441,13 @@ export function XtworkOnboardingConnectDialog({
       currentEntries: ReadonlyArray<ProviderInstanceEntry>,
       options?: { readonly refreshFailed?: boolean | undefined; readonly moveToChoose?: boolean | undefined },
     ): boolean => {
-      if (nextState && savedChannel) {
+      const resolution = resolvePendingSavedChannelResolution(savedChannel, currentEntries, isEn);
+      if (resolution.wait && nextState && savedChannel) {
         const outcome = tryApplySavedChannelSelection(nextState, savedChannel, currentEntries);
         if (outcome !== "empty") {
           return outcome === "selected";
         }
       }
-      const resolution = resolvePendingSavedChannelResolution(savedChannel, currentEntries, isEn);
       if (options?.refreshFailed && resolution.wait && savedChannel) {
         setPendingSavedChannelId(null);
         updatePersonalNotice({

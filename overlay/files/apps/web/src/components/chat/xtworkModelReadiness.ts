@@ -5,7 +5,11 @@ import { formatProviderDriverKindLabel } from "../../providerModels";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { getAntigravitySendBlockReason } from "../ChatView.logic";
 import { parseRememberCommand } from "../leader/leaderMentionParser";
-import type { ModelChannelsStateView } from "../settings/XtworkModelChannelsSettings";
+import type {
+  ModelChannelsStateView,
+  ProviderCapabilitySpecView,
+  RedactedChannelView,
+} from "../settings/XtworkModelChannelsSettings";
 import {
   formatProviderStatusPresentation,
   isBuiltInAssistantSnapshot,
@@ -65,18 +69,83 @@ function stripContextSuffix(modelId: string): string {
   return modelId.replace(/\[1m\]$/i, "");
 }
 
+function isChannelModelPermitted(
+  channel: Pick<RedactedChannelView, "availableModelIds">,
+  modelId: string,
+): boolean {
+  if (channel.availableModelIds === undefined) return true;
+  const needle = modelId.trim().toLowerCase();
+  return channel.availableModelIds.some((id) => id.trim().toLowerCase() === needle);
+}
+
+export function hasEnabledPersonalChannelModel(channel: RedactedChannelView | null): boolean {
+  if (!channel || !channel.enabled || !channel.hasCredentials) return false;
+  if (channel.isTeamChannel || channel.id === COMPANY_CHANNEL_ID) return false;
+  return channel.models.some((model) => {
+    if (!model.enabled) return false;
+    const cleanId = stripContextSuffix(model.id).trim();
+    return (
+      cleanId.length > 0 &&
+      cleanId.toLowerCase() !== "mix" &&
+      isChannelModelPermitted(channel, cleanId)
+    );
+  });
+}
+
+export function isPersonalMixModelAvailable(
+  channel: RedactedChannelView,
+  catalog?: ReadonlyArray<ProviderCapabilitySpecView>,
+): boolean {
+  if (!channel.enabled || !channel.hasCredentials || channel.mixEnabled !== true) {
+    return false;
+  }
+  if (channel.isTeamChannel || channel.id === COMPANY_CHANNEL_ID) {
+    return false;
+  }
+  const spec = catalog?.find((item) => item.type === channel.provider);
+  const channelApi = spec?.api ?? "";
+  let presetApiByModelId: Map<string, string> | undefined;
+  if (spec) {
+    presetApiByModelId = new Map<string, string>();
+    for (const preset of spec.presetModels) {
+      if (!preset.api) continue;
+      presetApiByModelId.set(stripContextSuffix(preset.id).trim().toLowerCase(), preset.api);
+    }
+  }
+  const seen = new Set<string>();
+  const apiCounts = new Map<string, number>();
+  for (const model of channel.models) {
+    if (!model.enabled) continue;
+    const cleanId = stripContextSuffix(model.id).trim();
+    const dedupeKey = cleanId.toLowerCase();
+    if (!cleanId || dedupeKey === "mix" || seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    if (!isChannelModelPermitted(channel, cleanId)) continue;
+    const modelApi = presetApiByModelId?.get(dedupeKey) ?? channelApi;
+    const nextCount = (apiCounts.get(modelApi) ?? 0) + 1;
+    if (nextCount >= 2) return true;
+    apiCounts.set(modelApi, nextCount);
+  }
+  return false;
+}
+
 function isPersonalChannelModelEnabled(
-  state: Pick<ModelChannelsStateView, "channels">,
+  state: Pick<ModelChannelsStateView, "channels" | "catalog">,
   slug: string,
 ): boolean {
   const slash = slug.indexOf("/");
   if (slash <= 0 || slash === slug.length - 1) return false;
   const channelId = slug.slice(0, slash);
-  const modelId = stripContextSuffix(slug.slice(slash + 1));
+  const modelId = stripContextSuffix(slug.slice(slash + 1)).trim();
+  if (!modelId) return false;
   const channel = state.channels.find((entry) => entry.id === channelId);
   if (!channel || !channel.enabled || !channel.hasCredentials) return false;
-  if (modelId === "mix") return channel.mixEnabled === true;
-  return channel.models.some((model) => model.enabled && stripContextSuffix(model.id) === modelId);
+  if (modelId === "mix") return isPersonalMixModelAvailable(channel, state.catalog);
+  return channel.models.some((model) => {
+    if (!model.enabled) return false;
+    const cleanId = stripContextSuffix(model.id).trim();
+    return cleanId === modelId && isChannelModelPermitted(channel, cleanId);
+  });
 }
 
 function resolveSlugLabel(

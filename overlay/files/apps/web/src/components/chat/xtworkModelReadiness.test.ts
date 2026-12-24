@@ -12,6 +12,7 @@ import {
   evaluateModelReadiness,
   formatSelectedModelSourceLabel,
   isLocalOnlyComposerCommand,
+  isPersonalMixModelAvailable,
 } from "./xtworkModelReadiness";
 
 function makeModel(
@@ -1064,5 +1065,226 @@ describe("evaluateModelReadiness", () => {
         lang: "zh",
       }).kind,
     ).toBe("checking");
+  });
+
+  it("blocks personal mix without at least two same-protocol permitted enabled models while keeping single real models and company mix intact", () => {
+    const copilotCatalog: ModelChannelsStateView["catalog"] = [
+      {
+        type: "github-copilot",
+        labelZh: "GitHub Copilot",
+        labelEn: "GitHub Copilot",
+        category: "oauth",
+        selectable: true,
+        api: "openai-completions",
+        defaultBaseUrl: "",
+        urlMode: "oauth-managed",
+        authMode: "oauth",
+        requiresCodingPlanUserAgent: false,
+        supportsFetchModels: true,
+        supportsPlanQuota: true,
+        oauthProvider: "github-copilot",
+        verificationTier: "verified",
+        verificationNote: "",
+        presetModels: [
+          { id: "claude-sonnet-5", name: "Claude Sonnet 5", enabled: true, api: "anthropic-messages" },
+          { id: "claude-opus-5", name: "Claude Opus 5", enabled: true, api: "anthropic-messages" },
+          { id: "gpt-6-sol", name: "GPT-6 Sol", enabled: true, api: "openai-responses" },
+        ],
+      },
+    ];
+    const otherChannel: ModelChannelsStateView["channels"][number] = {
+      id: "personal-b",
+      name: "其他个人渠道",
+      provider: "deepseek",
+      baseUrl: "https://api.deepseek.com/v1",
+      enabled: true,
+      hasCredentials: true,
+      isTeamChannel: false,
+      mixEnabled: false,
+      immutableFields: [],
+      createdAt: 1,
+      updatedAt: 1,
+      models: [{ id: "deepseek-chat", name: "DeepSeek Chat", enabled: true }],
+    };
+    const makeMixChannel = (
+      models: ModelChannelsStateView["channels"][number]["models"],
+      extra?: Partial<ModelChannelsStateView["channels"][number]>,
+    ): ModelChannelsStateView["channels"][number] => ({
+      id: "personal-a",
+      name: "个人 Mix",
+      provider: "deepseek",
+      baseUrl: "https://api.deepseek.com/v1",
+      enabled: true,
+      hasCredentials: true,
+      isTeamChannel: false,
+      mixEnabled: true,
+      immutableFields: [],
+      createdAt: 1,
+      updatedAt: 1,
+      models,
+      ...extra,
+    });
+
+    const staleEntry = makeProviderEntry({
+      status: "ready",
+      models: [
+        makeModel("default", "小瞳 默认"),
+        makeModel("personal-a/mix", "混合（自动选择）", "personal-a"),
+        makeModel("personal-a/deepseek-chat", "DeepSeek Chat", "personal-a"),
+        makeModel("personal-b/deepseek-chat", "DeepSeek Chat", "personal-b"),
+      ],
+    });
+
+    const zeroRealChannel = makeMixChannel([
+      { id: "deepseek-chat", name: "DeepSeek Chat", enabled: false },
+      { id: "deepseek-reasoner", name: "DeepSeek Reasoner", enabled: false },
+    ]);
+    expect(isPersonalMixModelAvailable(zeroRealChannel)).toBe(false);
+    expect(
+      evaluateModelReadiness({
+        selectedProviderEntry: staleEntry,
+        selectedModel: "personal-a/mix",
+        providerCatalogKnown: true,
+        channelsState: makeChannelsState({
+          channels: [zeroRealChannel, otherChannel],
+          enabledModelCount: 1,
+          zeroChannelState: false,
+        }),
+        channelsLoaded: true,
+        isPrimaryDesktop: true,
+      }).kind,
+    ).toBe("selected-model-unavailable");
+
+    const singleRealChannel = makeMixChannel([
+      { id: "deepseek-chat", name: "DeepSeek Chat", enabled: true },
+      { id: "deepseek-reasoner", name: "DeepSeek Reasoner", enabled: false },
+    ]);
+    const singleRealState = makeChannelsState({
+      channels: [singleRealChannel, otherChannel],
+      enabledModelCount: 2,
+      zeroChannelState: false,
+    });
+    expect(isPersonalMixModelAvailable(singleRealChannel)).toBe(false);
+    expect(
+      evaluateModelReadiness({
+        selectedProviderEntry: staleEntry,
+        selectedModel: "personal-a/mix",
+        providerCatalogKnown: true,
+        channelsState: singleRealState,
+        channelsLoaded: true,
+        isPrimaryDesktop: true,
+      }).kind,
+    ).toBe("selected-model-unavailable");
+    expect(
+      evaluateModelReadiness({
+        selectedProviderEntry: staleEntry,
+        selectedModel: "personal-a/deepseek-chat",
+        providerCatalogKnown: true,
+        channelsState: singleRealState,
+        channelsLoaded: true,
+        isPrimaryDesktop: true,
+      }).ready,
+    ).toBe(true);
+
+    const mixedProtocolChannel = makeMixChannel(
+      [
+        { id: "claude-sonnet-5", name: "Claude Sonnet 5", enabled: true },
+        { id: "gpt-6-sol", name: "GPT-6 Sol", enabled: true },
+      ],
+      { provider: "github-copilot" },
+    );
+    expect(isPersonalMixModelAvailable(mixedProtocolChannel, copilotCatalog)).toBe(false);
+    expect(
+      evaluateModelReadiness({
+        selectedProviderEntry: staleEntry,
+        selectedModel: "personal-a/mix",
+        providerCatalogKnown: true,
+        channelsState: makeChannelsState({
+          catalog: copilotCatalog,
+          channels: [mixedProtocolChannel, otherChannel],
+          enabledModelCount: 3,
+          zeroChannelState: false,
+        }),
+        channelsLoaded: true,
+        isPrimaryDesktop: true,
+      }).kind,
+    ).toBe("selected-model-unavailable");
+
+    const sameProtocolFiltered = makeMixChannel(
+      [
+        { id: "claude-sonnet-5", name: "Claude Sonnet 5", enabled: true },
+        { id: "claude-opus-5", name: "Claude Opus 5", enabled: true },
+      ],
+      { provider: "github-copilot", availableModelIds: ["claude-sonnet-5"] },
+    );
+    expect(isPersonalMixModelAvailable(sameProtocolFiltered, copilotCatalog)).toBe(false);
+
+    const sameProtocolValid = makeMixChannel(
+      [
+        { id: "claude-sonnet-5", name: "Claude Sonnet 5", enabled: true },
+        { id: "claude-opus-5", name: "Claude Opus 5", enabled: true },
+      ],
+      { provider: "github-copilot", availableModelIds: ["claude-sonnet-5", "claude-opus-5"] },
+    );
+    expect(isPersonalMixModelAvailable(sameProtocolValid, copilotCatalog)).toBe(true);
+    expect(
+      evaluateModelReadiness({
+        selectedProviderEntry: staleEntry,
+        selectedModel: "personal-a/mix",
+        providerCatalogKnown: true,
+        channelsState: makeChannelsState({
+          catalog: copilotCatalog,
+          channels: [sameProtocolValid, otherChannel],
+          enabledModelCount: 3,
+          zeroChannelState: false,
+        }),
+        channelsLoaded: true,
+        isPrimaryDesktop: true,
+      }).ready,
+    ).toBe(true);
+
+    const companyEntry = makeProviderEntry({
+      status: "ready",
+      models: [
+        makeModel("default", "小瞳 默认"),
+        makeModel("xiaotong-work-team/mix", "混合（自动选择）", "xiaotong-work-team"),
+      ],
+    });
+    expect(
+      evaluateModelReadiness({
+        selectedProviderEntry: companyEntry,
+        selectedModel: "xiaotong-work-team/mix",
+        providerCatalogKnown: true,
+        channelsState: makeChannelsState({
+          companyAccess: { eligible: true, revision: 1 },
+          companyAuth: {
+            phase: "signed-in",
+            revision: 2,
+            member: { subject: "u1", userId: 1, name: "Mizu", username: "mizu" },
+          },
+          channels: [
+            {
+              id: "xiaotong-work-team",
+              name: "公司团队",
+              provider: "company-team",
+              baseUrl: "https://llm-api.sci-it.com/v1",
+              enabled: true,
+              hasCredentials: true,
+              isTeamChannel: true,
+              mixEnabled: true,
+              immutableFields: ["provider", "baseUrl", "apiKey"],
+              createdAt: 1,
+              updatedAt: 1,
+              models: [{ id: "deepseek-flash", name: "DeepSeek Flash", enabled: true }],
+            },
+          ],
+          defaultModelSlug: "xiaotong-work-team/mix",
+          enabledModelCount: 1,
+          zeroChannelState: false,
+        }),
+        channelsLoaded: true,
+        isPrimaryDesktop: true,
+      }).ready,
+    ).toBe(true);
   });
 });
