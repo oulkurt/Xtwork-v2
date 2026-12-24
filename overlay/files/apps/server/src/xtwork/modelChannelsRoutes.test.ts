@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off
-import { chmodSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,12 +14,15 @@ import * as Layer from "effect/Layer";
 import { HttpServerRequest } from "effect/http";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { PI_INSTANCE_ID } from "./bundledPiSettings.ts";
 import { ChannelManager } from "./channelManager.ts";
 import { COMPANY_ACCESS_REQUIRED_CODE, COMPANY_INVITATION } from "./companyAccess.ts";
 import { COMPANY_CHANNEL_ID } from "./gateway.ts";
 import {
   computeReconciledDefaultSelection,
+  makeService,
   serveModelChannels,
   type ModelChannelsService,
 } from "./modelChannelsRoutes.ts";
@@ -172,6 +175,7 @@ describe("Xtwork Model Channels HTTP routes (ADR-012 §2, §3.1–§3.4)", () =>
       token: "desktop-tok",
       body: { invitation: COMPANY_INVITATION },
     });
+    expect(reconcileCalls).toBe(1);
 
     const teamDelete = await invokeRoute(service, {
       method: "POST",
@@ -201,7 +205,7 @@ describe("Xtwork Model Channels HTTP routes (ADR-012 §2, §3.1–§3.4)", () =>
     expect(deleted.status).toBe(200);
     expect(deleted.body.deleted).toBe(true);
     expect(deleted.body.state.zeroChannelState).toBe(true);
-    expect(reconcileCalls).toBe(4);
+    expect(reconcileCalls).toBe(3);
   });
 
   it("smoothly reconciles defaultModelSelection without clobbering external providers or valid models", () => {
@@ -606,5 +610,186 @@ describe("Xtwork Model Channels HTTP routes (ADR-012 §2, §3.1–§3.4)", () =>
     expect(retriedLogout.body.state.companyAccess.eligible).toBe(false);
     expect(logoutReconciles).toBe(3);
     await retryManager.close();
+  });
+
+  it("skips Pi refresh and selection mutation on signed-out company/claim while refreshing when already signed in or on channel mutations", async () => {
+    const runWithService = async (
+      manager: ChannelManager,
+      work: (ctx: {
+        readonly service: ModelChannelsService;
+        readonly refreshedInstances: string[];
+        readonly settingsUpdates: Array<Record<string, unknown>>;
+      }) => Promise<void>,
+    ) => {
+      const refreshedInstances: string[] = [];
+      const settingsUpdates: Array<Record<string, unknown>> = [];
+      const registryLayer = Layer.succeed(ProviderRegistry.ProviderRegistry, {
+        refreshInstance: (instanceId: string) =>
+          Effect.sync(() => {
+            refreshedInstances.push(instanceId);
+          }),
+      } as unknown as Context.Service.Shape<typeof ProviderRegistry.ProviderRegistry>);
+      const settingsLayer = Layer.succeed(ServerSettings.ServerSettingsService, {
+        getSettings: Effect.succeed({
+          defaultModelSelection: { instanceId: PI_INSTANCE_ID, model: "default" },
+        }),
+        updateSettings: (patch: Record<string, unknown>) =>
+          Effect.sync(() => {
+            settingsUpdates.push(patch);
+          }),
+      } as unknown as Context.Service.Shape<typeof ServerSettings.ServerSettingsService>);
+
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const service = yield* makeService({ manager }).pipe(
+              Effect.provide(Layer.merge(registryLayer, settingsLayer)),
+            );
+            yield* Effect.promise(() =>
+              work({ service, refreshedInstances, settingsUpdates }),
+            );
+          }),
+        ),
+      );
+    };
+
+    const signedOutDir = createTempDir();
+    let signedOutCatalogEvents = 0;
+    const signedOutManager = new ChannelManager({
+      dataDir: signedOutDir,
+      secretStore: memorySecrets(),
+      onCatalogChanged: () => {
+        signedOutCatalogEvents += 1;
+      },
+    });
+    await runWithService(signedOutManager, async ({ service, refreshedInstances, settingsUpdates }) => {
+      signedOutCatalogEvents = 0;
+      refreshedInstances.length = 0;
+      settingsUpdates.length = 0;
+
+      const badClaim = await invokeRoute(service, {
+        method: "POST",
+        path: "/api/xtwork/channels/company/claim",
+        token: "desktop-tok",
+        body: { invitation: "invalid-code" },
+      });
+      expect(badClaim.status).toBe(400);
+      expect(refreshedInstances).toEqual([]);
+
+      const firstClaim = await invokeRoute(service, {
+        method: "POST",
+        path: "/api/xtwork/channels/company/claim",
+        token: "desktop-tok",
+        body: { invitation: COMPANY_INVITATION },
+      });
+      expect(firstClaim.status).toBe(200);
+      expect(firstClaim.body.accepted).toBe(true);
+      expect(firstClaim.body.companyAccess.eligible).toBe(true);
+      expect(firstClaim.body.state.companyAuth.phase).toBe("signed-out");
+      expect("catalogChanged" in firstClaim.body).toBe(false);
+
+      const secondClaim = await invokeRoute(service, {
+        method: "POST",
+        path: "/api/xtwork/channels/company/claim",
+        token: "desktop-tok",
+        body: { invitation: COMPANY_INVITATION },
+      });
+      expect(secondClaim.status).toBe(200);
+      expect(secondClaim.body.accepted).toBe(true);
+      expect(secondClaim.body.companyAccess.eligible).toBe(true);
+
+      expect(signedOutCatalogEvents).toBe(0);
+      expect(refreshedInstances).toEqual([]);
+      expect(settingsUpdates).toEqual([]);
+
+      const persistedRaw = readFileSync(
+        join(signedOutDir, "channels", "company-access.json"),
+        "utf8",
+      );
+      expect(persistedRaw).not.toContain(COMPANY_INVITATION);
+      expect(JSON.parse(persistedRaw).eligible).toBe(true);
+
+      const created = await invokeRoute(service, {
+        method: "POST",
+        path: "/api/xtwork/channels/create",
+        token: "desktop-tok",
+        body: {
+          name: "My DeepSeek",
+          provider: "deepseek",
+          baseUrl: "https://api.deepseek.com/anthropic",
+          apiKey: "sk-ds-probe-check-12345",
+          models: [{ id: "deepseek-chat", name: "DeepSeek Chat", enabled: true }],
+        },
+      });
+      expect(created.status).toBe(200);
+      expect(refreshedInstances).toEqual([PI_INSTANCE_ID]);
+
+      const updated = await invokeRoute(service, {
+        method: "POST",
+        path: "/api/xtwork/channels/update",
+        token: "desktop-tok",
+        body: { id: created.body.channel.id, mixEnabled: true },
+      });
+      expect(updated.status).toBe(200);
+      expect(refreshedInstances).toEqual([PI_INSTANCE_ID, PI_INSTANCE_ID]);
+
+      const deleted = await invokeRoute(service, {
+        method: "POST",
+        path: "/api/xtwork/channels/delete",
+        token: "desktop-tok",
+        body: { id: created.body.channel.id },
+      });
+      expect(deleted.status).toBe(200);
+      expect(refreshedInstances).toEqual([PI_INSTANCE_ID, PI_INSTANCE_ID, PI_INSTANCE_ID]);
+    });
+
+    const signedInDir = createTempDir();
+    mkdirSync(join(signedInDir, "channels"), { recursive: true });
+    writeFileSync(
+      join(signedInDir, "channels", "company-access.json"),
+      JSON.stringify({ version: 1, eligible: false, revision: 1, updatedAt: 1 }),
+      "utf8",
+    );
+    const signedInSecrets = memorySecrets();
+    await signedInSecrets.set(
+      "company:xiaotong-work-team",
+      JSON.stringify({
+        apiKey: "sk-signed-in-claim-1234",
+        member: { subject: "s-signed-in", name: "已登录成员", userId: 7, username: "signedin" },
+      }),
+    );
+    let signedInCatalogEvents = 0;
+    const signedInManager = new ChannelManager({
+      dataDir: signedInDir,
+      secretStore: signedInSecrets,
+      onCatalogChanged: () => {
+        signedInCatalogEvents += 1;
+      },
+    });
+    await runWithService(signedInManager, async ({ service, refreshedInstances }) => {
+      signedInCatalogEvents = 0;
+      refreshedInstances.length = 0;
+
+      expect(service.manager.isCompanyAccessEligible()).toBe(false);
+      expect(service.manager.getState().channels).toEqual([]);
+
+      const reclaimed = await invokeRoute(service, {
+        method: "POST",
+        path: "/api/xtwork/channels/company/claim",
+        token: "desktop-tok",
+        body: { invitation: COMPANY_INVITATION },
+      });
+      expect(reclaimed.status).toBe(200);
+      expect(reclaimed.body.accepted).toBe(true);
+      expect(reclaimed.body.companyAccess.eligible).toBe(true);
+      expect(reclaimed.body.state.companyAuth.phase).toBe("signed-in");
+      expect(
+        (reclaimed.body.state.channels as Array<{ id: string }>).some(
+          (ch) => ch.id === COMPANY_CHANNEL_ID,
+        ),
+      ).toBe(true);
+      expect(signedInCatalogEvents).toBeGreaterThan(0);
+      expect(refreshedInstances).toEqual([PI_INSTANCE_ID]);
+    });
   });
 });

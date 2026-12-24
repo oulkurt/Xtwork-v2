@@ -348,10 +348,12 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
 
       const badClaim = await manager.claimCompanyAccess("wrong-code");
       assert.equal(badClaim.accepted, false);
+      assert.equal(badClaim.catalogChanged, false);
       assert.equal(badClaim.companyAccess.eligible, false);
 
       const claimed = await manager.claimCompanyAccess(COMPANY_INVITATION);
       assert.equal(claimed.accepted, true);
+      assert.equal(claimed.catalogChanged, false);
       assert.equal(claimed.companyAccess.eligible, true);
       assert.equal(claimed.state.companyAuth.phase, "signed-out");
       assert.equal(claimed.state.zeroChannelState, true);

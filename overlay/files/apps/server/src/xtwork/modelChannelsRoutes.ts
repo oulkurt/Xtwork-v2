@@ -525,11 +525,15 @@ export const serveModelChannels = Effect.fnUntraced(function* (service: ModelCha
   if (action === "company/claim") {
     const invitation = typeof body.invitation === "string" ? body.invitation : "";
     return yield* tryPromiseAction(() => service.manager.claimCompanyAccess(invitation)).pipe(
-      Effect.tap((result) => (result.accepted ? service.reconcileNow() : Effect.void)),
+      Effect.tap((result) => (result.catalogChanged ? service.reconcileNow() : Effect.void)),
       Effect.match({
         onSuccess: (result) =>
           result.accepted
-            ? jsonResponse(result)
+            ? jsonResponse({
+                accepted: result.accepted,
+                companyAccess: result.companyAccess,
+                state: result.state,
+              })
             : errorResponse("无效的口令。", 400, {
                 accepted: false,
                 code: "INVALID_COMPANY_INVITATION",

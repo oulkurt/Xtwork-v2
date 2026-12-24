@@ -1056,18 +1056,21 @@ export class ChannelManager {
 
   async claimCompanyAccess(invitation: string): Promise<{
     readonly accepted: boolean;
+    readonly catalogChanged: boolean;
     readonly companyAccess: CompanyAccessSnapshot;
     readonly state: ModelChannelsStateSnapshot;
   }> {
     return await this.runSerialized(async () => {
       const claimed = await this.companyAccess.claim(invitation);
-      if (claimed.accepted && this.companyAuth.isSignedIn()) {
+      const catalogChanged = claimed.accepted && this.companyAuth.isSignedIn();
+      if (catalogChanged) {
         this.ensureCompanyTeamChannelRecord();
         await this.refreshCredentialsPresence();
         await this.syncGatewayAndNotify();
       }
       return {
         accepted: claimed.accepted,
+        catalogChanged,
         companyAccess: claimed.state,
         state: this.getState(),
       };
