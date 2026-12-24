@@ -6,6 +6,7 @@ import {
   resetModelChannelsStoreForTests,
   setModelChannelsStoreForTests,
 } from "../xtwork/modelChannelsStore";
+import { resolveOnboardingModelSelection } from "../onboarding/xtworkOnboardingContent";
 import { resolveMultipleModelTargets } from "./chatViewSend";
 import { getLegacyBoundaryBlockReason } from "./XtworkLegacyContinuationBar";
 import {
@@ -48,7 +49,7 @@ function makeProviderEntry(overrides: {
   const driverKind = overrides.driverKind ?? ProviderDriverKind.make("pi");
   const isBuiltInAssistant =
     overrides.isBuiltInAssistant ?? (instanceId === "xtworkPi" && driverKind === "pi");
-  const models = overrides.models ?? [makeModel("default", "小瞳 默认")];
+  const models = overrides.models ?? [];
   const snapshot: ServerProvider = {
     instanceId,
     driver: driverKind,
@@ -331,8 +332,9 @@ describe("evaluateModelReadiness", () => {
       channelsLoaded: true,
       isPrimaryDesktop: true,
     });
-    expect(devDefaultResult.ready).toBe(true);
-    expect(devDefaultResult.activeSourceLabel).toBe("小瞳 · 标准");
+    expect(devDefaultResult.ready).toBe(false);
+    expect(devDefaultResult.kind).toBe("model-unselected");
+    expect(devDefaultResult.action).toBe("pick-model");
 
     const supersededByPersonalChannels = makeChannelsState({
       defaultModelSlug: "personal-b/deepseek-r1",
@@ -1286,5 +1288,214 @@ describe("evaluateModelReadiness", () => {
         isPrimaryDesktop: true,
       }).ready,
     ).toBe(true);
+  });
+
+  it("blocks empty selectedModel when real models exist, keeps real default-named and custom models ready, and distinguishes empty from discovery error", () => {
+    const channels = makeChannelsState({
+      channels: [
+        {
+          id: "acme",
+          name: "Acme",
+          provider: "openai",
+          baseUrl: "https://api.acme.example/v1",
+          enabled: true,
+          hasCredentials: true,
+          isTeamChannel: false,
+          mixEnabled: false,
+          immutableFields: [],
+          createdAt: 1,
+          updatedAt: 1,
+          models: [{ id: "default", name: "Acme Default", enabled: true }],
+        },
+      ],
+      defaultModelSlug: "acme/default",
+      enabledModelCount: 1,
+      zeroChannelState: false,
+    });
+    const realEntry = makeProviderEntry({
+      status: "ready",
+      authStatus: "authenticated",
+      authType: "builtIn",
+      models: [
+        makeModel("acme/default", "Acme Default", "acme"),
+        { slug: "local/custom", name: "Local Custom", isCustom: true, capabilities: null },
+      ],
+    });
+
+    const unselected = evaluateModelReadiness({
+      selectedProviderEntry: realEntry,
+      selectedModel: "",
+      providerCatalogKnown: true,
+      channelsState: channels,
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(unselected.ready).toBe(false);
+    expect(unselected.kind).toBe("model-unselected");
+    expect(unselected.action).toBe("pick-model");
+
+    const bareDefaultBlocked = evaluateModelReadiness({
+      selectedProviderEntry: realEntry,
+      selectedModel: "default",
+      providerCatalogKnown: true,
+      channelsState: channels,
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(bareDefaultBlocked.ready).toBe(false);
+    expect(bareDefaultBlocked.kind).toBe("model-unselected");
+    expect(bareDefaultBlocked.action).toBe("pick-model");
+
+    const bareCustomDefaultOnly = evaluateModelReadiness({
+      selectedProviderEntry: makeProviderEntry({
+        status: "warning",
+        authStatus: "unknown",
+        authType: "builtIn",
+        models: [{ slug: "default", name: "default", isCustom: true, capabilities: null }],
+      }),
+      selectedModel: "default",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState(),
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(bareCustomDefaultOnly.ready).toBe(false);
+    expect(bareCustomDefaultOnly.kind).toBe("no-channel");
+
+    const externalDefaultEntry = makeProviderEntry({
+      instanceId: "xtworkCodebuddyCode",
+      driverKind: ProviderDriverKind.make("acpRegistry"),
+      isBuiltInAssistant: false,
+      status: "ready",
+      authStatus: "authenticated",
+      models: [makeModel("default", "Agent Default")],
+    });
+    expect(
+      evaluateModelReadiness({
+        selectedProviderEntry: externalDefaultEntry,
+        selectedModel: "default",
+        providerCatalogKnown: true,
+        channelsState: channels,
+        channelsLoaded: true,
+        isPrimaryDesktop: true,
+        lang: "zh",
+      }).ready,
+    ).toBe(true);
+
+    const onboardingExternalDefault = resolveOnboardingModelSelection({
+      options: [
+        {
+          key: "xtworkPi::acme/default",
+          instanceId: ProviderInstanceId.make("xtworkPi"),
+          model: "acme/default",
+          displayLabel: "Acme · Acme Default",
+        },
+        {
+          key: "xtworkCodebuddyCode::default",
+          instanceId: ProviderInstanceId.make("xtworkCodebuddyCode"),
+          model: "default",
+          displayLabel: "Codebuddy · Agent Default",
+        },
+      ],
+      channelsState: channels,
+      providerEntries: [realEntry, externalDefaultEntry],
+      draftSelection: {
+        instanceId: ProviderInstanceId.make("xtworkCodebuddyCode"),
+        model: "default",
+      },
+      isPrimaryDesktop: true,
+      isEn: false,
+    });
+    expect(onboardingExternalDefault.canSend).toBe(true);
+    expect(onboardingExternalDefault.selectedModelSelection).toEqual({
+      instanceId: ProviderInstanceId.make("xtworkCodebuddyCode"),
+      model: "default",
+    });
+
+    const onboardingPiDefaultIgnored = resolveOnboardingModelSelection({
+      options: [
+        {
+          key: "xtworkPi::acme/default",
+          instanceId: ProviderInstanceId.make("xtworkPi"),
+          model: "acme/default",
+          displayLabel: "Acme · Acme Default",
+        },
+      ],
+      channelsState: makeChannelsState({
+        ...channels,
+        defaultModelSlug: null,
+      }),
+      providerEntries: [realEntry],
+      draftSelection: {
+        instanceId: ProviderInstanceId.make("xtworkPi"),
+        model: "default",
+      },
+      isPrimaryDesktop: true,
+      isEn: false,
+    });
+    expect(onboardingPiDefaultIgnored.selectedModelSelection).toEqual({
+      instanceId: ProviderInstanceId.make("xtworkPi"),
+      model: "acme/default",
+    });
+
+    const realDefaultReady = evaluateModelReadiness({
+      selectedProviderEntry: realEntry,
+      selectedModel: "acme/default",
+      providerCatalogKnown: true,
+      channelsState: channels,
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(realDefaultReady.ready).toBe(true);
+    expect(realDefaultReady.activeSourceLabel).toBe("Acme · Acme Default");
+
+    const customReady = evaluateModelReadiness({
+      selectedProviderEntry: realEntry,
+      selectedModel: "local/custom",
+      providerCatalogKnown: true,
+      channelsState: channels,
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(customReady.ready).toBe(true);
+
+    const emptyBuiltIn = evaluateModelReadiness({
+      selectedProviderEntry: makeProviderEntry({
+        status: "warning",
+        authStatus: "unknown",
+        authType: "builtIn",
+        models: [],
+      }),
+      selectedModel: "",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState(),
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(emptyBuiltIn.ready).toBe(false);
+    expect(emptyBuiltIn.kind).toBe("no-channel");
+
+    const discoveryFailed = evaluateModelReadiness({
+      selectedProviderEntry: makeProviderEntry({
+        status: "ready",
+        authStatus: "unknown",
+        models: [],
+      }),
+      selectedModel: "",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState(),
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(discoveryFailed.ready).toBe(false);
+    expect(discoveryFailed.kind).toBe("provider-unavailable");
+    expect(discoveryFailed.shortReason).toContain("模型列表检测失败");
   });
 });

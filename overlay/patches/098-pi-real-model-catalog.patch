@@ -1,0 +1,1333 @@
+diff --git a/apps/server/src/provider/ProviderRegistry.ts b/apps/server/src/provider/ProviderRegistry.ts
+index 0a62b4c2..0871c031 100644
+--- a/apps/server/src/provider/ProviderRegistry.ts
++++ b/apps/server/src/provider/ProviderRegistry.ts
+@@ -266,7 +266,10 @@ const mergeProviderModels = (
+   const shouldRetainMissingModels = shouldRetainMissingProviderModels(provider);
+   const updateRequiredSlugs = new Set(provider.updateRequiredModels?.map((model) => model.slug));
+   const retainablePreviousModels = previousModels.filter(
+-    (model) => !model.isCustom && !updateRequiredSlugs.has(model.slug),
++    (model) =>
++      !model.isCustom &&
++      !(provider.driver === "pi" && model.slug === "default") &&
++      !updateRequiredSlugs.has(model.slug),
+   );
+ 
+   if (shouldRetainMissingModels && nextModels.length === 0 && retainablePreviousModels.length > 0) {
+diff --git a/apps/server/src/provider/providerStatusCache.test.ts b/apps/server/src/provider/providerStatusCache.test.ts
+index 79cb0bfb..feaac677 100644
+--- a/apps/server/src/provider/providerStatusCache.test.ts
++++ b/apps/server/src/provider/providerStatusCache.test.ts
+@@ -208,4 +208,59 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
+       fallbackCodex,
+     );
+   });
++
++  it("strips retired non-custom Pi default model from old disk cache while keeping real channel default and custom models", () => {
++    const piDriver = ProviderDriverKind.make("pi");
++    const realDefault = {
++      slug: "acme/default",
++      name: "Acme Default",
++      subProvider: "acme",
++      isCustom: false,
++      capabilities: emptyCapabilities,
++    } as const;
++    const customModel = {
++      slug: "local/custom",
++      name: "Local Custom",
++      isCustom: true,
++      capabilities: emptyCapabilities,
++    } as const;
++    const cachedPi = makeProvider(piDriver, {
++      instanceId: ProviderInstanceId.make("xtworkPi"),
++      models: [
++        {
++          slug: "default",
++          name: "小瞳 默认",
++          isCustom: false,
++          capabilities: emptyCapabilities,
++        },
++        realDefault,
++      ],
++    });
++    const fallbackPi = makeProvider(piDriver, {
++      instanceId: ProviderInstanceId.make("xtworkPi"),
++      models: [customModel],
++    });
++    assert.deepStrictEqual(
++      hydrateCachedProvider({
++        cachedProvider: cachedPi,
++        fallbackProvider: fallbackPi,
++      }).models,
++      [customModel, realDefault],
++    );
++
++    const acpDriver = ProviderDriverKind.make("acpRegistry");
++    const acpDefault = {
++      slug: "default",
++      name: "Agent Default",
++      isCustom: false,
++      capabilities: emptyCapabilities,
++    } as const;
++    assert.deepStrictEqual(
++      hydrateCachedProvider({
++        cachedProvider: makeProvider(acpDriver, { models: [acpDefault] }),
++        fallbackProvider: makeProvider(acpDriver, { models: [] }),
++      }).models,
++      [acpDefault],
++    );
++  });
+ });
+diff --git a/apps/server/src/provider/providerStatusCache.ts b/apps/server/src/provider/providerStatusCache.ts
+index 521a58c2..f90687bb 100644
+--- a/apps/server/src/provider/providerStatusCache.ts
++++ b/apps/server/src/provider/providerStatusCache.ts
+@@ -16,15 +16,25 @@ const decodeProviderStatusCache = Schema.decodeUnknownEffect(
+   Schema.fromJsonString(ServerProviderSchema),
+ );
+ 
++const isRetiredPiDefaultCatalogModel = (
++  driver: ServerProvider["driver"],
++  model: ServerProvider["models"][number],
++): boolean => driver === "pi" && model.slug === "default";
++
+ const mergeProviderModels = (
++  driver: ServerProvider["driver"],
+   fallbackModels: ReadonlyArray<ServerProvider["models"][number]>,
+   cachedModels: ReadonlyArray<ServerProvider["models"][number]>,
+ ): ReadonlyArray<ServerProvider["models"][number]> => {
+   const fallbackSlugs = new Set(fallbackModels.map((model) => model.slug));
+-  // Settings already supply current custom models; cached rows could resurrect removed ones.
+   return [
+     ...fallbackModels,
+-    ...cachedModels.filter((model) => !model.isCustom && !fallbackSlugs.has(model.slug)),
++    ...cachedModels.filter(
++      (model) =>
++        !model.isCustom &&
++        !isRetiredPiDefaultCatalogModel(driver, model) &&
++        !fallbackSlugs.has(model.slug),
++    ),
+   ];
+ };
+ 
+@@ -89,7 +99,11 @@ export const hydrateCachedProvider = (input: {
+   } = input.fallbackProvider;
+   const hydratedProvider: ServerProvider = {
+     ...fallbackWithoutMessage,
+-    models: mergeProviderModels(input.fallbackProvider.models, input.cachedProvider.models),
++    models: mergeProviderModels(
++      input.fallbackProvider.driver,
++      input.fallbackProvider.models,
++      input.cachedProvider.models,
++    ),
+     installed: input.cachedProvider.installed,
+     version: input.cachedProvider.version,
+     status: input.cachedProvider.status,
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 06036453..81f76597 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -1488,6 +1488,7 @@ export default function ChatView(props: ChatViewProps) {
+       composerDraftModelState.modelSelectionByProvider[selectedProviderEntry.instanceId];
+     const fallbackModel =
+       existingSelection &&
++      !(selectedProviderEntry.driverKind === "pi" && existingSelection.model === "default") &&
+       (selectedProviderEntry.models.length === 0 ||
+         selectedProviderEntry.models.some((candidate) => candidate.slug === existingSelection.model))
+         ? existingSelection.model
+diff --git a/apps/web/src/components/chat/ModelPickerContent.tsx b/apps/web/src/components/chat/ModelPickerContent.tsx
+index 0a26fc99..75843b58 100644
+--- a/apps/web/src/components/chat/ModelPickerContent.tsx
++++ b/apps/web/src/components/chat/ModelPickerContent.tsx
+@@ -27,7 +27,12 @@ import { ModelListRow } from "./ModelListRow";
+ import { ModelPickerSidebar } from "./ModelPickerSidebar";
+ import { useProviderWorkspaceSnapshotRefresh } from "./useProviderWorkspaceSnapshotRefresh";
+ import { getProviderStatusMessage, hasProviderSetup } from "./ProviderStatusBanner";
+-import { isBuiltInAssistantModelUnconfigured } from "../settings/xtworkProviderPresentation";
++import {
++  isBuiltInAssistantModelUnconfigured,
++  isBuiltInAssistantSnapshot,
++  isPiDiscoveryFailedSnapshot,
++  isProviderProbePending,
++} from "../settings/xtworkProviderPresentation";
+ import {
+   modelPickerLegacySectionKey,
+   modelPickerModelKey,
+@@ -70,7 +75,7 @@ import {
+   type ProviderInstanceEntry,
+ } from "../../providerInstances";
+ import { providerModelKey, sortProviderModelItems } from "../../modelOrdering";
+-import { hasRuntimeModelCatalog } from "../../providerModels";
++import { hasRuntimeModelCatalog, isRuntimeModelDefaultAlias } from "../../providerModels";
+ 
+ type ModelPickerItem = {
+   slug: string;
+@@ -132,6 +137,20 @@ function shouldOfferModelPickerSetup(
+   if (isBuiltInAssistantModelUnconfigured(entry.snapshot)) {
+     return true;
+   }
++  if (
++    entry.enabled &&
++    entry.status !== "disabled" &&
++    (isPiDiscoveryFailedSnapshot(entry.snapshot) ||
++      (isBuiltInAssistantSnapshot(entry.snapshot) &&
++        (entry.status === "error" || !entry.installed || !entry.isAvailable)) ||
++      (entry.driverKind === "pi" &&
++        !isBuiltInAssistantSnapshot(entry.snapshot) &&
++        (!entry.installed ||
++          entry.status === "error" ||
++          entry.snapshot.auth.status === "unauthenticated")))
++  ) {
++    return true;
++  }
+   return (
+     entry.enabled &&
+     entry.status !== "disabled" &&
+@@ -226,30 +245,50 @@ function ModelPickerProviderNotices({
+         <div className="max-h-44 shrink-0 overflow-y-auto border-t border-border/70 p-2">
+           {setupEntries.map((entry) => {
+             const builtInUnconfigured = isBuiltInAssistantModelUnconfigured(entry.snapshot);
++            const isErrorNotice =
++              isPiDiscoveryFailedSnapshot(entry.snapshot) ||
++              entry.status === "error" ||
++              !entry.isAvailable;
++            const canAction = builtInUnconfigured || onOpenProviderSetup !== undefined;
+             return (
+-              <div key={entry.instanceId} className="px-1 py-1.5 text-xs leading-snug">
++              <div
++                key={entry.instanceId}
++                role={isErrorNotice ? "alert" : undefined}
++                data-model-picker-notice-kind={
++                  builtInUnconfigured
++                    ? "unconfigured"
++                    : isPiDiscoveryFailedSnapshot(entry.snapshot)
++                      ? "discovery-error"
++                      : isErrorNotice
++                        ? "provider-error"
++                        : "setup"
++                }
++                className="px-1 py-1.5 text-xs leading-snug"
++              >
+                 <p className="line-clamp-3 text-muted-foreground">
+                   {getProviderStatusMessage(entry.snapshot, messages, locale)}
+                 </p>
+-                <InlineButton
+-                  className="mt-1"
+-                  onClick={() => {
+-                    onRequestClose?.();
+-                    if (builtInUnconfigured) {
+-                      void navigate({ to: "/settings/channels" });
+-                    } else {
+-                      onOpenProviderSetup?.(entry.instanceId);
+-                    }
+-                  }}
+-                >
+-                  {builtInUnconfigured
+-                    ? isZh
+-                      ? "前往配置模型渠道"
+-                      : "Open Model Channels"
+-                    : setupEntries.length > 1
+-                      ? gt("Set up {provider}", { provider: entry.displayName })
+-                      : gt("Open provider setup")}
+-                </InlineButton>
++                {canAction ? (
++                  <InlineButton
++                    className="mt-1"
++                    onClick={() => {
++                      onRequestClose?.();
++                      if (builtInUnconfigured) {
++                        void navigate({ to: "/settings/channels" });
++                      } else {
++                        onOpenProviderSetup?.(entry.instanceId);
++                      }
++                    }}
++                  >
++                    {builtInUnconfigured
++                      ? isZh
++                        ? "前往配置模型渠道"
++                        : "Open Model Channels"
++                      : setupEntries.length > 1
++                        ? gt("Set up {provider}", { provider: entry.displayName })
++                        : gt("Open provider setup")}
++                  </InlineButton>
++                ) : null}
+               </div>
+             );
+           })}
+@@ -435,7 +474,14 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
+     options: modelOptionsByInstance.get(props.activeInstanceId) ?? [],
+   });
+   const activeModelSlug =
+-    activeModel?.slug ?? (props.model === ANTIGRAVITY_DEFAULT_MODEL ? "" : props.model);
++    activeModel?.slug ??
++    (activeEntry
++      ? isRuntimeModelDefaultAlias(activeEntry.driverKind, props.model)
++        ? ""
++        : props.model
++      : props.model === ANTIGRAVITY_DEFAULT_MODEL
++        ? ""
++        : props.model);
+   const activeModelKey = activeModelSlug
+     ? modelPickerModelKey(props.activeInstanceId, activeModelSlug)
+     : null;
+@@ -463,8 +509,11 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
+     ) &&
+     !isProviderInstancePickerReady(activeEntry);
+   const activeInstanceNeedsSetup =
+-    onOpenProviderSetup !== undefined &&
+     activeEntry !== undefined &&
++    (onOpenProviderSetup !== undefined ||
++      isBuiltInAssistantModelUnconfigured(activeEntry.snapshot) ||
++      isPiDiscoveryFailedSnapshot(activeEntry.snapshot) ||
++      (isBuiltInAssistantSnapshot(activeEntry.snapshot) && activeEntry.status === "error")) &&
+     shouldOfferModelPickerSetup(
+       activeEntry,
+       modelOptionsByInstance.get(props.activeInstanceId) ?? [],
+@@ -598,13 +647,15 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
+     if (activeInstanceHasSelectableUnavailableModel) {
+       instanceIds.add(props.activeInstanceId);
+     }
+-    if (canOpenProviderSetup) {
+-      for (const entry of instanceEntries) {
+-        if (
+-          shouldOfferModelPickerSetup(entry, modelOptionsByInstance.get(entry.instanceId) ?? [])
+-        ) {
+-          instanceIds.add(entry.instanceId);
+-        }
++    for (const entry of instanceEntries) {
++      if (
++        (canOpenProviderSetup ||
++          isBuiltInAssistantModelUnconfigured(entry.snapshot) ||
++          isPiDiscoveryFailedSnapshot(entry.snapshot) ||
++          (isBuiltInAssistantSnapshot(entry.snapshot) && entry.status === "error")) &&
++        shouldOfferModelPickerSetup(entry, modelOptionsByInstance.get(entry.instanceId) ?? [])
++      ) {
++        instanceIds.add(entry.instanceId);
+       }
+     }
+     return instanceIds.size > 0 ? instanceIds : undefined;
+@@ -782,20 +833,20 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
+ 
+   const selectedEntry =
+     selectedInstanceId === "favorites" ? undefined : entryByInstanceId.get(selectedInstanceId);
+-  const providerSetupEntries =
+-    !isSearching && canOpenProviderSetup
+-      ? instanceEntries.filter(
+-          (entry) =>
+-            matchesLockedProvider(entry) &&
+-            shouldOfferModelPickerSetup(
+-              entry,
+-              modelOptionsByInstance.get(entry.instanceId) ?? [],
+-            ) &&
+-            (selectedEntry
+-              ? entry.instanceId === selectedEntry.instanceId
+-              : filteredModels.length === 0),
+-        )
+-      : [];
++  const providerSetupEntries = !isSearching
++    ? instanceEntries.filter(
++        (entry) =>
++          matchesLockedProvider(entry) &&
++          (canOpenProviderSetup ||
++            isBuiltInAssistantModelUnconfigured(entry.snapshot) ||
++            isPiDiscoveryFailedSnapshot(entry.snapshot) ||
++            (isBuiltInAssistantSnapshot(entry.snapshot) && entry.status === "error")) &&
++          shouldOfferModelPickerSetup(entry, modelOptionsByInstance.get(entry.instanceId) ?? []) &&
++          (selectedEntry
++            ? entry.instanceId === selectedEntry.instanceId
++            : filteredModels.length === 0),
++      )
++    : [];
+ 
+   const updateRequiredNotices = instanceEntries.flatMap((entry) => {
+     const shown = isSearching
+@@ -1158,9 +1209,15 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
+               emptyLabel={
+                 selectedInstanceId === "favorites" && !isSearching
+                   ? gt("No favorites yet")
+-                  : workspaceModelsScanning
+-                    ? gt("Searching project models...")
+-                    : gt("No models found")
++                  : !isSearching &&
++                      selectedEntry &&
++                      (isProviderProbePending(selectedEntry.snapshot) ||
++                        isPiDiscoveryFailedSnapshot(selectedEntry.snapshot) ||
++                        selectedEntry.status === "error")
++                    ? getProviderStatusMessage(selectedEntry.snapshot, messages, locale)
++                    : workspaceModelsScanning
++                      ? gt("Searching project models...")
++                      : gt("No models found")
+               }
+               onRequestClose={onRequestClose}
+               onOpenProviderSetup={onOpenProviderSetup}
+diff --git a/apps/web/src/components/chat/ProviderModelPicker.browser.test.tsx b/apps/web/src/components/chat/ProviderModelPicker.browser.test.tsx
+index 06bb36a3..4d12fc38 100644
+--- a/apps/web/src/components/chat/ProviderModelPicker.browser.test.tsx
++++ b/apps/web/src/components/chat/ProviderModelPicker.browser.test.tsx
+@@ -1,8 +1,10 @@
+ import {
+   DEFAULT_CLIENT_SETTINGS,
++  DEFAULT_SERVER_SETTINGS,
+   ProviderDriverKind,
+   ProviderInstanceId,
+   type ModelSelection,
++  type ServerProvider,
+ } from "@t3tools/contracts";
+ import { compileResolvedKeybindingsConfig } from "@t3tools/shared/keybindings";
+ import { useState } from "react";
+@@ -13,6 +15,7 @@ import "~/index.css";
+ 
+ import { render } from "../../../test/render";
+ import { __setClientSettingsForTests } from "../../hooks/useSettings";
++import { getCustomModelOptionsByInstance } from "../../modelSelection";
+ import { deriveProviderInstanceEntries } from "../../providerInstances";
+ import { ProviderModelPicker } from "./ProviderModelPicker";
+ 
+@@ -343,3 +346,186 @@ it("keeps the touch keyboard down while choosing a provider", async () => {
+   await expect.element(page.getByRole("option", { name: /Claude model/ })).toBeVisible();
+   await expect.element(search).not.toHaveFocus();
+ });
++
++it("lists only real Pi models with direct jump shortcuts, keeps channel models named default, and ignores stale default favorites", async () => {
++  const piId = ProviderInstanceId.make("xtworkPi");
++  const piProvider: ServerProvider = {
++    instanceId: piId,
++    driver: ProviderDriverKind.make("pi"),
++    isBuiltInAssistant: true,
++    displayName: "小瞳",
++    enabled: true,
++    installed: true,
++    version: "1.10.0",
++    status: "ready",
++    auth: { status: "authenticated", type: "builtIn" },
++    checkedAt: "2026-01-01T00:00:00.000Z",
++    models: [
++      { slug: "default", name: "小瞳 默认", isCustom: false, capabilities: null },
++      {
++        slug: "deepseek/deepseek-chat",
++        name: "DeepSeek Chat",
++        subProvider: "deepseek",
++        isCustom: false,
++        capabilities: null,
++      },
++      {
++        slug: "acme/default",
++        name: "Default Pro",
++        subProvider: "acme",
++        isCustom: false,
++        capabilities: null,
++      },
++    ],
++    slashCommands: [],
++    skills: [],
++  };
++  const unifiedSettings = {
++    ...DEFAULT_CLIENT_SETTINGS,
++    ...DEFAULT_SERVER_SETTINGS,
++    favorites: [{ provider: piId, model: "default" }],
++    providerModelPreferences: {},
++    providerInstances: {
++      [piId]: {
++        driver: ProviderDriverKind.make("pi"),
++        config: { customModels: ["local/custom-model"] },
++      },
++    },
++  };
++  __setClientSettingsForTests({
++    ...DEFAULT_CLIENT_SETTINGS,
++    favorites: [{ provider: piId, model: "default" }],
++  });
++  using _settings = {
++    [Symbol.dispose]: () => __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS),
++  };
++  const entries = deriveProviderInstanceEntries([piProvider]);
++  const options = getCustomModelOptionsByInstance(unifiedSettings, [piProvider], piId, "default");
++  const keybindings = compileResolvedKeybindingsConfig(
++    ([1, 2, 3] as const).map((index) => ({
++      key: `mod+${index}`,
++      command: `modelPicker.jump.${index}` as const,
++      when: "modelPickerOpen",
++    })),
++  );
++  const picked: Array<readonly [string, string]> = [];
++
++  await using screen = await render(
++    <ProviderModelPicker
++      environmentId={null}
++      activeInstanceId={piId}
++      model="default"
++      lockedProvider={null}
++      instanceEntries={entries}
++      modelOptionsByInstance={options}
++      keybindings={keybindings}
++      onInstanceModelChange={(instanceId, model) => picked.push([instanceId, model])}
++    />,
++  );
++  const trigger = screen.getByRole("button", { name: "Choose model" });
++  await expect.element(trigger).toBeVisible();
++  await trigger.click();
++
++  await expect.element(page.getByRole("option", { name: /Chat/ })).toBeVisible();
++  await vi.waitFor(() =>
++    expect(
++      page
++        .getByRole("option")
++        .elements()
++        .map((row) => [
++          row.textContent?.match(/Chat|Default Pro|local\/custom-model|小瞳 默认/)?.[0],
++          row.querySelector("kbd")?.textContent?.slice(-1),
++        ]),
++    ).toEqual([
++      ["Chat", "1"],
++      ["Default Pro", "2"],
++      ["local/custom-model", "3"],
++    ]),
++  );
++
++  const search = page.getByPlaceholder("Search models...");
++  await userEvent.fill(search, "default");
++  await vi.waitFor(() =>
++    expect(page.getByRole("option").elements().map((row) => row.textContent)).toHaveLength(1),
++  );
++  await expect.element(page.getByRole("option", { name: /Default Pro/ })).toBeVisible();
++
++  await userEvent.fill(search, "");
++  await vi.waitFor(() => expect(page.getByRole("option").elements()).toHaveLength(3));
++  const jumpModifier = navigator.platform.includes("Mac") ? "Meta" : "Control";
++  await userEvent.keyboard(`{${jumpModifier}>}1{/${jumpModifier}}`);
++  expect(picked).toEqual([[piId, "deepseek/deepseek-chat"]]);
++});
++
++it("distinguishes empty built-in Pi catalog from discovery failure without inventing fallback options or firing shortcuts", async () => {
++  const piId = ProviderInstanceId.make("xtworkPi");
++  const unconfiguredPi: ServerProvider = {
++    instanceId: piId,
++    driver: ProviderDriverKind.make("pi"),
++    isBuiltInAssistant: true,
++    displayName: "小瞳",
++    enabled: true,
++    installed: true,
++    version: "1.10.0",
++    status: "warning",
++    auth: { status: "unknown", type: "builtIn" },
++    checkedAt: "2026-01-01T00:00:00.000Z",
++    models: [],
++    slashCommands: [],
++    skills: [],
++  };
++  const discoveryFailedPi: ServerProvider = {
++    ...unconfiguredPi,
++    status: "ready",
++    auth: { status: "unknown" },
++  };
++  const keybindings = compileResolvedKeybindingsConfig([
++    {
++      key: "mod+1",
++      command: "modelPicker.jump.1",
++      when: "modelPickerOpen",
++    },
++  ]);
++  const picked: Array<readonly [string, string]> = [];
++
++  await using emptyScreen = await render(
++    <ProviderModelPicker
++      environmentId={null}
++      activeInstanceId={piId}
++      model=""
++      lockedProvider={null}
++      instanceEntries={deriveProviderInstanceEntries([unconfiguredPi])}
++      modelOptionsByInstance={new Map([[piId, []]])}
++      keybindings={keybindings}
++      onInstanceModelChange={(instanceId, model) => picked.push([instanceId, model])}
++    />,
++  );
++  await emptyScreen.getByRole("button", { name: "Choose model" }).click();
++  await expect.element(page.getByPlaceholder("Search models...")).toBeVisible();
++  expect(page.getByRole("option").elements()).toHaveLength(0);
++  const unconfiguredNotice = document.querySelector('[data-model-picker-notice-kind="unconfigured"]');
++  expect(unconfiguredNotice).not.toBeNull();
++  const jumpModifier = navigator.platform.includes("Mac") ? "Meta" : "Control";
++  await userEvent.keyboard(`{${jumpModifier}>}1{/${jumpModifier}}`);
++  expect(picked).toEqual([]);
++  await userEvent.keyboard("{Escape}");
++
++  await using errorScreen = await render(
++    <ProviderModelPicker
++      environmentId={null}
++      activeInstanceId={piId}
++      model=""
++      lockedProvider={null}
++      instanceEntries={deriveProviderInstanceEntries([discoveryFailedPi])}
++      modelOptionsByInstance={new Map([[piId, []]])}
++      keybindings={keybindings}
++      onInstanceModelChange={(instanceId, model) => picked.push([instanceId, model])}
++    />,
++  );
++  await errorScreen.getByRole("button", { name: "Choose model" }).click();
++  await expect.element(page.getByPlaceholder("Search models...")).toBeVisible();
++  expect(page.getByRole("option").elements()).toHaveLength(0);
++  const errorNotice = document.querySelector('[data-model-picker-notice-kind="discovery-error"]');
++  expect(errorNotice).not.toBeNull();
++  expect(errorNotice?.getAttribute("role")).toBe("alert");
++});
+diff --git a/apps/web/src/components/chat/ProviderModelPicker.tsx b/apps/web/src/components/chat/ProviderModelPicker.tsx
+index 254b1ffe..4539f5a5 100644
+--- a/apps/web/src/components/chat/ProviderModelPicker.tsx
++++ b/apps/web/src/components/chat/ProviderModelPicker.tsx
+@@ -28,6 +28,7 @@ import { ChatGptSharingControl } from "./ChatGptSharingControl";
+ import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+ import { ModelEsque, getDisplayModelName, getTriggerDisplayModelName } from "./providerIconUtils";
+ import { shouldShowInstanceBadge, type ProviderInstanceEntry } from "../../providerInstances";
++import { isRuntimeModelDefaultAlias } from "../../providerModels";
+ import { ComposerControl, type ComposerControlSize } from "./ComposerControl";
+ import { takeOpenTarget, useComposerMenuProps } from "./composerEventScope";
+ import { shortcutLabelForCommand } from "../../keybindings";
+@@ -169,12 +170,17 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
+       options: selectedInstanceOptions,
+     }) ??
+     retainedModelWhileProviderLocked(activeEntry, props.model) ??
+-    (activeEntry?.driverKind === "opencode" || activeEntry?.driverKind === "antigravity"
++    (activeEntry?.driverKind === "opencode" ||
++    activeEntry?.driverKind === "antigravity" ||
++    activeEntry?.driverKind === "pi"
+       ? undefined
+       : selectedInstanceOptions[0]);
++  const isDefaultAlias = activeEntry
++    ? isRuntimeModelDefaultAlias(activeEntry.driverKind, props.model)
++    : props.model === ANTIGRAVITY_DEFAULT_MODEL;
+   const triggerTitle = selectedModel
+     ? getTriggerDisplayModelName(selectedModel, activeEntry?.driverKind)
+-    : props.model === ANTIGRAVITY_DEFAULT_MODEL
++    : isDefaultAlias
+       ? gt("Choose model")
+       : props.model || gt("Choose model");
+   const withUnavailable = (model: string, isUnavailable: boolean | undefined) =>
+diff --git a/apps/web/src/components/settings/ProviderInstanceCard.tsx b/apps/web/src/components/settings/ProviderInstanceCard.tsx
+index 18c4a574..f2f3e55c 100644
+--- a/apps/web/src/components/settings/ProviderInstanceCard.tsx
++++ b/apps/web/src/components/settings/ProviderInstanceCard.tsx
+@@ -63,6 +63,7 @@ import {
+   reconcileRowsDraft,
+   seedRowsDraft,
+ } from "./ProviderSettingsForm";
++import { isRuntimeModelDefaultAlias } from "../../providerModels";
+ import { ProviderModelsSection } from "./ProviderModelsSection";
+ import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
+ import { ProviderAccentColorPicker } from "./ProviderAccentColorPicker";
+@@ -186,18 +187,22 @@ function nextConfigBlobWithValue(
+ }
+ 
+ export function deriveProviderModelsForDisplay(input: {
++  readonly driverKind?: ProviderDriverKind | null | undefined;
+   readonly liveModels: ReadonlyArray<ServerProviderModel> | undefined;
+   readonly customModels: ReadonlyArray<CustomModelDefinition>;
+ }): ReadonlyArray<ServerProviderModel> {
++  const isRetiredPiDefault = (slug: string) =>
++    input.driverKind === "pi" && isRuntimeModelDefaultAlias(input.driverKind, slug);
++  const liveModels = (input.liveModels ?? []).filter((model) => !isRetiredPiDefault(model.slug));
+   const liveCustomModelsBySlug = new Map(
+-    Arr.filterMap(input.liveModels ?? [], (model) =>
++    Arr.filterMap(liveModels, (model) =>
+       model.isCustom ? Result.succeed([model.slug, model] as const) : Result.failVoid,
+     ),
+   );
+-  const serverModels = input.liveModels?.filter((model) => !model.isCustom) ?? [];
++  const serverModels = liveModels.filter((model) => !model.isCustom);
+   const serverSlugs = new Set(serverModels.map((model) => model.slug));
+   const customModels = input.customModels.flatMap((entry) =>
+-    serverSlugs.has(entry.slug)
++    serverSlugs.has(entry.slug) || isRetiredPiDefault(entry.slug)
+       ? []
+       : [
+           {
+@@ -919,6 +924,7 @@ export function ProviderInstanceCard({
+     },
+   );
+   const modelsForDisplay = deriveProviderModelsForDisplay({
++    driverKind,
+     liveModels: liveProvider?.models,
+     customModels,
+   });
+diff --git a/apps/web/src/components/settings/ProviderModelsSection.browser.test.tsx b/apps/web/src/components/settings/ProviderModelsSection.browser.test.tsx
+index cdbc1f32..0497a22d 100644
+--- a/apps/web/src/components/settings/ProviderModelsSection.browser.test.tsx
++++ b/apps/web/src/components/settings/ProviderModelsSection.browser.test.tsx
+@@ -36,6 +36,22 @@ it("lists a favorite the provider no longer reports so it can be unstarred", asy
+   expect(onToggleFavorite).toHaveBeenCalledWith("retired-model");
+ });
+ 
++it("does not resurrect a retired Pi default favorite while keeping real unreported channel favorites", async () => {
++  const onToggleFavorite = vi.fn();
++  await using screen = await render(
++    section({
++      instanceId: ProviderInstanceId.make("xtworkPi"),
++      driverKind: ProviderDriverKind.make("pi"),
++      models: [],
++      favoriteModels: ["default", "acme/default"],
++      onToggleFavorite,
++    }),
++  );
++  expect(screen.getByRole("button", { name: "Remove default from favorites" }).query()).toBeNull();
++  await screen.getByRole("button", { name: "Remove acme/default from favorites" }).click();
++  expect(onToggleFavorite).toHaveBeenCalledWith("acme/default");
++});
++
+ it("keeps custom model drafts until they save, so a failed save can be retried", async () => {
+   const saves: Array<(saved: boolean) => void> = [];
+   const onChange = () => new Promise<boolean>((resolve) => saves.push(resolve));
+diff --git a/apps/web/src/components/settings/ProviderModelsSection.tsx b/apps/web/src/components/settings/ProviderModelsSection.tsx
+index 6723ffbb..c91b31be 100644
+--- a/apps/web/src/components/settings/ProviderModelsSection.tsx
++++ b/apps/web/src/components/settings/ProviderModelsSection.tsx
+@@ -14,6 +14,7 @@ import type { MessageResolver } from "../../i18n/messages";
+ import { cn } from "../../lib/utils";
+ import { sortModelsForProviderInstance } from "../../modelOrdering";
+ import { MAX_CUSTOM_MODEL_LENGTH } from "../../modelSelection";
++import { isRuntimeModelDefaultAlias } from "../../providerModels";
+ import { Button } from "../ui/button";
+ import { Input } from "../ui/input";
+ import { Switch } from "../ui/switch";
+@@ -156,7 +157,10 @@ export function ProviderModelsSection({
+   // A favorite the provider no longer reports (disabled, signed out, model removed)
+   // still needs a row, or its star could never be cleared.
+   const unreportedFavoriteModels = favoriteModels.flatMap((slug): ServerProviderModel[] =>
+-    reportedSlugs.has(slug) ? [] : [{ slug, name: slug, isCustom: false, capabilities: null }],
++    reportedSlugs.has(slug) ||
++    (driverKind !== null && isRuntimeModelDefaultAlias(driverKind, slug))
++      ? []
++      : [{ slug, name: slug, isCustom: false, capabilities: null }],
+   );
+   const displayModels = groupModelsForDisplay([...models, ...unreportedFavoriteModels], {
+     favoriteModels: favoriteModelSet,
+@@ -204,6 +208,10 @@ export function ProviderModelsSection({
+       setError(gt("Enter a model slug."));
+       return;
+     }
++    if (driverKind === "pi" && isRuntimeModelDefaultAlias(driverKind, normalized)) {
++      setError(gt("Use provider/model format instead of reserved default."));
++      return;
++    }
+     if (models.some((model) => !model.isCustom && model.slug === normalized)) {
+       setError(gt("That model is already built in."));
+       return;
+diff --git a/apps/web/src/composerDraftStore.ts b/apps/web/src/composerDraftStore.ts
+index d68f37a8..efac2147 100644
+--- a/apps/web/src/composerDraftStore.ts
++++ b/apps/web/src/composerDraftStore.ts
+@@ -2658,7 +2658,10 @@ export function deriveEffectiveComposerModelState(input: {
+         )
+       : null) ??
+     // Antigravity has no static model or cross-account catalog fallback.
+-    (input.selectedProvider === "antigravity" && input.selectedInstanceId ? "" : null) ??
++    ((input.selectedProvider === "antigravity" || input.selectedProvider === "pi") &&
++    input.selectedInstanceId
++      ? ""
++      : null) ??
+     resolveAppModelSelection(
+       input.selectedProvider,
+       input.settings,
+@@ -2688,7 +2691,7 @@ export function deriveEffectiveComposerModelState(input: {
+         activeSelection.model,
+         { preserveUnavailableSelection: true },
+       ) ??
+-      (input.selectedProvider === "antigravity" ? "" : null) ??
++      (input.selectedProvider === "antigravity" || input.selectedProvider === "pi" ? "" : null) ??
+       resolveAppModelSelection(
+         input.selectedProvider,
+         input.settings,
+diff --git a/apps/web/src/modelSelection.test.ts b/apps/web/src/modelSelection.test.ts
+index 7df4c4d3..87b6cc3b 100644
+--- a/apps/web/src/modelSelection.test.ts
++++ b/apps/web/src/modelSelection.test.ts
+@@ -396,7 +396,7 @@ describe("instance-scoped model selection", () => {
+   describe.each([
+     {
+       driverName: "pi",
+-      availableModel: "default",
++      availableModel: "openai/gpt-5",
+       missingModel: "anthropic/claude-sonnet-4",
+     },
+     {
+@@ -675,6 +675,7 @@ describe("instance-scoped model selection", () => {
+   it.each([
+     { driver: "antigravity", marker: ANTIGRAVITY_DEFAULT_MODEL, nativeModel: "gemini-3.1-pro" },
+     { driver: "acpRegistry", marker: "default", nativeModel: "agent-model" },
++    { driver: "pi", marker: "default", nativeModel: "anthropic/claude-sonnet-4" },
+   ])(
+     "resolves the $driver default marker without creating an unavailable model",
+     ({ driver, marker, nativeModel }) => {
+@@ -1029,11 +1030,126 @@ describe("instance-scoped model selection", () => {
+     );
+   });
+ 
++  it("excludes retired built-in Pi default while preserving channel models named default, custom models, and unassigned built-in isolation", () => {
++    const builtInId = ProviderInstanceId.make("xtworkPi");
++    const piDriver = ProviderDriverKind.make("pi");
++    const codexProvider = provider({
++      provider: ProviderDriverKind.make("codex"),
++      instanceId: "codex",
++      models: ["gpt-5.4"],
++    });
++    const builtInEmpty: ServerProvider = {
++      ...provider({ provider: piDriver, instanceId: "xtworkPi", models: [] }),
++      isBuiltInAssistant: true,
++      status: "warning",
++      auth: { status: "unknown", type: "builtIn" },
++    };
++    const builtInWithStaleDefaultAndReal: ServerProvider = {
++      ...provider({
++        provider: piDriver,
++        instanceId: "xtworkPi",
++        models: ["default", "acme/default", "xiaotong-work-team/deepseek-flash"],
++      }),
++      isBuiltInAssistant: true,
++      models: [
++        { slug: "default", name: "小瞳 默认", isCustom: false, capabilities: null },
++        {
++          slug: "acme/default",
++          name: "Acme Default",
++          subProvider: "acme",
++          isCustom: false,
++          capabilities: null,
++        },
++        {
++          slug: "xiaotong-work-team/deepseek-flash",
++          name: "DeepSeek Flash",
++          subProvider: "xiaotong-work-team",
++          isCustom: false,
++          capabilities: null,
++        },
++      ],
++    };
++    const builtInCompanyOnly: ServerProvider = {
++      ...builtInWithStaleDefaultAndReal,
++      models: [
++        {
++          slug: "xiaotong-work-team/deepseek-flash",
++          name: "DeepSeek Flash",
++          subProvider: "xiaotong-work-team",
++          isCustom: false,
++          capabilities: null,
++        },
++      ],
++    };
++    const settings: UnifiedSettings = {
++      ...settingsWithProviderInstances(),
++      providerInstances: {
++        ...settingsWithProviderInstances().providerInstances,
++        [builtInId]: {
++          driver: piDriver,
++          config: { customModels: ["local/custom-model"] },
++        },
++      },
++    };
++
++    const entry = deriveProviderInstanceEntries([builtInWithStaleDefaultAndReal])[0]!;
++    expect(getAppModelOptionsForInstance(settings, entry, "default").map((m) => m.slug)).toEqual([
++      "acme/default",
++      "xiaotong-work-team/deepseek-flash",
++      "local/custom-model",
++    ]);
++
++    expect(
++      resolveAppModelSelectionForInstance(builtInId, settings, [builtInWithStaleDefaultAndReal], "default", {
++        preserveUnavailableSelection: true,
++      }),
++    ).toBeNull();
++    expect(
++      resolveAppModelSelectionForInstance(builtInId, settingsWithProviderInstances(), [builtInCompanyOnly], null),
++    ).toBeNull();
++
++    const emptyDraftState = deriveEffectiveComposerModelState({
++      draft: null,
++      threadStarted: false,
++      providers: [codexProvider, builtInEmpty],
++      selectedProvider: piDriver,
++      selectedInstanceId: builtInId,
++      threadModelSelection: null,
++      projectModelSelection: null,
++      settings: settingsWithProviderInstances(),
++    });
++    expect(emptyDraftState.selectedModel).toBe("");
++
++    const legacyThreadState = deriveEffectiveComposerModelState({
++      draft: null,
++      threadStarted: true,
++      providers: [codexProvider, builtInWithStaleDefaultAndReal],
++      selectedProvider: piDriver,
++      selectedInstanceId: builtInId,
++      threadModelSelection: createModelSelection(builtInId, "default"),
++      projectModelSelection: null,
++      settings: settingsWithProviderInstances(),
++    });
++    expect(legacyThreadState.selectedModel).toBe("");
++
++    const preservedExplicitState = deriveEffectiveComposerModelState({
++      draft: null,
++      threadStarted: true,
++      providers: [codexProvider, builtInWithStaleDefaultAndReal],
++      selectedProvider: piDriver,
++      selectedInstanceId: builtInId,
++      threadModelSelection: createModelSelection(builtInId, "acme/default"),
++      projectModelSelection: null,
++      settings: settingsWithProviderInstances(),
++    });
++    expect(preservedExplicitState.selectedModel).toBe("acme/default");
++  });
++
+   it("excludes customized extension models while preserving unknown custom and thread models", () => {
+     const pi = provider({
+       provider: ProviderDriverKind.make("pi"),
+       instanceId: "pi",
+-      models: ["default", "demo/demo-model"],
++      models: ["anthropic/claude-sonnet-4", "demo/demo-model"],
+     });
+     const providers = [
+       {
+@@ -1063,9 +1179,9 @@ describe("instance-scoped model selection", () => {
+       getTextGenerationModelOptionsByInstance(settings, supported, pi.instanceId, "demo/demo-model")
+         .get(pi.instanceId)
+         ?.map((option) => option.slug),
+-    ).toEqual(["default", "unknown/model"]);
++    ).toEqual(["anthropic/claude-sonnet-4", "unknown/model"]);
+     expect(resolveAppModelSelectionState(settings, supported)).toEqual(
+-      createModelSelection(pi.instanceId, "default"),
++      createModelSelection(pi.instanceId, "anthropic/claude-sonnet-4"),
+     );
+     expect(
+       resolveAppModelSelectionState(
+@@ -1080,7 +1196,7 @@ describe("instance-scoped model selection", () => {
+       getCustomModelOptionsByInstance(settings, providers)
+         .get(pi.instanceId)
+         ?.map((option) => option.slug),
+-    ).toEqual(["default", "demo/demo-model", "unknown/model"]);
++    ).toEqual(["anthropic/claude-sonnet-4", "demo/demo-model", "unknown/model"]);
+   });
+ });
+ 
+diff --git a/apps/web/src/modelSelection.ts b/apps/web/src/modelSelection.ts
+index ff8ac2b1..c5880116 100644
+--- a/apps/web/src/modelSelection.ts
++++ b/apps/web/src/modelSelection.ts
+@@ -33,6 +33,7 @@ import { ModelEsque } from "./components/chat/providerIconUtils";
+ import {
+   type ProviderInstanceEntry,
+   deriveProviderInstanceEntries,
++  isBuiltInAssistantEntry,
+   NO_PROVIDER_MODEL_SELECTION,
+   resolveDefaultProviderModelSelection,
+   resolveProjectDefaultProviderModelSelection,
+@@ -161,26 +162,45 @@ function normalizeCustomModelEntries(
+   return normalizedModels;
+ }
+ 
++function isRetiredPiDefaultModel(
++  driverKind: ProviderDriverKind,
++  slug: string,
++): boolean {
++  return driverKind === "pi" && isRuntimeModelDefaultAlias(driverKind, slug);
++}
++
++function isCompanyChannelModelOption(
++  option: Pick<AppModelOption, "slug" | "subProvider">,
++): boolean {
++  return (
++    option.subProvider === "xiaotong-work-team" ||
++    option.slug.startsWith("xiaotong-work-team/")
++  );
++}
++
+ function getAppModelOptions(
+   settings: UnifiedSettings,
+   providers: ReadonlyArray<ServerProvider>,
+   provider: ProviderDriverKind,
+   selectedModel?: string | null,
+ ): AppModelOption[] {
+-  const rawModels = getProviderModels(providers, provider);
+-  // Server custom-model snapshots can lag removals; rebuild custom rows from settings.
++  const rawModels = getProviderModels(providers, provider).filter(
++    (model) => !isRetiredPiDefaultModel(provider, model.slug),
++  );
+   const options: AppModelOption[] = rawModels
+     .filter((model) => !model.isCustom)
+     .map((model) => toAppModelOption(model, provider));
+   const seen = new Set(options.map((option) => option.slug));
+   const builtInModelSlugs = new Set(
+-    Arr.filterMap(getProviderModels(providers, provider), (model) =>
++    Arr.filterMap(rawModels, (model) =>
+       model.isCustom ? Result.failVoid : Result.succeed(model.slug),
+     ),
+   );
+ 
+   const defaultInstanceId = defaultInstanceIdForDriver(provider);
+-  const customModels = readInstanceCustomModels(settings, defaultInstanceId, provider);
++  const customModels = readInstanceCustomModels(settings, defaultInstanceId, provider).filter(
++    (entry) => !isRetiredPiDefaultModel(provider, entry.slug),
++  );
+   for (const entry of normalizeCustomModelEntries(customModels, builtInModelSlugs)) {
+     if (seen.has(entry.slug)) {
+       continue;
+@@ -211,17 +231,22 @@ export function getAppModelOptionsForInstance(
+   entry: ProviderInstanceEntry,
+   selectedModel?: string | null,
+ ): AppModelOption[] {
+-  const options: AppModelOption[] = entry.models
++  const rawModels = entry.models.filter(
++    (model) => !isRetiredPiDefaultModel(entry.driverKind, model.slug),
++  );
++  const options: AppModelOption[] = rawModels
+     .filter((model) => !model.isCustom)
+     .map((model) => toAppModelOption(model, entry.driverKind));
+   const seen = new Set(options.map((option) => option.slug));
+   const builtInModelSlugs = new Set(
+-    Arr.filterMap(entry.models, (model) =>
++    Arr.filterMap(rawModels, (model) =>
+       model.isCustom ? Result.failVoid : Result.succeed(model.slug),
+     ),
+   );
+ 
+-  const customModels = readInstanceCustomModels(settings, entry.instanceId, entry.driverKind);
++  const customModels = readInstanceCustomModels(settings, entry.instanceId, entry.driverKind).filter(
++    (custom) => !isRetiredPiDefaultModel(entry.driverKind, custom.slug),
++  );
+   for (const custom of normalizeCustomModelEntries(customModels, builtInModelSlugs)) {
+     if (seen.has(custom.slug)) {
+       continue;
+@@ -240,7 +265,7 @@ export function getAppModelOptionsForInstance(
+   const preferences = readInstanceModelPreferences(settings, entry.instanceId);
+   return appendUnavailableDynamicModelSelection(
+     applyInstanceModelPreferences(options, preferences),
+-    entry.models,
++    rawModels,
+     entry.driverKind,
+     selectedModel,
+     preferences.hiddenModels,
+@@ -293,7 +318,19 @@ export function resolveAppModelSelectionForInstance(
+       return unavailableSelection;
+     }
+   }
+-  return options.find((option) => option.isDefault)?.slug ?? options[0]?.slug ?? null;
++  if (
++    entry.driverKind === "pi" &&
++    isBuiltInAssistantEntry(entry) &&
++    isRuntimeModelDefaultAlias(entry.driverKind, normalizeCustomModelSlug(selectedModel))
++  ) {
++    return null;
++  }
++  const fallbackOptions = isBuiltInAssistantEntry(entry)
++    ? options.filter((option) => !isCompanyChannelModelOption(option))
++    : options;
++  return (
++    fallbackOptions.find((option) => option.isDefault)?.slug ?? fallbackOptions[0]?.slug ?? null
++  );
+ }
+ 
+ // New drafts carry the stored selection; capabilities resolve its raw options later.
+diff --git a/apps/web/src/onboarding/providerReadiness.logic.test.ts b/apps/web/src/onboarding/providerReadiness.logic.test.ts
+index 11137687..be4dc3fc 100644
+--- a/apps/web/src/onboarding/providerReadiness.logic.test.ts
++++ b/apps/web/src/onboarding/providerReadiness.logic.test.ts
+@@ -70,6 +70,48 @@ describe("getOnboardingProviderState", () => {
+       "install",
+     );
+   });
++
++  it("distinguishes probing, discovery failure, empty built-in Pi, and ready built-in Pi", () => {
++    const builtInPi: ServerProvider = {
++      ...readyCodex,
++      instanceId: ProviderInstanceId.make("xtworkPi"),
++      driver: ProviderDriverKind.make("pi"),
++      isBuiltInAssistant: true,
++      version: "1.10.0",
++      status: "ready",
++      auth: { status: "authenticated", type: "builtIn" },
++      models: [
++        { slug: "deepseek/deepseek-chat", name: "DeepSeek Chat", isCustom: false, capabilities: null },
++      ],
++    };
++    expect(getOnboardingProviderState(builtInPi)).toBe("ready");
++    expect(
++      getOnboardingProviderState({
++        ...builtInPi,
++        probePending: true,
++        version: null,
++        status: "warning",
++        auth: { status: "unknown" },
++        models: [],
++      }),
++    ).toBe("checking");
++    expect(
++      getOnboardingProviderState({
++        ...builtInPi,
++        status: "warning",
++        auth: { status: "unknown", type: "builtIn" },
++        models: [],
++      }),
++    ).toBe("attention");
++    expect(
++      getOnboardingProviderState({
++        ...builtInPi,
++        status: "ready",
++        auth: { status: "unknown" },
++        models: [],
++      }),
++    ).toBe("attention");
++  });
+ });
+ 
+ describe("resolveOnboardingProviderLoginCommand", () => {
+diff --git a/apps/web/src/onboarding/providerReadiness.logic.ts b/apps/web/src/onboarding/providerReadiness.logic.ts
+index 43b0102d..035e0372 100644
+--- a/apps/web/src/onboarding/providerReadiness.logic.ts
++++ b/apps/web/src/onboarding/providerReadiness.logic.ts
+@@ -7,6 +7,10 @@ import {
+ } from "@t3tools/contracts";
+ import * as Option from "effect/Option";
+ import * as Schema from "effect/Schema";
++import {
++  isPiDiscoveryFailedSnapshot,
++  isProviderProbePending,
++} from "../components/settings/xtworkProviderPresentation";
+ 
+ const decodeClaudeSettings = Schema.decodeUnknownOption(ClaudeSettings);
+ const decodeCodexSettings = Schema.decodeUnknownOption(CodexSettings);
+@@ -36,10 +40,10 @@ function quoteProviderBinary(
+ export function getOnboardingProviderState(provider: ServerProvider | undefined) {
+   if (provider === undefined) return "checking";
+   if (!provider.enabled || provider.status === "disabled") return "disabled";
+-  if (!provider.installed && provider.status === "warning" && provider.auth.status === "unknown")
+-    return "checking";
++  if (isProviderProbePending(provider)) return "checking";
+   if (!provider.installed) return "install";
+   if (provider.auth.status === "unauthenticated") return "signIn";
++  if (isPiDiscoveryFailedSnapshot(provider)) return "attention";
+   if (provider.status === "ready") return "ready";
+   return "attention";
+ }
+diff --git a/apps/web/src/providerInstances.ts b/apps/web/src/providerInstances.ts
+index 6025c7c4..b880a39b 100644
+--- a/apps/web/src/providerInstances.ts
++++ b/apps/web/src/providerInstances.ts
+@@ -218,16 +218,34 @@ function getProviderInstanceEntry(
+   return deriveProviderInstanceEntries(providers).find((entry) => entry.instanceId === instanceId);
+ }
+ 
++const COMPANY_CHANNEL_ID = "xiaotong-work-team";
++const COMPANY_CHANNEL_PREFIX = `${COMPANY_CHANNEL_ID}/`;
++
++function isCompanyChannelModel(
++  model: Pick<ServerProviderModel, "slug" | "subProvider">,
++): boolean {
++  return (
++    model.subProvider === COMPANY_CHANNEL_ID || model.slug.startsWith(COMPANY_CHANNEL_PREFIX)
++  );
++}
++
+ export function getDefaultProviderInstanceModel(
+   providers: ReadonlyArray<ServerProvider>,
+   instanceId: ProviderInstanceId,
+ ): string | undefined {
+   const entry = getProviderInstanceEntry(providers, instanceId);
+   if (!entry) return undefined;
++  const realModels =
++    entry.driverKind === "pi"
++      ? entry.models.filter((model) => model.slug !== "default")
++      : entry.models;
++  const candidates = isBuiltInAssistantEntry(entry)
++    ? realModels.filter((model) => !isCompanyChannelModel(model))
++    : realModels;
+   return (
+-    entry.models.find((model) => model.isDefault && !model.isCustom)?.slug ??
+-    entry.models.find((model) => !model.isCustom)?.slug ??
+-    entry.models[0]?.slug ??
++    candidates.find((model) => model.isDefault && !model.isCustom)?.slug ??
++    candidates.find((model) => !model.isCustom)?.slug ??
++    candidates[0]?.slug ??
+     DEFAULT_MODEL_BY_PROVIDER[entry.driverKind]
+   );
+ }
+@@ -337,11 +355,16 @@ export function resolveAutoSeededDraftModelSelection(input: {
+     return null;
+   }
+   const stickyFallback = input.stickyModelSelectionByProvider[fallbackEntry.instanceId];
++  const fallbackRealModels =
++    fallbackEntry.driverKind === "pi"
++      ? fallbackEntry.models.filter((candidate) => candidate.slug !== "default")
++      : fallbackEntry.models;
+   if (
+     stickyFallback &&
+     stickyFallback.instanceId === fallbackEntry.instanceId &&
+-    (fallbackEntry.models.length === 0 ||
+-      fallbackEntry.models.some((candidate) => candidate.slug === stickyFallback.model))
++    !(fallbackEntry.driverKind === "pi" && stickyFallback.model === "default") &&
++    (fallbackRealModels.length === 0 ||
++      fallbackRealModels.some((candidate) => candidate.slug === stickyFallback.model))
+   ) {
+     return stickyFallback;
+   }
+diff --git a/apps/web/src/providerModels.ts b/apps/web/src/providerModels.ts
+index 0db7a420..53d602f7 100644
+--- a/apps/web/src/providerModels.ts
++++ b/apps/web/src/providerModels.ts
+@@ -33,7 +33,7 @@ export function isRuntimeModelDefaultAlias(
+   model: string | null | undefined,
+ ): boolean {
+   return (
+-    (provider === "antigravity" || provider === "acpRegistry") &&
++    (provider === "antigravity" || provider === "acpRegistry" || provider === "pi") &&
+     model === DEFAULT_MODEL_BY_PROVIDER[provider]
+   );
+ }
+diff --git a/packages/provider-pi/src/server/driver.test.ts b/packages/provider-pi/src/server/driver.test.ts
+index fc8d5c6d..6e556c60 100644
+--- a/packages/provider-pi/src/server/driver.test.ts
++++ b/packages/provider-pi/src/server/driver.test.ts
+@@ -238,7 +238,6 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
+             ),
+           ]),
+           [
+-            ["default", []],
+             ["test/model", known ? ["high"] : []],
+             ["other/model", []],
+             ["test/other", []],
+diff --git a/packages/provider-pi/src/server/status.test.ts b/packages/provider-pi/src/server/status.test.ts
+index dee67011..26fea141 100644
+--- a/packages/provider-pi/src/server/status.test.ts
++++ b/packages/provider-pi/src/server/status.test.ts
+@@ -199,7 +199,7 @@ describe("PiProvider", () => {
+       assert.equal(snapshot.auth.status, "unknown");
+       assert.deepEqual(
+         snapshot.models.map((model) => model.slug),
+-        ["default"],
++        [],
+       );
+       assert.include(snapshot.message ?? "", "could not refresh its models and commands");
+     }).pipe(Effect.provide(NodeServices.layer)),
+@@ -258,7 +258,7 @@ describe("PiProvider", () => {
+       assert.notInclude(snapshot.message ?? "", "团队授权");
+       assert.deepEqual(
+         snapshot.models.map((model) => model.slug),
+-        ["default"],
++        [],
+       );
+     }).pipe(Effect.provide(NodeServices.layer)),
+   );
+@@ -283,19 +283,38 @@ describe("PiProvider", () => {
+       assert.equal(unconfigured.version, "1.10.0");
+       assert.deepEqual(unconfigured.auth, { status: "unknown", type: "builtIn" });
+       assert.equal(unconfigured.probePending, undefined);
++      assert.deepEqual(unconfigured.models, []);
+       assert.notInclude(unconfigured.message ?? "", "团队授权");
+ 
+       const readySpawner = yield* piDiscoverySpawner(
+-        { models: [{ provider: "deepseek", id: "deepseek-chat" }] },
++        {
++          models: [
++            { provider: "deepseek", id: "deepseek-chat" },
++            { provider: "acme", id: "default", name: "Acme Default" },
++          ],
++        },
+         undefined,
+         Effect.void,
+         { version: "1.10.0" },
+       );
+-      const ready = yield* checkPiProviderStatus(settings, process.env, undefined, {
+-        isBuiltInAssistant: true,
+-      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, readySpawner));
++      const ready = yield* checkPiProviderStatus(
++        { ...settings, customModels: ["default", "local/custom-alias"] },
++        process.env,
++        undefined,
++        {
++          isBuiltInAssistant: true,
++        },
++      ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, readySpawner));
+       assert.equal(ready.status, "ready");
+       assert.deepEqual(ready.auth, { status: "authenticated", type: "builtIn" });
++      assert.deepEqual(
++        ready.models.map((model) => [model.slug, model.name, model.isCustom]),
++        [
++          ["deepseek/deepseek-chat", "deepseek/deepseek-chat", false],
++          ["acme/default", "Acme Default", false],
++          ["local/custom-alias", "local/custom-alias", true],
++        ],
++      );
+     }).pipe(Effect.provide(NodeServices.layer)),
+   );
+ 
+@@ -377,7 +396,6 @@ describe("PiProvider", () => {
+       assert.deepEqual(
+         snapshot.models.map((model) => [model.slug, model.supportsTextGeneration]),
+         [
+-          ["default", undefined],
+           ["anthropic/claude-sonnet-4", undefined],
+           ["demo/demo-model", false],
+         ],
+@@ -405,7 +423,7 @@ describe("PiProvider", () => {
+       // Pi default and custom models still run in chat, so the picker keeps them.
+       assert.deepEqual(
+         snapshot.models.map((model) => model.slug),
+-        ["default", "demo/extension-model", "local/custom-alias"],
++        ["demo/extension-model", "local/custom-alias"],
+       );
+       assert.equal(snapshot.supportsTextGeneration, false);
+     }).pipe(Effect.provide(NodeServices.layer)),
+@@ -430,10 +448,7 @@ describe("PiProvider", () => {
+       assert.equal(snapshot.auth.status, "authenticated");
+       assert.deepEqual(
+         snapshot.models.map((model) => [model.slug, model.supportsTextGeneration]),
+-        [
+-          ["default", undefined],
+-          ["demo/demo-model", undefined],
+-        ],
++        [["demo/demo-model", undefined]],
+       );
+       assert.equal(snapshot.supportsTextGeneration, undefined);
+       assert.include(
+@@ -487,12 +502,12 @@ describe("PiProvider", () => {
+   );
+ 
+   it.effect.each([
+-    { launchArgs: "", startupDialog: true, models: ["default", "anthropic/claude-opus"] },
+-    { launchArgs: "--approve", startupDialog: true, models: ["default"] },
++    { launchArgs: "", startupDialog: true, models: ["anthropic/claude-opus"] },
++    { launchArgs: "--approve", startupDialog: true, models: [] },
+     {
+       launchArgs: "",
+       startupDialog: false,
+-      models: ["default", "anthropic/claude-opus", "project/local-model"],
++      models: ["anthropic/claude-opus", "project/local-model"],
+     },
+   ])(
+     "keeps project trust unless a startup dialog blocks discovery (dialog: $startupDialog, launch args '$launchArgs')",
+diff --git a/packages/provider-pi/src/server/status.ts b/packages/provider-pi/src/server/status.ts
+index 238f0bf0..8126d867 100644
+--- a/packages/provider-pi/src/server/status.ts
++++ b/packages/provider-pi/src/server/status.ts
+@@ -74,13 +74,6 @@ const decodePiAuthCheck = Schema.decodeUnknownOption(
+   Schema.fromJsonString(Schema.Struct({ reason: Schema.optional(Schema.String) })),
+ );
+ 
+-const PI_DEFAULT_MODEL: ServerProviderModel = {
+-  slug: "default",
+-  name: "小瞳 默认",
+-  isCustom: false,
+-  capabilities: EMPTY_PI_MODEL_CAPABILITIES,
+-};
+-
+ interface PiDiscovery extends PiDiscoveredCommands {
+   readonly models: ReadonlyArray<ServerProviderModel>;
+   readonly authenticated: boolean;
+@@ -95,10 +88,10 @@ function piModelsFromSettings(
+   discovered: ReadonlyArray<ServerProviderModel> = [],
+ ): ReadonlyArray<ServerProviderModel> {
+   return providerModelsFromSettings(
+-    [PI_DEFAULT_MODEL, ...discovered],
++    discovered,
+     customModels ?? [],
+     EMPTY_PI_MODEL_CAPABILITIES,
+-  );
++  ).filter((model) => model.slug !== "default");
+ }
+ 
+ function parseDiscoveredModels(

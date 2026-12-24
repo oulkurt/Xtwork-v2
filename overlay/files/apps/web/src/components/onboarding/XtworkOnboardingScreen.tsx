@@ -810,6 +810,23 @@ export function XtworkOnboardingScreen({
     showSelectionRequiredHint;
   const engaged = hasUserContent || composing || hasFeedback || claimingInvitation;
 
+  const handleSelectOnboardingModel = (selection: ModelSelection, displayLabel?: string) => {
+    latchQuiet();
+    setSelectionPrompted(false);
+    useComposerDraftStore
+      .getState()
+      .setModelSelection(draftId, selection, { explicit: true });
+    setA11yAnnouncement(
+      displayLabel
+        ? isEn
+          ? `Selected ${displayLabel}. Your draft is unchanged.`
+          : `已选择 ${displayLabel}，当前草稿已保留。`
+        : isEn
+          ? "Model connected. Your draft is unchanged and ready to send."
+          : "个人模型已连接，当前草稿已保留，由你决定何时发送。",
+    );
+  };
+
   const renderModelMenu = (elevated: boolean) => (
     <Menu
       open={modelMenuOpen}
@@ -860,15 +877,10 @@ export function XtworkOnboardingScreen({
               key={option.key}
               data-testid={`onboarding-model-option-${option.model}`}
               onClick={() => {
-                latchQuiet();
-                setSelectionPrompted(false);
-                useComposerDraftStore
-                  .getState()
-                  .setModelSelection(
-                    draftId,
-                    createModelSelection(option.instanceId, option.model),
-                    { explicit: true },
-                  );
+                handleSelectOnboardingModel(
+                  createModelSelection(option.instanceId, option.model),
+                  option.displayLabel,
+                );
                 setModelMenuOpen(false);
                 window.requestAnimationFrame(() => {
                   inputRef.current?.focus({ preventScroll: true });
@@ -1424,22 +1436,7 @@ export function XtworkOnboardingScreen({
           void refreshOnboardingProviders();
         }}
         onRefreshProviders={refreshOnboardingProviders}
-        onSelectModel={(selection, displayLabel) => {
-          latchQuiet();
-          setSelectionPrompted(false);
-          useComposerDraftStore
-            .getState()
-            .setModelSelection(draftId, selection, { explicit: true });
-          setA11yAnnouncement(
-            displayLabel
-              ? isEn
-                ? `Selected ${displayLabel}. Your draft is unchanged.`
-                : `已选择 ${displayLabel}，当前草稿已保留。`
-              : isEn
-                ? "Model connected. Your draft is unchanged and ready to send."
-                : "个人模型已连接，当前草稿已保留，由你决定何时发送。",
-          );
-        }}
+        onSelectModel={handleSelectOnboardingModel}
         onCompanyCompleted={() => {
           setA11yAnnouncement(
             isEn

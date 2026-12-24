@@ -435,7 +435,6 @@ it("preserves explicit external draft selection without falling back to Xiaotong
     availability: "available",
     supportedRuntimeModes: ["approval-required", "full-access"],
     models: [
-      { slug: "default", name: "小瞳 默认", isCustom: false, capabilities: null },
       { slug: "deepseek/deepseek-chat", name: "DeepSeek Chat", isCustom: false, capabilities: null },
     ],
     slashCommands: [],
@@ -745,7 +744,6 @@ it("records implicit ready provider for an unbound null-provider draft on text o
     availability: "available",
     supportedRuntimeModes: ["approval-required", "full-access"],
     models: [
-      { slug: "default", name: "小瞳 默认", isCustom: false, capabilities: null },
       { slug: "deepseek/deepseek-chat", name: "DeepSeek Chat", isCustom: false, capabilities: null },
     ],
     slashCommands: [],

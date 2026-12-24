@@ -3105,6 +3105,9 @@ it("configures personal API channels in place on the welcome screen, preserves d
   await expect.element(page.getByTestId("onboarding-model-picker-btn")).toHaveTextContent(
     "我的 DeepSeek · DeepSeek Reasoner",
   );
+  await expect
+    .poll(() => document.querySelector('[data-testid="onboarding-a11y-status"]')?.textContent ?? "")
+    .toBe("已选择 我的 DeepSeek · DeepSeek Reasoner，当前草稿已保留。");
   await expect.element(page.getByTestId("onboarding-send-btn")).toBeEnabled();
   await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue(
     "先帮我列三项今日重点",
@@ -3116,6 +3119,15 @@ it("configures personal API channels in place on the welcome screen, preserves d
   expect(leaderCreateBodies).toHaveLength(0);
   expect(peekOnboardingHandoffSend()).toBeNull();
   expect(screen.router?.state.location.pathname).toBe("/");
+
+  await page.getByTestId("onboarding-model-picker-btn").click();
+  await page.getByTestId("onboarding-model-option-deepseek-local/deepseek-chat").click();
+  await expect.element(page.getByTestId("onboarding-model-picker-btn")).toHaveTextContent(
+    "我的 DeepSeek · DeepSeek Chat",
+  );
+  await expect
+    .poll(() => document.querySelector('[data-testid="onboarding-a11y-status"]')?.textContent ?? "")
+    .toBe("已选择 我的 DeepSeek · DeepSeek Chat，当前草稿已保留。");
 
   await page.getByTestId("onboarding-model-picker-btn").click();
   await page.getByTestId("onboarding-model-manage-item").click();

@@ -507,4 +507,44 @@ describe("host-verified built-in assistant identity in ProviderRegistry", () => 
         expect(checked?.probePending).toBeUndefined();
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "strips retired built-in Pi default model from stale disk cache during boot hydration and failed refresh",
+    () =>
+      Effect.gen(function* () {
+        const staleCachedPi: ServerProvider = {
+          ...makePiSnapshot(),
+          models: [
+            { slug: "default", name: "小瞳 默认", isCustom: false, capabilities: null },
+            { slug: "acme/default", name: "Acme Default", subProvider: "acme", isCustom: false, capabilities: null },
+          ],
+        };
+        const discoveryFailedPi: ServerProvider = {
+          ...makePiSnapshot(),
+          status: "ready",
+          auth: { status: "unknown" },
+          models: [],
+        };
+        const { registry } = yield* buildRegistry({
+          snapshot: { ...makePiSnapshot(), status: "warning", auth: { status: "unknown" }, models: [] },
+          isBuiltInAssistant: (instanceId, driver) =>
+            instanceId === "xtworkPi" && driver === "pi",
+          seedStaleCache: staleCachedPi,
+          isAwaitingFirstCheck: Effect.succeed(true),
+          refresh: Effect.succeed(discoveryFailedPi),
+        });
+
+        const initial = yield* registry.getProviders;
+        const hydratedPi = initial.find((provider) => provider.instanceId === "xtworkPi");
+        expect(hydratedPi?.models.map((model) => model.slug)).toEqual(["acme/default"]);
+
+        const afterFailedRefresh = yield* registry.refreshInstance(
+          ProviderInstanceId.make("xtworkPi"),
+        );
+        const refreshedPi = afterFailedRefresh.find(
+          (provider) => provider.instanceId === "xtworkPi",
+        );
+        expect(refreshedPi?.models.map((model) => model.slug)).toEqual(["acme/default"]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 });

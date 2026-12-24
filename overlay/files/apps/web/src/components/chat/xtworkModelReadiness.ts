@@ -497,17 +497,14 @@ export function evaluateModelReadiness(
 
   const slug = selectedModel.trim();
   if (!slug || slug === "default") {
-    if (input.companyBlocked) {
-      return blocked(
-        "model-unselected",
-        "pick-model",
-        en
-          ? "Choose an available model below before sending."
-          : "请先在下方模型列表中选择可用模型后再发送。",
-        activeSourceLabel,
-      );
-    }
-    return { ready: true, kind: "ready", action: "none", shortReason: null, activeSourceLabel };
+    return blocked(
+      "model-unselected",
+      "pick-model",
+      en
+        ? "Choose an available model below before sending."
+        : "请先在下方模型列表中选择可用模型后再发送。",
+      activeSourceLabel,
+    );
   }
 
   if (slug === "xtwork/standard") {

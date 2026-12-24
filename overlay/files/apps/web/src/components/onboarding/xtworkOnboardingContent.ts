@@ -252,6 +252,9 @@ export function resolveOnboardingModelOptions(input: {
     }
     const sourceLabel = entry.displayName.trim() || entry.instanceId;
     for (const model of entry.models) {
+      if (entry.driverKind === "pi" && model.slug === "default") {
+        continue;
+      }
       const readiness = evaluateModelReadiness({
         selectedProviderEntry: entry,
         selectedModel: model.slug,
@@ -340,7 +343,16 @@ export function resolveOnboardingModelSelection(input: {
     };
   };
 
-  if (draftSelection && draftSelection.model.trim() && draftSelection.model !== "default") {
+  const isPiDefaultSelection = (
+    selection: Pick<ModelSelection, "instanceId" | "model">,
+  ): boolean => {
+    if (selection.model.trim() !== "default") return false;
+    const entry = providerEntries.find((item) => item.instanceId === selection.instanceId);
+    if (entry) return entry.driverKind === "pi";
+    return selection.instanceId === BUILT_IN_ASSISTANT_ID;
+  };
+
+  if (draftSelection && draftSelection.model.trim() && !isPiDefaultSelection(draftSelection)) {
     const matched = options.find(
       (item) =>
         item.instanceId === draftSelection.instanceId && item.model === draftSelection.model,
