@@ -88,6 +88,10 @@ JS
 
 The classic [wordmark](../overlay/files/apps/web/src/components/xtwork/XtworkBrandWordmark.tsx) loads the 32 px favicon. Selectable Trazo stickers and [model channel provider icons](./model-channel-provider-icons.md) have separate artwork.
 
+## Worktree Branch Prefix
+
+[Patch 096](../overlay/patches/096-worktree-branch-prefix-xiaotong.patch) updates the default worktree branch prefix from `t3` to `xiaotong` (`ServerSettings.branchNamePrefix` in `packages/contracts/src/settings.ts`, `WORKTREE_BRANCH_PREFIX` in `packages/shared/src/git.ts`, and settings examples/translations in `BranchNamingSettings.tsx` and all 10 web locale catalogs) while keeping the `/` (and flat `-` collision) separator convention. Because `serverSettings.ts` persists sparse overrides via `stripDefaultServerSettings`, existing configs that never customized `branchNamePrefix` upgrade automatically to `xiaotong`, while explicit overrides (empty `""`, custom prefixes, and explicit `t3` entries) and all existing git branches/worktrees remain untouched (`isTemporaryWorktreeBranch` and `paletteSearch.ts` continue to recognize legacy `t3/` and `t3-<hex>` refs).
+
 ## Visual verification
 
 The first row compares a catalog render, the mygo ICNS fallback and the full-bleed master. Icon Composer supplied the six appearance previews. The taskbar simulations use PNGs extracted from the mygo ICO at 1:1 scale. Open the image at 100% to judge the small sizes. At 16 px the red head and wink carry the identity.

@@ -1,0 +1,352 @@
+diff --git a/apps/mobile/src/features/settings/components/BranchNamingSettings.tsx b/apps/mobile/src/features/settings/components/BranchNamingSettings.tsx
+index c4018c81..394de33e 100644
+--- a/apps/mobile/src/features/settings/components/BranchNamingSettings.tsx
++++ b/apps/mobile/src/features/settings/components/BranchNamingSettings.tsx
+@@ -87,9 +87,9 @@ export function BranchNamingSettings(props: {
+         <View className="gap-2 px-4 py-3">
+           <Text className="text-sm text-foreground-muted">
+             {gt("Use {short} or {slash} for {example}. Leave empty for no prefix.", {
+-              short: "t3",
+-              slash: "t3/",
+-              example: "t3/add-search",
++              short: "xiaotong",
++              slash: "xiaotong/",
++              example: "xiaotong/add-search",
+             })}
+           </Text>
+           <AppTextInput
+diff --git a/apps/server/src/orchestration-v2/ThreadLaunchService.test.ts b/apps/server/src/orchestration-v2/ThreadLaunchService.test.ts
+index eca9204e..78584916 100644
+--- a/apps/server/src/orchestration-v2/ThreadLaunchService.test.ts
++++ b/apps/server/src/orchestration-v2/ThreadLaunchService.test.ts
+@@ -1114,7 +1114,7 @@ it.effect(
+       );
+       const projection = yield* preparationSettled(launched.threadId);
+       assert.equal(projection.runs[0]?.status, "starting");
+-      assert.match(projection.thread.branch!, /^t3\/[0-9a-f]{8}$/);
++      assert.match(projection.thread.branch!, /^xiaotong\/[0-9a-f]{8}$/);
+       assert.equal(harness.createWorktree.mock.calls[0]?.[0]?.newRefName, projection.thread.branch);
+       assert.equal(harness.runSetup.mock.calls.length, 1);
+       assert.equal(harness.renameBranch.mock.calls.length, 0);
+@@ -1123,6 +1123,37 @@ it.effect(
+   },
+ );
+ 
++it.effect("uses the default xiaotong prefix for a new worktree when branchNamePrefix is not customized", () => {
++  const harness = makeHarness({
++    generateBranchName: (input) =>
++      Effect.succeed({
++        branch: `${input.naming?.prefix ?? ""}/fix-parser`,
++      }),
++  });
++  return Effect.gen(function* () {
++    const launches = yield* ThreadLaunch.ThreadLaunchService;
++    const threads = yield* ThreadManagement.ThreadManagementService;
++    const launched = yield* launches.launch(
++      launchInput({
++        command: "default-prefix-launch",
++        thread: "default-prefix-thread",
++        message: "Fix the parser",
++        workspace: { type: "worktree", baseRef: "main" },
++      }),
++    );
++    yield* threads.streamStoredEventsFrom({ threadId: launched.threadId }).pipe(
++      Stream.filter((stored) => stored.commandId === "default-prefix-launch:branch-rename"),
++      Stream.runHead,
++    );
++    const projection = yield* threads.getThreadProjection(launched.threadId);
++    assert.equal(projection.thread.branch, "xiaotong/fix-parser");
++    assert.match(
++      harness.renameBranch.mock.calls[0]?.[0]?.oldBranch ?? "",
++      /^xiaotong\/[0-9a-f]{8}$/,
++    );
++  }).pipe(Effect.provide(harness.layer));
++});
++
+ it.effect("renames a temporary branch with a configured prefix when generation succeeds", () => {
+   const harness = makeHarness({
+     serverSettings: { branchNamingMode: "static", branchNamePrefix: "my-prefix" },
+diff --git a/apps/web/src/components/settings/BranchNamingSettings.tsx b/apps/web/src/components/settings/BranchNamingSettings.tsx
+index d8e19a1f..4cb3fc1d 100644
+--- a/apps/web/src/components/settings/BranchNamingSettings.tsx
++++ b/apps/web/src/components/settings/BranchNamingSettings.tsx
+@@ -92,7 +92,7 @@ export function BranchNamingSettings() {
+           settingKeys={["branchNamePrefix"]}
+           title={gt("Branch prefix")}
+           description={gt(
+-            "For example, t3 or t3/ produces t3/add-search. Leave empty for no prefix.",
++            "For example, xiaotong or xiaotong/ produces xiaotong/add-search. Leave empty for no prefix.",
+           )}
+           resetAction={
+             prefixMixed ||
+diff --git a/apps/web/src/i18n/translations/de.json b/apps/web/src/i18n/translations/de.json
+index 123d585f..4840e49e 100644
+--- a/apps/web/src/i18n/translations/de.json
++++ b/apps/web/src/i18n/translations/de.json
+@@ -7454,7 +7454,7 @@
+   "f818040c75078d53": "Branch-Benennung auf Standard zurücksetzen",
+   "2c82cf0bf586ddd8": "Benennung von Worktree-Branches",
+   "bff8a0d14cb10f17": "Branch-Präfix",
+-  "4e33e869882b8ef3": "Zum Beispiel ergibt t3 oder t3/ den Namen t3/add-search. Leer lassen für kein Präfix.",
++  "d626dcaa57d04d5c": "Zum Beispiel ergibt xiaotong oder xiaotong/ den Namen xiaotong/add-search. Leer lassen für kein Präfix.",
+   "fc32aa5738bccb9a": "Branch-Präfix auf Standard zurücksetzen",
+   "452b86cb8c4e0432": "Kein Präfix",
+   "abcdead6f7529103": "Anweisungen zur Branch-Benennung",
+diff --git a/apps/web/src/i18n/translations/en.json b/apps/web/src/i18n/translations/en.json
+index 85c42de2..41b819a6 100644
+--- a/apps/web/src/i18n/translations/en.json
++++ b/apps/web/src/i18n/translations/en.json
+@@ -7462,7 +7462,7 @@
+   "f818040c75078d53": "Reset branch naming to default",
+   "2c82cf0bf586ddd8": "Worktree branch naming",
+   "bff8a0d14cb10f17": "Branch prefix",
+-  "4e33e869882b8ef3": "For example, t3 or t3/ produces t3/add-search. Leave empty for no prefix.",
++  "d626dcaa57d04d5c": "For example, xiaotong or xiaotong/ produces xiaotong/add-search. Leave empty for no prefix.",
+   "fc32aa5738bccb9a": "Reset branch prefix to default",
+   "452b86cb8c4e0432": "No prefix",
+   "abcdead6f7529103": "Branch naming instructions",
+diff --git a/apps/web/src/i18n/translations/es.json b/apps/web/src/i18n/translations/es.json
+index 30323ec4..db932ae7 100644
+--- a/apps/web/src/i18n/translations/es.json
++++ b/apps/web/src/i18n/translations/es.json
+@@ -7455,7 +7455,7 @@
+   "f818040c75078d53": "Restablecer la nomenclatura de ramas al valor predeterminado",
+   "2c82cf0bf586ddd8": "Nombres de ramas de los worktrees",
+   "bff8a0d14cb10f17": "Prefijo de rama",
+-  "4e33e869882b8ef3": "Por ejemplo, t3 o t3/ produce t3/add-search. Déjalo vacío para no usar prefijo.",
++  "d626dcaa57d04d5c": "Por ejemplo, xiaotong o xiaotong/ produce xiaotong/add-search. Déjalo vacío para no usar prefijo.",
+   "fc32aa5738bccb9a": "Restablecer el prefijo de ramas al valor predeterminado",
+   "452b86cb8c4e0432": "Sin prefijo",
+   "abcdead6f7529103": "Instrucciones para nombrar ramas",
+diff --git a/apps/web/src/i18n/translations/fr.json b/apps/web/src/i18n/translations/fr.json
+index 35343414..6aceccea 100644
+--- a/apps/web/src/i18n/translations/fr.json
++++ b/apps/web/src/i18n/translations/fr.json
+@@ -7456,7 +7456,7 @@
+   "f818040c75078d53": "Réinitialiser le nommage des branches à la valeur par défaut",
+   "2c82cf0bf586ddd8": "Nommage des branches de worktree",
+   "bff8a0d14cb10f17": "Préfixe de branche",
+-  "4e33e869882b8ef3": "Par exemple, t3 ou t3/ donne t3/add-search. Laissez vide pour ne pas utiliser de préfixe.",
++  "d626dcaa57d04d5c": "Par exemple, xiaotong ou xiaotong/ donne xiaotong/add-search. Laissez vide pour ne pas utiliser de préfixe.",
+   "fc32aa5738bccb9a": "Réinitialiser le préfixe des branches à la valeur par défaut",
+   "452b86cb8c4e0432": "Aucun préfixe",
+   "abcdead6f7529103": "Instructions de nommage des branches",
+diff --git a/apps/web/src/i18n/translations/ja.json b/apps/web/src/i18n/translations/ja.json
+index 299344ab..0298d45d 100644
+--- a/apps/web/src/i18n/translations/ja.json
++++ b/apps/web/src/i18n/translations/ja.json
+@@ -7421,7 +7421,7 @@
+   "f818040c75078d53": "ブランチの命名をデフォルトにリセット",
+   "2c82cf0bf586ddd8": "ワークツリーのブランチの命名",
+   "bff8a0d14cb10f17": "ブランチのプレフィックス",
+-  "4e33e869882b8ef3": "たとえば t3 または t3/ を指定すると t3/add-search になります。プレフィックスなしにするには空欄のままにします。",
++  "d626dcaa57d04d5c": "たとえば xiaotong または xiaotong/ を指定すると xiaotong/add-search になります。プレフィックスなしにするには空欄のままにします。",
+   "fc32aa5738bccb9a": "ブランチのプレフィックスをデフォルトにリセット",
+   "452b86cb8c4e0432": "プレフィックスなし",
+   "abcdead6f7529103": "ブランチの命名の指示",
+diff --git a/apps/web/src/i18n/translations/ko.json b/apps/web/src/i18n/translations/ko.json
+index 7075e686..f916581a 100644
+--- a/apps/web/src/i18n/translations/ko.json
++++ b/apps/web/src/i18n/translations/ko.json
+@@ -7422,7 +7422,7 @@
+   "f818040c75078d53": "브랜치 이름 지정 기본값으로 재설정",
+   "2c82cf0bf586ddd8": "워크트리 브랜치 이름 지정",
+   "bff8a0d14cb10f17": "브랜치 접두사",
+-  "4e33e869882b8ef3": "예를 들어 t3 또는 t3/를 입력하면 t3/add-search가 됩니다. 접두사를 쓰지 않으려면 비워 두세요.",
++  "d626dcaa57d04d5c": "예를 들어 xiaotong 또는 xiaotong/를 입력하면 xiaotong/add-search가 됩니다. 접두사를 쓰지 않으려면 비워 두세요.",
+   "fc32aa5738bccb9a": "브랜치 접두사 기본값으로 재설정",
+   "452b86cb8c4e0432": "접두사 없음",
+   "abcdead6f7529103": "브랜치 이름 지정 지침",
+diff --git a/apps/web/src/i18n/translations/pt-BR.json b/apps/web/src/i18n/translations/pt-BR.json
+index f319ee85..6309ed74 100644
+--- a/apps/web/src/i18n/translations/pt-BR.json
++++ b/apps/web/src/i18n/translations/pt-BR.json
+@@ -7455,7 +7455,7 @@
+   "f818040c75078d53": "Redefinir a nomenclatura de branches para o padrão",
+   "2c82cf0bf586ddd8": "Nomes de branch dos worktrees",
+   "bff8a0d14cb10f17": "Prefixo do branch",
+-  "4e33e869882b8ef3": "Por exemplo, t3 ou t3/ gera t3/add-search. Deixe vazio para não usar prefixo.",
++  "d626dcaa57d04d5c": "Por exemplo, xiaotong ou xiaotong/ gera xiaotong/add-search. Deixe vazio para não usar prefixo.",
+   "fc32aa5738bccb9a": "Redefinir o prefixo de branch para o padrão",
+   "452b86cb8c4e0432": "Sem prefixo",
+   "abcdead6f7529103": "Instruções para nomear branches",
+diff --git a/apps/web/src/i18n/translations/ru.json b/apps/web/src/i18n/translations/ru.json
+index e43665a0..6670ab86 100644
+--- a/apps/web/src/i18n/translations/ru.json
++++ b/apps/web/src/i18n/translations/ru.json
+@@ -7455,7 +7455,7 @@
+   "f818040c75078d53": "Сбросить именование веток к значению по умолчанию",
+   "2c82cf0bf586ddd8": "Именование веток рабочих деревьев",
+   "bff8a0d14cb10f17": "Префикс ветки",
+-  "4e33e869882b8ef3": "Например, t3 или t3/ даёт t3/add-search. Оставьте пустым, чтобы обойтись без префикса.",
++  "d626dcaa57d04d5c": "Например, xiaotong или xiaotong/ даёт xiaotong/add-search. Оставьте пустым, чтобы обойтись без префикса.",
+   "fc32aa5738bccb9a": "Сбросить префикс веток к значению по умолчанию",
+   "452b86cb8c4e0432": "Без префикса",
+   "abcdead6f7529103": "Инструкции по именованию веток",
+diff --git a/apps/web/src/i18n/translations/sv.json b/apps/web/src/i18n/translations/sv.json
+index d6a796b8..a63996eb 100644
+--- a/apps/web/src/i18n/translations/sv.json
++++ b/apps/web/src/i18n/translations/sv.json
+@@ -7461,7 +7461,7 @@
+   "f818040c75078d53": "Återställ namngivning av grenar till standard",
+   "2c82cf0bf586ddd8": "Namngivning av worktree-grenar",
+   "bff8a0d14cb10f17": "Grenprefix",
+-  "4e33e869882b8ef3": "Till exempel ger t3 eller t3/ resultatet t3/add-search. Lämna tomt för inget prefix.",
++  "d626dcaa57d04d5c": "Till exempel ger xiaotong eller xiaotong/ resultatet xiaotong/add-search. Lämna tomt för inget prefix.",
+   "fc32aa5738bccb9a": "Återställ grenprefix till standard",
+   "452b86cb8c4e0432": "Inget prefix",
+   "abcdead6f7529103": "Instruktioner för grennamngivning",
+diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
+index 0191fd3c..5e453df7 100644
+--- a/apps/web/src/i18n/translations/zh.json
++++ b/apps/web/src/i18n/translations/zh.json
+@@ -7494,7 +7494,7 @@
+   "f818040c75078d53": "重置分支命名为默认值",
+   "2c82cf0bf586ddd8": "工作树分支命名",
+   "bff8a0d14cb10f17": "分支前缀",
+-  "4e33e869882b8ef3": "例如，t3 或 t3/ 会生成 t3/add-search。留空则不添加前缀。",
++  "d626dcaa57d04d5c": "例如，xiaotong 或 xiaotong/ 会生成 xiaotong/add-search。留空则不添加前缀。",
+   "fc32aa5738bccb9a": "重置分支前缀为默认值",
+   "452b86cb8c4e0432": "无前缀",
+   "abcdead6f7529103": "分支命名指令",
+diff --git a/packages/contracts/src/settings.test.ts b/packages/contracts/src/settings.test.ts
+index 9dc56d7a..01c53104 100644
+--- a/packages/contracts/src/settings.test.ts
++++ b/packages/contracts/src/settings.test.ts
+@@ -496,6 +496,24 @@ describe("resolveProjectProviderInstanceEnabled", () => {
+   });
+ });
+ 
++describe("branchNamePrefix defaults and overrides", () => {
++  it("defaults omitted branchNamePrefix to xiaotong while preserving explicit values including empty and t3", () => {
++    const projectId = "project-a" as ProjectId;
++    expect(DEFAULT_SERVER_SETTINGS.branchNamePrefix).toBe("xiaotong");
++    expect(decodeServerSettings({}).branchNamePrefix).toBe("xiaotong");
++    expect(decodeServerSettings({ branchNamePrefix: "" }).branchNamePrefix).toBe("");
++    expect(decodeServerSettings({ branchNamePrefix: "feat/" }).branchNamePrefix).toBe("feat/");
++    expect(decodeServerSettings({ branchNamePrefix: "t3" }).branchNamePrefix).toBe("t3");
++    expect(
++      decodeServerSettings({
++        projectSettingsOverrides: {
++          [projectId]: { branchNamePrefix: "t3" },
++        },
++      }).projectSettingsOverrides[projectId]?.branchNamePrefix,
++    ).toBe("t3");
++  });
++});
++
+ describe("requiredScopesForProjectMutation", () => {
+   it("adds the settings scope only when a mutation carries scripts", () => {
+     const projectId = "project-1" as ProjectId;
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index 0c3e7431..58b737ff 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -1569,7 +1569,7 @@ export const ServerSettings = Schema.Struct({
+   branchNamingMode: BranchNamingMode.pipe(
+     Schema.withDecodingDefault(Effect.succeed("static" as const)),
+   ),
+-  branchNamePrefix: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed("t3"))),
++  branchNamePrefix: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed("xiaotong"))),
+   branchNameInstructions: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+   removeAgentCreditsOnMerge: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+   sourceControlWritingStyle: SourceControlWritingStyleSetting.pipe(
+diff --git a/packages/shared/src/git.test.ts b/packages/shared/src/git.test.ts
+index e454a989..9a757356 100644
+--- a/packages/shared/src/git.test.ts
++++ b/packages/shared/src/git.test.ts
+@@ -1,4 +1,4 @@
+-import { SourceControlProviderKind } from "@t3tools/contracts";
++import { DEFAULT_SERVER_SETTINGS, SourceControlProviderKind } from "@t3tools/contracts";
+ import type { VcsStatusRemoteResult, VcsStatusResult } from "@t3tools/contracts";
+ import { describe, expect, it } from "vite-plus/test";
+ 
+@@ -230,9 +230,13 @@ describe("parseOriginUrlFromGitConfig", () => {
+ 
+ describe("isTemporaryWorktreeBranch", () => {
+   it("matches generated temporary worktree refs", () => {
++    expect(WORKTREE_BRANCH_PREFIX).toBe("xiaotong");
++    expect(WORKTREE_BRANCH_PREFIX).toBe(DEFAULT_SERVER_SETTINGS.branchNamePrefix);
+     expect(isTemporaryWorktreeBranch(`${WORKTREE_BRANCH_PREFIX}/deadbeef`)).toBe(true);
+     expect(isTemporaryWorktreeBranch(` ${WORKTREE_BRANCH_PREFIX}/deadbeef `)).toBe(true);
+     expect(isTemporaryWorktreeBranch(`${WORKTREE_BRANCH_PREFIX}/DEADBEEF`)).toBe(true);
++    expect(isTemporaryWorktreeBranch("t3/deadbeef")).toBe(true);
++    expect(isTemporaryWorktreeBranch("t3-deadbeef")).toBe(true);
+   });
+ 
+   it("normalizes a UUID-shaped random callback to the canonical 8-hex form", () => {
+@@ -397,6 +401,9 @@ describe("resolveAutoFeatureBranchName", () => {
+ 
+ describe("formatGeneratedBranchName", () => {
+   it.each([
++    ["xiaotong", "xiaotong/add-search"],
++    ["xiaotong/", "xiaotong/add-search"],
++    ["", "add-search"],
+     [" Team / Jules.lock/", "Team/Jules-lock/add-search"],
+     ["-team//feature@{new}", "team/feature-new/add-search"],
+     [" /?. / ", "add-search"],
+diff --git a/packages/shared/src/git.ts b/packages/shared/src/git.ts
+index 7ef56875..93375f17 100644
+--- a/packages/shared/src/git.ts
++++ b/packages/shared/src/git.ts
+@@ -11,12 +11,12 @@ import * as Result from "effect/Result";
+ 
+ import { foldLatinDiacritics } from "./path.ts";
+ 
+-export const WORKTREE_BRANCH_PREFIX = "t3";
++export const WORKTREE_BRANCH_PREFIX = "xiaotong";
+ const TEMP_WORKTREE_HEX_TOKEN = "[0-9a-f]{8}";
+ const TEMP_WORKTREE_UUID_V4_TOKEN =
+   "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
+ const TEMP_WORKTREE_BRANCH_PATTERN = new RegExp(
+-  `^(?:${WORKTREE_BRANCH_PREFIX}[-/]${TEMP_WORKTREE_HEX_TOKEN}|t3code(?:[-/]${TEMP_WORKTREE_HEX_TOKEN}|\\/${TEMP_WORKTREE_UUID_V4_TOKEN}))$`,
++  `^(?:(?:${WORKTREE_BRANCH_PREFIX}|t3)[-/]${TEMP_WORKTREE_HEX_TOKEN}|t3code(?:[-/]${TEMP_WORKTREE_HEX_TOKEN}|\\/${TEMP_WORKTREE_UUID_V4_TOKEN}))$`,
+ );
+ 
+ export function sanitizeBranchFragment(raw: string): string {
+diff --git a/packages/shared/src/paletteSearch.test.ts b/packages/shared/src/paletteSearch.test.ts
+index c2fcbeba..049ab979 100644
+--- a/packages/shared/src/paletteSearch.test.ts
++++ b/packages/shared/src/paletteSearch.test.ts
+@@ -344,6 +344,21 @@ describe("scoreThreadSearch beyond Latin text and titles", () => {
+     for (const query of ["t3-abcd", "t3-abcd1234 connect", "connect t3-abcd1234"]) {
+       expect(scoreThreadSearch(query, { ...flat, projectTitle: "connect" }, NOW)).not.toBeNull();
+     }
++    const xiaotongBranch = thread("Trim model lists", {
++      branch: "xiaotong/cleanup-payloads",
++    });
++    expect(scoreThreadSearch("cleanup", xiaotongBranch, NOW)?.explain?.()).toEqual({
++      field: "branch",
++      label: "Branch",
++      text: "cleanup-payloads",
++      ranges: [{ start: 0, end: 7 }],
++    });
++    const xiaotongFlat = thread("Add search", { branch: "xiaotong-abcd1234" });
++    expect(scoreThreadSearch("xiaotong", xiaotongFlat, NOW)).toBeNull();
++    expect(scoreThreadSearch("abcd1234", xiaotongFlat, NOW)).not.toBeNull();
++    expect(
++      scoreThreadSearch("connect xiaotong-abcd1234", { ...xiaotongFlat, projectTitle: "connect" }, NOW),
++    ).not.toBeNull();
+   });
+ 
+   it("reads letters and numbers typed together, without forgiving typos in numbers", () => {
+diff --git a/packages/shared/src/paletteSearch.ts b/packages/shared/src/paletteSearch.ts
+index a2de064c..d0a5341e 100644
+--- a/packages/shared/src/paletteSearch.ts
++++ b/packages/shared/src/paletteSearch.ts
+@@ -935,13 +935,13 @@ export interface SearchMatchHint {
+ // "t3 connect" would match nearly every thread.
+ // Only before more text, so typing "t3/" does not empty the list for a keystroke.
+ const WORKTREE_BRANCH_PREFIX_PATTERN = new RegExp(
+-  `^(?:(?:${WORKTREE_BRANCH_PREFIX}|t3code)/(?=\\S)|${WORKTREE_BRANCH_PREFIX}-(?=[0-9a-f]{8}$))`,
++  `^(?:(?:${WORKTREE_BRANCH_PREFIX}|t3|t3code)/(?=\\S)|(?:${WORKTREE_BRANCH_PREFIX}|t3)-(?=[0-9a-f]{8}$))`,
+ );
+ 
+ // The flat prefix anywhere in a query, while its hex is still being typed, so
+ // "t3-abcd" and "connect t3-abcd1234" still reach the stripped branch field.
+ const FLAT_BRANCH_QUERY_PREFIX_PATTERN = new RegExp(
+-  `(^| )${WORKTREE_BRANCH_PREFIX}-(?=[0-9a-f]{1,8}(?: |$))`,
++  `(^| )(?:${WORKTREE_BRANCH_PREFIX}|t3)-(?=[0-9a-f]{1,8}(?: |$))`,
+   "g",
+ );
+ 
