@@ -3,7 +3,6 @@
   --xt-inv-y: 18px;
   --xt-inv-handoff-from-y: -44px;
   --xt-inv-handoff-mid-y: -65px;
-  --xt-inv-handoff-dur: 240ms;
   --xt-inv-card-accent: #a4232e;
   position: absolute;
   left: var(--xt-inv-x);
@@ -218,8 +217,11 @@
   }
 
   .xt-inv-stage[data-phase="handoff"] .xt-inv-token {
-    animation: xt-inv-card-morph var(--xt-inv-handoff-dur, 240ms)
-      var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) both;
+    animation: xt-inv-card-morph 300ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) both;
+  }
+
+  .xt-inv-stage[data-phase="handoff"][data-handoff-target="true"] .xt-inv-token {
+    animation: xt-inv-card-dock 300ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) both;
   }
 
   @keyframes xt-inv-caret-lift {
@@ -246,6 +248,40 @@
     100% {
       opacity: 0;
       transform: translate3d(0, -86px, 0) scale(0.96, 1.36) rotate(-5deg);
+    }
+  }
+
+  @keyframes xt-inv-card-dock {
+    0% {
+      opacity: 0.96;
+      transform: translate3d(0, var(--xt-inv-handoff-from-y, -44px), 0) scale(0.98) rotate(0deg);
+    }
+    34% {
+      opacity: 1;
+      transform: translate3d(
+          var(--xt-inv-handoff-lift-x, 0px),
+          var(--xt-inv-handoff-lift-y, -32px),
+          0
+        )
+        scale(1.03, 1.08) rotate(-2.5deg);
+    }
+    76% {
+      opacity: 0.88;
+      transform: translate3d(
+          var(--xt-inv-handoff-to-x, 0px),
+          var(--xt-inv-handoff-to-y, -86px),
+          0
+        )
+        scale(1.06, 1.32) rotate(-5.5deg);
+    }
+    100% {
+      opacity: 0;
+      transform: translate3d(
+          var(--xt-inv-handoff-to-x, 0px),
+          var(--xt-inv-handoff-to-y, -86px),
+          0
+        )
+        scale(1.02, 1.38) rotate(-6deg);
     }
   }
 

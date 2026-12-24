@@ -1,5 +1,5 @@
 import { AlertCircleIcon, XIcon } from "lucide-react";
-import type { CSSProperties } from "react";
+import { useLayoutEffect, useRef, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import type { CompanyInvitationClaimState } from "./useCompanyInvitationClaim";
 import "./xtworkInvitationClaim.css";
@@ -22,35 +22,82 @@ export function XtworkInvitationClaimOverlay({
   onCancel,
 }: XtworkInvitationClaimOverlayProps) {
   const isEn = lang === "en";
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const active = state.phase === "verifying" || state.phase === "handoff";
   const usePortalHandoff =
     state.phase === "handoff" &&
     typeof document !== "undefined" &&
     state.anchor?.viewportX !== undefined &&
     state.anchor?.viewportY !== undefined;
+  const handoffTriggerId = state.phase === "handoff" ? state.triggerId : 0;
+  const handoffStartY = state.phase === "handoff" ? state.startY : 0;
+  const handoffOriginX = usePortalHandoff ? Math.round(state.anchor!.viewportX!) : null;
+  const handoffOriginY = usePortalHandoff ? Math.round(state.anchor!.viewportY!) : null;
+
+  useLayoutEffect(() => {
+    if (
+      variant !== "onboarding" ||
+      !usePortalHandoff ||
+      handoffTriggerId === 0 ||
+      handoffOriginX === null ||
+      handoffOriginY === null
+    ) {
+      return;
+    }
+
+    const applyTarget = (): boolean => {
+      const stage = stageRef.current;
+      if (!stage) return false;
+      const pocket = document.querySelector(
+        '[data-testid="onboarding-connect-dialog"] .xt-badge-pocket',
+      );
+      if (!(pocket instanceof HTMLElement)) return false;
+      const pocketRect = pocket.getBoundingClientRect();
+      if (pocketRect.width <= 0 || pocketRect.height <= 0) return false;
+      const token = stage.firstElementChild;
+      const tokenW = token instanceof HTMLElement && token.offsetWidth > 0 ? token.offsetWidth : 66;
+      const tokenH = token instanceof HTMLElement && token.offsetHeight > 0 ? token.offsetHeight : 32;
+      const targetX = pocketRect.left + pocketRect.width * 0.46;
+      const targetY = pocketRect.top + pocketRect.height * 0.36;
+      const toX = Math.round(targetX - handoffOriginX - tokenW / 2);
+      const toY = Math.round(targetY - handoffOriginY - tokenH / 2);
+      const liftDelta = handoffStartY > -20 ? 32 : 12;
+      stage.style.setProperty("--xt-inv-handoff-lift-x", `${Math.round(toX * 0.16)}px`);
+      stage.style.setProperty("--xt-inv-handoff-lift-y", `${Math.round(handoffStartY - liftDelta)}px`);
+      stage.style.setProperty("--xt-inv-handoff-to-x", `${toX}px`);
+      stage.style.setProperty("--xt-inv-handoff-to-y", `${toY}px`);
+      stage.setAttribute("data-handoff-target", "true");
+      return true;
+    };
+
+    if (applyTarget()) return;
+    const frameId = window.requestAnimationFrame(() => {
+      applyTarget();
+    });
+    return () => window.cancelAnimationFrame(frameId);
+  }, [handoffOriginX, handoffOriginY, handoffStartY, handoffTriggerId, usePortalHandoff, variant]);
 
   const anchorStyle = (() => {
     if (!active) return undefined;
     const style: Record<string, string> = {};
-    if (usePortalHandoff && state.phase === "handoff" && state.anchor) {
-      style["--xt-inv-x"] = `${Math.round(state.anchor.viewportX!)}px`;
-      style["--xt-inv-y"] = `${Math.round(state.anchor.viewportY!)}px`;
+    if (usePortalHandoff && handoffOriginX !== null && handoffOriginY !== null) {
+      style["--xt-inv-x"] = `${handoffOriginX}px`;
+      style["--xt-inv-y"] = `${handoffOriginY}px`;
     } else if (state.anchor) {
       style["--xt-inv-x"] = `${Math.round(state.anchor.x)}px`;
       style["--xt-inv-y"] = `${Math.round(state.anchor.y)}px`;
     }
     if (state.phase === "handoff") {
       const fromY = Math.round(state.startY);
-      const midY = Math.round((fromY - 86) / 2);
       style["--xt-inv-handoff-from-y"] = `${fromY}px`;
-      style["--xt-inv-handoff-mid-y"] = `${midY}px`;
-      style["--xt-inv-handoff-dur"] = `${state.durationMs}ms`;
+      style["--xt-inv-handoff-mid-y"] = `${Math.round((fromY - 86) / 2)}px`;
     }
     return Object.keys(style).length > 0 ? (style as CSSProperties) : undefined;
   })();
 
   const stageNode = active ? (
     <div
+      ref={stageRef}
       key={state.triggerId}
       data-testid="invitation-claim-feedback"
       data-phase={state.phase}

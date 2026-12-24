@@ -28,7 +28,6 @@ export type CompanyInvitationClaimState =
       readonly triggerId: number;
       readonly anchor: CompanyInvitationAnchor | null;
       readonly startY: number;
-      readonly durationMs: number;
     }
   | {
       readonly phase: "error";
@@ -69,8 +68,7 @@ const SLOW_STATUS_MS = 160;
 const VERIFY_LIFT_DURATION_MS = 200;
 const VERIFY_LIFT_FROM_Y = 2;
 const VERIFY_LIFT_TO_Y = -44;
-const HANDOFF_CLEANUP_MS = 240;
-const FAST_HANDOFF_CLEANUP_MS = 300;
+const HANDOFF_DURATION_MS = 300;
 const SENSITIVE_PATH_PATTERN = /(?:\/Users\/|\/home\/|\/private\/|\/var\/|\/tmp\/|[A-Za-z]:\\)/;
 
 function computeCurrentLiftY(elapsedMs: number): number {
@@ -400,16 +398,12 @@ export function useCompanyInvitationClaim(
             setState(idle);
           } else {
             const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-            const elapsedMs = Math.max(0, now - startedAt);
-            const startY = computeCurrentLiftY(elapsedMs);
-            const durationMs =
-              startY > -20 ? FAST_HANDOFF_CLEANUP_MS : HANDOFF_CLEANUP_MS;
+            const startY = computeCurrentLiftY(Math.max(0, now - startedAt));
             const handoffState: CompanyInvitationClaimState = {
               phase: "handoff",
               triggerId: myTriggerId,
               anchor: anchor ?? null,
               startY,
-              durationMs,
             };
             stateRef.current = handoffState;
             setState(handoffState);
@@ -421,7 +415,7 @@ export function useCompanyInvitationClaim(
                 stateRef.current = idle;
                 setState(idle);
               }
-            }, durationMs);
+            }, HANDOFF_DURATION_MS);
           }
 
           onSuccessRef.current(result.state, targetTrigger);
