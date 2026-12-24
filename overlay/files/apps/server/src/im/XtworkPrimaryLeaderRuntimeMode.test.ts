@@ -715,6 +715,145 @@ describe("primary local navigator runtimeMode defaults and fail-closed boundarie
         });
       },
     );
+
+    const overlapProjectId = ProjectId.make("proj-hide-overlap");
+    await withPrimaryLeaderHarness(
+      {
+        settings: {
+          defaultModelSelection: {
+            instanceId: PI_INSTANCE_ID,
+            model: "personal-a/test-blue",
+          },
+          projectSettingsOverrides: {
+            [overlapProjectId]: {
+              defaultModelSelection: {
+                instanceId: PI_INSTANCE_ID,
+                model: "personal-a/test-blue",
+              },
+            },
+          },
+          providerInstances: {
+            [PI_INSTANCE_ID]: {
+              driver: PI_DRIVER,
+              enabled: true,
+              config: {
+                customModels: ["personal-a/test-blue", "personal-a/pure-custom"],
+              },
+            },
+          },
+          providerModelPreferences: {
+            [PI_INSTANCE_ID]: {
+              hiddenModels: ["personal-a/test-blue", "personal-a/pure-custom"],
+              modelOrder: [],
+            },
+          },
+        },
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            isBuiltInAssistant: true,
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+            models: [
+              { slug: "personal-a/test-blue", name: "Test Blue", isCustom: false },
+              { slug: "personal-a/test-green", name: "Test Green", isCustom: false },
+              { slug: "personal-a/pure-custom", name: "Pure Custom", isCustom: true },
+            ],
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const researcher = await callApi("POST", "leaders", {
+          name: "研究员",
+          defaultProjectId: overlapProjectId,
+        });
+        expect(researcher.status).toBe(200);
+        const researcherId = String((researcher.json.leader as { readonly id: string }).id);
+        const opened = await callApi("POST", `leaders/${researcherId}/open-thread`, {});
+        expect(opened.status).toBe(200);
+        expect(createdThreads[0]?.modelSelection).toEqual({
+          instanceId: PI_INSTANCE_ID,
+          model: "personal-a/test-green",
+        });
+
+        const reset = await callApi("POST", `leaders/${researcherId}/reset-session`, {});
+        expect(reset.status).toBe(200);
+        expect(createdThreads[1]?.modelSelection).toEqual({
+          instanceId: PI_INSTANCE_ID,
+          model: "personal-a/test-green",
+        });
+
+        const globalLeader = await callApi("POST", "leaders", {
+          name: "全局隐藏默认研究员",
+        });
+        expect(globalLeader.status).toBe(200);
+        const globalLeaderId = String((globalLeader.json.leader as { readonly id: string }).id);
+        const openedGlobal = await callApi("POST", `leaders/${globalLeaderId}/open-thread`, {});
+        expect(openedGlobal.status).toBe(200);
+        expect(createdThreads[2]?.modelSelection).toEqual({
+          instanceId: PI_INSTANCE_ID,
+          model: "personal-a/test-green",
+        });
+
+        const pureCustomProject = ProjectId.make("proj-pure-custom");
+        const globalCustomHarness = await withPrimaryLeaderHarness(
+          {
+            settings: {
+              projectSettingsOverrides: {
+                [pureCustomProject]: {
+                  defaultModelSelection: {
+                    instanceId: PI_INSTANCE_ID,
+                    model: "personal-a/pure-custom",
+                  },
+                },
+              },
+              providerInstances: {
+                [PI_INSTANCE_ID]: {
+                  driver: PI_DRIVER,
+                  enabled: true,
+                  config: {
+                    customModels: ["personal-a/pure-custom"],
+                  },
+                },
+              },
+              providerModelPreferences: {
+                [PI_INSTANCE_ID]: {
+                  hiddenModels: ["personal-a/pure-custom"],
+                  modelOrder: [],
+                },
+              },
+            },
+            providers: [
+              makeProvider({
+                instanceId: PI_INSTANCE_ID,
+                driver: PI_DRIVER,
+                isBuiltInAssistant: true,
+                supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+                models: [
+                  { slug: "personal-a/test-green", name: "Test Green", isCustom: false },
+                  { slug: "personal-a/pure-custom", name: "Pure Custom", isCustom: true },
+                ],
+              }),
+            ],
+          },
+          async ({ callApi: callPureApi, createdThreads: pureThreads }) => {
+            const customLeader = await callPureApi("POST", "leaders", {
+              name: "纯自定义研究员",
+              defaultProjectId: pureCustomProject,
+            });
+            expect(customLeader.status).toBe(200);
+            const customId = String((customLeader.json.leader as { readonly id: string }).id);
+            const openedPure = await callPureApi("POST", `leaders/${customId}/open-thread`, {});
+            expect(openedPure.status).toBe(200);
+            expect(pureThreads[0]?.modelSelection).toEqual({
+              instanceId: PI_INSTANCE_ID,
+              model: "personal-a/pure-custom",
+            });
+          },
+        );
+        void globalCustomHarness;
+      },
+    );
   });
 
   it("grants full-access for first local navigator when built-in xtworkPi has zero configured channels yet, while staying fail-closed for disabled, unavailable, or unknown instances and preserving persisted choices", async () => {

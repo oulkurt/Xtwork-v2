@@ -18,7 +18,6 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { PI_SUPPORTED_RUNTIME_MODES } from "@t3tools/provider-pi/server";
-import { readCustomModelEntries } from "@t3tools/shared/model";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { DEFAULT_CHIEF_NAVIGATOR_ROLE } from "@t3tools/shared/xtworkTeam";
 import * as ByteSize from "effect/ByteSize";
@@ -1605,15 +1604,11 @@ const isHiddenCatalogModel = (
   instanceId: ProviderInstanceId,
   slug: string,
   settings: ServerSettings | undefined,
-  isCustom?: boolean,
+  isCustom: boolean,
 ): boolean => {
-  if (isCustom === true) return false;
+  if (isCustom) return false;
   const hiddenModels = settings?.providerModelPreferences?.[instanceId]?.hiddenModels;
-  if (!hiddenModels || !hiddenModels.includes(slug)) return false;
-  const config = settings?.providerInstances[instanceId]?.config as
-    | { customModels?: unknown }
-    | undefined;
-  return !readCustomModelEntries(config?.customModels).some((entry) => entry.slug === slug);
+  return hiddenModels !== undefined && hiddenModels.includes(slug);
 };
 
 const isVerifiedSelectionInCatalog = (
@@ -1630,7 +1625,9 @@ const isVerifiedSelectionInCatalog = (
   }
   const isPi = provider.instanceId === PI_INSTANCE_ID || provider.driver === PI_DRIVER;
   if (isPi && slug === PI_INHERIT_MODEL) return false;
-  const matched = provider.models.find((item) => item.slug === slug);
+  const matched =
+    provider.models.find((item) => item.slug === slug && !item.isCustom) ??
+    provider.models.find((item) => item.slug === slug);
   if (!matched) return false;
   if (isHiddenCatalogModel(provider.instanceId, slug, settings, matched.isCustom)) {
     return false;
