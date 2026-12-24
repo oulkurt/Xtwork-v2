@@ -5266,6 +5266,7 @@ it("renders two local welcome messages and one non-sending suggestion only on in
     );
     await expect.element(msg1).toHaveTextContent("现在只有我一个总主管，告诉我你需要做些什么？");
     await expect.element(suggestionBtn).toHaveTextContent("帮我整理一下我的桌面");
+    expect(input.placeholder).toBe("回复小瞳…");
     expect(msg1.element().getBoundingClientRect().width).toBeLessThan(
       msg0.element().getBoundingClientRect().width,
     );
@@ -5281,6 +5282,7 @@ it("renders two local welcome messages and one non-sending suggestion only on in
     await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue(
       "帮我整理一下我的桌面",
     );
+    expect(page.getByTestId("onboarding-welcome-suggestion-btn").query()).toBeNull();
     expect(onSendDraft).not.toHaveBeenCalled();
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(useComposerDraftStore.getState().getComposerDraft(initialDraftId)?.files).toHaveLength(1);
@@ -5290,12 +5292,21 @@ it("renders two local welcome messages and one non-sending suggestion only on in
     expect(Math.abs(bubble.getBoundingClientRect().top - beforeBubbleTop)).toBeLessThanOrEqual(1);
 
     await page.getByTestId("onboarding-composer-input").fill("我自己的草稿内容");
-    await suggestionBtn.click();
-    await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue(
-      "我自己的草稿内容",
-    );
+    expect(page.getByTestId("onboarding-welcome-suggestion-btn").query()).toBeNull();
     expect(useComposerDraftStore.getState().getComposerDraft(initialDraftId)?.files).toHaveLength(1);
     expect(onSendDraft).not.toHaveBeenCalled();
+
+    await page.getByTestId("onboarding-composer-input").fill("");
+    await expect.element(page.getByTestId("onboarding-welcome-suggestion-btn")).toBeVisible();
+    expect(Math.abs(bubble.getBoundingClientRect().top - beforeBubbleTop)).toBeLessThanOrEqual(1);
+    await page.getByTestId("onboarding-welcome-suggestion-btn").click();
+    await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue(
+      "帮我整理一下我的桌面",
+    );
+    expect(page.getByTestId("onboarding-welcome-suggestion-btn").query()).toBeNull();
+    expect(useComposerDraftStore.getState().getComposerDraft(initialDraftId)?.files).toHaveLength(1);
+    expect(Math.abs(bubble.getBoundingClientRect().top - beforeBubbleTop)).toBeLessThanOrEqual(1);
+    await page.getByTestId("onboarding-composer-input").fill("我自己的草稿内容");
 
     await page.getByTestId("onboarding-model-picker-btn").click();
     await page.getByTestId("onboarding-model-manage-item").click();

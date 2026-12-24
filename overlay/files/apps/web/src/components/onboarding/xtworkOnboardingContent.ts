@@ -10,8 +10,8 @@ import type { ModelChannelsStoreSnapshot } from "../xtwork/modelChannelsStore";
 
 export const ONBOARDING_QUESTION_ZH = "今天，想先做点什么？";
 export const ONBOARDING_QUESTION_EN = "What shall we do first?";
-export const ONBOARDING_INITIAL_PLACEHOLDER_ZH = "告诉我你需要做些什么…";
-export const ONBOARDING_INITIAL_PLACEHOLDER_EN = "Tell me what you need…";
+export const ONBOARDING_INITIAL_PLACEHOLDER_ZH = "回复小瞳…";
+export const ONBOARDING_INITIAL_PLACEHOLDER_EN = "Reply to Xiaotong…";
 export const ONBOARDING_WELCOME_MESSAGES_ZH = [
   "嘿，我是小瞳。从今天起我来管理你的领航员团队，领航员可以管理你的会话、管理你的项目，需要拍板和管理的事找我就行。",
   "现在只有我一个总主管，告诉我你需要做些什么？",

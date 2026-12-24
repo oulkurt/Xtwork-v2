@@ -203,6 +203,7 @@
 .xt-onb-suggestions {
   width: 100%;
   min-width: 0;
+  min-height: 32px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -243,11 +244,6 @@
 .xt-onb-suggestion-btn:disabled {
   cursor: default;
   opacity: 0.6;
-}
-
-.xt-onb-suggestion-btn[data-applied="true"] {
-  background: var(--xt-onb-sub);
-  border-color: color-mix(in oklab, var(--xt-onb-key) 42%, var(--xt-onb-hair));
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -647,6 +643,10 @@
     line-height: 1.5;
   }
 
+  .xt-onb-suggestions {
+    min-height: 30px;
+  }
+
   .xt-onb-suggestion-btn {
     min-height: 30px;
     padding: 4px 11px;
@@ -743,6 +743,10 @@
     padding: 6px 11px;
     font-size: 12.5px;
     line-height: 1.45;
+  }
+
+  .xt-onb-suggestions {
+    min-height: 28px;
   }
 
   .xt-onb-suggestion-btn {

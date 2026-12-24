@@ -799,20 +799,20 @@ export function XtworkOnboardingScreen({
     ? ONBOARDING_DEFAULT_SUGGESTION_EN
     : ONBOARDING_DEFAULT_SUGGESTION_ZH;
 
+  const showDefaultSuggestion = prompt.trim().length === 0;
+
   const handleApplySuggestion = () => {
     if (submitting || claimingInvitation) return;
     latchQuiet();
     const store = useComposerDraftStore.getState();
     const currentPrompt = store.getComposerDraft(draftId)?.prompt ?? "";
-    const nextText = currentPrompt.trim().length === 0 ? defaultSuggestion : currentPrompt;
-    if (currentPrompt.trim().length === 0) {
-      store.setPrompt(draftId, defaultSuggestion);
-    }
+    if (currentPrompt.trim().length > 0) return;
+    store.setPrompt(draftId, defaultSuggestion);
     const focusEnd = () => {
       const el = inputRef.current;
       if (!el) return;
       el.focus({ preventScroll: true });
-      const end = el.value.length || nextText.length;
+      const end = el.value.length || defaultSuggestion.length;
       try {
         el.setSelectionRange(end, end);
       } catch {}
@@ -1018,16 +1018,17 @@ export function XtworkOnboardingScreen({
                 ))}
               </div>
               <div className="xt-onb-suggestions">
-                <button
-                  type="button"
-                  className="xt-onb-suggestion-btn"
-                  data-testid="onboarding-welcome-suggestion-btn"
-                  data-applied={prompt.trim() === defaultSuggestion ? "true" : "false"}
-                  disabled={submitting || claimingInvitation}
-                  onClick={handleApplySuggestion}
-                >
-                  {defaultSuggestion}
-                </button>
+                {showDefaultSuggestion ? (
+                  <button
+                    type="button"
+                    className="xt-onb-suggestion-btn"
+                    data-testid="onboarding-welcome-suggestion-btn"
+                    disabled={submitting || claimingInvitation}
+                    onClick={handleApplySuggestion}
+                  >
+                    {defaultSuggestion}
+                  </button>
+                ) : null}
               </div>
             </div>
           ) : null}
