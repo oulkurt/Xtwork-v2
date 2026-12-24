@@ -18,6 +18,7 @@ import {
   FileTextIcon,
   Loader2Icon,
   PlusIcon,
+  PointerIcon,
   RefreshCwIcon,
   SlidersHorizontalIcon,
   XIcon,
@@ -221,6 +222,8 @@ export function XtworkOnboardingScreen({
   const hasUserContent = prompt.trim().length > 0 || images.length > 0 || files.length > 0;
 
   const [plushQuiet, setPlushQuiet] = useState(() => hasUserContent);
+  const [suggestionCueDismissed, setSuggestionCueDismissed] = useState(() => hasUserContent);
+  const [suggestionCueSettled, setSuggestionCueSettled] = useState(false);
   const [composing, setComposing] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [preparingImagesCount, setPreparingImagesCount] = useState(0);
@@ -309,6 +312,7 @@ export function XtworkOnboardingScreen({
   useEffect(() => {
     if (hasUserContent) {
       setPlushQuiet(true);
+      setSuggestionCueDismissed(true);
     }
   }, [hasUserContent]);
 
@@ -389,6 +393,7 @@ export function XtworkOnboardingScreen({
   const openConnectDialog = useCallback(
     (triggerEl: HTMLElement | null, step: "choose" | "company" | "personal" = "choose") => {
       connectReturnFocusRef.current = triggerEl;
+      setSuggestionCueSettled(true);
       setA11yAnnouncement("");
       setConnectInitialStep(step);
       setConnectOpen(true);
@@ -421,6 +426,7 @@ export function XtworkOnboardingScreen({
     async (incomingFiles: File[]) => {
       if (incomingFiles.length === 0 || submitting) return;
       latchQuiet();
+      setSuggestionCueDismissed(true);
       const targetDraftId = draftIdRef.current;
       const commitNowDraftId = resolvePromotedOnboardingDraftId(targetDraftId);
       const store = useComposerDraftStore.getState();
@@ -638,6 +644,7 @@ export function XtworkOnboardingScreen({
 
   const handleTextareaChange = (event: ChangeEvent<HTMLTextAreaElement>) => {
     latchQuiet();
+    setSuggestionCueDismissed(true);
     useComposerDraftStore.getState().setPrompt(draftId, event.target.value);
   };
 
@@ -646,6 +653,7 @@ export function XtworkOnboardingScreen({
     const plainText = event.clipboardData.getData("text/plain");
     if (shouldHandleComposerAttachmentPaste({ files: pastedFiles, plainText })) {
       event.preventDefault();
+      setSuggestionCueDismissed(true);
       void addAttachmentFiles(pastedFiles);
       return;
     }
@@ -653,6 +661,7 @@ export function XtworkOnboardingScreen({
       event.preventDefault();
       event.stopPropagation();
       latchQuiet();
+      setSuggestionCueDismissed(true);
       invitationClaim.submit(plainText, {
         triggerEl: inputRef.current,
         anchor: measureTextareaCaretAnchor(inputRef.current, inputRowRef.current),
@@ -660,6 +669,7 @@ export function XtworkOnboardingScreen({
       return;
     }
     latchQuiet();
+    setSuggestionCueDismissed(true);
   };
 
   const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -800,10 +810,17 @@ export function XtworkOnboardingScreen({
     : ONBOARDING_DEFAULT_SUGGESTION_ZH;
 
   const showDefaultSuggestion = prompt.trim().length === 0;
+  const showSuggestionCue =
+    mode === "initial" &&
+    showDefaultSuggestion &&
+    !suggestionCueDismissed &&
+    !submitting &&
+    !claimingInvitation;
 
   const handleApplySuggestion = () => {
     if (submitting || claimingInvitation) return;
     latchQuiet();
+    setSuggestionCueDismissed(true);
     const store = useComposerDraftStore.getState();
     const currentPrompt = store.getComposerDraft(draftId)?.prompt ?? "";
     if (currentPrompt.trim().length > 0) return;
@@ -1019,15 +1036,28 @@ export function XtworkOnboardingScreen({
               </div>
               <div className="xt-onb-suggestions">
                 {showDefaultSuggestion ? (
-                  <button
-                    type="button"
-                    className="xt-onb-suggestion-btn"
-                    data-testid="onboarding-welcome-suggestion-btn"
-                    disabled={submitting || claimingInvitation}
-                    onClick={handleApplySuggestion}
-                  >
-                    {defaultSuggestion}
-                  </button>
+                  <span className="xt-onb-suggestion-slot">
+                    <button
+                      type="button"
+                      className="xt-onb-suggestion-btn"
+                      data-testid="onboarding-welcome-suggestion-btn"
+                      data-cue-visible={showSuggestionCue ? "true" : undefined}
+                      disabled={submitting || claimingInvitation}
+                      onClick={handleApplySuggestion}
+                    >
+                      {defaultSuggestion}
+                    </button>
+                    {showSuggestionCue ? (
+                      <span
+                        className="xt-onb-suggestion-cue"
+                        data-settled={suggestionCueSettled ? "true" : "false"}
+                        aria-hidden="true"
+                        onAnimationEnd={() => setSuggestionCueSettled(true)}
+                      >
+                        <PointerIcon className="xt-onb-suggestion-cue-icon" aria-hidden="true" />
+                      </span>
+                    ) : null}
+                  </span>
                 ) : null}
               </div>
             </div>
@@ -1090,6 +1120,7 @@ export function XtworkOnboardingScreen({
                 onCompositionStart={() => {
                   composingRef.current = true;
                   setComposing(true);
+                  setSuggestionCueDismissed(true);
                   latchQuiet();
                 }}
                 onCompositionEnd={() => {
