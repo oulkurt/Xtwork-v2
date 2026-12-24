@@ -11,6 +11,7 @@ export type ProviderDisplayKind =
   | "checking"
   | "disabled"
   | "built_in_unconfigured"
+  | "unconfigured"
   | "not_installed"
   | "update_required"
   | "unauthenticated"
@@ -138,8 +139,11 @@ export function classifyProviderDisplayKind(
   if (provider.availability === "unavailable") return "unavailable";
 
   if (!provider.installed) {
-    if (provider.driver === "acpRegistry" && provider.status === "error") {
-      return "unavailable";
+    if (provider.driver === "acpRegistry") {
+      if (provider.status === "error") return "unavailable";
+      return provider.version === null && provider.setup?.canInstall !== true
+        ? "unconfigured"
+        : "not_installed";
     }
     return "not_installed";
   }
@@ -256,6 +260,16 @@ export function formatProviderStatusPresentation(
         detail: isZh
           ? "运行环境已就绪，请前往「模型渠道」连接可用模型。"
           : "Runtime is ready. Connect a model in Model Channels.",
+      };
+
+    case "unconfigured":
+      return {
+        kind,
+        statusKey: "warning",
+        headline: isZh ? "未配置" : "Not configured",
+        detail: isZh
+          ? `尚未完成 ${name} 配置，请前往智能体设置补全配置。`
+          : `${name} is not configured yet. Complete setup in provider settings.`,
       };
 
     case "not_installed": {

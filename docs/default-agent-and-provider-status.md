@@ -27,7 +27,7 @@ All upstream adjustments are packaged in [094-default-agent-and-provider-status.
 
 ### 3. Unified Structured Presentation Across Settings, Pickers, Banners, and Composer
 
-- [xtworkProviderPresentation.ts](../overlay/files/apps/web/src/components/settings/xtworkProviderPresentation.ts) classifies every provider from structured snapshot fields (`checking`, `disabled`, `built_in_unconfigured`, `not_installed`, `update_required`, `unauthenticated`, `ready`, `attention`, `unavailable`), distinguishing confirmed missing installations from probe/runtime failures.
+- [xtworkProviderPresentation.ts](../overlay/files/apps/web/src/components/settings/xtworkProviderPresentation.ts) classifies every provider from structured snapshot fields (`checking`, `disabled`, `built_in_unconfigured`, `unconfigured`, `not_installed`, `update_required`, `unauthenticated`, `ready`, `attention`, `unavailable`), distinguishing confirmed missing installations from missing registry configuration and probe/runtime failures.
 - Built-in Xiaotong displays **「内置 · 待连接模型」** when the runtime is healthy without models (with a direct **「前往模型渠道」** action in Provider Settings and Model Picker), **「内置 · 已就绪」** after connecting a model, **「探测中」** during initial probing, and **「不可用」** on genuine runtime failure.
 - Ordinary user surfaces (`ProviderInstanceCard`, `ProviderStatusBanner`, `ModelPickerSidebar`, `ModelPickerContent`, `XtworkComposerReadinessBar`, `CodingAgentSettingsSection`, `WelcomePage`) render concise localized Chinese copy without passing raw filesystem paths, environment variables, or probe stack traces through to the UI, while keeping actionable setup, login, install, and refresh controls intact.
 

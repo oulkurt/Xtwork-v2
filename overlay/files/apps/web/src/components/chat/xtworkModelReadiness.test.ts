@@ -858,6 +858,50 @@ describe("evaluateModelReadiness", () => {
     expect(acpResult.shortReason).toContain("尚未安装");
     expect(acpResult.shortReason).not.toContain("has not been installed");
 
+    const acpUnconfigured = makeProviderEntry({
+      instanceId: "xtworkCodebuddyCode",
+      driverKind: ProviderDriverKind.make("acpRegistry"),
+      isBuiltInAssistant: false,
+      installed: false,
+      version: null,
+      status: "warning",
+      authStatus: "unknown",
+    });
+    const acpUnconfiguredResult = evaluateModelReadiness({
+      selectedProviderEntry: acpUnconfigured,
+      selectedModel: "default",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState(),
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(acpUnconfiguredResult.kind).toBe("provider-unavailable");
+    expect(acpUnconfiguredResult.shortReason).toContain("尚未完成");
+    expect(acpUnconfiguredResult.shortReason).not.toContain("尚未安装");
+
+    const acpProbeError = makeProviderEntry({
+      instanceId: "xtworkCodebuddyCode",
+      driverKind: ProviderDriverKind.make("acpRegistry"),
+      isBuiltInAssistant: false,
+      installed: false,
+      version: null,
+      status: "error",
+      authStatus: "unknown",
+    });
+    const acpProbeErrorResult = evaluateModelReadiness({
+      selectedProviderEntry: acpProbeError,
+      selectedModel: "default",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState(),
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(acpProbeErrorResult.kind).toBe("provider-unavailable");
+    expect(acpProbeErrorResult.shortReason).toContain("探测失败或当前不可用");
+    expect(acpProbeErrorResult.shortReason).not.toContain("尚未安装");
+
     const codexProbing = makeProviderEntry({
       instanceId: "codex",
       driverKind: ProviderDriverKind.make("codex"),
