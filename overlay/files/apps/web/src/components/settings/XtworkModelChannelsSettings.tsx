@@ -677,22 +677,25 @@ export function XtworkModelChannelsSettings() {
   };
 
   const openCreateDialog = (initialProvider = "anthropic") => {
+    if (channelForm.saving) return;
     channelForm.openCreate(initialProvider);
     setFormOpen(true);
   };
 
   const openEditDialog = (channel: RedactedChannelView) => {
+    if (channelForm.saving) return;
     channelForm.openEdit(channel);
     setFormOpen(true);
   };
 
   const resetFormDialog = () => {
+    if (channelForm.saving) return;
     channelForm.reset();
     setFormOpen(false);
   };
 
   const requestCloseForm = () => {
-    if (!formOpen) return;
+    if (!formOpen || channelForm.saving) return;
     if (channelForm.discardArmed || !channelForm.isDirty()) {
       resetFormDialog();
       return;
@@ -701,9 +704,11 @@ export function XtworkModelChannelsSettings() {
   };
 
   const handleSaveForm = async () => {
+    if (channelForm.saving) return;
     const result = await channelForm.handleSave();
     if (result.saved) {
-      resetFormDialog();
+      channelForm.reset();
+      setFormOpen(false);
     }
   };
 
@@ -1166,6 +1171,7 @@ export function XtworkModelChannelsSettings() {
                         size="xs"
                         variant="outline"
                         aria-label={`编辑渠道 ${channel.name}`}
+                        disabled={channelForm.saving}
                         onClick={() => openEditDialog(channel)}
                       >
                         <PencilIcon className="size-3" />
@@ -1378,10 +1384,16 @@ export function XtworkModelChannelsSettings() {
             </DialogPanel>
           ) : null}
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => requestCloseForm()}>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={channelForm.saving}
+              onClick={() => requestCloseForm()}
+            >
               取消
             </Button>
             <Button
+              aria-busy={channelForm.saving}
               disabled={channelForm.saving || !channelForm.draft}
               onClick={() => void handleSaveForm()}
             >

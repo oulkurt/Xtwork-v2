@@ -1,4 +1,4 @@
-import { CopyIcon, ExternalLinkIcon, Loader2Icon } from "lucide-react";
+import { AlertCircleIcon, CopyIcon, ExternalLinkIcon, Loader2Icon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { channelsApi, openExternalUrl, revealDesktopWindow } from "../xtwork/modelChannelsApi";
 import { Button } from "../ui/button";
@@ -353,9 +353,18 @@ export function useOAuthLoginController(options: {
 
 export interface XtworkOAuthLoginPanelProps {
   readonly controller: OAuthLoginController;
+  readonly succeededStatus?:
+    | {
+        readonly phase: "syncing" | "error";
+        readonly message: string;
+      }
+    | undefined;
 }
 
-export function XtworkOAuthLoginPanel({ controller }: XtworkOAuthLoginPanelProps) {
+export function XtworkOAuthLoginPanel({
+  controller,
+  succeededStatus,
+}: XtworkOAuthLoginPanelProps) {
   const {
     provider,
     codexMethod,
@@ -427,19 +436,39 @@ export function XtworkOAuthLoginPanel({ controller }: XtworkOAuthLoginPanelProps
           </Button>
         </>
       ) : session.phase === "succeeded" ? (
-        <div
-          role="status"
-          data-testid="oauth-login-succeeded"
-          className="rounded-xl border border-success/40 bg-success/10 p-4 text-xs text-success-foreground"
-        >
-          <p className="font-semibold">订阅登录成功！</p>
-          <p className="mt-1 wrap-anywhere">
-            账号：{session.accountLabel ?? "已认证"}
-            {session.availableModelCount !== undefined
-              ? ` · 已同步 ${session.availableModelCount} 个可用模型`
-              : ""}
-          </p>
-        </div>
+        succeededStatus?.phase === "syncing" ? (
+          <div
+            role="status"
+            data-testid="onboarding-oauth-syncing"
+            className="flex items-center gap-2 rounded-xl border border-border/70 bg-muted/40 p-4 text-xs text-muted-foreground"
+          >
+            <Loader2Icon className="size-4 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
+            <span className="min-w-0 flex-1 wrap-anywhere">{succeededStatus.message}</span>
+          </div>
+        ) : succeededStatus?.phase === "error" ? (
+          <div
+            role="alert"
+            data-testid="onboarding-oauth-sync-error"
+            className="flex items-start gap-2 rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-xs text-destructive-foreground"
+          >
+            <AlertCircleIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <span className="min-w-0 flex-1 wrap-anywhere">{succeededStatus.message}</span>
+          </div>
+        ) : (
+          <div
+            role="status"
+            data-testid="oauth-login-succeeded"
+            className="rounded-xl border border-success/40 bg-success/10 p-4 text-xs text-success-foreground"
+          >
+            <p className="font-semibold">订阅登录成功！</p>
+            <p className="mt-1 wrap-anywhere">
+              账号：{session.accountLabel ?? "已认证"}
+              {session.availableModelCount !== undefined
+                ? ` · 已同步 ${session.availableModelCount} 个可用模型`
+                : ""}
+            </p>
+          </div>
+        )
       ) : session.phase === "failed" || session.phase === "cancelled" ? (
         <div className="space-y-3">
           {session.phase === "cancelled" ? (

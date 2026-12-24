@@ -226,6 +226,7 @@ export function useChannelFormController(options: {
   }, []);
 
   const reset = useCallback(() => {
+    if (savingRef.current) return;
     requestEpochRef.current += 1;
     setTesting(false);
     setFetching(false);

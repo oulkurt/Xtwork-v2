@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { AsyncResult } from "effect/reactivity";
 import {
   DEFAULT_SERVER_SETTINGS,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
@@ -368,6 +369,15 @@ export function XtworkOnboardingScreen({
   const latchQuiet = useCallback(() => {
     setPlushQuiet(true);
   }, []);
+
+  const refreshOnboardingProviders = useCallback(async (): Promise<boolean> => {
+    if (!primaryEnvironmentId) return false;
+    const result = await refreshProviderStatuses({
+      environmentId: primaryEnvironmentId,
+      input: { refreshModels: true },
+    });
+    return AsyncResult.isSuccess(result);
+  }, [primaryEnvironmentId, refreshProviderStatuses]);
 
   const openConnectDialog = useCallback(
     (triggerEl: HTMLElement | null, step: "choose" | "company" | "personal" = "choose") => {
@@ -1411,13 +1421,9 @@ export function XtworkOnboardingScreen({
         postSyncFocusRef={inputRef}
         cancelFocusRef={connectReturnFocusRef}
         onChannelsUpdated={() => {
-          if (primaryEnvironmentId) {
-            void refreshProviderStatuses({
-              environmentId: primaryEnvironmentId,
-              input: { refreshModels: true },
-            });
-          }
+          void refreshOnboardingProviders();
         }}
+        onRefreshProviders={refreshOnboardingProviders}
         onSelectModel={(selection, displayLabel) => {
           latchQuiet();
           setSelectionPrompted(false);
@@ -1442,12 +1448,7 @@ export function XtworkOnboardingScreen({
           );
         }}
         onCompanySynced={() => {
-          if (primaryEnvironmentId) {
-            void refreshProviderStatuses({
-              environmentId: primaryEnvironmentId,
-              input: { refreshModels: true },
-            });
-          }
+          void refreshOnboardingProviders();
         }}
       />
     </div>

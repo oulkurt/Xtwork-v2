@@ -1,7 +1,7 @@
 import "~/index.css";
 import { EnvironmentId, ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
 import { afterEach, expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import { ProviderStatusBanner } from "../chat/ProviderStatusBanner";
 import { isXtworkZeroChannelStatus } from "../chat/XtworkZeroChannelBanner";
@@ -1349,4 +1349,119 @@ it("refreshes authoritative state with retryable logout on revoke write failure 
   const clientOutcome = await syncCompanyModelsFromClient();
   expect(clientOutcome.ok).toBe(false);
   expect(clientOutcome.error).toBe("公司登录已失效，请重新扫码登录。");
+});
+
+it("keeps settings form open and locked during slow unmodified save, recovers on error, closes on success, and opens populated create dialog afterward", async () => {
+  stubDesktopBridge();
+  const existingChannel: RedactedChannelView = {
+    id: "ch-existing",
+    name: "已有 DeepSeek",
+    provider: "deepseek",
+    baseUrl: "https://api.deepseek.com/v1",
+    enabled: true,
+    mixEnabled: false,
+    models: [{ id: "deepseek-chat", name: "DeepSeek Chat", enabled: true }],
+    hasCredentials: true,
+    isTeamChannel: false,
+    immutableFields: [],
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  let currentState = makeBaseState({
+    channels: [existingChannel],
+    defaultModelSlug: "ch-existing/deepseek-chat",
+    enabledModelCount: 1,
+    zeroChannelState: false,
+  });
+  let updateCalls = 0;
+  let resolveSlowUpdate: (() => void) | null = null;
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const path = new URL(url, "http://localhost").pathname.replace(/^\/api\/xtwork\/channels\//, "");
+      if (path === "state") {
+        return new Response(JSON.stringify(currentState), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (path === "update" && init?.method === "POST") {
+        updateCalls += 1;
+        const attempt = updateCalls;
+        const body = typeof init.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        return await new Promise<Response>((resolve) => {
+          resolveSlowUpdate = () => {
+            if (attempt === 1) {
+              resolve(
+                new Response(JSON.stringify({ error: "保存失败，请重试" }), {
+                  status: 500,
+                  headers: { "Content-Type": "application/json" },
+                }),
+              );
+              return;
+            }
+            const updated: RedactedChannelView = {
+              ...existingChannel,
+              name: String(body.name || existingChannel.name),
+              updatedAt: 2,
+            };
+            currentState = makeBaseState({
+              channels: [updated],
+              defaultModelSlug: "ch-existing/deepseek-chat",
+              enabledModelCount: 1,
+              zeroChannelState: false,
+            });
+            resolve(
+              new Response(JSON.stringify({ channel: updated, state: currentState }), {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              }),
+            );
+          };
+        });
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }),
+  );
+
+  await using _screen = await render(
+    <ToastProvider>
+      <XtworkModelChannelsSettings />
+    </ToastProvider>,
+    { router: "/settings/channels" },
+  );
+
+  await expect.element(page.getByTestId("channel-card-ch-existing")).toBeVisible();
+  await page.getByRole("button", { name: "编辑渠道 已有 DeepSeek" }).click();
+  await expect.element(page.getByLabelText("渠道名称")).toHaveValue("已有 DeepSeek");
+
+  await page.getByRole("button", { name: "保存渠道" }).click();
+  await expect.poll(() => updateCalls).toBe(1);
+  await expect.element(page.getByRole("button", { name: "保存中..." })).toBeDisabled();
+  await expect.element(page.getByRole("button", { name: "取消" })).toBeDisabled();
+  await expect.element(page.getByLabelText("渠道名称")).toBeDisabled();
+
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByLabelText("渠道名称")).toBeVisible();
+
+  resolveSlowUpdate!();
+  await expect.element(page.getByText("保存失败，请重试")).toBeVisible();
+  await expect.element(page.getByLabelText("渠道名称")).toBeEnabled();
+  await expect.element(page.getByRole("button", { name: "取消" })).toBeEnabled();
+
+  await page.getByLabelText("渠道名称").fill("更新后 DeepSeek");
+  await page.getByRole("button", { name: "保存渠道" }).click();
+  await expect.poll(() => updateCalls).toBe(2);
+  resolveSlowUpdate!();
+  await expect.element(page.getByText("更新后 DeepSeek")).toBeVisible();
+  await expect.element(page.getByLabelText("API Key")).not.toBeInTheDocument();
+
+  await page.getByRole("button", { name: "添加 API 渠道" }).click();
+  await expect.element(page.getByRole("combobox", { name: "供应商类型" })).toBeVisible();
+  await expect.element(page.getByLabelText("API Key")).toBeVisible();
 });
