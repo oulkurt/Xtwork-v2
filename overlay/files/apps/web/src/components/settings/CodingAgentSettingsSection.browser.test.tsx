@@ -192,6 +192,65 @@ describe("CodingAgentSettingsSection", () => {
     await userEvent.click(page.getByTestId("coding-agent-option-auto"));
     expect(onUpdateSettings).toHaveBeenCalledWith({ codingAgent: { mode: "auto" } });
   });
+
+  it("distinguishes unconfigured ACP and probe failures from not_installed and matches actionable jump labels", async () => {
+    const unconfiguredAcpId = ProviderInstanceId.make("xtworkKimiCode");
+    const failedAcpId = ProviderInstanceId.make("xtworkDeepseekHarness");
+    const unauthNoDirectLoginId = ProviderInstanceId.make("claudeAgent");
+    const providers: ReadonlyArray<ServerProvider> = [
+      makeProvider(unconfiguredAcpId, "acpRegistry", {
+        displayName: "Kimi Code",
+        installed: false,
+        version: null,
+        status: "warning",
+        auth: { status: "unknown" },
+      }),
+      makeProvider(failedAcpId, "acpRegistry", {
+        displayName: "DeepSeek Harness",
+        installed: false,
+        version: null,
+        status: "error",
+        auth: { status: "unknown" },
+      }),
+      makeProvider(unauthNoDirectLoginId, "claudeAgent", {
+        displayName: "Claude Code",
+        installed: true,
+        status: "error",
+        auth: { status: "unauthenticated" },
+        setup: { canAuthenticate: false, canInstall: false },
+      }),
+    ];
+    const onSelectProviderInstance = vi.fn<(instanceId: ProviderInstanceId) => void>();
+
+    const renderWith = (instanceId: ProviderInstanceId) => (
+      <CodingAgentSettingsSection
+        codingAgent={{ mode: "provider", instanceId }}
+        serverProviders={providers}
+        providerInstances={fixtureInstances}
+        developerFeatures={false}
+        readOnly={false}
+        canWriteSettings={true}
+        onUpdateSettings={() => {}}
+        onSelectProviderInstance={onSelectProviderInstance}
+        locale="zh"
+      />
+    );
+
+    await using screen = await render(renderWith(unconfiguredAcpId));
+    await expect.element(screen.getByTestId("coding-agent-selected-readiness")).toHaveTextContent("未配置");
+    await expect.element(screen.getByTestId("coding-agent-readiness-warning")).toMatchTextContent(/尚未完成配置/);
+    await expect.element(screen.getByTestId("coding-agent-jump-to-provider")).toHaveTextContent("前往配置");
+
+    await screen.rerender(renderWith(failedAcpId));
+    await expect.element(screen.getByTestId("coding-agent-selected-readiness")).toHaveTextContent("不可用");
+    await expect.element(screen.getByTestId("coding-agent-readiness-warning")).toMatchTextContent(/探测失败/);
+    await expect.element(screen.getByTestId("coding-agent-jump-to-provider")).toHaveTextContent("查看该 Agent 配置");
+
+    await screen.rerender(renderWith(unauthNoDirectLoginId));
+    await expect.element(screen.getByTestId("coding-agent-selected-readiness")).toHaveTextContent("需登录");
+    await expect.element(screen.getByTestId("coding-agent-readiness-warning")).toMatchTextContent(/对应环境登录后/);
+    await expect.element(screen.getByTestId("coding-agent-jump-to-provider")).toHaveTextContent("查看状态与刷新");
+  });
 });
 
 describe("CodingAgentBlockedActionCard", () => {

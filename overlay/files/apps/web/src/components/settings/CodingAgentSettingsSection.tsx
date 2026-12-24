@@ -39,8 +39,8 @@ import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../
 import { SettingsRow, SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 import {
+  classifyProviderDisplayKind,
   isBuiltInAssistantSnapshot,
-  isProviderProbePending,
 } from "./xtworkProviderPresentation";
 
 export const CODING_AGENT_AUTO_HELPER_ZH =
@@ -69,6 +69,7 @@ const CODING_AGENT_HEADING = "Coding Agent";
 export type CodingAgentReadinessStatus =
   | "ready"
   | "checking"
+  | "unconfigured"
   | "not_installed"
   | "update_required"
   | "not_authenticated"
@@ -122,25 +123,27 @@ export function classifyCodingAgentReadiness(
     }
     return "not_installed";
   }
-  if (!provider.enabled || provider.status === "disabled") {
-    return "disabled";
+  switch (classifyProviderDisplayKind(provider)) {
+    case "disabled":
+      return "disabled";
+    case "checking":
+      return "checking";
+    case "unconfigured":
+      return "unconfigured";
+    case "not_installed":
+      return "not_installed";
+    case "update_required":
+      return "update_required";
+    case "unauthenticated":
+      return "not_authenticated";
+    case "unavailable":
+    case "built_in_unconfigured":
+      return "not_found";
+    case "attention":
+      return isUpdateRequiredSnapshot(provider) ? "update_required" : "not_found";
+    case "ready":
+      return isUpdateRequiredSnapshot(provider) ? "update_required" : "ready";
   }
-  if (isProviderProbePending(provider)) {
-    return "checking";
-  }
-  if (!provider.installed) {
-    return "not_installed";
-  }
-  if (isUpdateRequiredSnapshot(provider)) {
-    return "update_required";
-  }
-  if (provider.auth.status === "unauthenticated") {
-    return "not_authenticated";
-  }
-  if (provider.availability === "unavailable" || provider.status === "error") {
-    return "not_found";
-  }
-  return "ready";
 }
 
 function resolveOptionDisplayName(
@@ -252,6 +255,8 @@ function readinessBadgeMeta(
       return { text: pick("已就绪", "Ready"), variant: "success" };
     case "checking":
       return { text: pick("探测中", "Checking"), variant: "secondary" };
+    case "unconfigured":
+      return { text: pick("未配置", "Not configured"), variant: "warning" };
     case "not_installed":
       return { text: pick("未安装", "Not installed"), variant: "warning" };
     case "update_required":
@@ -362,9 +367,14 @@ export function CodingAgentSettingsSection({
   const warningCopy = (() => {
     if (!selectedOption || !isSelectedBlocked) return null;
     switch (selectedOption.readiness) {
+      case "unconfigured":
+        return t(
+          `${selectedOption.displayName} 尚未完成配置。编码任务委派将被阻断（不会静默切换其他外部 Agent），请先前往下方卡片补全配置。`,
+          `${selectedOption.displayName} is not configured yet. Coding delegation will be blocked with no silent fallback until you complete setup below.`,
+        );
       case "not_installed":
         return t(
-          `${selectedOption.displayName} 尚未安装或未确认安装授权。编码任务委派将被阻断（不会静默切换其他外部 Agent），请先前往下方卡片一键安装。`,
+          `${selectedOption.displayName} 尚未安装或未确认安装授权。编码任务委派将被阻断（不会静默切换其他外部 Agent），请先前往下方卡片完成安装。`,
           `${selectedOption.displayName} is not installed yet. Coding delegation will be blocked with no silent fallback until you install it below.`,
         );
       case "update_required":
@@ -373,10 +383,15 @@ export function CodingAgentSettingsSection({
           `${selectedOption.displayName} requires confirming an update before running. Review it in the provider card below.`,
         );
       case "not_authenticated":
-        return t(
-          `${selectedOption.displayName} 尚未登录。编码任务委派将被阻断，请先前往下方卡片完成登录。`,
-          `${selectedOption.displayName} is not signed in yet. Coding delegation will be blocked until you sign in below.`,
-        );
+        return selectedOption.provider?.setup?.canAuthenticate === true
+          ? t(
+              `${selectedOption.displayName} 本环境尚未登录。编码任务委派将被阻断，请先前往下方卡片完成登录。`,
+              `${selectedOption.displayName} is not signed in yet. Coding delegation will be blocked until you sign in below.`,
+            )
+          : t(
+              `${selectedOption.displayName} 本环境尚未登录。请在对应环境登录后前往下方卡片刷新状态。`,
+              `${selectedOption.displayName} is not signed in in this environment. Sign in in that environment and refresh below.`,
+            );
       case "disabled":
         return t(
           `${selectedOption.displayName} 当前已禁用。请在下方卡片启用后再进行委派。`,
@@ -384,19 +399,26 @@ export function CodingAgentSettingsSection({
         );
       case "not_found":
         return t(
-          `${selectedOption.displayName} 当前在本地环境中不可用。请检查下方卡片配置或改选其他 Coding Agent。`,
-          `${selectedOption.displayName} is currently unavailable on this environment. Check its configuration below or choose another Coding Agent.`,
+          `${selectedOption.displayName} 当前探测失败或运行异常，暂不可用。请前往下方卡片检查配置或刷新状态。`,
+          `${selectedOption.displayName} failed checks or is currently unavailable on this environment. Check its configuration or refresh below.`,
         );
     }
   })();
 
   const jumpButtonLabel =
-    selectedOption?.readiness === "not_authenticated"
-      ? t("前往登录", "Go to Sign in")
-      : selectedOption?.readiness === "not_installed" ||
-          selectedOption?.readiness === "update_required"
-        ? t("前往一键安装", "Go to Install")
-        : t("查看该 Agent 配置", "Configure Agent");
+    selectedOption?.readiness === "unconfigured"
+      ? t("前往配置", "Go to Configure")
+      : selectedOption?.readiness === "not_authenticated"
+        ? selectedOption.provider?.setup?.canAuthenticate === true
+          ? t("前往登录", "Go to Sign in")
+          : t("查看状态与刷新", "View Status")
+        : selectedOption?.readiness === "not_installed"
+          ? selectedOption.provider?.setup?.canInstall === false
+            ? t("查看安装说明", "View Install Setup")
+            : t("前往一键安装", "Go to Install")
+          : selectedOption?.readiness === "update_required"
+            ? t("前往确认更新", "Go to Update")
+            : t("查看该 Agent 配置", "Configure Agent");
 
   return (
     <SettingsSection

@@ -292,11 +292,11 @@ export function formatProviderStatusPresentation(
     case "not_installed": {
       const zhDetail =
         provider.driver === "claudeAgent"
-          ? "尚未安装 Claude Code，可前往智能体设置一键安装或在终端安装后刷新。"
+          ? "当前环境尚未安装 Claude Code，请先完成安装后刷新。"
           : provider.driver === "codex"
-            ? "尚未安装 Codex，可前往智能体设置一键安装或使用 ChatGPT 登录。"
-            : `尚未安装 ${name}，请前往智能体设置完成安装。`;
-      const enFallback = `${name} is not installed yet. Open provider settings to install it.`;
+            ? "当前环境尚未安装 Codex，请先完成安装后刷新。"
+            : `当前环境尚未安装 ${name}，请先完成安装后刷新。`;
+      const enFallback = `${name} is not installed in this environment. Install it first and refresh.`;
       return {
         kind,
         statusKey: provider.status === "error" ? "error" : "warning",
@@ -311,14 +311,14 @@ export function formatProviderStatusPresentation(
       const authLabel = formatAuthMethodLabel(provider.auth, resolve, isZh);
       const zhDetail =
         provider.driver === "claudeAgent"
-          ? "Claude Code 尚未登录，请前往智能体设置或终端完成登录后刷新。"
+          ? "本环境尚未登录 Claude Code，请在对应环境登录后刷新。"
           : provider.driver === "codex"
-            ? "Codex 尚未登录，请前往智能体设置登录或使用 ChatGPT 账号登录。"
-            : `${name} 尚未登录，请前往智能体设置完成登录。`;
-      const enFallback = `${name} is not signed in. Open provider settings to sign in.`;
+            ? "本环境尚未登录 Codex，请在对应环境登录后刷新。"
+            : `本环境尚未登录 ${name}，请在对应环境登录后刷新。`;
+      const enFallback = `${name} is not signed in in this environment. Sign in in that environment and refresh.`;
       return {
         kind,
-        statusKey: provider.status === "error" ? "error" : "warning",
+        statusKey: "warning",
         headline: isZh
           ? "未登录"
           : authLabel

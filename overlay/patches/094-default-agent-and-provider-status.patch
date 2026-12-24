@@ -590,7 +590,7 @@ index 783c4453..51ad5b86 100644
                  ? (props.getDisabledInstanceTooltip?.(entry) ?? entry.displayName)
                  : entry.displayName;
 diff --git a/apps/web/src/components/chat/ProviderStatusBanner.tsx b/apps/web/src/components/chat/ProviderStatusBanner.tsx
-index c49a1140..76262bf8 100644
+index c49a1140..ef94caf4 100644
 --- a/apps/web/src/components/chat/ProviderStatusBanner.tsx
 +++ b/apps/web/src/components/chat/ProviderStatusBanner.tsx
 @@ -4,7 +4,7 @@ import {
@@ -673,7 +673,7 @@ index c49a1140..76262bf8 100644
    const messages = useMessages();
    const canRefresh = useAtomValue(serverEnvironment.refreshProviders.permissionAtom(environmentId));
    const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
-@@ -199,9 +190,10 @@ export const ProviderStatusBanner = memo(function ProviderStatusBanner({
+@@ -199,9 +190,13 @@ export const ProviderStatusBanner = memo(function ProviderStatusBanner({
              version: status.version ?? "",
            })
        : gt("{provider} provider status", { provider: providerName });
@@ -682,7 +682,10 @@ index c49a1140..76262bf8 100644
    const isWarning =
 -    incompatible?.status !== "broken" && (status.status === "warning" || incompatible !== null);
 +    incompatible?.status !== "broken" &&
-+    (status.status === "warning" || isPiDiscoveryFailedSnapshot(status) || incompatible !== null);
++    (status.status === "warning" ||
++      status.auth.status === "unauthenticated" ||
++      isPiDiscoveryFailedSnapshot(status) ||
++      incompatible !== null);
  
    return (
      <div className="pointer-events-auto mx-auto w-fit max-w-[calc(100%-2rem)] pt-3">
@@ -961,10 +964,10 @@ index 51e958a8..8ab4ca68 100644
        instance={instance}
        driverOption={driverOption}
 diff --git a/apps/web/src/components/settings/providerStatus.test.ts b/apps/web/src/components/settings/providerStatus.test.ts
-index bc4b9674..4e934508 100644
+index bc4b9674..a7ce2710 100644
 --- a/apps/web/src/components/settings/providerStatus.test.ts
 +++ b/apps/web/src/components/settings/providerStatus.test.ts
-@@ -50,6 +50,159 @@ describe("getProviderSummary", () => {
+@@ -50,6 +50,183 @@ describe("getProviderSummary", () => {
    });
  });
  
@@ -1064,7 +1067,31 @@ index bc4b9674..4e934508 100644
 +      "zh-CN",
 +    );
 +    expect(codexUnauth.headline).toBe("未登录");
++    expect(codexUnauth.detail).toContain("对应环境登录后刷新");
++    expect(codexUnauth.detail).not.toContain("前往智能体设置");
 +    expect(codexUnauth.detail).not.toMatch(/\/Users|CODEX_HOME|codex login/);
++    expect(
++      getProviderStatusKey({
++        ...provider,
++        status: "error",
++        auth: { status: "unauthenticated" },
++      }),
++    ).toBe("warning");
++
++    const codexMissing = getProviderSummary(
++      {
++        ...provider,
++        installed: false,
++        version: null,
++        status: "error",
++        auth: { status: "unknown" },
++      },
++      undefined,
++      "zh-CN",
++    );
++    expect(codexMissing.headline).toBe("未安装");
++    expect(codexMissing.detail).not.toContain("登录");
++    expect(codexMissing.detail).not.toContain("ChatGPT");
 +
 +    const claudeMissing = getProviderSummary(
 +      {
