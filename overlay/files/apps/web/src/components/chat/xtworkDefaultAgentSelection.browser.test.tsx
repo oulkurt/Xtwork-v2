@@ -2,6 +2,7 @@ import { createMemoryHistory } from "@tanstack/react-router";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import {
   EnvironmentId,
+  MessageId,
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
@@ -23,6 +24,7 @@ import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { __resetDesktopPrimaryAuthForTests } from "~/environments/primary/desktopAuth";
 import { createNewThreadHandler } from "~/hooks/useHandleNewThread";
 import { __setClientSettingsForTests, getClientSettings } from "~/hooks/useSettings";
+import { seedDraftModelSelection } from "~/lib/seedDraftModelSelection";
 import { getRouter } from "~/router";
 import {
   CODEX_PROVIDER,
@@ -582,6 +584,81 @@ it("preserves explicit external draft selection without falling back to Xiaotong
     expect(draftAfterType?.activeProvider).toBe(builtInPiId);
   });
   await expect.element(readinessBar, { timeout: 2500 }).not.toBeInTheDocument();
+
+  const movedPopulatedInheritedDraftId = DraftId.make("draft-moved-inherited-with-content");
+  useComposerDraftStore
+    .getState()
+    .setProjectDraftThreadId(
+      scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID),
+      movedPopulatedInheritedDraftId,
+      {
+        threadId: ThreadId.make("thread-moved-inherited-with-content"),
+      },
+    );
+  useComposerDraftStore.getState().setModelSelection(
+    movedPopulatedInheritedDraftId,
+    { instanceId: claudeId, model: "claude-sonnet-4-6" },
+    { replaceOptions: true },
+  );
+  useComposerDraftStore.getState().setPrompt(movedPopulatedInheritedDraftId, "切项目不改投小瞳");
+  seedDraftModelSelection(
+    movedPopulatedInheritedDraftId,
+    scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID),
+  );
+  expect(
+    useComposerDraftStore.getState().getComposerDraft(movedPopulatedInheritedDraftId)
+      ?.activeProvider,
+  ).toBe(claudeId);
+  await act(async () => {
+    await router.navigate({
+      to: "/draft/$draftId",
+      params: { draftId: movedPopulatedInheritedDraftId },
+    });
+  });
+  await expect.element(readinessBar, { timeout: 2500 }).toBeVisible();
+  await expect.element(readinessBar, { timeout: 2500 }).toHaveAttribute("data-readiness-kind", "provider-unavailable");
+  expect(page.getByRole("button", { name: /Full access|完全访问/ }).query()).toBeNull();
+  expect(
+    useComposerDraftStore.getState().getComposerDraft(movedPopulatedInheritedDraftId)
+      ?.activeProvider,
+  ).toBe(claudeId);
+
+  const movedRecoveredDraftId = DraftId.make("draft-moved-recovered-target");
+  useComposerDraftStore
+    .getState()
+    .setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), movedRecoveredDraftId, {
+      threadId: ThreadId.make("thread-moved-recovered-target"),
+    });
+  useComposerDraftStore.getState().setPrompt(movedRecoveredDraftId, "恢复目标不可改投");
+  const recoveryToken = useComposerDraftStore
+    .getState()
+    .clearComposerContentForPendingSend(movedRecoveredDraftId, {
+      kind: "turn",
+      modelSelection: { instanceId: claudeId, model: "claude-sonnet-4-6" },
+      messageId: MessageId.make("msg-moved-recovered-target"),
+    });
+  useComposerDraftStore
+    .getState()
+    .restorePendingSendRecordToDraft(movedRecoveredDraftId, recoveryToken);
+  seedDraftModelSelection(movedRecoveredDraftId, scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID));
+  expect(
+    useComposerDraftStore.getState().getComposerDraft(movedRecoveredDraftId)
+      ?.recoveredTargetModelSelection,
+  ).toEqual({ instanceId: claudeId, model: "claude-sonnet-4-6" });
+  expect(
+    useComposerDraftStore.getState().getComposerDraft(movedRecoveredDraftId)?.activeProvider,
+  ).not.toBe(builtInPiId);
+
+  const movedBlankDraftId = DraftId.make("draft-moved-blank-auto-seed");
+  useComposerDraftStore
+    .getState()
+    .setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), movedBlankDraftId, {
+      threadId: ThreadId.make("thread-moved-blank-auto-seed"),
+    });
+  seedDraftModelSelection(movedBlankDraftId, scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID));
+  expect(
+    useComposerDraftStore.getState().getComposerDraft(movedBlankDraftId)?.activeProvider,
+  ).toBe(builtInPiId);
 
   await act(async () => {
     await router.navigate({

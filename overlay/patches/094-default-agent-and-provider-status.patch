@@ -1539,7 +1539,7 @@ index a71891a8..53fee73f 100644
    readT3ProjectFile: () => testState.projectFileRead,
  }));
 diff --git a/apps/web/src/hooks/useHandleNewThread.ts b/apps/web/src/hooks/useHandleNewThread.ts
-index 47730a8d..d5df2fa7 100644
+index 47730a8d..0c3d5d9d 100644
 --- a/apps/web/src/hooks/useHandleNewThread.ts
 +++ b/apps/web/src/hooks/useHandleNewThread.ts
 @@ -1,5 +1,5 @@
@@ -1616,26 +1616,68 @@ index 47730a8d..d5df2fa7 100644
      const resolveDefaultEnvMode = async (): Promise<DraftThreadEnvMode> => {
        if (isXtworkDesktop() && !readDeveloperFeatures()) return "local";
        // Environment queries wait for a connection, so reading the project file on an
+@@ -328,8 +347,11 @@ export function createNewThreadHandler(router: AnyRouter) {
+           });
+         }
+         const storedDraft = getComposerDraft(emptyStoredDraftThread.draftId);
+-        const storedDraftHasExplicitModelPick = hasExplicitComposerModelSelection(storedDraft);
+-        if (!storedDraftHasExplicitModelPick) {
++        const storedDraftProtected =
++          hasExplicitComposerModelSelection(storedDraft) ||
++          composerDraftHasUserContent(storedDraft) ||
++          (storedDraft?.recoveredTargetModelSelection ?? null) !== null;
++        if (!storedDraftProtected) {
+           applyStickyState(emptyStoredDraftThread.draftId);
+           const modelSelectionOverride = resolveModelSelectionOverride(
+             emptyStoredDraftThread.draftId,
 diff --git a/apps/web/src/lib/seedDraftModelSelection.ts b/apps/web/src/lib/seedDraftModelSelection.ts
-index 2e781a93..6018b92b 100644
+index 2e781a93..ee12ea86 100644
 --- a/apps/web/src/lib/seedDraftModelSelection.ts
 +++ b/apps/web/src/lib/seedDraftModelSelection.ts
-@@ -3,7 +3,12 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+@@ -2,8 +2,19 @@ import type { ScopedProjectRef } from "@t3tools/contracts";
+ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
  import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
  
- import { type DraftId, useComposerDraftStore } from "../composerDraftStore";
+-import { type DraftId, useComposerDraftStore } from "../composerDraftStore";
 -import { resolveProjectDefaultProviderModelSelection } from "../providerInstances";
++import {
++  composerDraftHasUserContent,
++  type DraftId,
++  useComposerDraftStore,
++} from "../composerDraftStore";
++import { resolveDraftProviderTarget } from "../components/ChatView.logic";
 +import { resolveVisibleProviderStatuses } from "../desktopFeatureVisibility";
 +import { readDeveloperFeatures } from "../hooks/useDeveloperFeatures";
 +import {
++  providerInstanceEntriesFor,
 +  resolveAutoSeededDraftModelSelection,
 +  resolveProjectDefaultProviderModelSelection,
 +} from "../providerInstances";
  import { readProject } from "../state/entities";
  import { readEnvironment, readEnvironmentProviders } from "../state/environments";
  import { hasExplicitComposerModelSelection } from "./chatThreadActions";
-@@ -15,7 +20,12 @@ export function seedDraftModelSelection(draftId: DraftId, projectRef: ScopedProj
-   store.applyStickyState(draftId);
+@@ -11,15 +22,57 @@ import { hasExplicitComposerModelSelection } from "./chatThreadActions";
+ /** Gives a draft that moved project or machine the model a new thread there would start with. */
+ export function seedDraftModelSelection(draftId: DraftId, projectRef: ScopedProjectRef): void {
+   const store = useComposerDraftStore.getState();
+-  if (hasExplicitComposerModelSelection(store.getComposerDraft(draftId))) return;
+-  store.applyStickyState(draftId);
++  const existingDraft = store.getComposerDraft(draftId);
++  if (
++    hasExplicitComposerModelSelection(existingDraft) ||
++    (existingDraft?.recoveredTargetModelSelection ?? null) !== null
++  ) {
++    return;
++  }
++  const protectedTarget = resolveDraftProviderTarget({
++    draft: {
++      activeProvider: existingDraft?.activeProvider ?? null,
++      modelSelectionExplicit: existingDraft?.modelSelectionExplicit === true,
++      hasUserContent: composerDraftHasUserContent(existingDraft),
++      recoveredTargetInstanceId: existingDraft?.recoveredTargetModelSelection?.instanceId ?? null,
++    },
++    threadStarted: false,
++  });
    const project = readProject(projectRef);
    const settings = readEnvironment(projectRef.environmentId)?.serverConfig?.settings;
 -  const providers = readEnvironmentProviders(projectRef.environmentId) ?? [];
@@ -1648,7 +1690,34 @@ index 2e781a93..6018b92b 100644
    const defaultSelection = settings
      ? resolveProjectSettings(settings, projectRef.projectId, project ?? undefined).settings
          .defaultModelSelection
-@@ -32,6 +42,17 @@ export function seedDraftModelSelection(draftId: DraftId, projectRef: ScopedProj
+     : (project?.defaultModelSelection ?? null);
++  if (protectedTarget.explicitInstanceId !== null) {
++    if (
++      defaultSelection === null ||
++      defaultSelection.instanceId !== protectedTarget.explicitInstanceId
++    ) {
++      return;
++    }
++    if (providers.length > 0 && settings) {
++      const entries = providerInstanceEntriesFor(providers, settings, projectRef.projectId);
++      const selectable = entries.some(
++        (entry) =>
++          entry.instanceId === protectedTarget.explicitInstanceId &&
++          entry.enabled &&
++          entry.isAvailable,
++      );
++      if (!selectable) {
++        return;
++      }
++    }
++    store.setModelSelection(draftId, defaultSelection, { replaceOptions: true });
++    return;
++  }
++  store.applyStickyState(draftId);
+   const resolution = resolveNewThreadModelSelection({
+     defaultSelection:
+       defaultSelection ??
+@@ -32,6 +85,17 @@ export function seedDraftModelSelection(draftId: DraftId, projectRef: ScopedProj
      projectId: projectRef.projectId,
      now: Date.now(),
    });
