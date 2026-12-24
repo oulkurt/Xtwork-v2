@@ -421,11 +421,14 @@ it("renders unified Navigator supervisory bar with Needs You, IM policy controls
     ).toBe(true);
   });
 
-  await page.getByRole("button", { name: "编程搭档", exact: true }).click();
+  await page.getByRole("button", { name: "开发者", exact: true }).click();
+  expect((page.getByPlaceholder("给领航员起个名字").element() as HTMLInputElement).value).toBe("小瞳");
   await page.getByRole("button", { name: "保存设置", exact: true }).click();
   await vi.waitFor(() => {
     const updateCall = calls.find((c) => c.path === "leaders/leader-default/update");
     expect(updateCall).toBeDefined();
+    expect(updateCall?.body?.name).toBeUndefined();
+    expect(String(updateCall?.body?.role ?? "")).toContain("你是开发者。");
     expect(updateCall?.body?.awarenessScope).toBeUndefined();
   });
 
@@ -1407,14 +1410,36 @@ it("closes quick-create after POST succeeds even when list refresh returns 503 a
   await expect.element(page.getByTestId("leader-sidebar-slot")).toBeVisible();
 
   await page.getByTestId("leader-create-trigger").click();
+  const templateGroup = page.getByTestId("leader-create-template-group").element() as HTMLElement;
+  expect(Array.from(templateGroup.querySelectorAll("button")).map((b) => b.textContent?.trim())).toEqual([
+    "设计师",
+    "产品经理",
+    "开发者",
+    "研究员",
+    "运维",
+    "规划师",
+    "评审员",
+  ]);
+  await page.getByTestId("leader-create-template-designer").click();
+  expect(createPosts).toBe(0);
+  expect((page.getByTestId("leader-create-name").element() as HTMLInputElement).value).toBe("设计师");
+  expect((page.getByTestId("leader-create-role").element() as HTMLTextAreaElement).value).toContain("你是设计师。");
+
+  await page.getByTestId("leader-create-template-developer").click();
+  expect((page.getByTestId("leader-create-name").element() as HTMLInputElement).value).toBe("开发者");
+  expect(page.getByTestId("leader-create-template-developer").element().getAttribute("aria-pressed")).toBe("true");
+
   await page.getByTestId("leader-create-name").fill("临时草稿");
-  await page.getByTestId("leader-create-template-group").click();
-  expect(page.getByTestId("leader-create-template-group").element().getAttribute("aria-pressed")).toBe("true");
+  await page.getByTestId("leader-create-template-reviewer").click();
+  expect((page.getByTestId("leader-create-name").element() as HTMLInputElement).value).toBe("临时草稿");
+  expect(page.getByTestId("leader-create-template-reviewer").element().getAttribute("aria-pressed")).toBe("true");
   await page.getByRole("button", { name: "取消", exact: true }).click();
+  expect(createPosts).toBe(0);
 
   await page.getByTestId("leader-create-trigger").click();
   expect((page.getByTestId("leader-create-name").element() as HTMLInputElement).value).toBe("");
-  expect(page.getByTestId("leader-create-template-group").element().getAttribute("aria-pressed")).toBe("false");
+  expect((page.getByTestId("leader-create-role").element() as HTMLTextAreaElement).value).toBe("");
+  expect(page.getByTestId("leader-create-template-reviewer").element().getAttribute("aria-pressed")).toBe("false");
 
   await page.getByTestId("leader-create-name").fill("正式领航员");
   await page.getByRole("button", { name: "创建", exact: true }).click();
@@ -1670,10 +1695,11 @@ it("keeps AppRouteModal and its Close button below Windows MyGo titlebar via bot
   }
 });
 
-it("guards unsaved config edits on panel switch/Escape and updates role cleanly on instruction upgrade", async () => {
+it("guards unsaved config edits on panel switch/Escape, never renders legacy instruction update prompts, and keeps saved name/role intact on discard", async () => {
   stubDesktopBridge();
   await page.viewport(1280, 900);
-  let overviewState: LeaderOverview = {
+  let updateCalls = 0;
+  const overviewState: LeaderOverview = {
     ...structuredClone(sampleOverview),
     instructionUpdate: {
       status: "update_available",
@@ -1684,12 +1710,12 @@ it("guards unsaved config edits on panel switch/Escape and updates role cleanly 
       latestVersion: 2,
       customized: false,
       currentRole: sampleOverview.leader.role,
-      recommendedRole: "新版领航员默认角色指令 v2",
-      recommendedRoleEn: "Recommended Navigator v2 role",
-      appendSnippet: "补充协作规范",
-      appendSnippetEn: "Additional guidelines",
-      changelog: "新增安全检查步骤",
-      changelogEn: "Added safety steps",
+      recommendedRole: "旧版推荐",
+      recommendedRoleEn: "Legacy recommended",
+      appendSnippet: "",
+      appendSnippetEn: "",
+      changelog: "",
+      changelogEn: "",
       canRevert: false,
     },
   };
@@ -1710,20 +1736,9 @@ it("guards unsaved config edits on panel switch/Escape and updates role cleanly 
       if (path === "leaders/leader-default/memories") {
         return json({ entries: [], usedChars: 0, budgetChars: 11998, omittedCount: 0 });
       }
-      if (path === "leaders/leader-default/instructions/apply") {
-        const nextUpToDate: LeaderOverview["instructionUpdate"] = {
-          ...(overviewState.instructionUpdate!),
-          status: "up_to_date",
-          currentVersion: 2,
-          currentRole: "新版领航员默认角色指令 v2",
-          canRevert: true,
-        };
-        overviewState = {
-          ...overviewState,
-          leader: { ...overviewState.leader, role: "新版领航员默认角色指令 v2" },
-          instructionUpdate: nextUpToDate,
-        };
-        return json({ leader: overviewState.leader, instructionUpdate: nextUpToDate });
+      if (path === "leaders/leader-default/update") {
+        updateCalls += 1;
+        return json({ leader: overviewState.leader });
       }
       return json({});
     }),
@@ -1740,12 +1755,16 @@ it("guards unsaved config edits on panel switch/Escape and updates role cleanly 
   );
 
   await expect.element(page.getByTestId("leader-supervisory-bar")).toBeVisible();
+  expect(page.getByTestId("leader-manage-update-dot").query()).toBeNull();
   await page.getByRole("button", { name: "管理", exact: true }).click();
-  await expect.element(page.getByTestId("leader-instruction-update-card")).toBeVisible();
-  await page.getByTestId("leader-instruction-replace-btn").click();
+  expect(page.getByTestId("leader-instruction-update-card").query()).toBeNull();
+
+  await page.getByTestId("leader-config-template-researcher").click();
+  expect(updateCalls).toBe(0);
+  expect((page.getByPlaceholder("给领航员起个名字").element() as HTMLInputElement).value).toBe("小瞳");
   await expect
     .element(page.getByLabelText("公开角色介绍（ROLE.md）"))
-    .toHaveValue("新版领航员默认角色指令 v2");
+    .toHaveValue(expect.stringContaining("你是研究员。"));
 
   await page.getByPlaceholder("给领航员起个名字").fill("小瞳·已修改");
   await page.getByRole("button", { name: /待你处理/ }).click();
@@ -1757,4 +1776,11 @@ it("guards unsaved config edits on panel switch/Escape and updates role cleanly 
   await page.getByRole("button", { name: /待你处理/ }).click();
   await page.getByTestId("leader-config-confirm-discard").click();
   await expect.element(page.getByTestId("leader-needs-you-panel")).toBeVisible();
+  expect(updateCalls).toBe(0);
+
+  await page.getByRole("button", { name: "管理", exact: true }).click();
+  expect((page.getByPlaceholder("给领航员起个名字").element() as HTMLInputElement).value).toBe("小瞳");
+  await expect
+    .element(page.getByLabelText("公开角色介绍（ROLE.md）"))
+    .toHaveValue(sampleOverview.leader.role);
 });

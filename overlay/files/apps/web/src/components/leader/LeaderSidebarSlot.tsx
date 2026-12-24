@@ -21,15 +21,16 @@ import { useDelayedBusy } from "../xtwork/useDelayedBusy";
 import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import "../xtwork/xtworkMotion.css";
 import {
-  LEADER_ROLE_TEMPLATES,
   emitNavigatorsChanged,
   leaderApiRequest,
   leaderRequest,
+  matchNavigatorRoleTemplate,
   useNavigatorLang,
   type CreatePrimaryLeaderResponse,
   type LeaderListItem,
   type LeaderProfile,
   type NavigatorLang,
+  type NavigatorRoleTemplate,
 } from "./leaderTypes";
 import {
   beginLeaderThreadOpen,
@@ -44,6 +45,10 @@ import {
 import { createClientRequestId } from "./leaderWorkCardsStore";
 import { AssignTaskDialog } from "./AssignTaskDialog";
 import { PromoteToNavigatorDialog } from "./PromoteToNavigatorDialog";
+import {
+  NavigatorRoleTemplatePicker,
+  applyNavigatorRoleTemplateSelection,
+} from "./NavigatorRoleTemplatePicker";
 import {
   extractPinnedThreadSignal,
   isLightAvatarBodyColor,
@@ -304,11 +309,11 @@ export function LeaderSidebarSlot({
   const [creating, setCreating] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [newName, setNewName] = useState("");
+  const [autoFilledName, setAutoFilledName] = useState<string | null>(null);
   const [newAvatar, setNewAvatar] = useState(() => pickRandomNavigatorAvatar().encoded);
   const [createAvatarPopKey, setCreateAvatarPopKey] = useState(0);
   const [newRole, setNewRole] = useState("");
   const [newDefaultProjectId, setNewDefaultProjectId] = useState("");
-  const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [createError, setCreateError] = useState("");
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
@@ -357,6 +362,10 @@ export function LeaderSidebarSlot({
   );
 
   const createAvatarLight = isLightAvatarBodyColor(parseNavigatorAvatar(newAvatar).color);
+  const selectedTemplateId = useMemo(
+    () => matchNavigatorRoleTemplate(newRole)?.id ?? null,
+    [newRole],
+  );
 
   useEffect(() => {
     if (!desktop) return;
@@ -466,9 +475,9 @@ export function LeaderSidebarSlot({
     createClientRequestIdRef.current = createClientRequestId("sidebar-primary");
     const picked = pickRandomNavigatorAvatar({ usedAvatarIds: usedShapeIds });
     setNewName("");
+    setAutoFilledName(null);
     setNewRole("");
     setNewDefaultProjectId("");
-    setSelectedTemplateId(null);
     setNewAvatar(picked.encoded);
     setCreateAvatarPopKey(0);
     setCreateError("");
@@ -482,9 +491,9 @@ export function LeaderSidebarSlot({
     setCreating(false);
     setSubmitting(false);
     setNewName("");
+    setAutoFilledName(null);
     setNewRole("");
     setNewDefaultProjectId("");
-    setSelectedTemplateId(null);
     setCreateAvatarPopKey(0);
     setCreateError("");
   }
@@ -501,6 +510,7 @@ export function LeaderSidebarSlot({
   }
 
   function randomizeCreateName() {
+    setAutoFilledName(null);
     setNewName(
       pickRandomNavigatorName({
         lang,
@@ -508,6 +518,21 @@ export function LeaderSidebarSlot({
         currentName: newName,
       }),
     );
+  }
+
+  function handleSelectCreateTemplate(tpl: NavigatorRoleTemplate) {
+    const next = applyNavigatorRoleTemplateSelection({
+      template: tpl,
+      lang,
+      currentName: newName,
+      currentRole: newRole,
+      autoFilledName,
+      selectedTemplateId,
+      allowToggleClear: true,
+    });
+    setNewName(next.name);
+    setAutoFilledName(next.autoFilledName);
+    setNewRole(next.role);
   }
 
   function navigateToThread(threadId: string) {
@@ -707,11 +732,11 @@ export function LeaderSidebarSlot({
     if (ownsDraft) {
       createAsFirstPrimaryRef.current = false;
       setNewName("");
+      setAutoFilledName(null);
       setNewAvatar(pickRandomNavigatorAvatar({ usedAvatarIds: usedShapeIds }).encoded);
       setCreateAvatarPopKey(0);
       setNewRole("");
       setNewDefaultProjectId("");
-      setSelectedTemplateId(null);
       setCreateError("");
       setCreating(false);
       setSubmitting(false);
@@ -857,9 +882,9 @@ export function LeaderSidebarSlot({
               }
             }}
             onSubmit={(event) => void handleCreateSubmit(event)}
-            className="xtwork-panel-enter-top space-y-2 rounded-xl border border-sidebar-border/80 bg-background/85 p-2.5 shadow-xs"
+            className="xtwork-panel-enter-top flex max-h-[min(360px,max(168px,calc(100dvh-220px)))] min-h-0 flex-col overflow-hidden rounded-xl border border-sidebar-border/80 bg-background/85 shadow-xs"
           >
-            <div className="flex items-center gap-1.5">
+            <div className="flex shrink-0 items-center gap-1.5 px-2.5 pt-2.5 pb-1.5">
               <button
                 type="button"
                 data-testid="leader-create-avatar-randomize"
@@ -891,7 +916,10 @@ export function LeaderSidebarSlot({
                 type="text"
                 data-testid="leader-create-name"
                 value={newName}
-                onChange={(event) => setNewName(event.target.value)}
+                onChange={(event) => {
+                  setNewName(event.target.value);
+                  setAutoFilledName(null);
+                }}
                 placeholder={isEn ? "Navigator name" : "领航员名字"}
                 aria-label={isEn ? "Navigator name" : "领航员名字"}
                 autoFocus
@@ -909,84 +937,99 @@ export function LeaderSidebarSlot({
                 <DicesIcon className="size-3.5" aria-hidden="true" />
               </button>
             </div>
-            <div className="flex flex-wrap gap-1">
-              {LEADER_ROLE_TEMPLATES.slice(0, 3).map((tpl) => {
-                const selected = selectedTemplateId === tpl.id;
-                return (
-                  <button
-                    key={tpl.id}
-                    type="button"
-                    data-testid={`leader-create-template-${tpl.id}`}
-                    aria-pressed={selected}
-                    onClick={() => {
-                      if (selected) {
-                        setSelectedTemplateId(null);
-                        setNewRole("");
-                      } else {
-                        setSelectedTemplateId(tpl.id);
-                        setNewRole(isEn ? tpl.promptEn : tpl.prompt);
-                      }
-                    }}
-                    className={`rounded-full border px-2 py-0.5 text-[10px] transition-colors ${
-                      selected
-                        ? "border-primary bg-primary/10 font-medium text-foreground"
-                        : "border-border/80 bg-muted/40 text-muted-foreground hover:bg-accent hover:text-foreground"
-                    }`}
-                  >
-                    {isEn ? tpl.labelEn : tpl.label}
-                  </button>
-                );
-              })}
-            </div>
-            {newRole ? (
-              <div className="flex items-center justify-between gap-1 rounded-md bg-muted/40 px-2 py-1 text-[10px] text-muted-foreground">
-                <span className="min-w-0 flex-1 truncate">{newRole}</span>
-                <button
-                  type="button"
-                  data-testid="leader-create-role-clear"
-                  onClick={() => {
-                    setSelectedTemplateId(null);
-                    setNewRole("");
-                  }}
-                  className="shrink-0 text-foreground/70 hover:text-foreground"
-                >
-                  {isEn ? "Clear" : "清除"}
-                </button>
-              </div>
-            ) : null}
-            <select
-              data-testid="leader-create-default-project"
-              aria-label={isEn ? "Default project" : "默认项目"}
-              value={newDefaultProjectId}
-              onChange={(event) => setNewDefaultProjectId(event.target.value)}
-              className="h-7 w-full rounded-md border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            <div
+              data-testid="leader-create-scroll-body"
+              className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2.5 py-1.5"
             >
-              <option value="">
-                {isEn ? "Default project: No project" : "默认项目：无项目"}
-              </option>
-              {selectableProjects.map((project) => (
-                <option key={project.id} value={project.id}>
-                  {project.title}
+              <NavigatorRoleTemplatePicker
+                lang={lang}
+                selectedTemplateId={selectedTemplateId}
+                onSelect={handleSelectCreateTemplate}
+                testIdPrefix="leader-create-template"
+                disabled={submitting}
+                compact
+              />
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-1">
+                  <label
+                    htmlFor="leader-create-role"
+                    className="text-[11px] font-medium text-muted-foreground"
+                  >
+                    {isEn ? "Role instructions (ROLE.md)" : "角色说明（ROLE.md）"}
+                  </label>
+                  {newRole ? (
+                    <button
+                      type="button"
+                      data-testid="leader-create-role-clear"
+                      onClick={() => {
+                        if (autoFilledName !== null && newName === autoFilledName) {
+                          setNewName("");
+                          setAutoFilledName(null);
+                        }
+                        setNewRole("");
+                      }}
+                      className="shrink-0 text-[10px] text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      {isEn ? "Clear" : "清空"}
+                    </button>
+                  ) : null}
+                </div>
+                <textarea
+                  id="leader-create-role"
+                  data-testid="leader-create-role"
+                  rows={3}
+                  value={newRole}
+                  disabled={submitting}
+                  onChange={(event) => setNewRole(event.target.value)}
+                  placeholder={
+                    createAsFirstPrimaryRef.current
+                      ? isEn
+                        ? "Leave blank to use the default Chief Navigator instructions..."
+                        : "留空默认使用最新总主管职责，也可自行填写..."
+                      : isEn
+                        ? "Optional: describe role, deliverables, and boundaries..."
+                        : "可选：描述角色职责、交付与边界..."
+                  }
+                  className="max-h-32 w-full resize-y rounded-md border border-input bg-background px-2 py-1.5 text-[11px] leading-relaxed text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                />
+              </div>
+              <select
+                data-testid="leader-create-default-project"
+                aria-label={isEn ? "Default project" : "默认项目"}
+                value={newDefaultProjectId}
+                onChange={(event) => setNewDefaultProjectId(event.target.value)}
+                className="h-7 w-full rounded-md border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <option value="">
+                  {isEn ? "Default project: No project" : "默认项目：无项目"}
                 </option>
-              ))}
-            </select>
-            {createError ? (
-              <p className="text-[11px] text-destructive" role="alert">
-                {createError}
-              </p>
-            ) : null}
-            <div className="flex items-center justify-end gap-1.5">
+                {selectableProjects.map((project) => (
+                  <option key={project.id} value={project.id}>
+                    {project.title}
+                  </option>
+                ))}
+              </select>
+              {createError ? (
+                <p className="text-[11px] text-destructive" role="alert">
+                  {createError}
+                </p>
+              ) : null}
+            </div>
+            <div
+              data-testid="leader-create-actions"
+              className="flex shrink-0 items-center justify-end gap-1.5 border-t border-sidebar-border/50 px-2.5 py-2"
+            >
               <button
                 type="button"
                 onClick={closeCreateForm}
-                className="xtwork-press h-6 rounded-md px-2 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                className="xtwork-press h-6 rounded-md px-2 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 {isEn ? "Cancel" : "取消"}
               </button>
               <button
                 type="submit"
                 disabled={submitting || !newName.trim()}
-                className="xtwork-press inline-flex h-6 items-center gap-1 rounded-md bg-primary px-2.5 text-[11px] font-medium text-primary-foreground transition-opacity disabled:opacity-50"
+                className="xtwork-press inline-flex h-6 items-center gap-1 rounded-md bg-primary px-2.5 text-[11px] font-medium text-primary-foreground transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
               >
                 {submitting ? <Loader2Icon className="size-3 motion-safe:animate-spin" aria-hidden="true" /> : null}
                 {isEn ? "Create" : "创建"}

@@ -26,6 +26,7 @@ import {
   type TurnExecutionContext,
 } from "./XtworkImSecurity.ts";
 import type { XtworkImMemory } from "./XtworkImMemory.ts";
+import { resolveEffectiveLeaderRole } from "./XtworkLeaderInstructions.ts";
 import {
   formatLeaderMemoryContextPrompt,
   type LeaderMemoryStore,
@@ -338,13 +339,24 @@ export const makeDispatcher = Effect.fnUntraced(function* (
         VALUES (${inbound.key}, ${threadId}, ${messageId}, ${contextJson}, ${payloadJson})
         ON CONFLICT(key) DO NOTHING`;
       const leaderId = context.leaderId ?? DEFAULT_LEADER_ID;
-      const role = yield* Effect.tryPromise({ try: () => memory.read("role", undefined, leaderId), catch: imError });
+      const roleFromFile = yield* Effect.tryPromise({
+        try: () => memory.read("role", undefined, leaderId),
+        catch: imError,
+      });
+      const currentPrimaryId = leaders.getPrimaryLeaderIdSync();
+      const isPrimary = currentPrimaryId
+        ? currentPrimaryId === leaderId
+        : leaderId === DEFAULT_LEADER_ID;
+      const role = resolveEffectiveLeaderRole({
+        role: roleFromFile || startLeader.role,
+        isPrimary,
+      });
       const structuredContext = leaderMemories
         ? yield* leaderMemories.listMemories(leaderId, context.companionScope).pipe(
             Effect.map((budget) =>
               formatLeaderMemoryContextPrompt({
                 leaderName: startLeader.name,
-                role: role || startLeader.role,
+                role,
                 scope: context.companionScope,
                 budget,
                 allowSilentAutoMemory: true,

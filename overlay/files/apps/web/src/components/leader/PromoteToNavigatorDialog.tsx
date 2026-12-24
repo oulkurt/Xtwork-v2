@@ -23,13 +23,18 @@ import {
   usePromoteNavigatorDialogState,
 } from "./leaderDirectoryStore";
 import {
-  LEADER_ROLE_TEMPLATES,
   emitNavigatorsChanged,
   leaderRequest,
+  matchNavigatorRoleTemplate,
   useNavigatorLang,
   type LeaderProfile,
+  type NavigatorRoleTemplate,
 } from "./leaderTypes";
 import { NavigatorAvatarEditor } from "./NavigatorAvatarEditor";
+import {
+  NavigatorRoleTemplatePicker,
+  applyNavigatorRoleTemplateSelection,
+} from "./NavigatorRoleTemplatePicker";
 import {
   parseNavigatorAvatar,
   pickRandomNavigatorAvatar,
@@ -58,6 +63,7 @@ export function PromoteToNavigatorDialog() {
   );
 
   const [name, setName] = useState("");
+  const [autoFilledName, setAutoFilledName] = useState<string | null>(null);
   const [avatar, setAvatar] = useState(() => pickRandomNavigatorAvatar().encoded);
   const [role, setRole] = useState("");
   const [awarenessKind, setAwarenessKind] = useState<"all_local" | "projects" | "none">("all_local");
@@ -77,6 +83,7 @@ export function PromoteToNavigatorDialog() {
     const nextAvatar = pickRandomNavigatorAvatar({ usedShapeIds }).encoded;
     const nextProjectIds = target.projectId ? [target.projectId] : [];
     setName(nextName);
+    setAutoFilledName(null);
     setAvatar(nextAvatar);
     setRole("");
     setAwarenessKind("all_local");
@@ -120,6 +127,27 @@ export function PromoteToNavigatorDialog() {
     }
     setConfirmDiscard(false);
     closePromoteNavigatorDialog();
+  };
+
+  const selectedTemplateId = useMemo(
+    () => matchNavigatorRoleTemplate(role)?.id ?? null,
+    [role],
+  );
+
+  const handleSelectTemplate = (tpl: NavigatorRoleTemplate) => {
+    const next = applyNavigatorRoleTemplateSelection({
+      template: tpl,
+      lang,
+      currentName: name,
+      currentRole: role,
+      autoFilledName,
+      selectedTemplateId,
+      allowToggleClear: false,
+    });
+    setName(next.name);
+    setAutoFilledName(next.autoFilledName);
+    setRole(next.role);
+    setConfirmDiscard(false);
   };
 
   const selectableProjects = projects.filter((p) => !p.isScratch && p.archivedAt === null);
@@ -252,6 +280,7 @@ export function PromoteToNavigatorDialog() {
                   value={name}
                   onChange={(event) => {
                     setName(event.target.value);
+                    setAutoFilledName(null);
                     setConfirmDiscard(false);
                   }}
                   placeholder={isEn ? "Name this Navigator" : "给领航员起个名字"}
@@ -271,6 +300,7 @@ export function PromoteToNavigatorDialog() {
                         currentName: name,
                       }),
                     );
+                    setAutoFilledName(null);
                     setConfirmDiscard(false);
                   }}
                   className="xtwork-press inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-input bg-background text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -298,30 +328,22 @@ export function PromoteToNavigatorDialog() {
               <textarea
                 id="promote-navigator-role"
                 data-testid="promote-navigator-role"
-                rows={3}
+                rows={4}
                 value={role}
                 onChange={(event) => {
                   setRole(event.target.value);
                   setConfirmDiscard(false);
                 }}
                 placeholder={isEn ? "Describe what this Navigator owns..." : "描述它负责的方向、风格和边界..."}
-                className="w-full rounded-xl border border-input bg-background px-3 py-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="w-full rounded-xl border border-input bg-background px-3 py-2 text-xs leading-relaxed text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
               />
-              <div className="flex flex-wrap gap-1.5">
-                {LEADER_ROLE_TEMPLATES.map((tpl) => (
-                  <button
-                    key={tpl.id}
-                    type="button"
-                    onClick={() => {
-                      setRole(isEn ? tpl.promptEn : tpl.prompt);
-                      setConfirmDiscard(false);
-                    }}
-                    className="xtwork-press rounded-full border border-border bg-muted/50 px-2.5 py-0.5 text-[11px] text-foreground hover:bg-accent"
-                  >
-                    {isEn ? tpl.labelEn : tpl.label}
-                  </button>
-                ))}
-              </div>
+              <NavigatorRoleTemplatePicker
+                lang={lang}
+                selectedTemplateId={selectedTemplateId}
+                onSelect={handleSelectTemplate}
+                testIdPrefix="promote-navigator-template"
+                disabled={submitting}
+              />
             </div>
 
             <div

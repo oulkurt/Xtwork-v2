@@ -20,7 +20,7 @@ import * as Layer from "effect/Layer";
 import { describe, expect, it } from "vite-plus/test";
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import { PI_DRIVER, PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
+import { PI_DRIVER, PI_INHERIT_MODEL, PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
 import { ImApprovals, imError } from "./XtworkImSecurity.ts";
 import { XtworkIm, route as xtworkImRoute } from "./XtworkImService.ts";
 import { makeLeaderStore } from "./XtworkLeaderStore.ts";
@@ -316,7 +316,231 @@ describe("primary local navigator runtimeMode defaults and fail-closed boundarie
         expect(res.status).toBe(200);
         expect(createdThreads).toHaveLength(1);
         expect(createdThreads[0]?.modelSelection.instanceId).toBe(PI_INSTANCE_ID);
+        expect(createdThreads[0]?.modelSelection.model).toBe(PI_INHERIT_MODEL);
         expect(createdThreads[0]?.runtimeMode).toBe("full-access");
+      },
+    );
+  });
+
+  it("resolves fresh blank navigator thread models from verified catalog without fabricating xtwork/standard or implicitly selecting company models", async () => {
+    const projectId = ProjectId.make("proj-personal");
+
+    await withPrimaryLeaderHarness(
+      {
+        settings: {
+          defaultModelSelection: {
+            instanceId: PI_INSTANCE_ID,
+            model: "personal-a/test-blue",
+          },
+          projectSettingsOverrides: {
+            [projectId]: {
+              defaultModelSelection: {
+                instanceId: PI_INSTANCE_ID,
+                model: "personal-a/test-green",
+              },
+            },
+          },
+        },
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            isBuiltInAssistant: true,
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+            models: [
+              { slug: "personal-a/test-blue", name: "Test Blue" },
+              { slug: "personal-a/test-green", name: "Test Green" },
+            ],
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const chief = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-personal-chief",
+          name: "小瞳",
+        });
+        expect(chief.status).toBe(200);
+        expect(createdThreads[0]?.modelSelection).toEqual({
+          instanceId: PI_INSTANCE_ID,
+          model: "personal-a/test-blue",
+        });
+        expect(createdThreads[0]?.runtimeMode).toBe("full-access");
+
+        const designer = await callApi("POST", "leaders", {
+          name: "设计师",
+          defaultProjectId: projectId,
+        });
+        expect(designer.status).toBe(200);
+        const designerId = String((designer.json.leader as { readonly id: string }).id);
+        const openedDesigner = await callApi("POST", `leaders/${designerId}/open-thread`, {});
+        expect(openedDesigner.status).toBe(200);
+        expect(createdThreads[1]?.modelSelection).toEqual({
+          instanceId: PI_INSTANCE_ID,
+          model: "personal-a/test-green",
+        });
+        expect(createdThreads[1]?.runtimeMode).toBe("approval-required");
+
+        const reopenDesigner = await callApi("POST", `leaders/${designerId}/open-thread`, {});
+        expect(reopenDesigner.status).toBe(200);
+        expect(reopenDesigner.json.threadId).toBe(openedDesigner.json.threadId);
+        expect(createdThreads).toHaveLength(2);
+      },
+    );
+
+    await withPrimaryLeaderHarness(
+      {
+        settings: {
+          defaultModelSelection: {
+            instanceId: PI_INSTANCE_ID,
+            model: "xtwork/standard",
+          },
+        },
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            isBuiltInAssistant: true,
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+            models: [
+              { slug: "personal-a/test-blue", name: "Test Blue" },
+              { slug: "personal-a/test-green", name: "Test Green" },
+            ],
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const created = await callApi("POST", "leaders", { name: "开发者" });
+        const id = String((created.json.leader as { readonly id: string }).id);
+        const opened = await callApi("POST", `leaders/${id}/open-thread`, {});
+        expect(opened.status).toBe(200);
+        expect(createdThreads[0]?.modelSelection).toEqual({
+          instanceId: PI_INSTANCE_ID,
+          model: "personal-a/test-blue",
+        });
+      },
+    );
+
+    await withPrimaryLeaderHarness(
+      {
+        settings: {
+          defaultModelSelection: null,
+        },
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            isBuiltInAssistant: true,
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+            models: [{ slug: "xiaotong-work-team/deepseek-flash", name: "DeepSeek Flash" }],
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const chief = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-company-only-chief",
+          name: "小瞳",
+        });
+        expect(chief.status).toBe(200);
+        expect(createdThreads[0]?.modelSelection).toEqual({
+          instanceId: PI_INSTANCE_ID,
+          model: PI_INHERIT_MODEL,
+        });
+
+        const second = await callApi("POST", "leaders", { name: "研究员" });
+        const secondId = String((second.json.leader as { readonly id: string }).id);
+        const opened = await callApi("POST", `leaders/${secondId}/open-thread`, {});
+        expect(opened.status).toBe(200);
+        expect(createdThreads[1]?.modelSelection).toEqual({
+          instanceId: PI_INSTANCE_ID,
+          model: PI_INHERIT_MODEL,
+        });
+      },
+    );
+
+    await withPrimaryLeaderHarness(
+      {
+        settings: {
+          defaultModelSelection: null,
+        },
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            isBuiltInAssistant: true,
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+            models: [{ slug: "xtwork/standard", name: "Standard" }],
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const created = await callApi("POST", "leaders", { name: "运维" });
+        const id = String((created.json.leader as { readonly id: string }).id);
+        const opened = await callApi("POST", `leaders/${id}/open-thread`, {});
+        expect(opened.status).toBe(200);
+        expect(createdThreads[0]?.modelSelection).toEqual({
+          instanceId: PI_INSTANCE_ID,
+          model: "xtwork/standard",
+        });
+      },
+    );
+
+    await withPrimaryLeaderHarness(
+      {
+        settings: {
+          defaultModelSelection: {
+            instanceId: ProviderInstanceId.make("antigravity"),
+            model: "default",
+          },
+        },
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            isBuiltInAssistant: true,
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+            models: [{ slug: "personal-a/test-blue", name: "Test Blue" }],
+          }),
+          makeProvider({
+            instanceId: "antigravity",
+            driver: "antigravity",
+            models: [{ slug: "default", name: "Default" }],
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const created = await callApi("POST", "leaders", { name: "规划师" });
+        const id = String((created.json.leader as { readonly id: string }).id);
+        const opened = await callApi("POST", `leaders/${id}/open-thread`, {});
+        expect(opened.status).toBe(200);
+        expect(createdThreads[0]?.modelSelection).toEqual({
+          instanceId: "antigravity",
+          model: "default",
+        });
+      },
+    );
+
+    await withPrimaryLeaderHarness(
+      {
+        settingsFailure: "settings unavailable",
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            isBuiltInAssistant: true,
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+            models: [{ slug: "personal-a/test-blue", name: "Test Blue" }],
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const created = await callApi("POST", "leaders", { name: "评审员" });
+        const id = String((created.json.leader as { readonly id: string }).id);
+        const opened = await callApi("POST", `leaders/${id}/open-thread`, {});
+        expect(opened.status).toBe(200);
+        expect(createdThreads[0]?.modelSelection).toEqual({
+          instanceId: PI_INSTANCE_ID,
+          model: PI_INHERIT_MODEL,
+        });
       },
     );
   });

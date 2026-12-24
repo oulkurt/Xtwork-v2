@@ -12,10 +12,13 @@ import {
   resolveProviderInstanceEnabled,
   RuntimeMode,
   RunId,
+  type ServerProvider,
+  type ServerSettings,
   ThreadId,
 } from "@t3tools/contracts";
 import { PI_SUPPORTED_RUNTIME_MODES } from "@t3tools/provider-pi/server";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import { DEFAULT_CHIEF_NAVIGATOR_ROLE } from "@t3tools/shared/xtworkTeam";
 import * as ByteSize from "effect/ByteSize";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -44,8 +47,8 @@ import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { XtworkPlugins } from "../mcp/XtworkPluginService.ts";
 import { forkParked } from "../serverActivation.ts";
-import { PI_DRIVER, PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
-import { MODEL_PROVIDER, STANDARD_MODEL } from "../xtwork/gateway.ts";
+import { PI_DRIVER, PI_INHERIT_MODEL, PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
+import { COMPANY_CHANNEL_ID, MODEL_PROVIDER, STANDARD_MODEL } from "../xtwork/gateway.ts";
 import {
   makeCheckoutScheduler,
   type CheckoutScheduler,
@@ -115,6 +118,8 @@ import {
 } from "./XtworkScheduledTaskGuard.ts";
 import {
   makeLeaderInstructionService,
+  normalizeInstructionText,
+  resolveEffectiveLeaderRole,
   type LeaderInstructionService,
 } from "./XtworkLeaderInstructions.ts";
 
@@ -1226,9 +1231,17 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
             : leaders.getLeaderByPinnedThreadSync(threadId) ??
               (yield* leaders.getLeaderByPinnedThread(threadId));
           if (!leader || leader.status === "archived") return "";
+          const currentPrimaryId = leaders.getPrimaryLeaderIdSync();
+          const isPrimary = currentPrimaryId
+            ? currentPrimaryId === leader.id
+            : leader.id === DEFAULT_LEADER_ID;
           if (!leaderMemories) {
-            return leader.role.trim()
-              ? `Navigator identity (${leader.name}):\n${leader.role.trim()}`
+            const effectiveRole = resolveEffectiveLeaderRole({
+              role: leader.role,
+              isPrimary,
+            }).trim();
+            return effectiveRole
+              ? `Navigator identity (${leader.name}):\n${effectiveRole}`
               : "";
           }
           const budget = yield* leaderMemories
@@ -1242,7 +1255,10 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
             : "";
           return formatLeaderMemoryContextPrompt({
             leaderName: leader.name,
-            role: roleFromFile || leader.role,
+            role: resolveEffectiveLeaderRole({
+              role: roleFromFile || leader.role,
+              isPrimary,
+            }),
             scope: "private",
             budget,
             allowSilentAutoMemory: true,
@@ -1552,16 +1568,246 @@ const parseOptionalDefaultProjectId = (
 
 const decodeOptionalModelSelection = Schema.decodeUnknownOption(ModelSelection);
 
+const UNSELECTED_PI_MODEL_SELECTION: ModelSelection = {
+  instanceId: PI_INSTANCE_ID,
+  model: PI_INHERIT_MODEL,
+};
+
+const LEGACY_STANDARD_MODEL_SLUG = `${MODEL_PROVIDER}/${STANDARD_MODEL}`;
+const COMPANY_CHANNEL_PREFIX = `${COMPANY_CHANNEL_ID}/`;
+
+const isUsableProviderForFreshThread = (
+  provider: ServerProvider,
+  settings: ServerSettings | undefined,
+): boolean => {
+  const configured = settings?.providerInstances[provider.instanceId];
+  if (configured !== undefined && !resolveProviderInstanceEnabled(configured)) {
+    return false;
+  }
+  if (
+    !provider.enabled ||
+    provider.installed === false ||
+    provider.status === "disabled" ||
+    provider.status === "error" ||
+    provider.availability === "unavailable"
+  ) {
+    return false;
+  }
+  if (provider.instanceId === PI_INSTANCE_ID) {
+    return provider.driver === PI_DRIVER;
+  }
+  return provider.status === "ready";
+};
+
+const isVerifiedSelectionInCatalog = (
+  selection: ModelSelection | null | undefined,
+  providers: ReadonlyArray<ServerProvider> | undefined,
+  settings: ServerSettings | undefined,
+): selection is ModelSelection => {
+  if (!selection || !providers) return false;
+  const slug = selection.model.trim();
+  if (!slug) return false;
+  const provider = providers.find((item) => item.instanceId === selection.instanceId);
+  if (!provider || !isUsableProviderForFreshThread(provider, settings)) {
+    return false;
+  }
+  const isPi = provider.instanceId === PI_INSTANCE_ID || provider.driver === PI_DRIVER;
+  if (isPi && slug === PI_INHERIT_MODEL) return false;
+  const matched = provider.models.find((item) => item.slug === slug);
+  if (!matched) return false;
+  if (
+    provider.instanceId === PI_INSTANCE_ID &&
+    slug.startsWith(COMPANY_CHANNEL_PREFIX) &&
+    matched.isCustom
+  ) {
+    return false;
+  }
+  return true;
+};
+
+const pickSafeBuiltInPiFallbackModel = (
+  providers: ReadonlyArray<ServerProvider> | undefined,
+  settings: ServerSettings | undefined,
+): ModelSelection => {
+  if (!providers) return UNSELECTED_PI_MODEL_SELECTION;
+  const piProvider = providers.find((item) => item.instanceId === PI_INSTANCE_ID);
+  if (!piProvider || !isUsableProviderForFreshThread(piProvider, settings)) {
+    return UNSELECTED_PI_MODEL_SELECTION;
+  }
+  const realModels = piProvider.models.filter((item) => item.slug !== PI_INHERIT_MODEL);
+  const personalModel = realModels.find(
+    (item) =>
+      !item.isCustom &&
+      !item.slug.startsWith(COMPANY_CHANNEL_PREFIX) &&
+      item.slug !== LEGACY_STANDARD_MODEL_SLUG,
+  );
+  if (personalModel) {
+    return { instanceId: PI_INSTANCE_ID, model: personalModel.slug };
+  }
+  const hasCompanyModel = realModels.some(
+    (item) => item.slug.startsWith(COMPANY_CHANNEL_PREFIX) && !item.isCustom,
+  );
+  if (
+    !hasCompanyModel &&
+    realModels.some((item) => item.slug === LEGACY_STANDARD_MODEL_SLUG)
+  ) {
+    return { instanceId: PI_INSTANCE_ID, model: LEGACY_STANDARD_MODEL_SLUG };
+  }
+  return UNSELECTED_PI_MODEL_SELECTION;
+};
+
+const resolveFreshLeaderThreadModelSelection = Effect.fnUntraced(function* (
+  service: ImService,
+  leader: { readonly defaultProjectId?: string | null | undefined },
+  preloaded?: {
+    readonly settings?: ServerSettings | null;
+    readonly providers?: ReadonlyArray<ServerProvider> | null;
+    readonly scratchProjectId?: ProjectId | null;
+  },
+) {
+  let settings: ServerSettings | undefined;
+  if (preloaded && "settings" in preloaded) {
+    if (preloaded.settings === null) return UNSELECTED_PI_MODEL_SELECTION;
+    settings = preloaded.settings;
+  } else if (service.serverSettings) {
+    const settingsRes = yield* service.serverSettings.getSettings.pipe(Effect.result);
+    if (settingsRes._tag === "Failure") return UNSELECTED_PI_MODEL_SELECTION;
+    settings = settingsRes.success;
+  }
+
+  let providers: ReadonlyArray<ServerProvider> | undefined;
+  if (preloaded && "providers" in preloaded) {
+    if (preloaded.providers === null) return UNSELECTED_PI_MODEL_SELECTION;
+    providers = preloaded.providers;
+  } else if (service.providerRegistry) {
+    const providersRes = yield* service.providerRegistry.getProviders.pipe(Effect.result);
+    if (providersRes._tag === "Failure") return UNSELECTED_PI_MODEL_SELECTION;
+    providers = providersRes.success;
+  }
+
+  let scratchProjectId: ProjectId | undefined;
+  if (preloaded && "scratchProjectId" in preloaded) {
+    scratchProjectId = preloaded.scratchProjectId ?? undefined;
+  } else if (service.projects) {
+    const scratchRes = yield* service.projects.ensureScratchProject.pipe(Effect.result);
+    if (scratchRes._tag === "Success") {
+      scratchProjectId = scratchRes.success.projectId;
+    }
+  }
+
+  const candidateSelections: Array<ModelSelection | null | undefined> = [];
+  if (settings) {
+    if (leader.defaultProjectId) {
+      candidateSelections.push(
+        settings.projectSettingsOverrides[ProjectId.make(leader.defaultProjectId)]
+          ?.defaultModelSelection,
+      );
+    }
+    if (scratchProjectId) {
+      candidateSelections.push(
+        settings.projectSettingsOverrides[scratchProjectId]?.defaultModelSelection,
+      );
+    }
+    candidateSelections.push(settings.defaultModelSelection);
+  }
+
+  for (const candidate of candidateSelections) {
+    if (isVerifiedSelectionInCatalog(candidate, providers, settings)) {
+      return candidate;
+    }
+  }
+
+  return pickSafeBuiltInPiFallbackModel(providers, settings);
+});
+
+const isUntouchedFactoryDefaultPrimaryRole = (rawRole: string | undefined): boolean => {
+  if (rawRole === undefined) return true;
+  const normalized = normalizeInstructionText(rawRole);
+  if (normalized.length === 0) return true;
+  if (normalized === normalizeInstructionText(DEFAULT_CHIEF_NAVIGATOR_ROLE)) return true;
+  return (
+    normalized === "帮我安排工作、跟进进度、汇总结果" ||
+    normalized === "Help me plan work, track progress, and summarize results"
+  );
+};
+
+const resolveInitialPrimaryLeaderRole = Effect.fnUntraced(function* (
+  service: ImService,
+  rawRoleText: string | undefined,
+) {
+  const existingDefault = service.leaders
+    ? yield* service.leaders
+        .getLeader(DEFAULT_LEADER_ID)
+        .pipe(Effect.orElseSucceed(() => undefined))
+    : undefined;
+  if (!existingDefault && service.memory) {
+    const readRes = yield* tryWork(() =>
+      service.memory!.read("role", undefined, DEFAULT_LEADER_ID),
+    ).pipe(Effect.result);
+    if (readRes._tag === "Failure") {
+      return {
+        ok: false as const,
+        status: 503,
+        code: "ROLE_FILE_READ_FAILED",
+        message: "读取已有领航员角色文件失败，为避免覆盖原有配置已中止，请重试。",
+      };
+    }
+    const existingFileRole = readRes.success;
+    if (existingFileRole.trim().length > 0) {
+      if (isUntouchedFactoryDefaultPrimaryRole(rawRoleText)) {
+        return {
+          ok: true as const,
+          role: existingFileRole,
+          writeRoleFile: false,
+        };
+      }
+      return {
+        ok: true as const,
+        role: rawRoleText!,
+        writeRoleFile: true,
+      };
+    }
+  }
+  return {
+    ok: true as const,
+    role: resolveEffectiveLeaderRole({ role: rawRoleText ?? "", isPrimary: true }),
+    writeRoleFile: true,
+  };
+});
+
 const resolvePrimaryLeaderLaunchDefaults = Effect.fnUntraced(function* (
   service: ImService,
   leader: { readonly id: string; readonly defaultProjectId?: string | null | undefined },
   requestedModelSelection: ModelSelection | null,
 ) {
-  const fallbackModelSelection: ModelSelection = {
-    instanceId: PI_INSTANCE_ID,
-    model: `${MODEL_PROVIDER}/${STANDARD_MODEL}`,
-  };
-  const modelSelection = requestedModelSelection ?? fallbackModelSelection;
+  const settingsResult = service.serverSettings
+    ? yield* service.serverSettings.getSettings.pipe(Effect.result)
+    : undefined;
+  const settings = settingsResult?._tag === "Success" ? settingsResult.success : undefined;
+  const providersResult = service.providerRegistry
+    ? yield* service.providerRegistry.getProviders.pipe(Effect.result)
+    : undefined;
+  const providers = providersResult?._tag === "Success" ? providersResult.success : undefined;
+  const scratchResult = service.projects
+    ? yield* service.projects.ensureScratchProject.pipe(Effect.result)
+    : undefined;
+  const scratchProjectId =
+    scratchResult?._tag === "Success" ? scratchResult.success.projectId : undefined;
+
+  const modelSelection =
+    requestedModelSelection ??
+    (yield* resolveFreshLeaderThreadModelSelection(service, leader, {
+      ...(settingsResult !== undefined
+        ? { settings: settingsResult._tag === "Success" ? settingsResult.success : null }
+        : {}),
+      ...(providersResult !== undefined
+        ? { providers: providersResult._tag === "Success" ? providersResult.success : null }
+        : {}),
+      ...(scratchResult !== undefined
+        ? { scratchProjectId: scratchResult._tag === "Success" ? scratchResult.success.projectId : null }
+        : {}),
+    }));
+
   if (!service.leaders || !service.projects) {
     return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
   }
@@ -1569,27 +1815,18 @@ const resolvePrimaryLeaderLaunchDefaults = Effect.fnUntraced(function* (
   if (bindingsResult._tag === "Failure" || bindingsResult.success.length > 0) {
     return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
   }
-  const settingsResult = service.serverSettings
-    ? yield* service.serverSettings.getSettings.pipe(Effect.result)
-    : undefined;
-  if (settingsResult === undefined || settingsResult._tag === "Failure") {
+  if (settings === undefined) {
     return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
   }
-  const settings = settingsResult.success;
-  const providersResult = service.providerRegistry
-    ? yield* service.providerRegistry.getProviders.pipe(Effect.result)
-    : undefined;
   if (providersResult !== undefined && providersResult._tag === "Failure") {
     return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
   }
-  const providers = providersResult?._tag === "Success" ? providersResult.success : undefined;
-
-  let configuredDefault: RuntimeMode | null = settings.defaultRuntimeMode ?? null;
-  const scratchResult = yield* service.projects.ensureScratchProject.pipe(Effect.result);
-  if (scratchResult._tag === "Failure") {
+  if (scratchProjectId === undefined) {
     return { modelSelection, runtimeMode: "approval-required" as RuntimeMode };
   }
-  const scratchDefault = resolveProjectSettings(settings, scratchResult.success.projectId)
+
+  let configuredDefault: RuntimeMode | null = settings.defaultRuntimeMode ?? null;
+  const scratchDefault = resolveProjectSettings(settings, scratchProjectId)
     .settings.defaultRuntimeMode;
   const leaderProjectDefault = leader.defaultProjectId
     ? resolveProjectSettings(settings, ProjectId.make(leader.defaultProjectId)).settings
@@ -1694,6 +1931,11 @@ const ensureLeaderDesktopThread = Effect.fnUntraced(function* (
         : null;
       if (!existingDeterministic || existingDeterministic.deletedAt !== null || existingDeterministic.archivedAt !== null) {
         const { projectId } = yield* service.projects.ensureScratchProject;
+        const resolvedModelSelection =
+          initialLaunch?.modelSelection ??
+          (yield* resolveFreshLeaderThreadModelSelection(service, leader, {
+            scratchProjectId: projectId,
+          }));
         const commandId = !forceNew && deterministicKey
           ? CommandId.make(`leader-thread:${leader.id}:${hashArgs(deterministicKey).slice(0, 16)}`)
           : CommandId.make(`leader-thread:${leader.id}:${Date.now()}:${randomUUID().slice(0, 6)}`);
@@ -1703,10 +1945,7 @@ const ensureLeaderDesktopThread = Effect.fnUntraced(function* (
           threadId,
           projectId,
           title: leader.name,
-          modelSelection: initialLaunch?.modelSelection ?? {
-            instanceId: PI_INSTANCE_ID,
-            model: `${MODEL_PROVIDER}/${STANDARD_MODEL}`,
-          },
+          modelSelection: resolvedModelSelection,
           worktreePath: null,
           branch: null,
           runtimeMode: initialLaunch?.runtimeMode ?? "approval-required",
@@ -1873,9 +2112,15 @@ const fetchLeaderOverview = Effect.fnUntraced(function* (service: ImService, lea
         .pipe(Effect.orElseSucceed(() => []))
     : [];
   const taskCounts = summarizeTaskCounts(leaderTasks);
+  const primaryLeaderId = yield* service.leaders
+    .getPrimaryLeaderId()
+    .pipe(Effect.orElseSucceed(() => null));
+  const isPrimaryLeader = primaryLeaderId
+    ? primaryLeaderId === latestLeader.id
+    : latestLeader.id === DEFAULT_LEADER_ID;
   const instructionUpdate = service.leaderInstructions
     ? yield* service.leaderInstructions
-        .inspectLeader(latestLeader)
+        .inspectLeader(latestLeader, { isPrimary: isPrimaryLeader })
         .pipe(Effect.orElseSucceed(() => undefined))
     : undefined;
 
@@ -2530,9 +2775,17 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
         if (!name) {
           return failure("请填写总主管名字。", 400, "INVALID_LEADER_NAME");
         }
-        const roleText = typeof params.role === "string" ? params.role : undefined;
-        if (roleText !== undefined && Buffer.byteLength(roleText, "utf8") > MAX_COMPANION_FILE_BYTES) {
+        const rawRoleText = typeof params.role === "string" ? params.role : undefined;
+        if (rawRoleText !== undefined && Buffer.byteLength(rawRoleText, "utf8") > MAX_COMPANION_FILE_BYTES) {
           return failure("角色说明不能超过 64 KiB。", 400);
+        }
+        const resolvedPrimaryRoleRes = yield* resolveInitialPrimaryLeaderRole(service, rawRoleText);
+        if (!resolvedPrimaryRoleRes.ok) {
+          return failure(
+            resolvedPrimaryRoleRes.message,
+            resolvedPrimaryRoleRes.status,
+            resolvedPrimaryRoleRes.code,
+          );
         }
         const parsedProject = parseOptionalDefaultProjectId(params.defaultProjectId);
         if (!parsedProject.ok) {
@@ -2551,7 +2804,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             clientRequestId,
             name,
             ...(typeof params.avatar === "string" ? { avatar: params.avatar } : {}),
-            ...(roleText !== undefined ? { role: roleText } : {}),
+            role: resolvedPrimaryRoleRes.role,
             ...(parsedProject.present ? { defaultProjectId: parsedProject.value } : {}),
           })
           .pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
@@ -2560,10 +2813,20 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           const status = code === "PRIMARY_LEADER_ALREADY_EXISTS" ? 409 : 400;
           return failure(created.failure.message, status, code);
         }
-        if (created.success.created && service.memory && roleText !== undefined && roleText.length > 0) {
-          yield* tryWork(() => service.memory!.write("role", roleText, undefined, created.success.leader.id)).pipe(
-            Effect.ignore,
-          );
+        if (
+          created.success.created &&
+          service.memory &&
+          resolvedPrimaryRoleRes.writeRoleFile &&
+          resolvedPrimaryRoleRes.role.length > 0
+        ) {
+          yield* tryWork(() =>
+            service.memory!.write(
+              "role",
+              resolvedPrimaryRoleRes.role,
+              undefined,
+              created.success.leader.id,
+            ),
+          ).pipe(Effect.ignore);
         }
         const primaryLaunchDefaults = yield* resolvePrimaryLeaderLaunchDefaults(
           service,
@@ -2726,7 +2989,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
               pendingApprovalCount: overview.approvals.length,
               pausedPendingCount: overview.pausedPending.length,
               taskCounts: overview.taskCounts,
-              hasInstructionUpdate: overview.instructionUpdate?.status === "update_available",
+              hasInstructionUpdate: false,
             };
           }),
         ),
@@ -2766,12 +3029,20 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           typeof params.clientRequestId === "string" && params.clientRequestId.trim().length > 0
             ? params.clientRequestId.trim()
             : `leaders-post:${randomUUID()}`;
+        const resolvedPrimaryRoleRes = yield* resolveInitialPrimaryLeaderRole(service, roleText);
+        if (!resolvedPrimaryRoleRes.ok) {
+          return failure(
+            resolvedPrimaryRoleRes.message,
+            resolvedPrimaryRoleRes.status,
+            resolvedPrimaryRoleRes.code,
+          );
+        }
         const primaryCreated = yield* service.leaders
           .createPrimaryLeader({
             clientRequestId: primaryRequestId,
             name,
             ...(typeof params.avatar === "string" ? { avatar: params.avatar } : {}),
-            ...(roleText !== undefined ? { role: roleText } : {}),
+            role: resolvedPrimaryRoleRes.role,
             ...(parsedCreateProject.present ? { defaultProjectId: parsedCreateProject.value } : {}),
             ...(awarenessScope ? { awarenessScope } : {}),
             ...(imPolicy ? { imPolicy } : {}),
@@ -2781,11 +3052,16 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           if (
             primaryCreated.success.created &&
             service.memory &&
-            roleText !== undefined &&
-            roleText.length > 0
+            resolvedPrimaryRoleRes.writeRoleFile &&
+            resolvedPrimaryRoleRes.role.length > 0
           ) {
             yield* tryWork(() =>
-              service.memory!.write("role", roleText, undefined, primaryCreated.success.leader.id),
+              service.memory!.write(
+                "role",
+                resolvedPrimaryRoleRes.role,
+                undefined,
+                primaryCreated.success.leader.id,
+              ),
             ).pipe(Effect.ignore);
           }
           return response({

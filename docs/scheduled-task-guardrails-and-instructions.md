@@ -23,21 +23,20 @@
    - 智能体通过 MCP `updateScheduledTask` 试图将暂停态、熔断态或带 `human_enable_required` 标记的定时任务改为 `enabled: true` 时，服务端与 MCP 层双重拒绝。
    - 用户在桌面设置页手动打开开关或点击“重置熔断并启用”时，自动清零连续失败计数与熔断标记并解除人工闸门。
 
-## 2. 领航员受控指令版本迁移
+## 2. 领航员角色模板与最新 ROLE.md
 
-### 核心模块与数据表
-- 服务端模块：`overlay/files/apps/server/src/im/XtworkLeaderInstructions.ts`
-- 前端组件：`overlay/files/apps/web/src/components/leader/LeaderInstructionUpdateCard.tsx`（挂载于 `LeaderSupervisoryBar.tsx` 的管理抽屉中）
-- 持久化表：`xtwork_leader_instruction_state`，记录 `template_id`、`applied_version`、`base_role_hash`、`dismissed_version` 与 `previous_role_backup`。
+### 单一真源与七个角色模板
+- 共享模板与规则真源：`overlay/files/packages/shared/src/xtworkNavigatorTemplates.ts`（经 `@t3tools/shared/xtworkTeam` 统一导出）。
+- 服务端模块：`overlay/files/apps/server/src/im/XtworkLeaderInstructions.ts`、`overlay/files/apps/server/src/im/XtworkImService.ts`、`overlay/files/apps/server/src/im/XtworkImDispatch.ts`。
+- 前端共享选择器：`overlay/files/apps/web/src/components/leader/NavigatorRoleTemplatePicker.tsx`，统一复用于侧栏新建领航员（`LeaderSidebarSlot.tsx`）、管理抽屉角色编辑（`LeaderSupervisoryBar.tsx`）与对话转领航员（`PromoteToNavigatorDialog.tsx`）。
 
-### 防静默覆盖原则
-- 目录 `LEADER_INSTRUCTION_CATALOG` 为 4 个内置角色模板（私人助理、群聊帮手、编程搭档、翻译）维护 `v1` 历史文本哈希与 `v2` 新版规范（涵盖静默记忆卫生、后台任务 `blocked` / `handoff` 汇报规范与定时任务人工启用边界）。
-- `evaluateLeaderInstructionUpdate` 通过 SHA-256 哈希精确判断当前领航员的 `role` 是原版未改（`customized: false`）还是经过用户自定义编辑（`customized: true`），**绝不静默覆写任何用户自定义设定**。
-- 前端提供可展开的“当前指令 vs 新版建议”对比预览与四种显式操作：
-  - **追加新版规范（保留原设定）**（`mode: "append"`）：面向已自定义领航员，完整保留原文并把新版增量规范追加在末尾。
-  - **一键升级 / 替换为新版（可撤回）**（`mode: "replace"`）：升级前自动把旧版原文备份到 `previous_role_backup`。
-  - **撤回上一版**（`revert`）：随时一键恢复备份原文并自动标记忽略当前版本，避免反复打扰。
-  - **忽略此版本**（`dismiss`）：写入 `dismissed_version`，直到更高版本发布前不再提示。
+### 模板与防静默覆盖约定
+- 普通领航员统一按固定顺序提供七个轻量模板：**设计师、产品经理、开发者、研究员、运维、规划师、评审员**（英文 UI 下显示对应英文标签，预填的 `ROLE.md` 提示词统一使用精简中文并直接包含最新工作风格与安全规则）。
+- 点击模板仅在本地表单预填名字与中文 `ROLE.md`，不自动创建或立即保存；更换模板时自然切换自动填入的名字，若用户已编辑名字或已有已保存名字则不覆盖，取消编辑不破坏已写入资料。
+- 总主管沿用总主管职责预设（`CHIEF_NAVIGATOR_ROLE_PRESETS`）并直接采用最新规范，不套用七个普通角色模板；新建总主管直接将最新总主管 `ROLE.md` 写入 SQLite 与磁盘。若数据库尚未创建总主管但磁盘已有迁入或独立的 `ROLE.md`，桌面首次创建与侧栏创建复用同一保护规则：未收到用户主动改写的自定义角色时优先保留已有 `ROLE.md` 不覆写，读取失败时 fail-closed 中止而不当作空文件覆盖。
+- 新建全新空白领航员会话且未传显式模型时，服务端按「项目默认 → 用户默认 → `xtworkPi` 已核实非公司个人模型 → 开发态真实存在的 `xtwork/standard` → 未选择态 `default`」解析，不虚构 `xtwork/standard`、不隐式选公司模型，也不改动已有对话、草稿或显式模型选择。
+- 已移除旧版“领航员指令有新版建议（v1 → v2）/ 追加新版规范 / 替换 / 忽略”卡片及管理按钮提醒红点，服务端不再将自定义角色或总主管兜底误报为待升级（`status` 恒为 `up_to_date`，`hasInstructionUpdate` 恒为 `false`）。
+- 保留 `xtwork_leader_instruction_state` 表与旧版备份撤回兼容接口；老用户自定义 `ROLE.md`、私有记忆、备份与历史永不静默覆盖或清空，旧版普通模板文本原封保留为用户文本，仅对空白或精确匹配旧原厂短句的总主管做无侵入读兼容。
 
 ## 3. 新增 HTTP 接口汇总
 

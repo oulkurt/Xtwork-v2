@@ -14,7 +14,7 @@ import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
@@ -27,11 +27,18 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import {
+  CHIEF_NAVIGATOR_ROLE_PRESETS,
+  DEFAULT_CHIEF_NAVIGATOR_ROLE,
+  NAVIGATOR_ROLE_TEMPLATES,
+} from "@t3tools/shared/xtworkTeam";
+import { XtworkImMemory } from "./XtworkImMemory.ts";
 import { DEFAULT_LEADER_ID, ImApprovals } from "./XtworkImSecurity.ts";
 import { XtworkIm, route as xtworkImRoute } from "./XtworkImService.ts";
 import {
   evaluateLeaderInstructionUpdate,
   makeLeaderInstructionService,
+  resolveEffectiveLeaderRole,
 } from "./XtworkLeaderInstructions.ts";
 import { makeLeaderStore } from "./XtworkLeaderStore.ts";
 import {
@@ -231,53 +238,132 @@ describe("Phase 3: Scheduled task guardrails, circuit breaker, human-only enable
     }
   });
 
-  it("never silently overwrites customized Navigator instructions and supports append, replace, revert, and dismiss", async () => {
+  it("uses the 7 canonical Chinese ROLE.md templates and latest Chief role without false upgrade alerts, preserving custom roles and legacy backups", async () => {
     const dir = await mkdtemp(join(tmpdir(), "xtwork-phase3-instructions-"));
     try {
       await Effect.runPromise(
         Effect.gen(function* () {
+          expect(NAVIGATOR_ROLE_TEMPLATES.map((t) => t.id)).toEqual([
+            "designer",
+            "product_manager",
+            "developer",
+            "researcher",
+            "ops",
+            "planner",
+            "reviewer",
+          ]);
+          expect(NAVIGATOR_ROLE_TEMPLATES.map((t) => t.label)).toEqual([
+            "设计师",
+            "产品经理",
+            "开发者",
+            "研究员",
+            "运维",
+            "规划师",
+            "评审员",
+          ]);
+          for (const tpl of NAVIGATOR_ROLE_TEMPLATES) {
+            expect(tpl.prompt).not.toMatch(/navigator__|schedule_task|Alma/i);
+          }
+          for (const chiefPreset of CHIEF_NAVIGATOR_ROLE_PRESETS) {
+            expect(chiefPreset.roleZh).not.toMatch(/navigator__|schedule_task|Alma/i);
+          }
+
           const leaders = yield* makeLeaderStore();
+          const memory = new XtworkImMemory(join(dir, "companion"));
           yield* leaders.ensureDefaultLeader();
-          const instructions = yield* makeLeaderInstructionService({ leaders });
+          const instructions = yield* makeLeaderInstructionService({ leaders, memory });
 
           const defaultLeader = (yield* leaders.getLeader(DEFAULT_LEADER_ID))!;
-          const defaultEval = yield* instructions.inspectLeader(defaultLeader);
-          expect(defaultEval.status).toBe("update_available");
+          const defaultEval = yield* instructions.inspectLeader(defaultLeader, { isPrimary: true });
+          expect(defaultEval.status).toBe("up_to_date");
+          expect(defaultEval.templateId).toBe("chief");
           expect(defaultEval.customized).toBe(false);
-          expect(defaultEval.latestVersion).toBe(2);
+          expect(defaultEval.currentVersion).toBe(defaultEval.latestVersion);
+          expect(defaultEval.appendSnippet).toBe("");
+          expect(resolveEffectiveLeaderRole({ role: defaultLeader.role, isPrimary: true })).toBe(
+            DEFAULT_CHIEF_NAVIGATOR_ROLE,
+          );
+          expect(
+            resolveEffectiveLeaderRole({
+              role: "帮我安排工作、跟进进度、汇总结果",
+              isPrimary: true,
+            }),
+          ).toBe(DEFAULT_CHIEF_NAVIGATOR_ROLE);
+
+          const developerTpl = NAVIGATOR_ROLE_TEMPLATES[2]!;
+          const devLeader = yield* leaders.createLeader({
+            name: "开发者",
+            role: developerTpl.prompt,
+          });
+          const devEval = yield* instructions.inspectLeader(devLeader, { isPrimary: false });
+          expect(devEval.status).toBe("up_to_date");
+          expect(devEval.templateId).toBe("developer");
+          expect(devEval.customized).toBe(false);
+          expect(resolveEffectiveLeaderRole({ role: devLeader.role, isPrimary: false })).toBe(
+            developerTpl.prompt,
+          );
 
           const customRole = "我是用户手写的财务审批领航员规则，任何升级都绝不可静默覆盖。";
           const customLeader = yield* leaders.createLeader({
             name: "财务领航员",
             role: customRole,
           });
-          const customEval = yield* instructions.inspectLeader(customLeader);
-          expect(customEval.status).toBe("update_available");
+          const customEval = yield* instructions.inspectLeader(customLeader, { isPrimary: false });
+          expect(customEval.status).toBe("up_to_date");
+          expect(customEval.templateId).toBe("custom");
           expect(customEval.customized).toBe(true);
-          expect((yield* leaders.getLeader(customLeader.id))!.role).toBe(customRole);
+          expect(resolveEffectiveLeaderRole({ role: customRole, isPrimary: false })).toBe(customRole);
 
           const appended = yield* instructions.applyUpdate({
             leaderId: customLeader.id,
             mode: "append",
             lang: "zh",
           });
-          expect(appended.leader.role).toContain(customRole);
-          expect(appended.leader.role).toContain("navigator__task_update");
+          expect(appended.leader.role).toBe(customRole);
           expect(appended.instructionUpdate.status).toBe("up_to_date");
-          expect(appended.instructionUpdate.canRevert).toBe(true);
+          expect(appended.instructionUpdate.canRevert).toBe(false);
+
+          const legacyOrdinaryRole =
+            "你是我的日常工作领航员。帮我跟进各项任务进展、整理待办与笔记，并在需要我决策时简明直接地提醒我。";
+          const legacyLeader = yield* leaders.createLeader({
+            name: "旧版领航员",
+            role: legacyOrdinaryRole,
+          });
+          const legacyEval = yield* instructions.inspectLeader(legacyLeader, { isPrimary: false });
+          expect(legacyEval.status).toBe("up_to_date");
+          expect(legacyEval.templateId).toBe("custom");
+          expect(resolveEffectiveLeaderRole({ role: legacyOrdinaryRole, isPrimary: false })).toBe(
+            legacyOrdinaryRole,
+          );
+
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            INSERT INTO xtwork_leader_instruction_state (
+              leader_id, template_id, applied_version, base_role_hash, dismissed_version, previous_role_backup, updated_at
+            ) VALUES (
+              ${customLeader.id}, 'assistant', 2, 'legacy-hash', NULL, ${"用户升级前备份的旧设定"}, ${1_700_000_000_000}
+            )
+          `;
+          const withBackup = yield* instructions.inspectLeader(customLeader, { isPrimary: false });
+          expect(withBackup.status).toBe("up_to_date");
+          expect(withBackup.canRevert).toBe(true);
 
           const reverted = yield* instructions.revertUpdate(customLeader.id);
-          expect(reverted.leader.role).toBe(customRole);
+          expect(reverted.leader.role).toBe("用户升级前备份的旧设定");
+          expect(yield* Effect.promise(() => memory.read("role", undefined, customLeader.id))).toBe(
+            "用户升级前备份的旧设定",
+          );
           expect(reverted.instructionUpdate.canRevert).toBe(false);
-          expect(reverted.instructionUpdate.status).toBe("dismissed");
+          expect(reverted.instructionUpdate.status).toBe("up_to_date");
 
           const dismissed = yield* instructions.dismissUpdate(DEFAULT_LEADER_ID);
-          expect(dismissed.status).toBe("dismissed");
-          const evaluatedDismissed = evaluateLeaderInstructionUpdate({
+          expect(dismissed.status).toBe("up_to_date");
+          const evaluatedAfterDismiss = evaluateLeaderInstructionUpdate({
             leader: defaultLeader,
             state: yield* instructions.getState(DEFAULT_LEADER_ID),
+            isPrimary: true,
           });
-          expect(evaluatedDismissed.status).toBe("dismissed");
+          expect(evaluatedAfterDismiss.status).toBe("up_to_date");
         }).pipe(Effect.provide(makeTempSqliteLayer(join(dir, "state.db")))),
       );
     } finally {
@@ -291,12 +377,13 @@ describe("Phase 3: Scheduled task guardrails, circuit breaker, human-only enable
       await Effect.runPromise(
         Effect.gen(function* () {
           const leaders = yield* makeLeaderStore();
-          yield* leaders.ensureDefaultLeader();
+          const memory = new XtworkImMemory(join(dir, "companion"));
           const scheduledTaskGuard = yield* makeScheduledTaskGuard();
-          const leaderInstructions = yield* makeLeaderInstructionService({ leaders });
+          const leaderInstructions = yield* makeLeaderInstructionService({ leaders, memory });
           const imServiceLayer = Layer.succeed(XtworkIm, {
             approvals: new ImApprovals(),
             leaders,
+            memory,
             scheduledTaskGuard,
             leaderInstructions,
             markReplySucceeded: () => {},
@@ -357,20 +444,61 @@ describe("Phase 3: Scheduled task guardrails, circuit breaker, human-only enable
             expect(resetGuard.status).toBe(200);
             expect((resetGuard.json.guard as { circuitOpen: boolean }).circuitOpen).toBe(false);
 
-            const overview = yield* callApi(`leaders/${DEFAULT_LEADER_ID}/overview`, "GET");
-            expect(overview.status).toBe(200);
-            expect((overview.json.instructionUpdate as { status: string }).status).toBe("update_available");
+            const createdChief = yield* callApi("leaders", "POST", {
+              name: "小瞳",
+            });
+            expect(createdChief.status).toBe(200);
+            const chiefLeader = createdChief.json.leader as { id: string; role: string };
+            expect(chiefLeader.role).toBe(DEFAULT_CHIEF_NAVIGATOR_ROLE);
+            expect(yield* Effect.promise(() => memory.read("role", undefined, chiefLeader.id))).toBe(
+              DEFAULT_CHIEF_NAVIGATOR_ROLE,
+            );
 
-            const applied = yield* callApi(`leaders/${DEFAULT_LEADER_ID}/instructions/apply`, "POST", {
-              mode: "replace",
+            const designerTpl = NAVIGATOR_ROLE_TEMPLATES[0]!;
+            const createdDesigner = yield* callApi("leaders", "POST", {
+              name: "设计师",
+              role: designerTpl.prompt,
+            });
+            expect(createdDesigner.status).toBe(200);
+            const designerLeader = createdDesigner.json.leader as { id: string; role: string };
+            expect(designerLeader.role).toBe(designerTpl.prompt);
+            expect(yield* Effect.promise(() => memory.read("role", undefined, designerLeader.id))).toBe(
+              designerTpl.prompt,
+            );
+
+            const listedLeaders = yield* callApi("leaders", "GET");
+            expect(listedLeaders.status).toBe(200);
+            const listedItems = listedLeaders.json.leaders as Array<{
+              leader: { id: string };
+              hasInstructionUpdate: boolean;
+            }>;
+            expect(listedItems.every((item) => item.hasInstructionUpdate === false)).toBe(true);
+
+            const chiefOverview = yield* callApi(`leaders/${chiefLeader.id}/overview`, "GET");
+            expect(chiefOverview.status).toBe(200);
+            expect((chiefOverview.json.instructionUpdate as { status: string; templateId: string }).status).toBe(
+              "up_to_date",
+            );
+            expect((chiefOverview.json.instructionUpdate as { templateId: string }).templateId).toBe(
+              "chief",
+            );
+
+            const designerOverview = yield* callApi(`leaders/${designerLeader.id}/overview`, "GET");
+            expect(designerOverview.status).toBe(200);
+            expect((designerOverview.json.instructionUpdate as { status: string; templateId: string }).status).toBe(
+              "up_to_date",
+            );
+            expect((designerOverview.json.instructionUpdate as { templateId: string }).templateId).toBe(
+              "designer",
+            );
+
+            const appliedNoop = yield* callApi(`leaders/${designerLeader.id}/instructions/apply`, "POST", {
+              mode: "append",
               lang: "zh",
             });
-            expect(applied.status).toBe(200);
-            expect((applied.json.instructionUpdate as { status: string }).status).toBe("up_to_date");
-
-            const reverted = yield* callApi(`leaders/${DEFAULT_LEADER_ID}/instructions/revert`, "POST", {});
-            expect(reverted.status).toBe(200);
-            expect((reverted.json.instructionUpdate as { status: string }).status).toBe("dismissed");
+            expect(appliedNoop.status).toBe(200);
+            expect((appliedNoop.json.leader as { role: string }).role).toBe(designerTpl.prompt);
+            expect((appliedNoop.json.instructionUpdate as { status: string }).status).toBe("up_to_date");
           } finally {
             yield* Effect.promise(() => dispose());
           }
@@ -379,6 +507,150 @@ describe("Phase 3: Scheduled task guardrails, circuit breaker, human-only enable
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("preserves migrated legacy ROLE.md on first primary creation across sidebar and desktop paths, distinguishes explicit user edits, and fails closed on read errors", async () => {
+    const legacyCustomRole = "老用户迁入的自定义总主管职责，绝不可被首次创建默认文案覆盖。";
+
+    const runCase = async (
+      mode: "sidebar-empty" | "desktop-default" | "desktop-explicit-custom" | "read-failure",
+    ) => {
+      const dir = await mkdtemp(join(tmpdir(), `xtwork-legacy-role-${mode}-`));
+      try {
+        const companionDir = join(dir, "companion");
+        await mkdir(companionDir, { recursive: true });
+        await writeFile(join(companionDir, "ROLE.md"), legacyCustomRole, "utf8");
+        const verifyMemory = new XtworkImMemory(companionDir);
+        const memory =
+          mode === "read-failure"
+            ? ({
+                read: async () => {
+                  throw new Error("EACCES: simulated role read error");
+                },
+                write: async (...args: Parameters<XtworkImMemory["write"]>) =>
+                  verifyMemory.write(...args),
+              } as unknown as XtworkImMemory)
+            : new XtworkImMemory(companionDir);
+
+        await Effect.runPromise(
+          Effect.gen(function* () {
+            const leaders = yield* makeLeaderStore();
+            const leaderInstructions = yield* makeLeaderInstructionService({ leaders, memory });
+            const fakeOrchestrator = {
+              getThreadShell: () => Effect.succeed(null),
+              dispatch: () => Effect.void,
+            };
+            const fakeProjects = {
+              ensureScratchProject: Effect.succeed({
+                projectId: ProjectId.make("proj-scratch-legacy"),
+                workspaceRoot: join(dir, "scratch"),
+              }),
+            };
+            const imServiceLayer = Layer.succeed(XtworkIm, {
+              approvals: new ImApprovals(),
+              leaders,
+              memory,
+              leaderInstructions,
+              orchestrator: fakeOrchestrator as never,
+              projects: fakeProjects as never,
+              markReplySucceeded: () => {},
+              hasReplySucceeded: () => false,
+              eventsSince: () => [],
+            });
+            const authLayer = Layer.succeed(EnvironmentAuth, {
+              authenticateHttpRequest: () =>
+                Effect.succeed({
+                  subject: "desktop-bootstrap",
+                  scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+                } as never),
+            } as never);
+            const appLayer = Layer.mergeAll(
+              xtworkImRoute.pipe(Layer.provide(imServiceLayer), Layer.provide(authLayer)),
+              HttpPlatform.layer,
+              Etag.layerWeak,
+            ).pipe(Layer.provideMerge(authLayer), Layer.provide(NodeServices.layer));
+            const { handler, dispose } = HttpRouter.toWebHandler(appLayer);
+            try {
+              const callApi = (path: string, method = "GET", body?: unknown) =>
+                Effect.tryPromise(() =>
+                  handler(
+                    new Request(`http://localhost/api/xtwork/im/${path}`, {
+                      method,
+                      headers: {
+                        Authorization: "Bearer desktop-token",
+                        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+                      },
+                      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+                    }),
+                  ).then(async (res) => ({
+                    status: res.status,
+                    json: (await res.json()) as Record<string, unknown>,
+                  })),
+                );
+
+              if (mode === "sidebar-empty") {
+                const res = yield* callApi("leaders", "POST", { name: "小瞳" });
+                expect(res.status).toBe(200);
+                const created = res.json.leader as { id: string; role: string };
+                expect(created.role).toBe(legacyCustomRole);
+                expect(yield* Effect.promise(() => verifyMemory.read("role", undefined, created.id))).toBe(
+                  legacyCustomRole,
+                );
+                const overview = yield* callApi(`leaders/${created.id}/overview`, "GET");
+                expect(overview.status).toBe(200);
+                expect((overview.json.leader as { role: string }).role).toBe(legacyCustomRole);
+                expect((overview.json.instructionUpdate as { status: string }).status).toBe("up_to_date");
+              } else if (mode === "desktop-default") {
+                const res = yield* callApi("leaders/primary", "POST", {
+                  clientRequestId: "req-legacy-default",
+                  name: "小瞳",
+                  role: DEFAULT_CHIEF_NAVIGATOR_ROLE,
+                });
+                expect(res.status).toBe(200);
+                const created = res.json.leader as { id: string; role: string };
+                expect(created.role).toBe(legacyCustomRole);
+                expect(yield* Effect.promise(() => verifyMemory.read("role", undefined, created.id))).toBe(
+                  legacyCustomRole,
+                );
+              } else if (mode === "desktop-explicit-custom") {
+                const userEdited = "用户主动手写的新总主管职责";
+                const res = yield* callApi("leaders/primary", "POST", {
+                  clientRequestId: "req-legacy-custom",
+                  name: "小瞳",
+                  role: userEdited,
+                });
+                expect(res.status).toBe(200);
+                const created = res.json.leader as { id: string; role: string };
+                expect(created.role).toBe(userEdited);
+                expect(yield* Effect.promise(() => verifyMemory.read("role", undefined, created.id))).toBe(
+                  userEdited,
+                );
+              } else {
+                const res = yield* callApi("leaders/primary", "POST", {
+                  clientRequestId: "req-legacy-read-fail",
+                  name: "小瞳",
+                });
+                expect(res.status).toBe(503);
+                expect(res.json.code).toBe("ROLE_FILE_READ_FAILED");
+                expect(yield* leaders.listLeaders()).toHaveLength(0);
+                expect(
+                  yield* Effect.promise(() => verifyMemory.read("role", undefined, DEFAULT_LEADER_ID)),
+                ).toBe(legacyCustomRole);
+              }
+            } finally {
+              yield* Effect.promise(() => dispose());
+            }
+          }).pipe(Effect.provide(makeTempSqliteLayer(join(dir, "state.db")))),
+        );
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    };
+
+    await runCase("sidebar-empty");
+    await runCase("desktop-default");
+    await runCase("desktop-explicit-custom");
+    await runCase("read-failure");
   });
 
   it("enforces human-only enable gate and 5-failure auto-circuit-breaker directly inside live ScheduledTaskService.layer", async () => {

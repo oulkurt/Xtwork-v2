@@ -29,10 +29,10 @@ import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import "../xtwork/xtworkMotion.css";
 import {
   DEFAULT_IM_DELEGATION_POLICY,
-  LEADER_ROLE_TEMPLATES,
   emitNavigatorsChanged,
   leaderApiRequest,
   leaderRequest,
+  matchNavigatorRoleTemplate,
   navigatorChannelLabel,
   normalizeImPolicy,
   useNavigatorLang,
@@ -41,6 +41,7 @@ import {
   type ImProgressReportMode,
   type LeaderListItem,
   type LeaderOverview,
+  type NavigatorRoleTemplate,
 } from "./leaderTypes";
 import {
   fetchLeaderDirectory,
@@ -61,7 +62,10 @@ import { NavigatorBotAvatar, useNavigatorAvatarPresentation } from "./NavigatorB
 import { NavigatorAvatarEditor } from "./NavigatorAvatarEditor";
 import { LeaderMemoryPanel } from "./LeaderMemoryPanel";
 import { LeaderTaskQueuePanel } from "./LeaderTaskQueuePanel";
-import { LeaderInstructionUpdateCard } from "./LeaderInstructionUpdateCard";
+import {
+  NavigatorRoleTemplatePicker,
+  applyNavigatorRoleTemplateSelection,
+} from "./NavigatorRoleTemplatePicker";
 
 export interface LeaderSupervisoryBarProps {
   readonly threadId: string;
@@ -268,6 +272,7 @@ export function LeaderSupervisoryBar({
   const [drawerMaxHeight, setDrawerMaxHeight] = useState<number | null>(null);
 
   const [draftName, setDraftName] = useState("");
+  const [autoFilledName, setAutoFilledName] = useState<string | null>(null);
   const [draftAvatar, setDraftAvatar] = useState("");
   const [draftRole, setDraftRole] = useState("");
   const [draftDefaultProjectId, setDraftDefaultProjectId] = useState("");
@@ -471,6 +476,7 @@ export function LeaderSupervisoryBar({
           imPolicy: normalizedPolicy,
         };
         setDraftName(overview.leader.name);
+        setAutoFilledName(null);
         setDraftAvatar(overview.leader.avatar);
         setDraftRole(overview.leader.role);
         setDraftDefaultProjectId(overview.leader.defaultProjectId ?? "");
@@ -693,6 +699,7 @@ export function LeaderSupervisoryBar({
       imPolicy: normalizedPolicy,
     };
     setDraftName(leader.name);
+    setAutoFilledName(null);
     setDraftAvatar(leader.avatar);
     setDraftRole(leader.role);
     setDraftDefaultProjectId(leader.defaultProjectId ?? "");
@@ -707,6 +714,7 @@ export function LeaderSupervisoryBar({
 
   function closeConfigPanel() {
     setConfigOpen(false);
+    setAutoFilledName(null);
     setConfirmingArchive(false);
     setPendingConfigExit(null);
     setDiagnosticsFallback("");
@@ -714,6 +722,7 @@ export function LeaderSupervisoryBar({
   }
 
   function resetDraftsToSnapshot() {
+    setAutoFilledName(null);
     const snap = openedSnapshotRef.current;
     if (snap) {
       setDraftName(snap.name);
@@ -1230,13 +1239,6 @@ export function LeaderSupervisoryBar({
         >
           <Settings2Icon className="size-3.5 @[350px]:mr-1" aria-hidden="true" />
           <span className="hidden @[350px]:inline">{isEn ? "Manage" : "管理"}</span>
-          {overview.instructionUpdate?.status === "update_available" ? (
-            <span
-              data-testid="leader-manage-update-dot"
-              className="ml-1 size-1.5 rounded-full bg-primary"
-              aria-hidden="true"
-            />
-          ) : null}
         </Button>
       </div>
     </div>
@@ -1696,7 +1698,10 @@ export function LeaderSupervisoryBar({
             <Input
               id={`leader-name-${leader.id}`}
               value={draftName}
-              onChange={(e) => setDraftName(e.target.value)}
+              onChange={(e) => {
+                setDraftName(e.target.value);
+                setAutoFilledName(null);
+              }}
               placeholder={isEn ? "Name this Navigator" : "给领航员起个名字"}
               required
               className="min-w-0 flex-1"
@@ -1707,6 +1712,7 @@ export function LeaderSupervisoryBar({
               aria-label={isEn ? "Randomize name" : "随机生成名字"}
               title={isEn ? "Randomize name" : "随机生成名字"}
               onClick={() => {
+                setAutoFilledName(null);
                 setDraftName(
                   pickRandomNavigatorName({
                     lang,
@@ -1743,43 +1749,34 @@ export function LeaderSupervisoryBar({
                 : "所有已连接聊天都会使用这份角色介绍；私人背景请写入私有记忆"}
             </span>
           </div>
-          {overview.instructionUpdate ? (
-            <LeaderInstructionUpdateCard
-              leaderId={leader.id}
-              update={overview.instructionUpdate}
-              lang={lang}
-              onRoleUpdated={(nextRole) => {
-                setDraftRole(nextRole);
-                if (openedSnapshotRef.current) {
-                  openedSnapshotRef.current = {
-                    ...openedSnapshotRef.current,
-                    role: nextRole,
-                  };
-                }
-              }}
-              onChanged={() => syncNowRef.current?.()}
-            />
-          ) : null}
           <textarea
             id={`leader-role-${leader.id}`}
-            rows={3}
+            rows={4}
             value={draftRole}
             onChange={(e) => setDraftRole(e.target.value)}
             placeholder={isEn ? "Describe who this Navigator is and what it owns..." : "告诉它它是谁、负责什么..."}
-            className="w-full rounded-xl border border-input bg-background px-3 py-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="w-full rounded-xl border border-input bg-background px-3 py-2 text-xs leading-relaxed text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
           />
-          <div className="flex flex-wrap gap-1.5">
-            {LEADER_ROLE_TEMPLATES.map((tpl) => (
-              <button
-                key={tpl.id}
-                type="button"
-                onClick={() => setDraftRole(isEn ? tpl.promptEn : tpl.prompt)}
-                className="rounded-full border border-border bg-muted/50 px-2.5 py-1 text-[11px] text-foreground transition-colors hover:bg-accent"
-              >
-                {isEn ? tpl.labelEn : tpl.label}
-              </button>
-            ))}
-          </div>
+          <NavigatorRoleTemplatePicker
+            lang={lang}
+            selectedTemplateId={matchNavigatorRoleTemplate(draftRole)?.id ?? null}
+            heading={isEn ? "Quick fill from template" : "从模板快速填充"}
+            testIdPrefix="leader-config-template"
+            onSelect={(tpl: NavigatorRoleTemplate) => {
+              const next = applyNavigatorRoleTemplateSelection({
+                template: tpl,
+                lang,
+                currentName: draftName,
+                currentRole: draftRole,
+                autoFilledName,
+                selectedTemplateId: matchNavigatorRoleTemplate(draftRole)?.id ?? null,
+                allowToggleClear: false,
+              });
+              setDraftName(next.name);
+              setAutoFilledName(next.autoFilledName);
+              setDraftRole(next.role);
+            }}
+          />
         </div>
 
         <div className="min-w-0 space-y-1.5 rounded-xl border border-border/70 bg-muted/25 px-3.5 py-3 text-xs">

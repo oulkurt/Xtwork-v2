@@ -371,6 +371,24 @@ it("displays explicit default all_local notice in PromoteToNavigatorDialog and s
   expect(page.getByTestId("promote-navigator-scope-notice").element().textContent).toContain(
     "全部本地对话",
   );
+  const templateGroup = page.getByTestId("promote-navigator-template-group").element() as HTMLElement;
+  expect(Array.from(templateGroup.querySelectorAll("button")).map((b) => b.textContent?.trim())).toEqual([
+    "设计师",
+    "产品经理",
+    "开发者",
+    "研究员",
+    "运维",
+    "规划师",
+    "评审员",
+  ]);
+  await page.getByTestId("promote-navigator-template-designer").click();
+  expect(submittedBody).toBeNull();
+  expect((page.getByTestId("promote-navigator-name").element() as HTMLInputElement).value).toBe(
+    "设计评审讨论",
+  );
+  expect((page.getByTestId("promote-navigator-role").element() as HTMLTextAreaElement).value).toContain(
+    "你是设计师。",
+  );
   await page.getByTestId("promote-navigator-name").fill("设计评审官");
   await page.getByTestId("promote-navigator-confirm").click();
 
@@ -380,6 +398,9 @@ it("displays explicit default all_local notice in PromoteToNavigatorDialog and s
     name: "设计评审官",
     awarenessScope: { kind: "all_local", projectIds: [] },
   });
+  expect(String((submittedBody as Record<string, unknown> | null)?.role ?? "")).toContain(
+    "你是设计师。",
+  );
 });
 
 it("supports optimistic memory delete Undo/rollback, paused mention inline resume, and LeaderThreadCards expand-all & retry", async () => {

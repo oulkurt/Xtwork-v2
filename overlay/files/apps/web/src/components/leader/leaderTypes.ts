@@ -1,3 +1,12 @@
+import {
+  CHIEF_NAVIGATOR_ROLE_PRESETS,
+  DEFAULT_CHIEF_NAVIGATOR_ROLE,
+  NAVIGATOR_ROLE_TEMPLATES,
+  matchNavigatorRoleTemplate,
+  type ChiefNavigatorRolePreset,
+  type NavigatorRoleTemplate,
+  type NavigatorRoleTemplateId,
+} from "@t3tools/shared/xtworkTeam";
 import { readDesktopPrimaryBearerToken } from "../../environments/primary/desktopAuth";
 import { useClientSettings } from "../../hooks/useSettings";
 import type { RemoteImChannel } from "../settings/remoteImThemes";
@@ -486,56 +495,17 @@ export function navigatorChannelLabel(platform: RemoteImChannel, lang: Navigator
   return platform;
 }
 
-export const LEADER_ROLE_TEMPLATES: readonly {
-  readonly id: string;
-  readonly label: string;
-  readonly labelEn: string;
-  readonly prompt: string;
-  readonly promptEn: string;
-}[] = [
-  {
-    id: "assistant",
-    label: "私人助理",
-    labelEn: "Personal Assistant",
-    prompt: "你是我的日常工作领航员。帮我跟进各项任务进展、整理待办与笔记，并在需要我决策时简明直接地提醒我。",
-    promptEn: "You are my daily work Navigator. Track task progress, organize todos and notes, and flag decisions concisely when my input is needed.",
-  },
-  {
-    id: "group",
-    label: "群聊帮手",
-    labelEn: "Group Helper",
-    prompt: "你在群里负责接单、同步进展和总结讨论。只公开当前群的协作结论，回答简洁清晰。",
-    promptEn: "You handle group requests, sync progress, and summarize discussions. Keep replies concise and limited strictly to the current group context.",
-  },
-  {
-    id: "coding",
-    label: "编程搭档",
-    labelEn: "Coding Partner",
-    prompt: "你是我的技术搭档，协助拆解开发任务、跟踪各分支与测试状态，并重点提示风险和阻塞项。",
-    promptEn: "You are my engineering partner. Break down tasks, track branch and test status, and surface risks or blockers early.",
-  },
-  {
-    id: "translator",
-    label: "翻译",
-    labelEn: "Translator",
-    prompt: "你是双语沟通助手，帮我准确翻译文档、邮件与消息，保持语气自然、术语一致。",
-    promptEn: "You are a bilingual translator. Translate documents, emails, and messages accurately with consistent terminology and natural tone.",
-  },
-  {
-    id: "study",
-    label: "学习搭档",
-    labelEn: "Study Partner",
-    prompt: "你是我的学习搭档，帮我拆解复杂概念、整理知识卡片并制定循序渐进的练习计划。",
-    promptEn: "You are my study partner. Break down complex topics, build structured notes, and create step-by-step practice plans.",
-  },
-  {
-    id: "habit",
-    label: "习惯教练",
-    labelEn: "Habit Coach",
-    prompt: "你是我的习惯教练，帮我跟踪日常目标、复盘卡点并给出可执行的小步调整建议。",
-    promptEn: "You are my habit coach. Track daily goals, review friction points, and suggest small actionable adjustments.",
-  },
-];
+export {
+  CHIEF_NAVIGATOR_ROLE_PRESETS,
+  DEFAULT_CHIEF_NAVIGATOR_ROLE,
+  NAVIGATOR_ROLE_TEMPLATES,
+  matchNavigatorRoleTemplate,
+  type ChiefNavigatorRolePreset,
+  type NavigatorRoleTemplate,
+  type NavigatorRoleTemplateId,
+};
+
+export const LEADER_ROLE_TEMPLATES: readonly NavigatorRoleTemplate[] = NAVIGATOR_ROLE_TEMPLATES;
 
 export type LeaderApiError = Error & {
   readonly status: number;

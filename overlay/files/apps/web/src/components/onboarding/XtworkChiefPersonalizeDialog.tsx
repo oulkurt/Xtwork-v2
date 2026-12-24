@@ -1,3 +1,7 @@
+import {
+  CHIEF_NAVIGATOR_ROLE_PRESETS,
+  type ChiefNavigatorRolePreset,
+} from "@t3tools/shared/xtworkTeam";
 import { AlertCircleIcon, DicesIcon, Loader2Icon, RefreshCwIcon } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { useNavigatorLang } from "../leader/leaderTypes";
@@ -20,37 +24,9 @@ import {
 } from "../ui/dialog";
 import "../xtwork/xtworkMotion.css";
 
-export interface ChiefRolePreset {
-  readonly id: string;
-  readonly labelZh: string;
-  readonly labelEn: string;
-  readonly roleZh: string;
-  readonly roleEn: string;
-}
+export type ChiefRolePreset = ChiefNavigatorRolePreset;
 
-export const CHIEF_ROLE_PRESETS: readonly ChiefRolePreset[] = [
-  {
-    id: "chief",
-    labelZh: "总协调",
-    labelEn: "Chief Coordinator",
-    roleZh: "帮我安排工作、跟进进度、汇总结果",
-    roleEn: "Help me plan work, track progress, and summarize results",
-  },
-  {
-    id: "engineering",
-    labelZh: "研发主管",
-    labelEn: "Engineering Lead",
-    roleZh: "帮我拆解研发任务、跟进代码与测试进展、汇总结论",
-    roleEn: "Break down engineering tasks, track code and test progress, and summarize outcomes",
-  },
-  {
-    id: "assistant",
-    labelZh: "日常助理",
-    labelEn: "Daily Assistant",
-    roleZh: "帮我安排日常工作、整理待办与资料、及时提醒关键决策",
-    roleEn: "Organize daily work, maintain todos and notes, and surface key decisions promptly",
-  },
-];
+export const CHIEF_ROLE_PRESETS: readonly ChiefRolePreset[] = CHIEF_NAVIGATOR_ROLE_PRESETS;
 
 export interface ChiefProfileDraft {
   readonly name: string;
@@ -247,16 +223,12 @@ export function XtworkChiefPersonalizeDialog({
               <textarea
                 id="chief-onboarding-role"
                 data-testid="chief-onboarding-role"
-                rows={2}
+                rows={4}
                 value={role}
                 disabled={saving}
                 onChange={(event) => setRole(event.target.value)}
-                placeholder={
-                  isEn
-                    ? "Help me plan work, track progress, and summarize results"
-                    : "帮我安排工作、跟进进度、汇总结果"
-                }
-                className="w-full resize-none rounded-lg border border-input bg-background px-3 py-2 text-xs leading-relaxed text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                placeholder={CHIEF_ROLE_PRESETS[0]!.roleZh}
+                className="w-full resize-y rounded-lg border border-input bg-background px-3 py-2 text-xs leading-relaxed text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
               />
               <div className="flex flex-wrap gap-1.5 pt-0.5">
                 {CHIEF_ROLE_PRESETS.map((preset) => {
