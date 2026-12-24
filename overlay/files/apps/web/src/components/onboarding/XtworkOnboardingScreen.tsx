@@ -1407,9 +1407,13 @@ export function XtworkOnboardingScreen({
                   className="xt-onb-status-banner"
                 >
                   <span className="xtwork-cjk-prose min-w-0 flex-1">
-                    {isEn
-                      ? "Multiple models are available. Choose one before sending."
-                      : "当前有多个可用模型，请先选择发送目标，输入内容已保留。"}
+                    {resolvedModels.options.length > 1
+                      ? isEn
+                        ? "Multiple models are available. Choose one before sending."
+                        : "当前有多个可用模型，请先选择发送目标，输入内容已保留。"
+                      : isEn
+                        ? "Choose a model before sending. Your draft is kept."
+                        : "请先在模型列表中选择发送目标，输入内容已保留。"}
                   </span>
                 </div>
               ) : null}
@@ -1508,6 +1512,9 @@ export function XtworkOnboardingScreen({
         onRefreshProviders={refreshOnboardingProviders}
         onSelectModel={handleSelectOnboardingModel}
         onCompanyCompleted={() => {
+          if (!draftModelSelection) {
+            setSelectionPrompted(true);
+          }
           setA11yAnnouncement(
             isEn
               ? "Company models verified. Your draft is unchanged and ready to choose a model."

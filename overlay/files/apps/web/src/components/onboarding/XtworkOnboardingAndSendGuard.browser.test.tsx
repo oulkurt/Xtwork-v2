@@ -1299,7 +1299,9 @@ it("shows WeCom badge only after explicit company choice and returns focus to co
       jsonResponse({ state: signedInReadyState, models: [{ id: "mix", name: "混合", enabled: true }] }),
     );
     await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
-    await expect.element(page.getByTestId("onboarding-send-btn")).toBeVisible();
+    await expect.element(page.getByTestId("onboarding-model-picker-btn")).toBeVisible();
+    await expect.element(page.getByTestId("onboarding-send-btn")).not.toBeInTheDocument();
+    await expect.element(page.getByTestId("onboarding-model-required-notice")).toBeVisible();
     await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue(
       "连好模型后再决定发不发",
     );
@@ -1316,6 +1318,18 @@ it("shows WeCom badge only after explicit company choice and returns focus to co
     await expect
       .poll(() => document.querySelector('[data-testid="onboarding-a11y-status"]')?.textContent ?? "")
       .toContain("公司模型验证通过");
+    expect(peekOnboardingHandoffSend()).toBeNull();
+
+    await userEvent.keyboard("{Enter}");
+    await expect
+      .element(page.getByTestId("onboarding-model-option-xiaotong-work-team/mix"))
+      .toBeVisible();
+    expect(peekOnboardingHandoffSend()).toBeNull();
+    await page.getByTestId("onboarding-model-option-xiaotong-work-team/mix").click();
+    await expect.element(page.getByTestId("onboarding-send-btn")).toBeVisible();
+    await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue(
+      "连好模型后再决定发不发",
+    );
     expect(peekOnboardingHandoffSend()).toBeNull();
   }
 
@@ -5475,4 +5489,211 @@ it("preserves server-retained role on initial primary leader creation unless use
     await expect.element(page.getByTestId("workspace-role-edited")).toBeVisible();
     expect(patchBodies).toEqual([{ role: "用户主动修改后的职责" }]);
   }
+});
+
+it("never auto-selects company models from gateway default or sole candidate in initial or reopened onboarding while preserving explicit selections and drafts", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  const piInstanceId = ProviderInstanceId.make("xtworkPi");
+  const companyChannel = {
+    id: "xiaotong-work-team",
+    name: "公司团队",
+    provider: "company-team",
+    baseUrl: "",
+    enabled: true,
+    hasCredentials: true,
+    isTeamChannel: true,
+    mixEnabled: false,
+    immutableFields: [],
+    createdAt: 1,
+    updatedAt: 1,
+    models: [{ id: "deepseek-flash", name: "DeepSeek Flash", enabled: true }],
+  };
+  const personalChannel = {
+    id: "personal-a",
+    name: "我的渠道",
+    provider: "openai",
+    baseUrl: "https://api.example.com/v1",
+    enabled: true,
+    hasCredentials: true,
+    isTeamChannel: false,
+    mixEnabled: false,
+    immutableFields: [],
+    createdAt: 1,
+    updatedAt: 1,
+    models: [{ id: "gpt-4o", name: "GPT-4o", enabled: true }],
+  };
+  const verifiedMember = { subject: "u1", userId: 1, name: "Mizu", username: "mizu" };
+
+  const bothProvider = makePiProvider(
+    [
+      {
+        slug: "xiaotong-work-team/deepseek-flash",
+        name: "DeepSeek Flash",
+        subProvider: "xiaotong-work-team",
+        isCustom: false,
+        capabilities: null,
+      },
+      {
+        slug: "personal-a/gpt-4o",
+        name: "GPT-4o",
+        subProvider: "personal-a",
+        isCustom: false,
+        capabilities: null,
+      },
+    ],
+    "ready",
+  );
+  const entries = providerInstanceEntriesFor(
+    [bothProvider],
+    {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        ...DEFAULT_SERVER_SETTINGS.providerInstances,
+        [piInstanceId]: {
+          driver: ProviderDriverKind.make("pi"),
+          enabled: true,
+          config: {},
+        },
+      },
+    },
+    null,
+  );
+
+  const companyDefaultWithPersonalState = {
+    catalogVersion: "test",
+    catalog: [],
+    channels: [companyChannel, personalChannel],
+    companyAccess: { eligible: true, revision: 1 },
+    companyAuth: { phase: "signed-in" as const, revision: 2, member: verifiedMember },
+    oauthSessions: [],
+    defaultModelSlug: "xiaotong-work-team/deepseek-flash",
+    enabledModelCount: 2,
+    zeroChannelState: false,
+  };
+  const bothOptions = resolveOnboardingModelOptions({
+    channelsState: companyDefaultWithPersonalState,
+    providerEntries: entries,
+    isPrimaryDesktop: true,
+    isEn: false,
+  });
+  const implicitBoth = resolveOnboardingModelSelection({
+    options: bothOptions,
+    channelsState: companyDefaultWithPersonalState,
+    providerEntries: entries,
+    draftSelection: null,
+    isPrimaryDesktop: true,
+    isEn: false,
+  });
+  expect(implicitBoth.canSend).toBe(false);
+  expect(implicitBoth.modelSelectionRequired).toBe(true);
+  expect(implicitBoth.selectedModelSelection).toBeNull();
+
+  const soleCompanyNoDefaultState = {
+    ...companyDefaultWithPersonalState,
+    channels: [companyChannel],
+    defaultModelSlug: null,
+    enabledModelCount: 1,
+  };
+  const soleCompanyOptions = resolveOnboardingModelOptions({
+    channelsState: soleCompanyNoDefaultState,
+    providerEntries: entries,
+    isPrimaryDesktop: true,
+    isEn: false,
+  });
+  const implicitSoleCompany = resolveOnboardingModelSelection({
+    options: soleCompanyOptions,
+    channelsState: soleCompanyNoDefaultState,
+    providerEntries: entries,
+    draftSelection: null,
+    isPrimaryDesktop: true,
+    isEn: false,
+  });
+  expect(implicitSoleCompany.canSend).toBe(false);
+  expect(implicitSoleCompany.modelSelectionRequired).toBe(true);
+  expect(implicitSoleCompany.selectedModelSelection).toBeNull();
+
+  const explicitCompany = resolveOnboardingModelSelection({
+    options: soleCompanyOptions,
+    channelsState: soleCompanyNoDefaultState,
+    providerEntries: entries,
+    draftSelection: { instanceId: piInstanceId, model: "xiaotong-work-team/deepseek-flash" },
+    isPrimaryDesktop: true,
+    isEn: false,
+  });
+  expect(explicitCompany.canSend).toBe(true);
+  expect(explicitCompany.selectedModelSelection).toEqual({
+    instanceId: piInstanceId,
+    model: "xiaotong-work-team/deepseek-flash",
+  });
+
+  const chiefThreadId = ThreadId.make("xtwork-leader-personal-chief");
+  const chiefRef = scopeThreadRef(testEnv.primaryEnvironmentId!, chiefThreadId);
+  useComposerDraftStore.getState().setModelSelection(
+    chiefRef,
+    { instanceId: piInstanceId, model: "personal-a/gpt-4o" },
+    { explicit: true },
+  );
+
+  setBuiltInPiModels([
+    ["xiaotong-work-team/deepseek-flash", "DeepSeek Flash"],
+    ["personal-a/gpt-4o", "GPT-4o"],
+  ]);
+  setLeaderDirectorySnapshot([makeLeader("leader-default", "小瞳", chiefThreadId)]);
+  setPrimaryLeaderState({ primaryLeaderId: "leader-default", onboardingRequired: false });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/channels/state")) {
+        return Promise.resolve(jsonResponse(companyDefaultWithPersonalState));
+      }
+      return Promise.resolve(jsonResponse({}));
+    }),
+  );
+
+  await using _reopenScreen = await render(
+    <ToastProvider>
+      <TooltipProvider>
+        <SidebarProvider>
+          <XtworkHelpMenu />
+          <XtworkOnboardingHosts />
+        </SidebarProvider>
+      </TooltipProvider>
+    </ToastProvider>,
+    { router: "/" },
+  );
+
+  await page.getByTestId("sidebar-help-menu-trigger").click();
+  await page.getByTestId("help-reopen-onboarding-item").click();
+  await expect.element(page.getByTestId("reopened-onboarding-dialog")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-model-picker-btn")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-send-btn")).not.toBeInTheDocument();
+
+  await page.getByTestId("onboarding-composer-input").fill("只用我选的模型发送");
+  await userEvent.keyboard("{Enter}");
+
+  await expect.element(page.getByTestId("reopened-onboarding-dialog")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-model-required-notice")).toBeVisible();
+  expect(peekOnboardingHandoffSend()).toBeNull();
+  expect(
+    useComposerDraftStore.getState().getComposerDraft(chiefRef)?.modelSelectionByProvider[
+      piInstanceId
+    ]?.model,
+  ).toBe("personal-a/gpt-4o");
+  await expect
+    .element(page.getByTestId("onboarding-composer-input"))
+    .toHaveValue("只用我选的模型发送");
+
+  await page.getByTestId("onboarding-model-option-personal-a/gpt-4o").click();
+  await expect.element(page.getByTestId("onboarding-send-btn")).toBeVisible();
+  await page.getByTestId("onboarding-send-btn").click();
+  await expect.element(page.getByTestId("reopened-onboarding-dialog")).not.toBeInTheDocument();
+  expect(peekOnboardingHandoffSend()?.expectedModelSelection).toEqual({
+    instanceId: piInstanceId,
+    model: "personal-a/gpt-4o",
+  });
 });

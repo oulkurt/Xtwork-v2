@@ -479,7 +479,7 @@ index 06bb36a3..4d12fc38 100644
  import { deriveProviderInstanceEntries } from "../../providerInstances";
  import { ProviderModelPicker } from "./ProviderModelPicker";
  
-@@ -343,3 +346,186 @@ it("keeps the touch keyboard down while choosing a provider", async () => {
+@@ -343,3 +346,191 @@ it("keeps the touch keyboard down while choosing a provider", async () => {
    await expect.element(page.getByRole("option", { name: /Claude model/ })).toBeVisible();
    await expect.element(search).not.toHaveFocus();
  });
@@ -625,46 +625,51 @@ index 06bb36a3..4d12fc38 100644
 +  ]);
 +  const picked: Array<readonly [string, string]> = [];
 +
-+  await using emptyScreen = await render(
-+    <ProviderModelPicker
-+      environmentId={null}
-+      activeInstanceId={piId}
-+      model=""
-+      lockedProvider={null}
-+      instanceEntries={deriveProviderInstanceEntries([unconfiguredPi])}
-+      modelOptionsByInstance={new Map([[piId, []]])}
-+      keybindings={keybindings}
-+      onInstanceModelChange={(instanceId, model) => picked.push([instanceId, model])}
-+    />,
-+  );
-+  await emptyScreen.getByRole("button", { name: "Choose model" }).click();
-+  await expect.element(page.getByPlaceholder("Search models...")).toBeVisible();
-+  expect(page.getByRole("option").elements()).toHaveLength(0);
-+  const unconfiguredNotice = document.querySelector('[data-model-picker-notice-kind="unconfigured"]');
-+  expect(unconfiguredNotice).not.toBeNull();
-+  const jumpModifier = navigator.platform.includes("Mac") ? "Meta" : "Control";
-+  await userEvent.keyboard(`{${jumpModifier}>}1{/${jumpModifier}}`);
-+  expect(picked).toEqual([]);
-+  await userEvent.keyboard("{Escape}");
++  {
++    await using emptyScreen = await render(
++      <ProviderModelPicker
++        environmentId={null}
++        activeInstanceId={piId}
++        model=""
++        lockedProvider={null}
++        instanceEntries={deriveProviderInstanceEntries([unconfiguredPi])}
++        modelOptionsByInstance={new Map([[piId, []]])}
++        keybindings={keybindings}
++        onInstanceModelChange={(instanceId, model) => picked.push([instanceId, model])}
++      />,
++    );
++    await emptyScreen.getByRole("button", { name: "Choose model" }).click();
++    await expect.element(page.getByPlaceholder("Search models...")).toBeVisible();
++    expect(page.getByRole("option").elements()).toHaveLength(0);
++    const unconfiguredNotice = document.querySelector('[data-model-picker-notice-kind="unconfigured"]');
++    expect(unconfiguredNotice).not.toBeNull();
++    const jumpModifier = navigator.platform.includes("Mac") ? "Meta" : "Control";
++    await userEvent.keyboard(`{${jumpModifier}>}1{/${jumpModifier}}`);
++    expect(picked).toEqual([]);
++    await userEvent.keyboard("{Escape}");
++    await expect.element(page.getByPlaceholder("Search models...")).not.toBeInTheDocument();
++  }
 +
-+  await using errorScreen = await render(
-+    <ProviderModelPicker
-+      environmentId={null}
-+      activeInstanceId={piId}
-+      model=""
-+      lockedProvider={null}
-+      instanceEntries={deriveProviderInstanceEntries([discoveryFailedPi])}
-+      modelOptionsByInstance={new Map([[piId, []]])}
-+      keybindings={keybindings}
-+      onInstanceModelChange={(instanceId, model) => picked.push([instanceId, model])}
-+    />,
-+  );
-+  await errorScreen.getByRole("button", { name: "Choose model" }).click();
-+  await expect.element(page.getByPlaceholder("Search models...")).toBeVisible();
-+  expect(page.getByRole("option").elements()).toHaveLength(0);
-+  const errorNotice = document.querySelector('[data-model-picker-notice-kind="discovery-error"]');
-+  expect(errorNotice).not.toBeNull();
-+  expect(errorNotice?.getAttribute("role")).toBe("alert");
++  {
++    await using errorScreen = await render(
++      <ProviderModelPicker
++        environmentId={null}
++        activeInstanceId={piId}
++        model=""
++        lockedProvider={null}
++        instanceEntries={deriveProviderInstanceEntries([discoveryFailedPi])}
++        modelOptionsByInstance={new Map([[piId, []]])}
++        keybindings={keybindings}
++        onInstanceModelChange={(instanceId, model) => picked.push([instanceId, model])}
++      />,
++    );
++    await errorScreen.getByRole("button", { name: "Choose model" }).click();
++    await expect.element(page.getByPlaceholder("Search models...")).toBeVisible();
++    expect(page.getByRole("option").elements()).toHaveLength(0);
++    const errorNotice = document.querySelector('[data-model-picker-notice-kind="discovery-error"]');
++    expect(errorNotice).not.toBeNull();
++    expect(errorNotice?.getAttribute("role")).toBe("alert");
++  }
 +});
 diff --git a/apps/web/src/components/chat/ProviderModelPicker.tsx b/apps/web/src/components/chat/ProviderModelPicker.tsx
 --- a/apps/web/src/components/chat/ProviderModelPicker.tsx

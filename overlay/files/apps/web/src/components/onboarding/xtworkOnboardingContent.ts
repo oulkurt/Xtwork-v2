@@ -1,7 +1,7 @@
 import { type ModelSelection, type ProviderInstanceId } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
 import { BUILT_IN_ASSISTANT_ID } from "../../desktopFeatureVisibility";
-import type { ProviderInstanceEntry } from "../../providerInstances";
+import { isCompanyChannelModel, type ProviderInstanceEntry } from "../../providerInstances";
 import { companyChannel, companyModelGranted, hasCompanyAccess } from "../chat/companyBadge";
 import { evaluateModelReadiness, isPersonalMixModelAvailable } from "../chat/xtworkModelReadiness";
 import type { ModelChannelsStateView } from "../settings/XtworkModelChannelsSettings";
@@ -290,6 +290,18 @@ export function resolveOnboardingModelOptions(input: {
   return options;
 }
 
+function isCompanyOnboardingModel(
+  slug: string,
+  channelsState: ModelChannelsStateView | null,
+): boolean {
+  if (isCompanyChannelModel({ slug })) return true;
+  const channelId = slug.split("/")[0];
+  if (!channelId || !channelsState) return false;
+  return channelsState.channels.some(
+    (channel) => channel.id === channelId && channel.isTeamChannel,
+  );
+}
+
 export function resolveOnboardingModelSelection(input: {
   readonly options: readonly OnboardingModelOption[];
   readonly channelsState: ModelChannelsStateView | null;
@@ -416,6 +428,16 @@ export function resolveOnboardingModelSelection(input: {
         )
       : undefined;
     if (defaultMatched) {
+      if (isCompanyOnboardingModel(defaultMatched.model, channelsState)) {
+        return {
+          options,
+          selectedOption: null,
+          selectedModelSelection: null,
+          selectedModelUnavailable: false,
+          modelSelectionRequired: true,
+          canSend: false,
+        };
+      }
       return verifyReadyOption(defaultMatched);
     }
     return {
@@ -441,7 +463,23 @@ export function resolveOnboardingModelSelection(input: {
     };
   }
 
-  return verifyReadyOption(options[0]!);
+  const onlyOption = options[0]!;
+  if (
+    builtInPiEntry !== undefined &&
+    onlyOption.instanceId === builtInPiEntry.instanceId &&
+    isCompanyOnboardingModel(onlyOption.model, channelsState)
+  ) {
+    return {
+      options,
+      selectedOption: null,
+      selectedModelSelection: null,
+      selectedModelUnavailable: false,
+      modelSelectionRequired: true,
+      canSend: false,
+    };
+  }
+
+  return verifyReadyOption(onlyOption);
 }
 
 function resolveReadyChannelLabel(state: ModelChannelsStateView, isEn: boolean): string {

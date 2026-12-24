@@ -42,7 +42,7 @@ function makeProvider(overrides: {
   readonly status?: "ready" | "warning" | "error" | "disabled";
   readonly authStatus?: "authenticated" | "unauthenticated" | "unknown";
   readonly supportedRuntimeModes?: ReadonlyArray<RuntimeMode>;
-  readonly models?: ReadonlyArray<{ readonly slug: string; readonly name: string }>;
+  readonly models?: ReadonlyArray<{ readonly slug: string; readonly name: string; readonly isCustom?: boolean }>;
 }): ServerProvider {
   return {
     instanceId: ProviderInstanceId.make(overrides.instanceId),
@@ -63,7 +63,7 @@ function makeProvider(overrides: {
     models: (overrides.models ?? [{ slug: "xtwork/standard", name: "Standard" }]).map((m) => ({
       slug: m.slug,
       name: m.name,
-      isCustom: false,
+      isCustom: m.isCustom ?? false,
       capabilities: null,
     })),
     slashCommands: [],
@@ -538,6 +538,178 @@ describe("primary local navigator runtimeMode defaults and fail-closed boundarie
         const opened = await callApi("POST", `leaders/${id}/open-thread`, {});
         expect(opened.status).toBe(200);
         expect(createdThreads[0]?.modelSelection).toEqual({
+          instanceId: PI_INSTANCE_ID,
+          model: PI_INHERIT_MODEL,
+        });
+      },
+    );
+  });
+
+  it("filters hidden models from project/global defaults and fallback candidates on new and reset navigators without implicitly selecting company models", async () => {
+    const projectId = ProjectId.make("proj-hidden-default");
+    const customProjectId = ProjectId.make("proj-custom-hidden");
+
+    await withPrimaryLeaderHarness(
+      {
+        settings: {
+          defaultModelSelection: {
+            instanceId: PI_INSTANCE_ID,
+            model: "personal-a/model-a",
+          },
+          projectSettingsOverrides: {
+            [projectId]: {
+              defaultModelSelection: {
+                instanceId: PI_INSTANCE_ID,
+                model: "personal-a/model-a",
+              },
+            },
+            [customProjectId]: {
+              defaultModelSelection: {
+                instanceId: PI_INSTANCE_ID,
+                model: "personal-a/custom-c",
+              },
+            },
+          },
+          providerInstances: {
+            [PI_INSTANCE_ID]: {
+              driver: PI_DRIVER,
+              enabled: true,
+              config: {
+                customModels: ["personal-a/custom-c"],
+              },
+            },
+          },
+          providerModelPreferences: {
+            [PI_INSTANCE_ID]: {
+              hiddenModels: ["personal-a/model-a", "personal-a/custom-c"],
+              modelOrder: [],
+            },
+          },
+        },
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            isBuiltInAssistant: true,
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+            models: [
+              { slug: "personal-a/model-a", name: "Model A" },
+              { slug: "personal-a/model-b", name: "Model B" },
+              { slug: "personal-a/custom-c", name: "Custom C", isCustom: true },
+              { slug: "xiaotong-work-team/deepseek-flash", name: "DeepSeek Flash" },
+            ],
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const created = await callApi("POST", "leaders", {
+          name: "隐藏默认测试",
+          defaultProjectId: projectId,
+        });
+        expect(created.status).toBe(200);
+        const leaderId = String((created.json.leader as { readonly id: string }).id);
+
+        const opened = await callApi("POST", `leaders/${leaderId}/open-thread`, {});
+        expect(opened.status).toBe(200);
+        expect(createdThreads[0]?.modelSelection).toEqual({
+          instanceId: PI_INSTANCE_ID,
+          model: "personal-a/model-b",
+        });
+
+        const reopened = await callApi("POST", `leaders/${leaderId}/open-thread`, {});
+        expect(reopened.status).toBe(200);
+        expect(reopened.json.threadId).toBe(opened.json.threadId);
+        expect(createdThreads).toHaveLength(1);
+
+        const reset = await callApi("POST", `leaders/${leaderId}/reset-session`, {});
+        expect(reset.status).toBe(200);
+        expect(createdThreads[1]?.modelSelection).toEqual({
+          instanceId: PI_INSTANCE_ID,
+          model: "personal-a/model-b",
+        });
+
+        const customLeader = await callApi("POST", "leaders", {
+          name: "自定义可见测试",
+          defaultProjectId: customProjectId,
+        });
+        expect(customLeader.status).toBe(200);
+        const customLeaderId = String((customLeader.json.leader as { readonly id: string }).id);
+        const openedCustom = await callApi("POST", `leaders/${customLeaderId}/open-thread`, {});
+        expect(openedCustom.status).toBe(200);
+        expect(createdThreads[2]?.modelSelection).toEqual({
+          instanceId: PI_INSTANCE_ID,
+          model: "personal-a/custom-c",
+        });
+      },
+    );
+
+    await withPrimaryLeaderHarness(
+      {
+        settings: {
+          defaultModelSelection: {
+            instanceId: PI_INSTANCE_ID,
+            model: "personal-a/model-a",
+          },
+          projectSettingsOverrides: {
+            [projectId]: {
+              defaultModelSelection: {
+                instanceId: PI_INSTANCE_ID,
+                model: "personal-a/model-a",
+              },
+            },
+          },
+          providerModelPreferences: {
+            [PI_INSTANCE_ID]: {
+              hiddenModels: ["personal-a/model-a"],
+              modelOrder: [],
+            },
+          },
+        },
+        providers: [
+          makeProvider({
+            instanceId: PI_INSTANCE_ID,
+            driver: PI_DRIVER,
+            isBuiltInAssistant: true,
+            supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
+            models: [
+              { slug: "personal-a/model-a", name: "Model A" },
+              { slug: "xiaotong-work-team/deepseek-flash", name: "DeepSeek Flash" },
+            ],
+          }),
+        ],
+      },
+      async ({ callApi, createdThreads }) => {
+        const explicitChief = await callApi("POST", "leaders/primary", {
+          clientRequestId: "req-explicit-company-with-hidden-personal",
+          name: "小瞳",
+          modelSelection: {
+            instanceId: PI_INSTANCE_ID,
+            model: "xiaotong-work-team/deepseek-flash",
+          },
+        });
+        expect(explicitChief.status).toBe(200);
+        expect(createdThreads[0]?.modelSelection).toEqual({
+          instanceId: PI_INSTANCE_ID,
+          model: "xiaotong-work-team/deepseek-flash",
+        });
+
+        const created = await callApi("POST", "leaders", {
+          name: "仅剩公司模型",
+          defaultProjectId: projectId,
+        });
+        expect(created.status).toBe(200);
+        const leaderId = String((created.json.leader as { readonly id: string }).id);
+
+        const opened = await callApi("POST", `leaders/${leaderId}/open-thread`, {});
+        expect(opened.status).toBe(200);
+        expect(createdThreads[1]?.modelSelection).toEqual({
+          instanceId: PI_INSTANCE_ID,
+          model: PI_INHERIT_MODEL,
+        });
+
+        const reset = await callApi("POST", `leaders/${leaderId}/reset-session`, {});
+        expect(reset.status).toBe(200);
+        expect(createdThreads[2]?.modelSelection).toEqual({
           instanceId: PI_INSTANCE_ID,
           model: PI_INHERIT_MODEL,
         });

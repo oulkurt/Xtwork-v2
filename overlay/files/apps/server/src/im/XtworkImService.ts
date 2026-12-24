@@ -7,6 +7,7 @@ import {
   MessageId,
   ModelSelection,
   ProjectId,
+  type ProviderInstanceId,
   ProviderInteractionMode,
   resolveDefaultRuntimeModeForAgent,
   resolveProviderInstanceEnabled,
@@ -17,6 +18,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { PI_SUPPORTED_RUNTIME_MODES } from "@t3tools/provider-pi/server";
+import { readCustomModelEntries } from "@t3tools/shared/model";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { DEFAULT_CHIEF_NAVIGATOR_ROLE } from "@t3tools/shared/xtworkTeam";
 import * as ByteSize from "effect/ByteSize";
@@ -1599,6 +1601,21 @@ const isUsableProviderForFreshThread = (
   return provider.status === "ready";
 };
 
+const isHiddenCatalogModel = (
+  instanceId: ProviderInstanceId,
+  slug: string,
+  settings: ServerSettings | undefined,
+  isCustom?: boolean,
+): boolean => {
+  if (isCustom === true) return false;
+  const hiddenModels = settings?.providerModelPreferences?.[instanceId]?.hiddenModels;
+  if (!hiddenModels || !hiddenModels.includes(slug)) return false;
+  const config = settings?.providerInstances[instanceId]?.config as
+    | { customModels?: unknown }
+    | undefined;
+  return !readCustomModelEntries(config?.customModels).some((entry) => entry.slug === slug);
+};
+
 const isVerifiedSelectionInCatalog = (
   selection: ModelSelection | null | undefined,
   providers: ReadonlyArray<ServerProvider> | undefined,
@@ -1615,6 +1632,9 @@ const isVerifiedSelectionInCatalog = (
   if (isPi && slug === PI_INHERIT_MODEL) return false;
   const matched = provider.models.find((item) => item.slug === slug);
   if (!matched) return false;
+  if (isHiddenCatalogModel(provider.instanceId, slug, settings, matched.isCustom)) {
+    return false;
+  }
   if (
     provider.instanceId === PI_INSTANCE_ID &&
     slug.startsWith(COMPANY_CHANNEL_PREFIX) &&
@@ -1635,7 +1655,10 @@ const pickSafeBuiltInPiFallbackModel = (
     return UNSELECTED_PI_MODEL_SELECTION;
   }
   const realModels = piProvider.models.filter((item) => item.slug !== PI_INHERIT_MODEL);
-  const personalModel = realModels.find(
+  const visibleModels = realModels.filter(
+    (item) => !isHiddenCatalogModel(PI_INSTANCE_ID, item.slug, settings, item.isCustom),
+  );
+  const personalModel = visibleModels.find(
     (item) =>
       !item.isCustom &&
       !item.slug.startsWith(COMPANY_CHANNEL_PREFIX) &&
@@ -1649,7 +1672,7 @@ const pickSafeBuiltInPiFallbackModel = (
   );
   if (
     !hasCompanyModel &&
-    realModels.some((item) => item.slug === LEGACY_STANDARD_MODEL_SLUG)
+    visibleModels.some((item) => item.slug === LEGACY_STANDARD_MODEL_SLUG)
   ) {
     return { instanceId: PI_INSTANCE_ID, model: LEGACY_STANDARD_MODEL_SLUG };
   }
@@ -1697,16 +1720,20 @@ const resolveFreshLeaderThreadModelSelection = Effect.fnUntraced(function* (
 
   const candidateSelections: Array<ModelSelection | null | undefined> = [];
   if (settings) {
+    const pushProjectCandidate = (projectId: ProjectId) => {
+      const override = settings.projectSettingsOverrides[projectId];
+      const selection = override?.defaultModelSelection;
+      if (!selection) return;
+      if (override.providerInstances?.[selection.instanceId]?.enabled === false) {
+        return;
+      }
+      candidateSelections.push(selection);
+    };
     if (leader.defaultProjectId) {
-      candidateSelections.push(
-        settings.projectSettingsOverrides[ProjectId.make(leader.defaultProjectId)]
-          ?.defaultModelSelection,
-      );
+      pushProjectCandidate(ProjectId.make(leader.defaultProjectId));
     }
     if (scratchProjectId) {
-      candidateSelections.push(
-        settings.projectSettingsOverrides[scratchProjectId]?.defaultModelSelection,
-      );
+      pushProjectCandidate(scratchProjectId);
     }
     candidateSelections.push(settings.defaultModelSelection);
   }
