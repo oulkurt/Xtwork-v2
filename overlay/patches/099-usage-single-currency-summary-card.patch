@@ -1,0 +1,53 @@
+diff --git a/apps/web/src/components/usage/UsagePage.tsx b/apps/web/src/components/usage/UsagePage.tsx
+index 7618afc5..1bec359e 100644
+--- a/apps/web/src/components/usage/UsagePage.tsx
++++ b/apps/web/src/components/usage/UsagePage.tsx
+@@ -499,7 +499,6 @@ export function UsagePage() {
+                 selectedEnvironments={selectedEnvironments}
+                 hiddenProviders={hiddenProviders}
+                 refreshingUsage={isRefreshing}
+-                cnyPerUsd={cnyPerUsd}
+                 onRateChange={(rate) => updatePreferences({ cnyPerUsd: rate })}
+                 showChatGptSharing={showChatGptSharing}
+                 onSelectModel={selectUsageModel}
+@@ -549,7 +548,6 @@ function UsageOverview({
+   hiddenProviders,
+   refreshingUsage,
+   showChatGptSharing,
+-  cnyPerUsd,
+   onRateChange,
+   onSelectModel,
+ }: {
+@@ -560,7 +558,6 @@ function UsageOverview({
+   readonly hours: readonly string[];
+   readonly showingKept: boolean;
+   readonly metric: UsageMetric;
+-  readonly cnyPerUsd: number;
+   readonly onRateChange: (rate: number) => void;
+   readonly selectedEnvironments: readonly EnvironmentUsageStatus[];
+   readonly hiddenProviders: ReadonlySet<UsageProviderKind>;
+@@ -623,7 +620,6 @@ function UsageOverview({
+         merged={merged}
+         unpricedLabel={unpricedLabel}
+         loading={loadingPartial}
+-        cnyPerUsd={cnyPerUsd}
+         onRateChange={onRateChange}
+       />
+       <section className="grid gap-6 lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
+@@ -1291,9 +1287,13 @@ function UsageSkeleton() {
+   const gt = useGT();
+   return (
+     <>
+-      <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+-        {Array.from({ length: 4 }, (_, index) => (
+-          <Skeleton key={index} shape="card" className="h-24" />
++      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 md:grid-cols-3">
++        {Array.from({ length: 3 }, (_, index) => (
++          <Skeleton
++            key={index}
++            shape="card"
++            className={cn("h-24", index === 2 && "sm:col-span-2 md:col-span-1")}
++          />
+         ))}
+       </div>
+       <section className="grid gap-6 lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">

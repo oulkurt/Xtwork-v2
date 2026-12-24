@@ -11,6 +11,7 @@ export function useUsageDisplay() {
 
   return {
     locale,
+    rate,
     costScale: rate ?? 1,
     formatCost: (usd: number) => formatMoney(usd * (rate ?? 1), locale),
     formatMoney: (amount: number) => formatMoney(amount, locale),

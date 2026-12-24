@@ -4,7 +4,7 @@
 
 用量页继续以 USD 原始成本作为聚合基准，同时支持 USD 和 CNY 展示。中文界面默认选择 CNY，其他界面默认选择 USD。CNY 汇率保存在用量页偏好中，默认值是 `6.6808`，可在设置控件中调整并持久化。切换币种只影响显示格式和估算金额，不改变服务端回传的 USD 数据。
 
-总览并列展示 USD 和 CNY 两张费用卡片，切换币种后两张卡片都保留。模型详情、供应商明细、时间图表和成本分段复用 `useUsageDisplay` 的格式化函数。CNY 显示使用 USD 成本乘以当前汇率，未知成本继续显示未定价状态。
+总览展示「Token」「估算费用」「缓存命中率」三张自适应卡片（宽屏三列、中等宽度两列加缓存命中率通栏、窄屏单列，加载骨架屏同步对齐三卡布局）。估算费用卡随顶部币种选择联动，复用 `useUsageDisplay` 的货币偏好、本地化与同一汇率格式化：选择人民币时仅显示人民币估算费用卡片，并在卡片底部保留未定价说明/API 估算标注以及汇率编辑入口（显示 `1 美元 ≈ {rate} 元` / `1 USD ≈ {rate} CNY`，支持手动编辑和恢复默认 `6.6808`，不拉取实时汇率）；选择美元时仅显示美元估算费用卡片及未定价说明/API 估算标注。模型详情、供应商明细、时间图表（含悬浮提示与读屏表格）、成本分段、缓存节省继续复用 `useUsageDisplay` 保持币种一致，自定义模型单价仍保留 USD / 百万 token 账本语义。未知成本继续显示未定价状态。
 
 ## Token 格式化
 
@@ -24,7 +24,7 @@
 
 ## 相关实现与验证
 
-主要实现位于 `overlay/files/apps/web/src/components/usage/UsageSummaryCards.tsx`、`overlay/files/apps/web/src/components/usage/usageDisplay.ts` 和 `overlay/patches/068-usage-display.patch`。用量格式化、缓存命中率、偏好迁移和 limits 状态行为的样例测试也在 `068-usage-display.patch` 中。
+主要实现位于 `overlay/files/apps/web/src/components/usage/UsageSummaryCards.tsx`、`overlay/files/apps/web/src/components/usage/usageDisplay.ts`、`overlay/files/apps/web/src/components/usage/UsageSummaryCards.browser.test.tsx`、`overlay/patches/068-usage-display.patch` 和 `overlay/patches/099-usage-single-currency-summary-card.patch`。用量格式化、缓存命中率、偏好迁移和 limits 状态行为的样例测试在 `068-usage-display.patch` 中，单币种汇总卡与汇率/未定价交互测试在 `UsageSummaryCards.browser.test.tsx` 中。
 
 ```sh
 node scripts/prepare.mjs

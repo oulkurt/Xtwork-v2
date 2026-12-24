@@ -1,7 +1,7 @@
-import { formatCny, formatCount, formatPercent, formatUsd } from "@t3tools/shared/usageFormat";
+import { formatCount, formatPercent } from "@t3tools/shared/usageFormat";
 import type { MergedUsage } from "@t3tools/shared/usageMerge";
 import { useGT } from "gt-react";
-import { ActivityIcon, CoinsIcon, DatabaseIcon, PencilIcon, WalletIcon } from "lucide-react";
+import { ActivityIcon, CoinsIcon, DatabaseIcon, PencilIcon } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/utils";
@@ -31,10 +31,10 @@ function ExchangeRate({
       <PopoverTrigger
         render={<InlineButton tone="muted" />}
         aria-label={gt("Edit exchange rate")}
-        className="max-w-full [--inline-button-white-space:normal]"
+        className="max-w-full [--inline-button-text-align:left] [--inline-button-white-space:normal]"
       >
         {gt("1 USD ≈ {rate} CNY", { rate: String(rate) })}
-        <PencilIcon aria-hidden className="size-3" />
+        <PencilIcon aria-hidden className="size-3 shrink-0" />
       </PopoverTrigger>
       <PopoverPopup width="sm">
         <PopoverTitle>{gt("Exchange rate")}</PopoverTitle>
@@ -83,15 +83,22 @@ function SummaryCard({
   value,
   children,
   bar,
+  className,
 }: {
   readonly icon: ReactNode;
   readonly label: string;
   readonly value: string;
   readonly children: ReactNode;
   readonly bar?: ReactNode;
+  readonly className?: string;
 }) {
   return (
-    <div className="flex min-w-0 flex-col gap-1 rounded-xl bg-primary/5 px-3.5 py-3 dark:bg-foreground/5">
+    <div
+      className={cn(
+        "flex min-w-0 flex-col gap-1 rounded-xl bg-primary/5 px-3.5 py-3 dark:bg-foreground/5",
+        className,
+      )}
+    >
       <dt className="flex items-center gap-1.5 text-xs text-muted-foreground [&_svg]:size-3.5">
         {icon}
         {label}
@@ -100,7 +107,7 @@ function SummaryCard({
         {value}
         {bar}
       </dd>
-      <dd className="mt-auto flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
+      <dd className="mt-auto flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
         {children}
       </dd>
     </div>
@@ -111,24 +118,26 @@ export function UsageSummaryCards({
   merged,
   unpricedLabel,
   loading,
-  cnyPerUsd,
   onRateChange,
 }: {
   readonly merged: MergedUsage;
   readonly unpricedLabel: string | null;
   readonly loading: boolean;
-  readonly cnyPerUsd: number;
   readonly onRateChange: (rate: number) => void;
 }) {
   const gt = useGT();
-  const { locale, formatCost, formatTokens } = useUsageDisplay();
+  const { locale, rate, formatCost, formatTokens } = useUsageDisplay();
   const hitRate = cacheHitRate(merged);
   const { unpricedShare, cacheSavingsUsd } = merged.costQuality;
+  const costStatusNote =
+    unpricedShare > 0
+      ? gt("{share} of records unpriced", { share: formatPercent(unpricedShare) })
+      : gt("API estimate");
 
   return (
     <dl
       className={cn(
-        "grid grid-cols-2 gap-2.5 transition-opacity max-[360px]:grid-cols-1 lg:grid-cols-4",
+        "grid grid-cols-1 gap-2.5 transition-opacity sm:grid-cols-2 md:grid-cols-3",
         loading && "opacity-40 delay-150",
       )}
     >
@@ -144,21 +153,20 @@ export function UsageSummaryCards({
       </SummaryCard>
       <SummaryCard
         icon={<CoinsIcon aria-hidden />}
-        label={gt("Estimated cost (USD)")}
-        value={unpricedLabel ?? formatUsd(merged.costUsd, locale)}
+        label={rate !== null ? gt("Estimated cost (CNY)") : gt("Estimated cost (USD)")}
+        value={unpricedLabel ?? formatCost(merged.costUsd)}
       >
-        {unpricedShare > 0
-          ? gt("{share} of records unpriced", { share: formatPercent(unpricedShare) })
-          : gt("API estimate")}
+        {rate !== null ? (
+          <span className="flex w-full flex-wrap items-center justify-between gap-x-2 gap-y-1">
+            <span>{costStatusNote}</span>
+            <ExchangeRate rate={rate} onSave={onRateChange} />
+          </span>
+        ) : (
+          costStatusNote
+        )}
       </SummaryCard>
       <SummaryCard
-        icon={<WalletIcon aria-hidden />}
-        label={gt("Estimated cost (CNY)")}
-        value={unpricedLabel ?? formatCny(merged.costUsd * cnyPerUsd, locale)}
-      >
-        <ExchangeRate rate={cnyPerUsd} onSave={onRateChange} />
-      </SummaryCard>
-      <SummaryCard
+        className="sm:col-span-2 md:col-span-1"
         icon={<DatabaseIcon aria-hidden />}
         label={gt("Cache hit rate")}
         value={hitRate === null ? gt("Not available") : formatPercent(hitRate)}
@@ -176,9 +184,11 @@ export function UsageSummaryCards({
           )
         }
       >
-        {gt("Cache savings")}
-        <span className="font-medium text-success-foreground tabular-nums">
-          {unpricedLabel ?? formatCost(cacheSavingsUsd)}
+        <span className="inline-flex flex-wrap items-center gap-1">
+          {gt("Cache savings")}
+          <span className="font-medium text-success-foreground tabular-nums">
+            {unpricedLabel ?? formatCost(cacheSavingsUsd)}
+          </span>
         </span>
       </SummaryCard>
     </dl>
