@@ -5697,3 +5697,191 @@ it("never auto-selects company models from gateway default or sole candidate in 
     model: "personal-a/gpt-4o",
   });
 });
+
+it("claims canonical invitation once when pasting full HTML+plain share copy in onboarding and ChatComposer without leaking copy or breaking drafts", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  const shareCopy = `一起试试小瞳 Work！\n直接整段粘贴即可：${COMPANY_INVITATION}，再附一次 ${COMPANY_INVITATION}\n私密附言请勿上传`;
+  const nearMissCopy = `分享片段 ${COMPANY_INVITATION.slice(0, -1)} 缺了尾字`;
+  const claimBodies: Array<Record<string, unknown>> = [];
+  let eligible = false;
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/channels/state")) {
+        return jsonResponse(makeEmptyChannelsState(eligible));
+      }
+      if (url.endsWith("/api/xtwork/channels/company/claim") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        claimBodies.push(body);
+        eligible = true;
+        return jsonResponse({
+          accepted: true,
+          companyAccess: { eligible: true, revision: claimBodies.length },
+          state: makeEmptyChannelsState(true),
+        });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  {
+    const onboardingDraftId = resolveOnboardingDraftId({
+      mode: "initial",
+      environmentId: EnvironmentId.make("local"),
+    });
+    await using _onboardingScreen = await render(
+      <ToastProvider>
+        <XtworkOnboardingScreen
+          mode="initial"
+          draftId={onboardingDraftId}
+          chiefDraft={{ name: "小瞳", avatar: "", role: "总主管", defaultProjectId: "" }}
+          submitting={false}
+          onOpenCustomize={() => undefined}
+          onOpenLegacyImport={() => undefined}
+          onOpenChannels={() => undefined}
+          onSendDraft={() => undefined}
+          onPrimaryAction={() => undefined}
+        />
+      </ToastProvider>,
+      { router: "/" },
+    );
+
+    const inputEl = page.getByTestId("onboarding-composer-input").element() as HTMLTextAreaElement;
+    await page.getByTestId("onboarding-composer-input").fill("原有欢迎草稿");
+    inputEl.setSelectionRange(2, 4);
+    const fileInput = page.getByTestId("onboarding-file-input").element() as HTMLInputElement;
+    const attachDt = new DataTransfer();
+    attachDt.items.add(new File(["payload"], "keep-share.txt", { type: "text/plain" }));
+    Object.defineProperty(fileInput, "files", { value: attachDt.files, configurable: true });
+    fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+    await expect.element(page.getByTestId("onboarding-attachments-list")).toBeVisible();
+
+    const nearDt = new DataTransfer();
+    nearDt.setData("text/plain", nearMissCopy);
+    nearDt.setData("text/html", `<p>${nearMissCopy}</p>`);
+    inputEl.dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData: nearDt, bubbles: true, cancelable: true }),
+    );
+    expect(claimBodies).toHaveLength(0);
+
+    const shareDt1 = new DataTransfer();
+    shareDt1.setData("text/plain", shareCopy);
+    shareDt1.setData("text/html", `<div>${shareCopy}</div>`);
+    const shareDt2 = new DataTransfer();
+    shareDt2.setData("text/plain", shareCopy);
+    shareDt2.setData("text/html", `<div>${shareCopy}</div>`);
+    inputEl.dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData: shareDt1, bubbles: true, cancelable: true }),
+    );
+    inputEl.dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData: shareDt2, bubbles: true, cancelable: true }),
+    );
+
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+    await expect
+      .poll(() => document.querySelector('[data-testid="onboarding-connect-dialog"] .xt-badge-card') !== null)
+      .toBe(true);
+    expect(claimBodies).toEqual([{ invitation: COMPANY_INVITATION }]);
+    expect(useComposerDraftStore.getState().getComposerDraft(onboardingDraftId)?.prompt).toBe("原有欢迎草稿");
+    expect(useComposerDraftStore.getState().getComposerDraft(onboardingDraftId)?.files).toHaveLength(1);
+    expect(inputEl.selectionStart).toBe(2);
+    expect(inputEl.selectionEnd).toBe(4);
+    expect(
+      JSON.stringify(partializeComposerDraftStoreState(useComposerDraftStore.getState())),
+    ).not.toContain(COMPANY_INVITATION);
+  }
+
+  resetModelChannelsStoreForTests();
+  eligible = false;
+  claimBodies.length = 0;
+
+  const envId = EnvironmentId.make("local");
+  const threadId = ThreadId.make("thr-share-paste-chat");
+  const threadRef = scopeThreadRef(envId, threadId);
+  useComposerDraftStore.getState().setPrompt(threadRef, "普通对话已有草稿");
+  useComposerDraftStore.getState().addFiles(threadRef, [
+    {
+      type: "file",
+      id: "file-share-keep",
+      name: "keep-chat-share.txt",
+      mimeType: "text/plain",
+      sizeBytes: 5,
+      file: new File(["hello"], "keep-chat-share.txt", { type: "text/plain" }),
+    },
+  ]);
+
+  const onSend = vi.fn();
+  const composerRef = { current: null as ChatComposerHandle | null };
+  const piProvider = makePiProvider([], "warning");
+
+  await using _chatScreen = await render(
+    <ToastProvider>
+      <TooltipProvider>
+        <ChatComposer
+          {...makeChatComposerTestProps({
+            environmentId: envId,
+            activeThreadId: threadId,
+            composerDraftTarget: threadRef,
+            routeThreadRef: threadRef,
+            providerStatuses: [piProvider],
+            activeThreadModelSelection: {
+              instanceId: ProviderInstanceId.make("xtworkPi"),
+              model: "default",
+            },
+            promptRef: { current: "普通对话已有草稿" },
+            composerImagesRef: { current: [] },
+            composerFilesRef: {
+              current: useComposerDraftStore.getState().getComposerDraft(threadRef)?.files ?? [],
+            },
+            composerTerminalContextsRef: { current: [] },
+            composerRef,
+            onSend,
+          })}
+        />
+      </TooltipProvider>
+    </ToastProvider>,
+    { router: "/" },
+  );
+
+  const editor = page.getByTestId("composer-editor").element() as HTMLElement;
+  const chatShareDt = new DataTransfer();
+  chatShareDt.setData("text/plain", shareCopy);
+  chatShareDt.setData("text/html", `<p>${shareCopy}</p>`);
+  const chatDupDt = new DataTransfer();
+  chatDupDt.setData("text/plain", shareCopy);
+  editor.dispatchEvent(
+    new ClipboardEvent("paste", { clipboardData: chatShareDt, bubbles: true, cancelable: true }),
+  );
+  editor.dispatchEvent(
+    new ClipboardEvent("paste", { clipboardData: chatDupDt, bubbles: true, cancelable: true }),
+  );
+
+  await expect.poll(() => document.querySelector(".xt-badge-card") !== null).toBe(true);
+  expect(claimBodies).toEqual([{ invitation: COMPANY_INVITATION }]);
+  expect(onSend).not.toHaveBeenCalled();
+  expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.prompt).toBe("普通对话已有草稿");
+  expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.files.map((f) => f.name)).toEqual([
+    "keep-chat-share.txt",
+  ]);
+  expect(
+    JSON.stringify(partializeComposerDraftStoreState(useComposerDraftStore.getState())),
+  ).not.toContain(COMPANY_INVITATION);
+
+  await userEvent.keyboard("{Escape}");
+  await expect.poll(() => document.querySelector(".xt-badge-card") === null).toBe(true);
+  eligible = false;
+  claimBodies.length = 0;
+
+  const unfocusedDt = new DataTransfer();
+  unfocusedDt.setData("text/plain", shareCopy);
+  unfocusedDt.setData("text/html", `<span>${shareCopy}</span>`);
+  expect(composerRef.current?.pasteTextAtEnd(shareCopy, { clipboardData: unfocusedDt })).toBe(true);
+  await expect.poll(() => document.querySelector(".xt-badge-card") !== null).toBe(true);
+  expect(claimBodies).toEqual([{ invitation: COMPANY_INVITATION }]);
+  expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.prompt).toBe("普通对话已有草稿");
+});

@@ -66,8 +66,8 @@ import {
   shouldHandleComposerAttachmentPaste,
 } from "../chat/composerAttachmentFiles";
 import {
+  extractCompanyInvitationFromPaste,
   hasCompanyAccess,
-  isCompanyInvitation,
   isCompanyInvitationText,
 } from "../chat/companyBadge";
 import { stripCompanyInvitationIgnoringContextReferences } from "../chat/companyInvitationSanitizer";
@@ -426,7 +426,6 @@ export function XtworkOnboardingScreen({
     async (incomingFiles: File[]) => {
       if (incomingFiles.length === 0 || submitting) return;
       latchQuiet();
-      setSuggestionCueDismissed(true);
       const targetDraftId = draftIdRef.current;
       const commitNowDraftId = resolvePromotedOnboardingDraftId(targetDraftId);
       const store = useComposerDraftStore.getState();
@@ -644,7 +643,6 @@ export function XtworkOnboardingScreen({
 
   const handleTextareaChange = (event: ChangeEvent<HTMLTextAreaElement>) => {
     latchQuiet();
-    setSuggestionCueDismissed(true);
     useComposerDraftStore.getState().setPrompt(draftId, event.target.value);
   };
 
@@ -653,23 +651,26 @@ export function XtworkOnboardingScreen({
     const plainText = event.clipboardData.getData("text/plain");
     if (shouldHandleComposerAttachmentPaste({ files: pastedFiles, plainText })) {
       event.preventDefault();
-      setSuggestionCueDismissed(true);
       void addAttachmentFiles(pastedFiles);
       return;
     }
-    if (pastedFiles.length === 0 && isCompanyInvitation(plainText, event.clipboardData)) {
+    const pastedInvitation =
+      pastedFiles.length === 0
+        ? extractCompanyInvitationFromPaste(plainText, event.clipboardData)
+        : null;
+    if (pastedInvitation !== null) {
       event.preventDefault();
       event.stopPropagation();
+      event.nativeEvent.stopImmediatePropagation?.();
       latchQuiet();
       setSuggestionCueDismissed(true);
-      invitationClaim.submit(plainText, {
+      invitationClaim.submit(pastedInvitation, {
         triggerEl: inputRef.current,
         anchor: measureTextareaCaretAnchor(inputRef.current, inputRowRef.current),
       });
       return;
     }
     latchQuiet();
-    setSuggestionCueDismissed(true);
   };
 
   const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -1036,12 +1037,14 @@ export function XtworkOnboardingScreen({
               </div>
               <div className="xt-onb-suggestions">
                 {showDefaultSuggestion ? (
-                  <span className="xt-onb-suggestion-slot">
+                  <span
+                    className="xt-onb-suggestion-slot"
+                    data-cue-visible={showSuggestionCue ? "true" : undefined}
+                  >
                     <button
                       type="button"
                       className="xt-onb-suggestion-btn"
                       data-testid="onboarding-welcome-suggestion-btn"
-                      data-cue-visible={showSuggestionCue ? "true" : undefined}
                       disabled={submitting || claimingInvitation}
                       onClick={handleApplySuggestion}
                     >

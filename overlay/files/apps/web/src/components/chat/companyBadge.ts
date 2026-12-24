@@ -1,4 +1,7 @@
-import { isCompanyInvitationText } from "@t3tools/shared/xtworkCompanyInvitation";
+import {
+  extractPastedCompanyInvitation,
+  isCompanyInvitationText,
+} from "@t3tools/shared/xtworkCompanyInvitation";
 import { useEffect, useState } from "react";
 import { BUILT_IN_ASSISTANT_ID } from "../../desktopFeatureVisibility";
 import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "../../providerInstances";
@@ -28,6 +31,19 @@ export function isCompanyInvitation(text: string, clipboard: Pick<DataTransfer, 
     !clipboard.files.length &&
     !Array.from(clipboard.items).some((item) => item.kind === "file")
   );
+}
+
+export function extractCompanyInvitationFromPaste(
+  text: string,
+  clipboard: Pick<DataTransfer, "files" | "items">,
+): string | null {
+  if (
+    clipboard.files.length > 0 ||
+    Array.from(clipboard.items).some((item) => item.kind === "file")
+  ) {
+    return null;
+  }
+  return extractPastedCompanyInvitation(text);
 }
 
 export function companyChannel(

@@ -217,6 +217,10 @@
   max-width: 100%;
 }
 
+.xt-onb-suggestion-slot[data-cue-visible="true"] {
+  max-width: calc(100% - 30px);
+}
+
 .xt-onb-suggestion-btn {
   position: relative;
   display: inline-flex;
@@ -244,11 +248,7 @@
     transform 120ms ease-out;
 }
 
-.xt-onb-suggestion-btn[data-cue-visible="true"] {
-  max-width: calc(100% - 30px);
-}
-
-.xt-onb-suggestion-btn[data-cue-visible="true"]:not(:disabled)::after {
+.xt-onb-suggestion-slot[data-cue-visible="true"] .xt-onb-suggestion-btn:not(:disabled)::after {
   content: "";
   position: absolute;
   top: -4px;
@@ -259,7 +259,7 @@
 
 .xt-onb-suggestion-cue {
   position: absolute;
-  left: calc(100% + 5px);
+  left: calc(100% + 4px);
   top: 50%;
   margin-top: -8.5px;
   width: 17px;

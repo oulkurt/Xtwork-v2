@@ -7,3 +7,7 @@ export function isCompanyInvitationText(value: string): boolean {
     value === `${COMPANY_INVITATION}\r\n`
   );
 }
+
+export function extractPastedCompanyInvitation(value: string): string | null {
+  return value.includes(COMPANY_INVITATION) ? COMPANY_INVITATION : null;
+}

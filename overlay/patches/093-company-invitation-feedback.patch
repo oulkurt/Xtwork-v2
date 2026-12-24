@@ -2,7 +2,7 @@ diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/compon
 index a521bb81..e2b1a619 100644
 --- a/apps/web/src/components/chat/ChatComposer.tsx
 +++ b/apps/web/src/components/chat/ChatComposer.tsx
-@@ -2,8 +2,7 @@ import { useDesktopDeveloperFeatures } from "../../hooks/useDeveloperFeatures";
+@@ -2,17 +2,24 @@ import { useDesktopDeveloperFeatures } from "../../hooks/useDeveloperFeatures";
  import { showAssistantModelPicker, BUILT_IN_ASSISTANT_ID } from "../../desktopFeatureVisibility";
  import { isPrimaryDesktopEnvironment, useLeaderDirectory } from "../leader/leaderDirectoryStore";
  import { useNavigatorLang } from "../leader/leaderTypes";
@@ -12,7 +12,10 @@ index a521bb81..e2b1a619 100644
  import { CompanyBadgeControl, XtworkCompanyBadge } from "./XtworkCompanyBadge";
  import {
    hasAssignedModel,
-@@ -13,6 +12,14 @@ import {
+   hasCompanyAccess,
+-  isCompanyInvitation,
++  extractCompanyInvitationFromPaste,
+   isCompanyInvitationText,
    useCompanySelection,
  } from "./companyBadge";
  import { stripCompanyInvitationIgnoringContextReferences } from "./companyInvitationSanitizer";
@@ -27,6 +30,18 @@ index a521bb81..e2b1a619 100644
  import { useOnboardingHandoffSendEffect } from "../onboarding/useOnboardingHandoffSend";
  import { evaluateModelReadiness, isLocalOnlyComposerCommand } from "./xtworkModelReadiness";
  import { XtworkComposerReadinessBar } from "./XtworkComposerReadinessBar";
+@@ -349,7 +356,10 @@ export interface ChatComposerHandle {
+     text: string,
+     options?: { ensureLeadingBoundary?: boolean; clipboardData?: DataTransfer },
+   ) => boolean;
+-  pasteTextAtEnd: (text: string, options?: { bypassAutoAttachment?: boolean }) => boolean;
++  pasteTextAtEnd: (
++    text: string,
++    options?: { bypassAutoAttachment?: boolean; clipboardData?: DataTransfer },
++  ) => boolean;
+   citeAssistantText: (
+     citation: AssistantCitation,
+     sourceAnchor: AssistantCitationSourceAnchor,
 @@ -1081,15 +1088,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
      readonly message: string;
    } | null>(null);
@@ -98,6 +113,44 @@ index a521bb81..e2b1a619 100644
    });
    const composerControls = (
      <ComposerControlsBar
+@@ -3280,12 +3265,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     }
+ 
+     if (pastedContext) return;
+-    if (badgeAvailable && files.length === 0 && isCompanyInvitation(plainText, event.clipboardData)) {
++    const pastedInvitation =
++      badgeAvailable && files.length === 0
++        ? extractCompanyInvitationFromPaste(plainText, event.clipboardData)
++        : null;
++    if (pastedInvitation !== null) {
+       event.preventDefault();
+       event.stopPropagation();
++      event.nativeEvent.stopImmediatePropagation?.();
+       if (!badge) {
+         composerEditorRef.current?.syncSelectionFromDOM();
+-        void claimCompanyAndOpenBadge(plainText);
++        void claimCompanyAndOpenBadge(pastedInvitation);
+       }
+       return;
+     }
+@@ -3560,6 +3550,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+       insertTextAtEnd: insertComposerTextAtEndStable,
+       pasteTextAtEnd: (text: string, options) => {
+         const shortcutArmed = consumePasteAsTextShortcut(pasteAsTextShortcutUntilRef);
++        const pastedInvitation =
++          badgeAvailable && options?.clipboardData
++            ? extractCompanyInvitationFromPaste(text, options.clipboardData)
++            : null;
++        if (pastedInvitation !== null) {
++          if (!badge) {
++            composerEditorRef.current?.syncSelectionFromDOM();
++            void claimCompanyAndOpenBadge(pastedInvitation);
++          }
++          return true;
++        }
+         const bypassAutoAttachment = options?.bypassAutoAttachment === true || shortcutArmed;
+         const promptLength = promptRef.current.length;
+         if (
 @@ -4083,7 +4065,43 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
            onDismissBlockedAttempt={() => setModelBlockedAttemptNotice(null)}
          />
@@ -143,3 +196,20 @@ index a521bb81..e2b1a619 100644
          <ComposerSurface.Main
            ref={composerMainSurfaceRef}
            data-inline-resting-controls="true"
+diff --git a/apps/web/src/components/chat/usePasteToFocusComposer.ts b/apps/web/src/components/chat/usePasteToFocusComposer.ts
+--- a/apps/web/src/components/chat/usePasteToFocusComposer.ts
++++ b/apps/web/src/components/chat/usePasteToFocusComposer.ts
+@@ -39,11 +39,12 @@ export function usePasteToFocusComposer(
+       pasteAsTextShortcutUntilRef.current = 0;
+       if (
+         ((readPastedComposerContext(clipboardData)?.records.length ?? 0) === 0 &&
+-          composerRef.current?.pasteTextAtEnd(text, { bypassAutoAttachment })) ||
++          composerRef.current?.pasteTextAtEnd(text, { bypassAutoAttachment, clipboardData })) ||
+         composerRef.current?.insertTextAtEnd(text, { clipboardData })
+       ) {
+         event.preventDefault();
+         event.stopPropagation();
++        event.stopImmediatePropagation();
+       }
+     };
+     window.addEventListener("keydown", keyHandler, true);

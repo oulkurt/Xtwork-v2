@@ -69,6 +69,7 @@ const VERIFY_LIFT_DURATION_MS = 200;
 const VERIFY_LIFT_FROM_Y = 2;
 const VERIFY_LIFT_TO_Y = -44;
 const HANDOFF_DURATION_MS = 300;
+const DUPLICATE_SUCCESS_GUARD_MS = 400;
 const SENSITIVE_PATH_PATTERN = /(?:\/Users\/|\/home\/|\/private\/|\/var\/|\/tmp\/|[A-Za-z]:\\)/;
 
 function computeCurrentLiftY(elapsedMs: number): number {
@@ -204,6 +205,7 @@ export function useCompanyInvitationClaim(
   const handoffTimerRef = useRef<number | null>(null);
   const triggerElRef = useRef<HTMLElement | null>(null);
   const lastAnchorRef = useRef<CompanyInvitationAnchor | null>(null);
+  const recentSuccessUntilRef = useRef(0);
   const onSuccessRef = useRef(onSuccess);
   const onRestoreFocusRef = useRef(onRestoreFocus);
 
@@ -280,6 +282,7 @@ export function useCompanyInvitationClaim(
   }, [clearTimers]);
 
   useEffect(() => {
+    recentSuccessUntilRef.current = 0;
     cancel({ restoreFocus: false, announce: false });
     setAnnouncement("");
   }, [scopeKey, cancel]);
@@ -297,11 +300,14 @@ export function useCompanyInvitationClaim(
       cancel({ restoreFocus: false, announce: false });
       return;
     }
-    if (wasBlocked && !blocked && stateRef.current.phase === "handoff") {
-      clearTimers();
-      const idle: CompanyInvitationClaimState = { phase: "idle" };
-      stateRef.current = idle;
-      setState(idle);
+    if (wasBlocked && !blocked) {
+      recentSuccessUntilRef.current = 0;
+      if (stateRef.current.phase === "handoff") {
+        clearTimers();
+        const idle: CompanyInvitationClaimState = { phase: "idle" };
+        stateRef.current = idle;
+        setState(idle);
+      }
     }
   }, [blocked, cancel, clearTimers]);
 
@@ -316,7 +322,13 @@ export function useCompanyInvitationClaim(
       if (!enabledRef.current || !isCompanyInvitationText(rawInvitation)) {
         return false;
       }
-      if (blockedRef.current || stateRef.current.phase === "verifying") {
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (
+        blockedRef.current ||
+        stateRef.current.phase === "verifying" ||
+        stateRef.current.phase === "handoff" ||
+        now < recentSuccessUntilRef.current
+      ) {
         return true;
       }
 
@@ -359,7 +371,7 @@ export function useCompanyInvitationClaim(
         }, SLOW_STATUS_MS);
       }
 
-      void claimCompanyAccess(rawInvitation, controller.signal)
+      void claimCompanyAccess(COMPANY_INVITATION, controller.signal)
         .then((result) => {
           if (
             controller.signal.aborted ||
@@ -392,13 +404,16 @@ export function useCompanyInvitationClaim(
             isEnRef.current ? "Verified. Badge opened." : "验证通过，已打开工牌。",
           );
 
+          const successAt =
+            typeof performance !== "undefined" ? performance.now() : Date.now();
+          recentSuccessUntilRef.current = successAt + DUPLICATE_SUCCESS_GUARD_MS;
+
           if (prefersReducedMotion()) {
             const idle: CompanyInvitationClaimState = { phase: "idle" };
             stateRef.current = idle;
             setState(idle);
           } else {
-            const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-            const startY = computeCurrentLiftY(Math.max(0, now - startedAt));
+            const startY = computeCurrentLiftY(Math.max(0, successAt - startedAt));
             const handoffState: CompanyInvitationClaimState = {
               phase: "handoff",
               triggerId: myTriggerId,

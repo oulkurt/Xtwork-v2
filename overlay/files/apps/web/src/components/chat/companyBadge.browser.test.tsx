@@ -1,5 +1,9 @@
 import "~/index.css";
-import { COMPANY_INVITATION, isCompanyInvitationText } from "@t3tools/shared/xtworkCompanyInvitation";
+import {
+  COMPANY_INVITATION,
+  extractPastedCompanyInvitation,
+  isCompanyInvitationText,
+} from "@t3tools/shared/xtworkCompanyInvitation";
 import {
   makeThreadRequestsResolvedAnnouncer,
   userInputDraftKey,
@@ -37,6 +41,7 @@ import { XtworkCompanyBadge } from "./XtworkCompanyBadge";
 import {
   companyChannel,
   companyModelGranted,
+  extractCompanyInvitationFromPaste,
   firstCompanyModel,
   hasAssignedModel,
   hasCompanyAccess,
@@ -63,6 +68,42 @@ it("recognizes one invitation line and leaves mixed text and file pastes alone",
   }
   data.items.add(new File(["notes"], "notes.txt"));
   expect(isCompanyInvitation(token, data)).toBe(false);
+});
+
+it("extracts canonical invitation constant from full pasted share copy while keeping strict hand-typed and mixed-file boundaries", () => {
+  const token = COMPANY_INVITATION;
+  const shareSamples = [
+    token,
+    `欢迎一起体验！复制整段粘贴即可：${token}（直接粘贴）`,
+    `第一行说明\r\n   ${token}  \n重复一次：${token}\n结尾附注`,
+    `「${token}」!`,
+  ];
+  for (const sample of shareSamples) {
+    const dt = new DataTransfer();
+    dt.setData("text/plain", sample);
+    dt.setData("text/html", `<p>${sample}</p>`);
+    expect(extractPastedCompanyInvitation(sample)).toBe(token);
+    expect(extractCompanyInvitationFromPaste(sample, dt)).toBe(token);
+  }
+
+  expect(isCompanyInvitationText(`欢迎一起体验：${token}`)).toBe(false);
+  expect(isCompanyInvitationText(`${token}\n${token}`)).toBe(false);
+
+  const missingLast = token.slice(0, -1);
+  const missingFirst = token.slice(1);
+  const alteredMiddle = `${token.slice(0, 3)} ${token.slice(3)}`;
+  for (const nonMatch of ["普通分享文案不含标记", missingLast, missingFirst, alteredMiddle, token.toLowerCase()]) {
+    const dt = new DataTransfer();
+    dt.setData("text/plain", nonMatch);
+    dt.setData("text/html", `<div>${nonMatch}</div>`);
+    expect(extractPastedCompanyInvitation(nonMatch)).toBeNull();
+    expect(extractCompanyInvitationFromPaste(nonMatch, dt)).toBeNull();
+  }
+
+  const mixedDt = new DataTransfer();
+  mixedDt.setData("text/plain", `分享文案 ${token}`);
+  mixedDt.items.add(new File(["notes"], "notes.txt", { type: "text/plain" }));
+  expect(extractCompanyInvitationFromPaste(`分享文案 ${token}`, mixedDt)).toBeNull();
 });
 
 it("only adopts an authorized company model when company access is eligible and draft stays empty", () => {
