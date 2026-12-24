@@ -6,7 +6,9 @@ import {
   useComposerDraftStore,
   type ComposerThreadTarget,
 } from "../../composerDraftStore";
+import type { ProviderInstanceEntry } from "../../providerInstances";
 import { stripCompanyInvitationIgnoringContextReferences } from "../chat/companyInvitationSanitizer";
+import { isBuiltInAssistantSnapshot } from "../settings/xtworkProviderPresentation";
 import { toastManager } from "../ui/toast";
 
 export type OnboardingNavigationFailureKind =
@@ -291,13 +293,35 @@ export const closeWhatsNewDrawer = (restore = true) => closeModal("whatsnew", re
 export const openLegacyImportModal = (trigger?: HTMLElement | null) => openModal("legacy", trigger);
 export const closeLegacyImportModal = (restore = true) => closeModal("legacy", restore);
 
+export type OnboardingHandoffProviderEntry = Pick<
+  ProviderInstanceEntry,
+  "instanceId" | "driverKind" | "models" | "snapshot"
+>;
+
+export function isAllowedOnboardingHandoffModelSelection(
+  selection: ModelSelection,
+  providerEntry?: OnboardingHandoffProviderEntry | null,
+): boolean {
+  const trimmedModel = selection.model.trim();
+  if (!trimmedModel) return false;
+  if (trimmedModel !== "default") return true;
+  if (!providerEntry) return false;
+  if (providerEntry.instanceId !== selection.instanceId) return false;
+  if (providerEntry.driverKind === "pi" || isBuiltInAssistantSnapshot(providerEntry.snapshot)) {
+    return false;
+  }
+  return providerEntry.models.some((model) => model.slug === "default");
+}
+
 export function scheduleOnboardingHandoffSend(
-  input: Omit<OnboardingHandoffSend, "token" | "createdAt">,
+  input: Omit<OnboardingHandoffSend, "token" | "createdAt"> & {
+    readonly providerEntry?: OnboardingHandoffProviderEntry | null | undefined;
+  },
 ): string {
+  const { providerEntry, ...handoffInput } = input;
   if (
-    stripCompanyInvitationIgnoringContextReferences(input.expectedPrompt).matched ||
-    !input.expectedModelSelection.model.trim() ||
-    input.expectedModelSelection.model === "default"
+    stripCompanyInvitationIgnoringContextReferences(handoffInput.expectedPrompt).matched ||
+    !isAllowedOnboardingHandoffModelSelection(handoffInput.expectedModelSelection, providerEntry)
   ) {
     setHandoff(null);
     return "";
@@ -305,7 +329,7 @@ export function scheduleOnboardingHandoffSend(
   handoffSeq += 1;
   const token = `xtwork-onb-send-${handoffSeq}-${Date.now()}`;
   setHandoff({
-    ...input,
+    ...handoffInput,
     token,
     createdAt: Date.now(),
   });

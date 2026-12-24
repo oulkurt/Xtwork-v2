@@ -417,6 +417,7 @@
 @media (prefers-reduced-motion: reduce) {
   .xt-badge-dock .xt-badge-tray,
   .xt-badge-dock button,
+  .xt-badge-actions button.xt-badge-drop-btn,
   .xt-badge-actions button[data-badge-drop-target]::after { animation: none; transition: none; }
   .xt-badge-dock button:active { transform: none; }
 }

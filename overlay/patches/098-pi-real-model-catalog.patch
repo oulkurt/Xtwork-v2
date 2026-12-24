@@ -135,6 +135,102 @@ index 06036453..81f76597 100644
        (selectedProviderEntry.models.length === 0 ||
          selectedProviderEntry.models.some((candidate) => candidate.slug === existingSelection.model))
          ? existingSelection.model
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -1132,7 +1132,37 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+       }
+     };
+   }, [externalSendDisabledToastId, activeExternalSendDisabledReason]);
++  const multipleModelReadiness =
++    multipleModelSelections !== null && multipleModelSelections.length > 0
++      ? (() => {
++          for (const selection of multipleModelSelections) {
++            const entry = providerInstanceEntries.find(
++              (candidate) => candidate.instanceId === selection.instanceId,
++            );
++            const readiness = evaluateModelReadiness({
++              selectedProviderEntry: entry,
++              unavailableProviderEntry: undefined,
++              unavailableProviderInstanceId: entry === undefined ? selection.instanceId : null,
++              selectedModel: selection.model,
++              providerCatalogKnown,
++              channelsState: isPrimaryDesktop ? modelChannelsStore.state : null,
++              channelsLoaded: isPrimaryDesktop ? modelChannelsStore.loaded : false,
++              lastSyncError: isPrimaryDesktop ? modelChannelsStore.lastSyncError : null,
++              isPrimaryDesktop,
++              lang: badgeLang,
++            });
++            if (!readiness.ready) {
++              return readiness;
++            }
++          }
++          return null;
++        })()
++      : null;
+   const providerSendBlockReason = bypassProviderReadiness ? null : rawProviderBlockReason;
++  const multipleModelBlockReason =
++    bypassProviderReadiness || multipleModelReadiness === null
++      ? null
++      : multipleModelReadiness.shortReason;
+   const sendDisabledReason =
+     externalSendDisabledReason ??
+     (multipleModelSelections?.length === 0 ? gt("Select at least one model.") : null) ??
+@@ -1140,7 +1170,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+       ? attachmentBlockReason
+       : (attachmentBlockReason ??
+         runtimeModeCeilingDenial ??
+-        (multipleModelSelections === null ? providerSendBlockReason : null)));
++        (multipleModelSelections === null ? providerSendBlockReason : multipleModelBlockReason)));
+   const isSendDisabled = sendDisabledReason !== null;
+   const selectedProviderStatus = selectedProviderEntry?.snapshot ?? null;
+   const selectedProviderSkills = selectedProviderStatus
+@@ -3816,6 +3846,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     images: composerImagesRef.current,
+     files: composerFilesRef.current,
+     selectedModelSelection,
++    selectedProviderEntry,
+     providerAvailable:
+       multipleModelSelections === null &&
+       !noProviderAvailable &&
+@@ -4059,11 +4090,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+           onRetryPolicy={retryLegacyPolicy}
+         />
+       ) : null}
+-      {!activePendingProgress && multipleModelSelections === null ? (
++      {!activePendingProgress &&
++      (multipleModelSelections === null || multipleModelReadiness !== null) ? (
+         <XtworkComposerReadinessBar
+-          readiness={modelReadiness}
+-          blockedAttemptNotice={activeBlockedAttemptNotice}
+-          hideCompactBar={showLegacyContinuationBar}
++          readiness={multipleModelReadiness ?? modelReadiness}
++          blockedAttemptNotice={multipleModelSelections === null ? activeBlockedAttemptNotice : null}
++          hideCompactBar={multipleModelSelections === null && showLegacyContinuationBar}
+           badgeOpen={badge !== null}
+           canOpenBadge={canOpenBadge}
+           syncingCompany={modelChannelsStore.syncingCompany}
+diff --git a/apps/web/src/components/chat/ComposerFooterControls.tsx b/apps/web/src/components/chat/ComposerFooterControls.tsx
+--- a/apps/web/src/components/chat/ComposerFooterControls.tsx
++++ b/apps/web/src/components/chat/ComposerFooterControls.tsx
+@@ -320,7 +320,16 @@ export function ComposerModelPicker({
+ }) {
+   const { instanceEntries, modelOptionsByInstance } = pickerProps;
+   const toggleModel = (instanceId: ProviderInstanceId, model: string) => {
+-    const current = multipleModelSelections ?? [selectedModelSelection];
++    const isSelectableSelection = (selection: ModelSelection) => {
++      const trimmed = selection.model.trim();
++      if (!trimmed) return false;
++      const entry = instanceEntries.find((candidate) => candidate.instanceId === selection.instanceId);
++      if (entry?.driverKind === "pi" && trimmed === "default") return false;
++      return true;
++    };
++    const current = (multipleModelSelections ?? [selectedModelSelection]).filter(
++      isSelectableSelection,
++    );
+     const matchesModel = (selection: ModelSelection) => {
+       if (selection.instanceId !== instanceId) return false;
+       const entry = instanceEntries.find((entry) => entry.instanceId === selection.instanceId);
 diff --git a/apps/web/src/components/chat/ModelPickerContent.tsx b/apps/web/src/components/chat/ModelPickerContent.tsx
 index 0a26fc99..75843b58 100644
 --- a/apps/web/src/components/chat/ModelPickerContent.tsx
@@ -571,7 +667,6 @@ index 06bb36a3..4d12fc38 100644
 +  expect(errorNotice?.getAttribute("role")).toBe("alert");
 +});
 diff --git a/apps/web/src/components/chat/ProviderModelPicker.tsx b/apps/web/src/components/chat/ProviderModelPicker.tsx
-index 254b1ffe..4539f5a5 100644
 --- a/apps/web/src/components/chat/ProviderModelPicker.tsx
 +++ b/apps/web/src/components/chat/ProviderModelPicker.tsx
 @@ -28,6 +28,7 @@ import { ChatGptSharingControl } from "./ChatGptSharingControl";
@@ -602,6 +697,18 @@ index 254b1ffe..4539f5a5 100644
        ? gt("Choose model")
        : props.model || gt("Choose model");
    const withUnavailable = (model: string, isUnavailable: boolean | undefined) =>
+@@ -250,7 +256,10 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
+       entry,
+       label: model
+         ? withUnavailable(getTriggerDisplayModelName(model, entry?.driverKind), model.isUnavailable)
+-        : selection.model,
++        : !selection.model.trim() ||
++            (entry !== undefined && isRuntimeModelDefaultAlias(entry.driverKind, selection.model))
++          ? gt("Choose model")
++          : selection.model,
+       fullLabel: model
+         ? withUnavailable(getDisplayModelName(model), model.isUnavailable)
+         : selection.model,
 diff --git a/apps/web/src/components/settings/ProviderInstanceCard.tsx b/apps/web/src/components/settings/ProviderInstanceCard.tsx
 index 18c4a574..f2f3e55c 100644
 --- a/apps/web/src/components/settings/ProviderInstanceCard.tsx
@@ -649,7 +756,6 @@ index 18c4a574..f2f3e55c 100644
      customModels,
    });
 diff --git a/apps/web/src/components/settings/ProviderModelsSection.browser.test.tsx b/apps/web/src/components/settings/ProviderModelsSection.browser.test.tsx
-index cdbc1f32..0497a22d 100644
 --- a/apps/web/src/components/settings/ProviderModelsSection.browser.test.tsx
 +++ b/apps/web/src/components/settings/ProviderModelsSection.browser.test.tsx
 @@ -36,6 +36,22 @@ it("lists a favorite the provider no longer reports so it can be unstarred", asy
@@ -675,8 +781,31 @@ index cdbc1f32..0497a22d 100644
  it("keeps custom model drafts until they save, so a failed save can be retried", async () => {
    const saves: Array<(saved: boolean) => void> = [];
    const onChange = () => new Promise<boolean>((resolve) => saves.push(resolve));
+@@ -98,3 +114,23 @@ it("keeps changes typed while an earlier save succeeds", async () => {
+   await act(() => saves[1]!(true));
+   await expect.element(displayName).not.toBeInTheDocument();
+ });
++
++it("keeps an unreported acpRegistry default favorite visible so it can be unfavorited while excluding pi default", async () => {
++  await using acpScreen = await render(
++    section({
++      driverKind: ProviderDriverKind.make("acpRegistry"),
++      models: [{ slug: "agent-pro", name: "Agent Pro", isCustom: false, capabilities: null }],
++      favoriteModels: ["default"],
++    }),
++  );
++  await expect.element(acpScreen.getByText("default")).toBeVisible();
++
++  await using piScreen = await render(
++    section({
++      driverKind: ProviderDriverKind.make("pi"),
++      models: [{ slug: "acme/model", name: "Acme Model", isCustom: false, capabilities: null }],
++      favoriteModels: ["default"],
++    }),
++  );
++  await expect.element(piScreen.getByText("default")).not.toBeInTheDocument();
++});
 diff --git a/apps/web/src/components/settings/ProviderModelsSection.tsx b/apps/web/src/components/settings/ProviderModelsSection.tsx
-index 6723ffbb..c91b31be 100644
 --- a/apps/web/src/components/settings/ProviderModelsSection.tsx
 +++ b/apps/web/src/components/settings/ProviderModelsSection.tsx
 @@ -14,6 +14,7 @@ import type { MessageResolver } from "../../i18n/messages";
@@ -693,7 +822,7 @@ index 6723ffbb..c91b31be 100644
    const unreportedFavoriteModels = favoriteModels.flatMap((slug): ServerProviderModel[] =>
 -    reportedSlugs.has(slug) ? [] : [{ slug, name: slug, isCustom: false, capabilities: null }],
 +    reportedSlugs.has(slug) ||
-+    (driverKind !== null && isRuntimeModelDefaultAlias(driverKind, slug))
++    (driverKind === "pi" && isRuntimeModelDefaultAlias(driverKind, slug))
 +      ? []
 +      : [{ slug, name: slug, isCustom: false, capabilities: null }],
    );
@@ -710,6 +839,120 @@ index 6723ffbb..c91b31be 100644
      if (models.some((model) => !model.isCustom && model.slug === normalized)) {
        setError(gt("That model is already built in."));
        return;
+diff --git a/apps/web/src/components/settings/ScheduledTasksSettings.tsx b/apps/web/src/components/settings/ScheduledTasksSettings.tsx
+--- a/apps/web/src/components/settings/ScheduledTasksSettings.tsx
++++ b/apps/web/src/components/settings/ScheduledTasksSettings.tsx
+@@ -1604,9 +1604,11 @@ function ScheduledTaskEditorForm({
+       tasksQuery.data === null
+     )
+       return;
+-    const selection = developerFeatures
++    const selection = draftSelection
+       ? activeSelection
+-      : (draft.baseModelSelection ?? activeSelection);
++      : developerFeatures
++        ? activeSelection
++        : (draft.baseModelSelection ?? activeSelection);
+     if (
+       !draft.title.trim() ||
+       !draft.prompt.trim() ||
+@@ -1948,7 +1950,8 @@ function ScheduledTaskEditorForm({
+             />
+           </Field>
+ 
+-          {developerFeatures ? (
++          {developerFeatures ||
++          (draft.threadId === "" && (activeSelection === null || draft.modelKey !== "")) ? (
+             <Field label={gt("Model")}>
+               <div>
+                 <ProviderModelPicker
+diff --git a/apps/web/src/components/settings/scheduledTasksSettings.logic.test.ts b/apps/web/src/components/settings/scheduledTasksSettings.logic.test.ts
+--- a/apps/web/src/components/settings/scheduledTasksSettings.logic.test.ts
++++ b/apps/web/src/components/settings/scheduledTasksSettings.logic.test.ts
+@@ -3,6 +3,7 @@ import {
+   ProjectId,
+   DEFAULT_SERVER_SETTINGS,
+   type ServerConfig,
++  ProviderDriverKind,
+   ProviderInstanceId,
+   ScheduledTaskId,
+   type ScheduledTask,
+@@ -411,6 +412,36 @@ describe("scheduled task model defaults", () => {
+       }),
+     ).toEqual(environmentSelection);
+   });
++  it("does not auto-select a built-in company model when no default model is configured", () => {
++    const builtInPiId = ProviderInstanceId.make("xtworkPi");
++    const companyOnlyConfig = {
++      ...config,
++      settings: { ...config.settings, defaultModelSelection: null },
++      providers: [
++        {
++          instanceId: builtInPiId,
++          driver: ProviderDriverKind.make("pi"),
++          provider: ProviderDriverKind.make("pi"),
++          isBuiltInAssistant: true,
++          enabled: true,
++          installed: true,
++          status: "ready",
++          auth: { status: "authenticated", type: "builtIn" },
++          models: [
++            {
++              slug: "xiaotong-work-team/deepseek-flash",
++              name: "DeepSeek Flash",
++              subProvider: "xiaotong-work-team",
++              isDefault: true,
++              isCustom: false,
++              capabilities: null,
++            },
++          ],
++        },
++      ],
++    } as unknown as ServerConfig;
++    expect(resolve(companyOnlyConfig, null)).toBeNull();
++  });
+ });
+ 
+ it("rejects dedupe templates without a request placeholder", () => {
+diff --git a/apps/web/src/components/settings/scheduledTasksSettings.logic.ts b/apps/web/src/components/settings/scheduledTasksSettings.logic.ts
+--- a/apps/web/src/components/settings/scheduledTasksSettings.logic.ts
++++ b/apps/web/src/components/settings/scheduledTasksSettings.logic.ts
+@@ -31,7 +31,11 @@ import {
+   type LegacyProjectSettingsFields,
+ } from "@t3tools/shared/projectSettings";
+ import { getActiveLocale, m, type MessageResolver } from "../../i18n/messages";
+-import type { ProviderInstanceEntry } from "../../providerInstances";
++import {
++  isBuiltInAssistantEntry,
++  isCompanyChannelModel,
++  type ProviderInstanceEntry,
++} from "../../providerInstances";
+ 
+ import type { ResolvedSettingsScope } from "./settingsScope";
+ 
+@@ -442,14 +446,20 @@ export function scheduledTaskDefaultModel(
+       available.some(
+         (entry) =>
+           entry.instanceId === selection.instanceId &&
+-          entry.models.find((model) => model.slug === selection.model)?.isLegacy !== true,
++          !(entry.driverKind === "pi" && selection.model === "default") &&
++          entry.models.some((model) => model.slug === selection.model && !model.isLegacy),
+       )
+     )
+       return selection;
+   }
+   const models = available.flatMap((entry) =>
+     entry.models
+-      .filter((model) => !model.isLegacy)
++      .filter(
++        (model) =>
++          !model.isLegacy &&
++          !(entry.driverKind === "pi" && model.slug === "default") &&
++          (!isBuiltInAssistantEntry(entry) || !isCompanyChannelModel(model)),
++      )
+       .map((model) => ({ instanceId: entry.instanceId, model })),
+   );
+   const fallback = models.find(({ model }) => model.isDefault) ?? models[0];
 diff --git a/apps/web/src/composerDraftStore.ts b/apps/web/src/composerDraftStore.ts
 index d68f37a8..efac2147 100644
 --- a/apps/web/src/composerDraftStore.ts
@@ -736,7 +979,6 @@ index d68f37a8..efac2147 100644
          input.selectedProvider,
          input.settings,
 diff --git a/apps/web/src/modelSelection.test.ts b/apps/web/src/modelSelection.test.ts
-index 7df4c4d3..87b6cc3b 100644
 --- a/apps/web/src/modelSelection.test.ts
 +++ b/apps/web/src/modelSelection.test.ts
 @@ -396,7 +396,7 @@ describe("instance-scoped model selection", () => {
@@ -756,7 +998,16 @@ index 7df4c4d3..87b6cc3b 100644
    ])(
      "resolves the $driver default marker without creating an unavailable model",
      ({ driver, marker, nativeModel }) => {
-@@ -1029,11 +1030,126 @@ describe("instance-scoped model selection", () => {
+@@ -705,7 +706,7 @@ describe("instance-scoped model selection", () => {
+         resolveAppModelSelectionForInstance(instanceId, settings, [liveProvider], marker, {
+           preserveUnavailableSelection: true,
+         }),
+-      ).toBe(nativeModel);
++      ).toBe(driver === "pi" ? null : nativeModel);
+ 
+       const hiddenSettings: UnifiedSettings = {
+         ...settings,
+@@ -1029,11 +1030,159 @@ describe("instance-scoped model selection", () => {
      );
    });
  
@@ -834,6 +1085,39 @@ index 7df4c4d3..87b6cc3b 100644
 +        preserveUnavailableSelection: true,
 +      }),
 +    ).toBeNull();
++    const builtInWithAliasNamedDefault: ServerProvider = {
++      ...builtInWithStaleDefaultAndReal,
++      models: [
++        { slug: "acme/default", name: "default", isCustom: false, capabilities: null },
++        { slug: "acme/sonnet", name: "Sonnet", isCustom: false, capabilities: null },
++      ],
++    };
++    expect(
++      resolveAppModelSelectionForInstance(builtInId, settings, [builtInWithAliasNamedDefault], "default", {
++        preserveUnavailableSelection: true,
++      }),
++    ).toBeNull();
++    expect(
++      resolveAppModelSelectionForInstance(builtInId, settings, [builtInWithAliasNamedDefault], "acme/default", {
++        preserveUnavailableSelection: true,
++      }),
++    ).toBe("acme/default");
++    const externalPiId = ProviderInstanceId.make("external_pi");
++    const externalPi: ServerProvider = {
++      ...builtInWithAliasNamedDefault,
++      instanceId: externalPiId,
++      isBuiltInAssistant: false,
++    };
++    expect(
++      resolveAppModelSelectionForInstance(externalPiId, settingsWithProviderInstances(), [externalPi], "default", {
++        preserveUnavailableSelection: true,
++      }),
++    ).toBeNull();
++    expect(
++      resolveAppModelSelectionForInstance(externalPiId, settingsWithProviderInstances(), [externalPi], "acme/default", {
++        preserveUnavailableSelection: true,
++      }),
++    ).toBe("acme/default");
 +    expect(
 +      resolveAppModelSelectionForInstance(builtInId, settingsWithProviderInstances(), [builtInCompanyOnly], null),
 +    ).toBeNull();
@@ -884,7 +1168,7 @@ index 7df4c4d3..87b6cc3b 100644
      });
      const providers = [
        {
-@@ -1063,9 +1179,9 @@ describe("instance-scoped model selection", () => {
+@@ -1063,9 +1212,9 @@ describe("instance-scoped model selection", () => {
        getTextGenerationModelOptionsByInstance(settings, supported, pi.instanceId, "demo/demo-model")
          .get(pi.instanceId)
          ?.map((option) => option.slug),
@@ -896,7 +1180,7 @@ index 7df4c4d3..87b6cc3b 100644
      );
      expect(
        resolveAppModelSelectionState(
-@@ -1080,7 +1196,7 @@ describe("instance-scoped model selection", () => {
+@@ -1080,7 +1229,7 @@ describe("instance-scoped model selection", () => {
        getCustomModelOptionsByInstance(settings, providers)
          .get(pi.instanceId)
          ?.map((option) => option.slug),
@@ -906,18 +1190,18 @@ index 7df4c4d3..87b6cc3b 100644
  });
  
 diff --git a/apps/web/src/modelSelection.ts b/apps/web/src/modelSelection.ts
-index ff8ac2b1..c5880116 100644
 --- a/apps/web/src/modelSelection.ts
 +++ b/apps/web/src/modelSelection.ts
-@@ -33,6 +33,7 @@ import { ModelEsque } from "./components/chat/providerIconUtils";
+@@ -33,6 +33,8 @@ import { ModelEsque } from "./components/chat/providerIconUtils";
  import {
    type ProviderInstanceEntry,
    deriveProviderInstanceEntries,
 +  isBuiltInAssistantEntry,
++  isCompanyChannelModel,
    NO_PROVIDER_MODEL_SELECTION,
    resolveDefaultProviderModelSelection,
    resolveProjectDefaultProviderModelSelection,
-@@ -161,26 +162,45 @@ function normalizeCustomModelEntries(
+@@ -161,26 +163,36 @@ function normalizeCustomModelEntries(
    return normalizedModels;
  }
  
@@ -926,15 +1210,6 @@ index ff8ac2b1..c5880116 100644
 +  slug: string,
 +): boolean {
 +  return driverKind === "pi" && isRuntimeModelDefaultAlias(driverKind, slug);
-+}
-+
-+function isCompanyChannelModelOption(
-+  option: Pick<AppModelOption, "slug" | "subProvider">,
-+): boolean {
-+  return (
-+    option.subProvider === "xiaotong-work-team" ||
-+    option.slug.startsWith("xiaotong-work-team/")
-+  );
 +}
 +
  function getAppModelOptions(
@@ -967,7 +1242,7 @@ index ff8ac2b1..c5880116 100644
    for (const entry of normalizeCustomModelEntries(customModels, builtInModelSlugs)) {
      if (seen.has(entry.slug)) {
        continue;
-@@ -211,17 +231,22 @@ export function getAppModelOptionsForInstance(
+@@ -211,17 +223,22 @@ export function getAppModelOptionsForInstance(
    entry: ProviderInstanceEntry,
    selectedModel?: string | null,
  ): AppModelOption[] {
@@ -993,7 +1268,7 @@ index ff8ac2b1..c5880116 100644
    for (const custom of normalizeCustomModelEntries(customModels, builtInModelSlugs)) {
      if (seen.has(custom.slug)) {
        continue;
-@@ -240,7 +265,7 @@ export function getAppModelOptionsForInstance(
+@@ -240,7 +257,7 @@ export function getAppModelOptionsForInstance(
    const preferences = readInstanceModelPreferences(settings, entry.instanceId);
    return appendUnavailableDynamicModelSelection(
      applyInstanceModelPreferences(options, preferences),
@@ -1002,20 +1277,26 @@ index ff8ac2b1..c5880116 100644
      entry.driverKind,
      selectedModel,
      preferences.hiddenModels,
-@@ -293,7 +318,19 @@ export function resolveAppModelSelectionForInstance(
-       return unavailableSelection;
-     }
-   }
--  return options.find((option) => option.isDefault)?.slug ?? options[0]?.slug ?? null;
+@@ -272,6 +289,12 @@ export function resolveAppModelSelectionForInstance(
+     (candidate) => candidate.instanceId === instanceId,
+   );
+   if (!entry) return null;
 +  if (
 +    entry.driverKind === "pi" &&
-+    isBuiltInAssistantEntry(entry) &&
 +    isRuntimeModelDefaultAlias(entry.driverKind, normalizeCustomModelSlug(selectedModel))
 +  ) {
 +    return null;
 +  }
+   const options = getAppModelOptionsForInstance(
+     settings,
+     entry,
+@@ -293,7 +316,12 @@ export function resolveAppModelSelectionForInstance(
+       return unavailableSelection;
+     }
+   }
+-  return options.find((option) => option.isDefault)?.slug ?? options[0]?.slug ?? null;
 +  const fallbackOptions = isBuiltInAssistantEntry(entry)
-+    ? options.filter((option) => !isCompanyChannelModelOption(option))
++    ? options.filter((option) => !isCompanyChannelModel(option))
 +    : options;
 +  return (
 +    fallbackOptions.find((option) => option.isDefault)?.slug ?? fallbackOptions[0]?.slug ?? null
@@ -1105,19 +1386,19 @@ index 43b0102d..035e0372 100644
    return "attention";
  }
 diff --git a/apps/web/src/providerInstances.ts b/apps/web/src/providerInstances.ts
-index 6025c7c4..b880a39b 100644
 --- a/apps/web/src/providerInstances.ts
 +++ b/apps/web/src/providerInstances.ts
-@@ -218,16 +218,34 @@ function getProviderInstanceEntry(
+@@ -218,16 +218,35 @@ function getProviderInstanceEntry(
    return deriveProviderInstanceEntries(providers).find((entry) => entry.instanceId === instanceId);
  }
  
 +const COMPANY_CHANNEL_ID = "xiaotong-work-team";
 +const COMPANY_CHANNEL_PREFIX = `${COMPANY_CHANNEL_ID}/`;
 +
-+function isCompanyChannelModel(
-+  model: Pick<ServerProviderModel, "slug" | "subProvider">,
-+): boolean {
++export function isCompanyChannelModel(model: {
++  readonly slug: string;
++  readonly subProvider?: string | null | undefined;
++}): boolean {
 +  return (
 +    model.subProvider === COMPANY_CHANNEL_ID || model.slug.startsWith(COMPANY_CHANNEL_PREFIX)
 +  );
@@ -1146,7 +1427,7 @@ index 6025c7c4..b880a39b 100644
      DEFAULT_MODEL_BY_PROVIDER[entry.driverKind]
    );
  }
-@@ -337,11 +355,16 @@ export function resolveAutoSeededDraftModelSelection(input: {
+@@ -337,11 +356,16 @@ export function resolveAutoSeededDraftModelSelection(input: {
      return null;
    }
    const stickyFallback = input.stickyModelSelectionByProvider[fallbackEntry.instanceId];

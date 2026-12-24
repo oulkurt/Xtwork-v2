@@ -25,6 +25,7 @@ import {
   useComposerDraftStore,
 } from "../../composerDraftStore";
 import type { TerminalContextDraft } from "../../lib/terminalContext";
+import { deriveProviderInstanceEntries } from "../../providerInstances";
 import { ChatComposer, type ChatComposerHandle } from "../chat/ChatComposer";
 import { XtworkCompanyBadge } from "../chat/XtworkCompanyBadge";
 import { resetComposerReadinessDismissalForTests } from "../chat/XtworkComposerReadinessBar";
@@ -64,6 +65,7 @@ import {
 } from "./xtworkOnboardingContent";
 import {
   clearOnboardingHandoffSend,
+  openReopenedOnboarding,
   peekOnboardingHandoffSend,
   resetXtworkOnboardingUiForTests,
   resolveOnboardingDraftId,
@@ -4985,4 +4987,201 @@ it("does not auto-select stale /mix when disabling all real models on a mix chan
     "旧目录残留 mix 不能抢先选中",
   );
   expect(peekOnboardingHandoffSend()).toBeNull();
+});
+
+it("completes onboarding handoff send for a verified non-Pi default model across initial and reopened flows while rejecting Pi bare default", async () => {
+  await page.viewport(1280, 860);
+  stubDesktopBridge();
+
+  const envId = EnvironmentId.make("local");
+  const chiefThreadId = ThreadId.make("xtwork-leader-ext-default");
+  const acpInstanceId = ProviderInstanceId.make("codex");
+  const acpProvider: ServerProvider = {
+    instanceId: acpInstanceId,
+    driver: ProviderDriverKind.make("codex"),
+    provider: ProviderDriverKind.make("codex"),
+    displayName: "Codex",
+    enabled: true,
+    installed: true,
+    version: "1.0.0",
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-04-08T00:00:00.000Z",
+    slashCommands: [],
+    skills: [],
+    models: [
+      { slug: "default", name: "Agent Default", isCustom: false, isDefault: true, capabilities: null },
+    ],
+  };
+  const piProvider = makePiProvider(
+    [{ slug: "personal-a/gpt-4o", name: "GPT-4o", isCustom: false, capabilities: null }],
+    "ready",
+  );
+  const piEntry = deriveProviderInstanceEntries([piProvider])[0]!;
+
+  testEnv.primaryEnvironmentId = envId;
+  testEnv.setProviders([piProvider, acpProvider], envId);
+  const channelsState: ModelChannelsStateView = {
+    catalogVersion: "test",
+    catalog: [],
+    channels: [
+      {
+        id: "personal-a",
+        name: "个人渠道 A",
+        provider: "openai-compatible",
+        baseUrl: "https://api.example.invalid/v1",
+        enabled: true,
+        hasCredentials: true,
+        isTeamChannel: false,
+        mixEnabled: false,
+        immutableFields: [],
+        models: [{ id: "gpt-4o", name: "GPT-4o", enabled: true }],
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ],
+    companyAuth: { phase: "signed-out", revision: 1 },
+    companyAccess: { eligible: false, revision: 1 },
+    oauthSessions: [],
+    defaultModelSlug: null,
+    enabledModelCount: 1,
+    zeroChannelState: false,
+  };
+  setModelChannelsStoreForTests({ state: channelsState, loaded: true });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/channels/state")) {
+        return jsonResponse(channelsState);
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && (!init?.method || init.method === "GET")) {
+        return jsonResponse({ primaryLeaderId: null, leader: null, onboardingRequired: true });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && init?.method === "POST") {
+        return jsonResponse({
+          primaryLeaderId: "leader-1",
+          leader: {
+            id: "leader-1",
+            name: "小瞳",
+            avatar: "",
+            role: "总主管",
+            status: "active",
+            pinnedThreadId: chiefThreadId,
+            defaultProjectId: null,
+            awarenessScope: { kind: "all_local", projectIds: [] },
+            ownerDmDesktopGrants: [],
+            createdAt: 1,
+            updatedAt: 1,
+          },
+          threadId: chiefThreadId,
+        });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  function ExternalDefaultComposerHarness() {
+    const targetRef = scopeThreadRef(envId, chiefThreadId);
+    const currentDraft = useComposerDraftStore.getState().getComposerDraft(targetRef);
+    const promptRef = useRef(currentDraft?.prompt ?? "");
+    const imagesRef = useRef<ComposerImageAttachment[]>(currentDraft?.images ?? []);
+    const filesRef = useRef<ComposerFileAttachment[]>(currentDraft?.files ?? []);
+    const terminalRef = useRef<TerminalContextDraft[]>([]);
+    const composerRef = useRef<ChatComposerHandle | null>(null);
+    return (
+      <ToastProvider>
+        <TooltipProvider>
+          <ChatComposer
+            {...makeChatComposerTestProps({
+              composerDraftTarget: targetRef,
+              environmentId: envId,
+              routeThreadRef: targetRef,
+              activeThreadId: chiefThreadId,
+              providerStatuses: [piProvider, acpProvider],
+              activeThreadModelSelection: {
+                instanceId: acpInstanceId,
+                model: "default",
+              },
+              promptRef,
+              composerImagesRef: imagesRef,
+              composerFilesRef: filesRef,
+              composerTerminalContextsRef: terminalRef,
+              composerRef,
+              onSend: extOnSend,
+              scheduleComposerFocus: vi.fn(),
+            })}
+          />
+        </TooltipProvider>
+      </ToastProvider>
+    );
+  }
+  const extOnSend = vi.fn();
+
+  {
+    await using _screen = await render(
+      <ToastProvider>
+        <ChiefNavigatorOnboardingGate enabled>
+          <div data-testid="workspace-ext-default">WORKSPACE_EXT_DEFAULT</div>
+        </ChiefNavigatorOnboardingGate>
+      </ToastProvider>,
+      { router: "/" },
+    );
+
+    await expect.element(page.getByTestId("onboarding-composer-input")).toBeVisible();
+    await page.getByTestId("onboarding-model-picker-btn").click();
+    await page.getByTestId("onboarding-model-option-default").click();
+    await page.getByTestId("onboarding-composer-input").fill("用非 Pi 的 default 发第一条消息");
+    await page.getByTestId("onboarding-send-btn").click();
+
+    await expect.element(page.getByTestId("workspace-ext-default")).toBeVisible();
+    const handoff = peekOnboardingHandoffSend();
+    expect(handoff).not.toBeNull();
+    expect(handoff?.expectedModelSelection).toEqual({
+      instanceId: acpInstanceId,
+      model: "default",
+    });
+
+    await using _composer = await render(<ExternalDefaultComposerHarness />, { router: "/" });
+    await expect.poll(() => extOnSend.mock.calls.length).toBe(1);
+    expect(peekOnboardingHandoffSend()).toBeNull();
+  }
+
+  expect(
+    scheduleOnboardingHandoffSend({
+      environmentId: envId,
+      threadId: chiefThreadId,
+      draftId: null,
+      expectedPrompt: "Pi 裸 default 仍必须拦截",
+      expectedImageIds: [],
+      expectedFileIds: [],
+      expectedModelSelection: { instanceId: ProviderInstanceId.make("xtworkPi"), model: "default" },
+      providerEntry: piEntry,
+    }),
+  ).toBe("");
+  expect(peekOnboardingHandoffSend()).toBeNull();
+
+  useComposerDraftStore.setState({ draftsByThreadKey: {}, draftThreadsByThreadKey: {} });
+  setLeaderDirectorySnapshot([makeLeader("leader-1", "小瞳", chiefThreadId)]);
+  setPrimaryLeaderState({ primaryLeaderId: "leader-1", onboardingRequired: false });
+  openReopenedOnboarding();
+  {
+    await using _host = await render(
+      <ToastProvider>
+        <XtworkOnboardingHosts />
+      </ToastProvider>,
+      { router: "/" },
+    );
+    await expect.element(page.getByTestId("reopened-onboarding-view")).toBeVisible();
+    await page.getByTestId("onboarding-model-picker-btn").click();
+    await page.getByTestId("onboarding-model-option-default").click();
+    await page.getByTestId("onboarding-composer-input").fill("重新打开引导也支持非 Pi default");
+    await page.getByTestId("onboarding-send-btn").click();
+
+    await expect.poll(() => peekOnboardingHandoffSend()?.expectedModelSelection).toEqual({
+      instanceId: acpInstanceId,
+      model: "default",
+    });
+  }
 });

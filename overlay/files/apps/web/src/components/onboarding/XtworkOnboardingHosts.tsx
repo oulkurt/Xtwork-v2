@@ -1,5 +1,6 @@
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import type { EnvironmentId, ModelSelection, ThreadId } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS, type EnvironmentId, type ModelSelection, type ThreadId } from "@t3tools/contracts";
+import { useAtomValue } from "@effect/atom-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
@@ -9,8 +10,10 @@ import {
 } from "../../composerDraftStore";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { useScratchProject } from "../../hooks/useScratchProject";
+import { providerInstanceEntriesFor } from "../../providerInstances";
 import { useProjects } from "../../state/entities";
-import { usePrimaryEnvironmentId } from "../../state/environments";
+import { useEnvironmentProviders, usePrimaryEnvironmentId } from "../../state/environments";
+import { primaryServerSettingsAtom } from "../../state/server";
 import {
   ensureLeaderDirectoryLoaded,
   useLeaderDirectory,
@@ -56,6 +59,12 @@ export function XtworkOnboardingHosts() {
   const isEn = lang === "en";
   const navigate = useNavigate();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const providersByEnvironment = useEnvironmentProviders();
+  const primaryServerSettings = useAtomValue(primaryServerSettingsAtom) ?? DEFAULT_SERVER_SETTINGS;
+  const providersByEnvironmentRef = useRef(providersByEnvironment);
+  providersByEnvironmentRef.current = providersByEnvironment;
+  const primaryServerSettingsRef = useRef(primaryServerSettings);
+  primaryServerSettingsRef.current = primaryServerSettings;
   const storeProjects = useProjects();
   const { leaders, primaryLeaderId, loaded } = useLeaderDirectory();
   const { openScratchProject, primaryScratchEnvironmentId } = useScratchProject();
@@ -295,6 +304,11 @@ export function XtworkOnboardingHosts() {
             }),
           );
           if (navigated) {
+            const expectedProviderEntry = providerInstanceEntriesFor(
+              providersByEnvironmentRef.current.get(startedEnvId) ?? [],
+              primaryServerSettingsRef.current,
+              null,
+            ).find((entry) => entry.instanceId === transfer.modelSelection!.instanceId);
             scheduleOnboardingHandoffSend({
               environmentId: startedEnvId,
               threadId: chiefThreadId,
@@ -303,6 +317,7 @@ export function XtworkOnboardingHosts() {
               expectedImageIds: transfer.imageIds,
               expectedFileIds: transfer.fileIds,
               expectedModelSelection: transfer.modelSelection,
+              providerEntry: expectedProviderEntry,
             });
           } else {
             clearOnboardingHandoffSend();

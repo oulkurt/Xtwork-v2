@@ -7,6 +7,7 @@ import {
   setModelChannelsStoreForTests,
 } from "../xtwork/modelChannelsStore";
 import { resolveOnboardingModelSelection } from "../onboarding/xtworkOnboardingContent";
+import { isAllowedOnboardingHandoffModelSelection } from "../onboarding/xtworkOnboardingStore";
 import { resolveMultipleModelTargets } from "./chatViewSend";
 import { getLegacyBoundaryBlockReason } from "./XtworkLegacyContinuationBar";
 import {
@@ -1440,6 +1441,54 @@ describe("evaluateModelReadiness", () => {
       instanceId: ProviderInstanceId.make("xtworkPi"),
       model: "acme/default",
     });
+
+    const onboardingPiDefaultWithContentBlocked = resolveOnboardingModelSelection({
+      options: [
+        {
+          key: "xtworkPi::acme/default",
+          instanceId: ProviderInstanceId.make("xtworkPi"),
+          model: "acme/default",
+          displayLabel: "Acme · Acme Default",
+        },
+      ],
+      channelsState: channels,
+      providerEntries: [realEntry],
+      draftSelection: {
+        instanceId: ProviderInstanceId.make("xtworkPi"),
+        model: "default",
+      },
+      draftHasContent: true,
+      isPrimaryDesktop: true,
+      isEn: false,
+    });
+    expect(onboardingPiDefaultWithContentBlocked.canSend).toBe(false);
+    expect(onboardingPiDefaultWithContentBlocked.selectedModelSelection).toBeNull();
+    expect(onboardingPiDefaultWithContentBlocked.selectedModelUnavailable).toBe(true);
+
+    expect(
+      isAllowedOnboardingHandoffModelSelection(
+        { instanceId: ProviderInstanceId.make("xtworkCodebuddyCode"), model: "default" },
+        externalDefaultEntry,
+      ),
+    ).toBe(true);
+    expect(
+      isAllowedOnboardingHandoffModelSelection(
+        { instanceId: ProviderInstanceId.make("xtworkCodebuddyCode"), model: "default" },
+        null,
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedOnboardingHandoffModelSelection(
+        { instanceId: ProviderInstanceId.make("xtworkPi"), model: "default" },
+        realEntry,
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedOnboardingHandoffModelSelection(
+        { instanceId: ProviderInstanceId.make("xtworkPi"), model: "acme/default" },
+        realEntry,
+      ),
+    ).toBe(true);
 
     const realDefaultReady = evaluateModelReadiness({
       selectedProviderEntry: realEntry,

@@ -34,6 +34,7 @@ export interface WorkingShelfRevealState {
 
 export interface AdvanceWorkingShelfRevealInput {
   readonly threads: readonly WorkingShelfRevealThread[];
+  readonly allThreads?: readonly WorkingShelfRevealThread[] | undefined;
   readonly workingThreads: readonly WorkingShelfRevealThread[];
   readonly workingShelfEnabled: boolean;
   readonly storedExpanded: boolean;
@@ -108,12 +109,14 @@ function isEnvironmentSyncing(
 
 export function createInitialWorkingShelfRevealState(input: {
   readonly threads: readonly WorkingShelfRevealThread[];
+  readonly allThreads?: readonly WorkingShelfRevealThread[] | undefined;
   readonly storedExpanded: boolean;
   readonly connectedEnvironmentIds: readonly EnvironmentId[];
   readonly shellSyncTokens: ReadonlyMap<string, WorkingShelfShellSyncToken>;
 }): WorkingShelfRevealState {
+  const knownSource = input.allThreads ?? input.threads;
   return {
-    knownThreadKeys: input.storedExpanded ? EMPTY_STRING_SET : new Set(input.threads.map(threadKeyOf)),
+    knownThreadKeys: input.storedExpanded ? EMPTY_STRING_SET : new Set(knownSource.map(threadKeyOf)),
     pendingNewThreadKeys: EMPTY_STRING_SET,
     autoExpanded: false,
     lastStoredExpanded: input.storedExpanded,
@@ -126,10 +129,12 @@ export function applyManualWorkingShelfToggle(
   state: WorkingShelfRevealState,
   nextExpanded: boolean,
   threads: readonly WorkingShelfRevealThread[],
+  allThreads?: readonly WorkingShelfRevealThread[] | undefined,
 ): WorkingShelfRevealState {
+  const knownSource = allThreads ?? threads;
   return {
     ...state,
-    knownThreadKeys: nextExpanded ? EMPTY_STRING_SET : new Set(threads.map(threadKeyOf)),
+    knownThreadKeys: nextExpanded ? EMPTY_STRING_SET : new Set(knownSource.map(threadKeyOf)),
     pendingNewThreadKeys: EMPTY_STRING_SET,
     autoExpanded: false,
     lastStoredExpanded: nextExpanded,
@@ -169,9 +174,11 @@ export function advanceWorkingShelfRevealState(
     };
   }
 
+  const knownSource = input.allThreads ?? input.threads;
+
   if (previous.lastStoredExpanded) {
     return {
-      knownThreadKeys: new Set(input.threads.map(threadKeyOf)),
+      knownThreadKeys: new Set(knownSource.map(threadKeyOf)),
       pendingNewThreadKeys: EMPTY_STRING_SET,
       autoExpanded: false,
       lastStoredExpanded: false,
@@ -186,7 +193,7 @@ export function advanceWorkingShelfRevealState(
     input.workingThreads.length === 0
       ? EMPTY_STRING_SET
       : new Set(input.workingThreads.map(threadKeyOf));
-  const nextKnownKeys = new Set<string>();
+  const nextKnownKeys = new Set<string>(knownSource.map(threadKeyOf));
   const nextPendingKeys = new Set<string>();
   let shouldAutoExpand = false;
   const canRevealNow =

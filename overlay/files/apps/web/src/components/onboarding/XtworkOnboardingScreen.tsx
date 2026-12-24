@@ -354,10 +354,11 @@ export function XtworkOnboardingScreen({
         channelsState: validChannelsState,
         providerEntries,
         draftSelection: draftModelSelection,
+        draftHasContent: hasUserContent,
         isPrimaryDesktop: true,
         isEn,
       }),
-    [modelOptions, validChannelsState, providerEntries, draftModelSelection, isEn],
+    [modelOptions, validChannelsState, providerEntries, draftModelSelection, hasUserContent, isEn],
   );
 
   useEffect(() => {

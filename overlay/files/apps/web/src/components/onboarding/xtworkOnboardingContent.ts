@@ -283,6 +283,7 @@ export function resolveOnboardingModelSelection(input: {
   readonly channelsState: ModelChannelsStateView | null;
   readonly providerEntries?: ReadonlyArray<ProviderInstanceEntry> | undefined;
   readonly draftSelection: ModelSelection | null;
+  readonly draftHasContent?: boolean | undefined;
   readonly isPrimaryDesktop?: boolean | undefined;
   readonly isEn?: boolean | undefined;
 }): OnboardingResolvedModels {
@@ -352,22 +353,35 @@ export function resolveOnboardingModelSelection(input: {
     return selection.instanceId === BUILT_IN_ASSISTANT_ID;
   };
 
-  if (draftSelection && draftSelection.model.trim() && !isPiDefaultSelection(draftSelection)) {
-    const matched = options.find(
-      (item) =>
-        item.instanceId === draftSelection.instanceId && item.model === draftSelection.model,
-    );
-    if (matched) {
-      return verifyReadyOption(matched, draftSelection.options);
+  if (draftSelection && draftSelection.model.trim()) {
+    if (isPiDefaultSelection(draftSelection)) {
+      if (input.draftHasContent === true) {
+        return {
+          options,
+          selectedOption: null,
+          selectedModelSelection: null,
+          selectedModelUnavailable: options.length > 0,
+          modelSelectionRequired: false,
+          canSend: false,
+        };
+      }
+    } else {
+      const matched = options.find(
+        (item) =>
+          item.instanceId === draftSelection.instanceId && item.model === draftSelection.model,
+      );
+      if (matched) {
+        return verifyReadyOption(matched, draftSelection.options);
+      }
+      return {
+        options,
+        selectedOption: null,
+        selectedModelSelection: null,
+        selectedModelUnavailable: options.length > 0,
+        modelSelectionRequired: false,
+        canSend: false,
+      };
     }
-    return {
-      options,
-      selectedOption: null,
-      selectedModelSelection: null,
-      selectedModelUnavailable: options.length > 0,
-      modelSelectionRequired: false,
-      canSend: false,
-    };
   }
 
   if (options.length === 0) {

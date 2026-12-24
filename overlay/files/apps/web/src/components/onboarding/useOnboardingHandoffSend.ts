@@ -5,9 +5,11 @@ import { toastManager } from "../ui/toast";
 import {
   clearOnboardingHandoffSend,
   consumeOnboardingHandoffSend,
+  isAllowedOnboardingHandoffModelSelection,
   reconcileOnboardingHandoffUnmountClear,
   scheduleOnboardingHandoffUnmountClear,
   useOnboardingHandoffSend,
+  type OnboardingHandoffProviderEntry,
 } from "./xtworkOnboardingStore";
 
 const HANDOFF_MAX_AGE_MS = 5_000;
@@ -17,6 +19,7 @@ export interface OnboardingHandoffSendContext {
   readonly images: ReadonlyArray<{ readonly id: string }>;
   readonly files: ReadonlyArray<{ readonly id: string }>;
   readonly selectedModelSelection: ModelSelection;
+  readonly selectedProviderEntry?: OnboardingHandoffProviderEntry | undefined;
   readonly providerAvailable: boolean;
   readonly answeringPendingUserInput: boolean;
   readonly shownPendingApprovalIds: ReadonlyArray<string>;
@@ -49,12 +52,16 @@ function sameOrderedIds(
 function modelSelectionMatchesExpected(
   actual: ModelSelection,
   expected: ModelSelection,
+  providerEntry?: OnboardingHandoffProviderEntry | null,
 ): boolean {
   const expectedModel = expected.model.trim();
   const actualModel = actual.model.trim();
-  if (!expectedModel || expectedModel === "default") return false;
-  if (!actualModel || actualModel === "default") return false;
-  return actual.instanceId === expected.instanceId && actualModel === expectedModel;
+  if (!expectedModel || !actualModel) return false;
+  if (actual.instanceId !== expected.instanceId || actualModel !== expectedModel) return false;
+  if (expectedModel === "default") {
+    return isAllowedOnboardingHandoffModelSelection(actual, providerEntry);
+  }
+  return true;
 }
 
 export function useOnboardingHandoffSendEffect({
@@ -144,6 +151,7 @@ export function useOnboardingHandoffSendEffect({
       modelSelectionMatchesExpected(
         sendContext.selectedModelSelection,
         consumed.expectedModelSelection,
+        sendContext.selectedProviderEntry,
       );
 
     if (!verified) {

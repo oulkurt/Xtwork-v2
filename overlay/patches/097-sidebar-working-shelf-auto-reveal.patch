@@ -291,7 +291,6 @@ index b99591c9..157b104c 100644
 +  });
 +});
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index 6f7bbf63..bf7b43b8 100644
 --- a/apps/web/src/components/Sidebar.tsx
 +++ b/apps/web/src/components/Sidebar.tsx
 @@ -301,6 +301,13 @@ import {
@@ -308,7 +307,23 @@ index 6f7bbf63..bf7b43b8 100644
  
  function sameSidebarProviderEntries(
    left: ReadonlyMap<string, SidebarProviderEntry>,
-@@ -457,6 +464,7 @@ function useSidebarThreads(input: {
+@@ -375,6 +382,7 @@ type SidebarOptimisticDrop = {
+ 
+ interface SidebarThreadPartitionInput {
+   readonly threads: readonly EnvironmentThreadShell[];
++  readonly allThreads?: readonly EnvironmentThreadShell[] | undefined;
+   readonly scopedProjectKeys: ReadonlySet<string> | null;
+   /** Tasks linked environments run for a listed thread; they show under it. */
+   readonly delegatedUnderParent: ReadonlySet<string>;
+@@ -447,6 +455,7 @@ function useSidebarThreads(input: {
+   readonly connectedEnvironmentIds: readonly EnvironmentId[];
+   readonly optimisticDrop: SidebarOptimisticDrop | null;
+   readonly threads: readonly EnvironmentThreadShell[];
++  readonly allThreads?: readonly EnvironmentThreadShell[] | undefined;
+   readonly delegatedUnderParent: ReadonlySet<string>;
+   readonly routeRowThreadKey: string | null;
+   // Set in boring mode: the project groups to fold active threads into, in order.
+@@ -457,6 +466,7 @@ function useSidebarThreads(input: {
    readonly expandedDispatchedProjects: ReadonlySet<string>;
    readonly activeRouteThreadId: string | null;
    readonly primaryDesktopEnvironmentId: EnvironmentId | null;
@@ -316,7 +331,15 @@ index 6f7bbf63..bf7b43b8 100644
  }) {
    const {
      projectScopeKey,
-@@ -473,6 +481,7 @@ function useSidebarThreads(input: {
+@@ -465,6 +475,7 @@ function useSidebarThreads(input: {
+     connectedEnvironmentIds,
+     optimisticDrop,
+     threads,
++    allThreads,
+     delegatedUnderParent,
+     routeRowThreadKey,
+     folderGroups,
+@@ -473,6 +484,7 @@ function useSidebarThreads(input: {
      expandedDispatchedProjects,
      activeRouteThreadId,
      primaryDesktopEnvironmentId,
@@ -324,7 +347,7 @@ index 6f7bbf63..bf7b43b8 100644
    } = input;
    // Folders already separate the work, so boring mode has no Working shelf.
    const workingShelfEnabled =
-@@ -494,11 +503,12 @@ function useSidebarThreads(input: {
+@@ -494,11 +506,12 @@ function useSidebarThreads(input: {
      false,
      Schema.Boolean,
    );
@@ -339,7 +362,7 @@ index 6f7bbf63..bf7b43b8 100644
    // Shared with the old per-project sidebar, so folders keep their open state.
    const projectExpandedById = useUiStateStore((store) => store.projectExpandedById);
    const setProjectExpanded = useUiStateStore((store) => store.setProjectExpanded);
-@@ -526,6 +536,30 @@ function useSidebarThreads(input: {
+@@ -526,6 +539,32 @@ function useSidebarThreads(input: {
  
    const { pinnedThreads, activeThreads, workingThreads, snoozedThreads, settledThreads } =
      partition;
@@ -347,6 +370,7 @@ index 6f7bbf63..bf7b43b8 100644
 +    () =>
 +      createInitialWorkingShelfRevealState({
 +        threads,
++        allThreads,
 +        storedExpanded: storedWorkingShelfExpanded,
 +        connectedEnvironmentIds,
 +        shellSyncTokens: workingShelfShellSyncTokens,
@@ -354,6 +378,7 @@ index 6f7bbf63..bf7b43b8 100644
 +  );
 +  const nextWorkingShelfRevealState = advanceWorkingShelfRevealState(workingShelfRevealState, {
 +    threads,
++    allThreads,
 +    workingThreads,
 +    workingShelfEnabled,
 +    storedExpanded: storedWorkingShelfExpanded,
@@ -370,7 +395,7 @@ index 6f7bbf63..bf7b43b8 100644
    // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
    const olderSettledShelf = useOlderSettledShelf({
      scopes: olderSettledScopes([...serverConfigs.keys()], scopedProjectKeys),
-@@ -662,7 +696,13 @@ function useSidebarThreads(input: {
+@@ -662,7 +701,13 @@ function useSidebarThreads(input: {
      snoozedShelfExpanded,
      toggleSnoozedShelf: () => setSnoozedShelfExpanded((value) => !value),
      workingShelfExpanded,
@@ -379,13 +404,29 @@ index 6f7bbf63..bf7b43b8 100644
 +      const nextExpanded = !workingShelfExpanded;
 +      setStoredWorkingShelfExpanded(nextExpanded);
 +      setWorkingShelfRevealState((current) =>
-+        applyManualWorkingShelfToggle(current, nextExpanded, threads),
++        applyManualWorkingShelfToggle(current, nextExpanded, threads, allThreads),
 +      );
 +    },
      projectFolders,
      visibleActiveThreads,
      flatDispatchedPlan,
-@@ -1474,6 +1514,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -812,6 +857,7 @@ function olderSettledScopes(
+ function isOptimisticDropReleased(input: {
+   readonly optimisticDrop: SidebarOptimisticDrop;
+   readonly threads: readonly EnvironmentThreadShell[];
++  readonly allThreads?: readonly EnvironmentThreadShell[] | undefined;
+   readonly pinnedKeys: readonly string[];
+   readonly activeKeys: readonly string[];
+   readonly now: string;
+@@ -1455,6 +1501,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     connectedEnvironmentIds,
+     optimisticDrop,
+     threads: listedThreads,
++    allThreads: rawThreads,
+     delegatedUnderParent,
+     routeRowThreadKey,
+     folderGroups: boringSidebarEnabled
+@@ -1474,6 +1521,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
          : null,
      primaryDesktopEnvironmentId:
        typeof window !== "undefined" && Boolean(window.desktopBridge) ? primaryEnvironmentId : null,

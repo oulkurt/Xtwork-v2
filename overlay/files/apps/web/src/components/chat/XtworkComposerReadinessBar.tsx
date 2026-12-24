@@ -117,7 +117,7 @@ export function XtworkReadinessActions({
             data-testid={`${testIdPrefix}-pick-model-btn`}
             onClick={onOpenModelPicker}
           >
-            {isEn ? "Choose model" : "重选模型"}
+            {isEn ? "Choose model" : readiness.kind === "model-unselected" ? "选择模型" : "重选模型"}
           </Button>
         ) : null}
         <Button

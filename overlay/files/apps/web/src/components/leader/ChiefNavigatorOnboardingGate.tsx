@@ -1,4 +1,5 @@
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { useAtomValue } from "@effect/atom-react";
 import {
   useCallback,
   useEffect,
@@ -9,7 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { useNavigate } from "@tanstack/react-router";
-import type { EnvironmentId, ModelSelection, ThreadId } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS, type EnvironmentId, type ModelSelection, type ThreadId } from "@t3tools/contracts";
 import { RotateCwIcon } from "lucide-react";
 import {
   composerDraftHasUserContent,
@@ -17,8 +18,10 @@ import {
 } from "../../composerDraftStore";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { useScratchProject } from "../../hooks/useScratchProject";
+import { providerInstanceEntriesFor } from "../../providerInstances";
 import { useProjects } from "../../state/entities";
-import { usePrimaryEnvironmentId } from "../../state/environments";
+import { useEnvironmentProviders, usePrimaryEnvironmentId } from "../../state/environments";
+import { primaryServerSettingsAtom } from "../../state/server";
 import {
   CHIEF_ROLE_PRESETS,
   XtworkChiefPersonalizeDialog,
@@ -167,6 +170,12 @@ export function ChiefNavigatorOnboardingGate({
   const isEn = lang === "en";
   const navigate = useNavigate();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const providersByEnvironment = useEnvironmentProviders();
+  const primaryServerSettings = useAtomValue(primaryServerSettingsAtom) ?? DEFAULT_SERVER_SETTINGS;
+  const providersByEnvironmentRef = useRef(providersByEnvironment);
+  providersByEnvironmentRef.current = providersByEnvironment;
+  const primaryServerSettingsRef = useRef(primaryServerSettings);
+  primaryServerSettingsRef.current = primaryServerSettings;
   const storeProjects = useProjects();
   const { onboardingRequired } = useLeaderDirectory();
   useLayoutEffect(() => {
@@ -524,6 +533,11 @@ export function ChiefNavigatorOnboardingGate({
         preserved.transfer.modelSelection &&
         threadId
       ) {
+        const expectedProviderEntry = providerInstanceEntriesFor(
+          providersByEnvironmentRef.current.get(options.targetEnvId) ?? [],
+          primaryServerSettingsRef.current,
+          null,
+        ).find((entry) => entry.instanceId === preserved.transfer.modelSelection!.instanceId);
         scheduleOnboardingHandoffSend({
           environmentId: options.targetEnvId,
           threadId: threadId as ThreadId,
@@ -532,6 +546,7 @@ export function ChiefNavigatorOnboardingGate({
           expectedImageIds: preserved.transfer.imageIds,
           expectedFileIds: preserved.transfer.fileIds,
           expectedModelSelection: preserved.transfer.modelSelection,
+          providerEntry: expectedProviderEntry,
         });
       }
       if (draftStagedForRecovery) {

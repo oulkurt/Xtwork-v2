@@ -651,3 +651,127 @@ it("blocks drop on async state change or signed-in badge and keeps main chat bad
   pointer(chatCard, "pointerup", pickerRect.left + pickerRect.width / 2, pickerRect.top + pickerRect.height / 2, 21);
   await expect.poll(() => loginCalls).toBe(1);
 });
+
+it("suppresses click after Escape under 4px movement, keeps clear snapped gaps across narrow and short viewports, and zeroes drop button transition under reduced motion", async () => {
+  stubBadgeBridge();
+  const state = makeBadgeState();
+  let loginCalls = 0;
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/channels/state")) return jsonResponse(state);
+      if (url.endsWith("/api/xtwork/channels/company/claim") && init?.method === "POST") {
+        return jsonResponse({ accepted: true, companyAccess: state.companyAccess, state });
+      }
+      if (url.endsWith("/api/xtwork/channels/company/login") && init?.method === "POST") {
+        loginCalls += 1;
+        return jsonResponse({
+          state: { phase: "waiting", revision: loginCalls + 1, authUrl: "https://example.invalid/wecom" },
+          authUrl: "https://example.invalid/wecom",
+        });
+      }
+      if (url.endsWith("/api/xtwork/channels/company/cancel") && init?.method === "POST") {
+        return jsonResponse({ companyAuth: { phase: "signed-out", revision: 10 + loginCalls } });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  await page.viewport(1280, 900);
+  await using _screen = await render(
+    <ToastProvider>
+      <XtworkOnboardingScreen
+        mode="initial"
+        draftId={DraftId.make("welcome-badge-geometry-and-esc")}
+        chiefDraft={{ name: "小瞳", avatar: "", role: "", defaultProjectId: "" }}
+        submitting={false}
+        onOpenCustomize={() => {}}
+        onOpenLegacyImport={() => {}}
+        onSendDraft={() => {}}
+        onPrimaryAction={() => {}}
+      />
+    </ToastProvider>,
+    { router: "/" },
+  );
+
+  const input = page.getByTestId("onboarding-composer-input").element() as HTMLTextAreaElement;
+  const dt = new DataTransfer();
+  dt.setData("text/plain", COMPANY_INVITATION);
+  input.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+  await expect.element(page.getByRole("button", { name: "用企业微信验证" })).toBeVisible();
+
+  const card = document.querySelector<HTMLButtonElement>('[data-testid="onboarding-connect-dialog"] .xt-badge-card')!;
+  const btn = document.querySelector<HTMLButtonElement>('[data-testid="onboarding-connect-dialog"] [data-badge-drop-target]')!;
+
+  const r0 = card.getBoundingClientRect();
+  pointer(card, "pointerdown", r0.left + r0.width / 2, r0.top + r0.height / 2, 30);
+  pointer(card, "pointermove", r0.left + r0.width / 2 + 2, r0.top + r0.height / 2 + 1, 30);
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  pointer(card, "pointerup", r0.left + r0.width / 2 + 2, r0.top + r0.height / 2 + 1, 30);
+  card.dispatchEvent(new MouseEvent("click", { detail: 1, bubbles: true, cancelable: true }));
+  expect(loginCalls).toBe(0);
+
+  for (const [w, h] of [
+    [320, 610],
+    [390, 760],
+    [520, 358],
+    [1280, 900],
+  ] as const) {
+    await page.viewport(w, h);
+    await new Promise((r) => setTimeout(r, 80));
+    const tray = document.querySelector<HTMLElement>('[data-testid="onboarding-connect-dialog"] .xt-badge-tray')!;
+    const copy = document.querySelector<HTMLElement>('[data-testid="onboarding-connect-dialog"] .xt-badge-copy')!;
+    const footer = document.querySelector<HTMLElement>('[data-testid="onboarding-connect-dialog"] [data-slot="dialog-footer"]')!;
+    const scrollVp = document.querySelector<HTMLElement>('[data-testid="onboarding-connect-dialog"] [data-slot="scroll-area-viewport"]')!;
+    const cRest = card.getBoundingClientRect();
+    const bRect = btn.getBoundingClientRect();
+    pointer(card, "pointerdown", cRest.left + cRest.width / 2, cRest.top + cRest.height / 2, 40);
+    pointer(card, "pointermove", bRect.left + bRect.width / 2, bRect.top + bRect.height / 2, 40);
+    await expect.poll(() => btn.hasAttribute("data-badge-sensing")).toBe(true);
+    await new Promise((r) => setTimeout(r, 260));
+    const cSnap = card.getBoundingClientRect();
+    const tRect = tray.getBoundingClientRect();
+    const cpRect = copy.getBoundingClientRect();
+    const fRect = footer.getBoundingClientRect();
+    const svRect = scrollVp.getBoundingClientRect();
+    expect(bRect.left - cSnap.right).toBeGreaterThanOrEqual(10);
+    expect(cpRect.left - cSnap.right).toBeGreaterThanOrEqual(10);
+    expect(cSnap.bottom).toBeLessThanOrEqual(tRect.bottom + 1);
+    expect(cSnap.bottom).toBeLessThanOrEqual(fRect.top - 8);
+    if (getComputedStyle(scrollVp).overflowY !== "visible") {
+      expect(cSnap.bottom).toBeLessThanOrEqual(svRect.bottom - 10);
+    }
+    pointer(card, "pointercancel", 0, 0, 40);
+    await new Promise((r) => setTimeout(r, 80));
+  }
+
+  const dropBtnReducedRules = Array.from(document.styleSheets)
+    .flatMap((sheet) => {
+      try {
+        return Array.from(sheet.cssRules);
+      } catch {
+        return [];
+      }
+    })
+    .filter(
+      (rule): rule is CSSMediaRule =>
+        rule instanceof CSSMediaRule && rule.conditionText.includes("prefers-reduced-motion"),
+    )
+    .flatMap((mediaRule) => Array.from(mediaRule.cssRules))
+    .filter(
+      (rule): rule is CSSStyleRule =>
+        rule instanceof CSSStyleRule &&
+        rule.selectorText.includes(".xt-badge-actions button.xt-badge-drop-btn"),
+    );
+  expect(dropBtnReducedRules.length).toBeGreaterThan(0);
+  expect(dropBtnReducedRules.some((rule) => rule.style.transition === "none" || rule.style.transitionDuration === "0s")).toBe(true);
+
+  await page.viewport(1280, 900);
+  const cAfter = card.getBoundingClientRect();
+  pointer(card, "pointerdown", cAfter.left + cAfter.width / 2, cAfter.top + cAfter.height / 2, 50);
+  pointer(card, "pointerup", cAfter.left + cAfter.width / 2, cAfter.top + cAfter.height / 2, 50);
+  card.dispatchEvent(new MouseEvent("click", { detail: 1, bubbles: true, cancelable: true }));
+  await expect.poll(() => loginCalls).toBe(1);
+});

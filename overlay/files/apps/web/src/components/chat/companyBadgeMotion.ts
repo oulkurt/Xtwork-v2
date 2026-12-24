@@ -84,6 +84,7 @@ export function attachBadgeMotion(
     originY: number;
     halfWidth: number;
     halfHeight: number;
+    scale: number;
     strap: boolean;
     moved: boolean;
     target: HTMLElement | undefined;
@@ -168,10 +169,11 @@ export function attachBadgeMotion(
     }
   };
 
-  const release = () => {
+  const release = (suppressFollowingClick = false) => {
     if (!grip) return;
     const id = grip.id;
     grip = undefined;
+    if (suppressFollowingClick) suppressClick = true;
     if (card.hasPointerCapture(id)) card.releasePointerCapture(id);
     sense();
     for (const axis of springs) axis.target = 0;
@@ -210,13 +212,44 @@ export function attachBadgeMotion(
           cardCy + coreHalfH,
           rect,
         ) <= 4;
-      const anchorX = rect.left - activeGrip.halfWidth - 6 - activeGrip.originX;
-      const anchorY = (rect.top + rect.height / 2 - activeGrip.halfHeight * 0.14) - activeGrip.originY;
+      const copyRect = tray.querySelector<HTMLElement>(".xt-badge-copy")?.getBoundingClientRect();
+      const rightBarrier = copyRect ? Math.min(rect.left, copyRect.left) : rect.left;
+      const horizontalGap = Math.max(12, Math.round(10 + 4 * activeGrip.scale));
+      const anchorX =
+        rightBarrier - (horizontalGap + 2) - activeGrip.halfWidth - activeGrip.originX;
       const dockX =
         rawX < anchorX
           ? rawX + (anchorX - rawX) * 0.55
-          : anchorX + Math.tanh((rawX - anchorX) / 48) * 6;
-      const dockY = anchorY + Math.tanh((rawY - anchorY) / 44) * 12;
+          : anchorX + Math.tanh((rawX - anchorX) / 48) * 2;
+      const trayRect = tray.getBoundingClientRect();
+      const scrollViewport = tray.closest<HTMLElement>('[data-slot="scroll-area-viewport"]');
+      const scrollClipped =
+        scrollViewport !== null && getComputedStyle(scrollViewport).overflowY !== "visible";
+      const scrollRect = scrollClipped ? scrollViewport.getBoundingClientRect() : null;
+      const verticalClearance = Math.max(10, Math.round(10 * activeGrip.scale));
+      const maxCenterY =
+        Math.min(
+          trayRect.bottom - verticalClearance,
+          scrollRect ? scrollRect.bottom - (verticalClearance + 4) : Number.POSITIVE_INFINITY,
+        ) - activeGrip.halfHeight;
+      const minCenterY =
+        Math.max(
+          trayRect.top + 8,
+          scrollRect ? scrollRect.top + 8 : Number.NEGATIVE_INFINITY,
+        ) + activeGrip.halfHeight;
+      const idealCenterY = rect.top + rect.height / 2 - activeGrip.halfHeight * 0.25;
+      const clampedCenterY =
+        minCenterY <= maxCenterY
+          ? Math.max(minCenterY, Math.min(maxCenterY, idealCenterY))
+          : maxCenterY;
+      const anchorY = clampedCenterY - activeGrip.originY;
+      const rawDockY = anchorY + Math.tanh((rawY - anchorY) / 44) * 6;
+      const maxDockY = maxCenterY - activeGrip.originY;
+      const minDockY = minCenterY - activeGrip.originY;
+      const dockY =
+        minDockY <= maxDockY
+          ? Math.max(minDockY, Math.min(maxDockY, rawDockY))
+          : maxDockY;
       return {
         dx,
         dy,
@@ -268,6 +301,7 @@ export function attachBadgeMotion(
       originY: pocket ? pocket.top + 34 * scale + halfHeight : rect.top + rect.height / 2 - y.position,
       halfWidth,
       halfHeight,
+      scale,
       offsetX: x.position,
       offsetY: y.position,
       strap,
@@ -329,20 +363,21 @@ export function attachBadgeMotion(
 
   window.addEventListener("keydown", (event) => {
     if (!grip || event.key !== "Escape") return;
-    release();
+    release(true);
     event.preventDefault();
     event.stopPropagation();
     event.stopImmediatePropagation();
   }, { ...listenerOptions, capture: true });
 
-  card.addEventListener("lostpointercapture", release, listenerOptions);
-  card.addEventListener("pointercancel", release, listenerOptions);
-  window.addEventListener("blur", release, listenerOptions);
-  window.addEventListener("resize", release, listenerOptions);
+  const cancelGesture = () => release(true);
+  card.addEventListener("lostpointercapture", cancelGesture, listenerOptions);
+  card.addEventListener("pointercancel", cancelGesture, listenerOptions);
+  window.addEventListener("blur", cancelGesture, listenerOptions);
+  window.addEventListener("resize", cancelGesture, listenerOptions);
   motion?.addEventListener?.("change", () => {
     cancelAnimationFrame(frame);
     frame = 0;
-    release();
+    release(true);
     animate();
   }, listenerOptions);
 

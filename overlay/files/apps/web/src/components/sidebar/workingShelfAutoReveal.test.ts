@@ -211,4 +211,38 @@ describe("workingShelfAutoReveal", () => {
     );
     expect(state.autoExpanded).toBe(false);
   });
+
+  it("does not re-open a manually collapsed shelf when a leader reset unpins an existing running thread", () => {
+    const pinnedOld = thread("thr-leader-old", "running");
+    const visibleExisting = thread("thr-visible-1", "idle");
+    let state = createInitialWorkingShelfRevealState({
+      threads: [visibleExisting],
+      allThreads: [visibleExisting, pinnedOld],
+      storedExpanded: false,
+      connectedEnvironmentIds: [LOCAL],
+      shellSyncTokens: LIVE_TOKENS,
+    });
+
+    const newPinned = thread("thr-leader-new", "idle");
+    state = advanceWorkingShelfRevealState(
+      state,
+      stepInput({
+        threads: [visibleExisting, pinnedOld],
+        allThreads: [visibleExisting, pinnedOld, newPinned],
+        workingThreads: [pinnedOld],
+      }),
+    );
+    expect(state.autoExpanded).toBe(false);
+
+    const genuinelyNew = thread("thr-spawned-new", "running");
+    state = advanceWorkingShelfRevealState(
+      state,
+      stepInput({
+        threads: [visibleExisting, pinnedOld, genuinelyNew],
+        allThreads: [visibleExisting, pinnedOld, newPinned, genuinelyNew],
+        workingThreads: [genuinelyNew, pinnedOld],
+      }),
+    );
+    expect(state.autoExpanded).toBe(true);
+  });
 });
