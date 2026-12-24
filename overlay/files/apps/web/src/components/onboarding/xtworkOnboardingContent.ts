@@ -10,6 +10,18 @@ import type { ModelChannelsStoreSnapshot } from "../xtwork/modelChannelsStore";
 
 export const ONBOARDING_QUESTION_ZH = "今天，想先做点什么？";
 export const ONBOARDING_QUESTION_EN = "What shall we do first?";
+export const ONBOARDING_INITIAL_PLACEHOLDER_ZH = "告诉我你需要做些什么…";
+export const ONBOARDING_INITIAL_PLACEHOLDER_EN = "Tell me what you need…";
+export const ONBOARDING_WELCOME_MESSAGES_ZH = [
+  "嘿，我是小瞳。从今天起我来管理你的领航员团队，领航员可以管理你的会话、管理你的项目，需要拍板和管理的事找我就行。",
+  "现在只有我一个总主管，告诉我你需要做些什么？",
+] as const;
+export const ONBOARDING_WELCOME_MESSAGES_EN = [
+  "Hey, I'm Xiaotong. Starting today I'll manage your navigator team—navigators can manage your conversations and projects, and you can come to me whenever something needs a call or coordination.",
+  "Right now it's just me as your Chief Navigator. What would you like to work on?",
+] as const;
+export const ONBOARDING_DEFAULT_SUGGESTION_ZH = "帮我整理一下我的桌面";
+export const ONBOARDING_DEFAULT_SUGGESTION_EN = "Help me organize my desktop";
 
 export type WhatsNewItemId = "chief" | "todo" | "calendar" | "notes" | "legacy";
 

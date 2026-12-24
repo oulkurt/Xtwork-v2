@@ -7,7 +7,7 @@
 ## 首次上手、旧版回归与已有用户路径
 
 1. **新用户首屏（`ChiefNavigatorOnboardingGate` + `XtworkOnboardingScreen` + `XtworkBluePlush` + `XtworkOnboardingConnectDialog`）**
-   - 采用单一中心构图与容器上沿定位，上方是圆润大对话气泡，下方是蓝发毛绒小瞳角色（`./XtworkBluePlush` 具名导出 `<XtworkBluePlush quiet={boolean} gazePaused={boolean} gazeLayoutKey={string} />`，在精细指针设备上支持随鼠标轻微转动眼神并在静止后停稳；首屏并排或上置展示连接面板且小瞳仍可见时继续跟随指针，在离开窗口、失焦、触屏、减少动态效果、短窄屏隐藏角色或阻塞弹窗/菜单/提交/口令验证期间自动回中并暂停）。左上保留 `<XtworkBrandWordmark size="sidebar" classicOverride />`，右上提供「先进入工作区」（重看态为「返回原对话」），底部提供「导入旧版对话」与「自定义小瞳」入口。
+   - 采用单一中心构图与容器上沿定位，上方先原地展示两条左对齐、宽度随文案自适应的柔和本地欢迎消息（仅 `mode === "initial"` 首次引导呈现，重开引导隐藏以避免对已有团队呈现“现在只有我一个总主管”的错误事实；不伪造会话历史、请求或计费）与一个轻按钮推荐语「帮我整理一下我的桌面」（点击仅在输入为空时填入草稿并聚焦末尾，不覆盖已有输入与附件、不自动发送或操作文件、输入框不跳位），紧接圆润对话气泡与下方蓝发毛绒小瞳角色（`./XtworkBluePlush` 具名导出 `<XtworkBluePlush quiet={boolean} gazePaused={boolean} gazeLayoutKey={string} />`，在精细指针设备上支持随鼠标轻微转动眼神并在静止后停稳；首屏并排或上置展示连接面板且小瞳仍可见时继续跟随指针，在离开窗口、失焦、触屏、减少动态效果、短窄屏隐藏角色或阻塞弹窗/菜单/提交/口令验证期间自动回中并暂停）。左上保留 `<XtworkBrandWordmark size="sidebar" classicOverride />`，右上提供「先进入工作区」（重看态为「返回原对话」），底部提供「导入旧版对话」与「自定义小瞳」入口。
    - 气泡内置真实多行输入与附件处理，复用 `composerDraftStore`、`composerAttachmentFiles` 与 `imageCompression`。第 0 帧即可聚焦输入、粘贴或拖放附件，输入法组词回车不触发提交。开始编辑、添加附件、打开其他动作或展示状态反馈时，气泡尾部在约 160ms 内收起，角色进入安静态后不再反复动画。
    - 开场主容器、连接来源弹窗与模型选择菜单共用 `onKeyDownCapture` 拦截 `repeat` 态 `Enter` 对按钮/菜单项的默认激活（保留 IME 组词、方向键与松键后单次确认），防止无模型长按回车连续点开公司验证或在 503 失败后焦点切至重试按钮时自动重复提交。
    - 开场附件收口严格保护用户输入：非图片文件先复用现有 `addFiles` 完成缺失附件标记重选替换，其余用户明确添加的普通文件直接以 `allowDuplicates: true` 加入（每份独立可见可删，发送前零预读文件内容，同名不同内容不互相覆盖）；未经重压缩的图片复用现有去重指纹与 `createComposerImageThumbnail` 核验可预览（避免对已入稿或同批重复图片二次解码），损坏图片拦截并提示「无法读取图片…」，保留其余正文与有效附件，不渲染破图也不误发。

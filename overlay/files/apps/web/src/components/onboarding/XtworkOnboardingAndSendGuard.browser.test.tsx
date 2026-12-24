@@ -19,6 +19,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { render } from "../../../test/render";
 import { makeThreadFixture } from "../../test-fixtures";
 import {
+  DraftId,
   type ComposerFileAttachment,
   type ComposerImageAttachment,
   partializeComposerDraftStoreState,
@@ -2804,7 +2805,7 @@ it("hides company entry in onboarding for ordinary users while supporting hidden
   );
 
   await expect.element(page.getByTestId("chief-onboarding-connect-btn")).toBeVisible();
-  expect(document.body.textContent ?? "").not.toMatch(/公司模型|企业微信|工牌|团队/);
+  expect(document.body.textContent ?? "").not.toMatch(/公司模型|企业微信|工牌/);
 
   await page.getByTestId("chief-onboarding-connect-btn").click();
   expect(openChannelsCalls).toBe(0);
@@ -2812,7 +2813,7 @@ it("hides company entry in onboarding for ordinary users while supporting hidden
   await expect.element(page.getByTestId("onboarding-choose-api-btn")).toBeVisible();
   await expect.element(page.getByTestId("onboarding-choose-oauth-btn")).toBeVisible();
   expect(page.getByTestId("onboarding-choose-company-btn").query()).toBeNull();
-  expect(document.body.textContent ?? "").not.toMatch(/公司模型|企业微信|工牌|团队/);
+  expect(document.body.textContent ?? "").not.toMatch(/公司模型|企业微信|工牌/);
   expect(companyApiCalls).toBe(0);
   await userEvent.keyboard("{Escape}");
   await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
@@ -3039,7 +3040,7 @@ it("configures personal API channels in place on the welcome screen, preserves d
   await page.getByTestId("onboarding-personal-retry-btn").click();
   await expect.element(page.getByTestId("onboarding-choose-api-btn")).toBeVisible();
   await expect.element(page.getByTestId("onboarding-choose-oauth-btn")).toBeVisible();
-  expect(document.body.textContent ?? "").not.toMatch(/公司模型|企业微信|工牌|团队/);
+  expect(document.body.textContent ?? "").not.toMatch(/公司模型|企业微信|工牌/);
 
   await userEvent.keyboard("{Escape}");
   await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
@@ -5183,5 +5184,163 @@ it("completes onboarding handoff send for a verified non-Pi default model across
       instanceId: acpInstanceId,
       model: "default",
     });
+  }
+});
+
+it("renders two local welcome messages and one non-sending suggestion only on initial onboarding without layout jump or overwriting drafts", async () => {
+  await page.viewport(1280, 860);
+  stubDesktopBridge();
+
+  const fetchSpy = vi.fn(async () => jsonResponse({}));
+  vi.stubGlobal("fetch", fetchSpy);
+  testEnv.primaryEnvironmentId = EnvironmentId.make("local");
+  setBuiltInPiModels([["personal-a/gpt-4o", "GPT-4o"]]);
+  setModelChannelsStoreForTests({
+    state: {
+      catalogVersion: "test",
+      catalog: [],
+      channels: [
+        {
+          id: "personal-a",
+          name: "个人渠道 A",
+          provider: "openai-compatible",
+          baseUrl: "https://api.example.invalid/v1",
+          enabled: true,
+          hasCredentials: true,
+          isTeamChannel: false,
+          mixEnabled: false,
+          immutableFields: [],
+          models: [{ id: "gpt-4o", name: "GPT-4o", enabled: true }],
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      companyAuth: { phase: "signed-out", revision: 1 },
+      companyAccess: { eligible: false, revision: 1 },
+      oauthSessions: [],
+      defaultModelSlug: "personal-a/gpt-4o",
+      enabledModelCount: 1,
+      zeroChannelState: false,
+    },
+    loaded: true,
+  });
+
+  const initialDraftId = DraftId.make("welcome-conversation-initial");
+  const attachedFile = new File(["notes"], "desktop-plan.txt", { type: "text/plain" });
+  useComposerDraftStore.getState().addFiles(initialDraftId, [
+    {
+      type: "file",
+      id: "welcome-att-1",
+      name: "desktop-plan.txt",
+      mimeType: "text/plain",
+      sizeBytes: attachedFile.size,
+      file: attachedFile,
+    },
+  ]);
+
+  const onSendDraft = vi.fn();
+  {
+    await using _screen = await render(
+      <ToastProvider>
+        <XtworkOnboardingScreen
+          mode="initial"
+          draftId={initialDraftId}
+          chiefDraft={{ name: "小瞳", avatar: "", role: "", defaultProjectId: "" }}
+          submitting={false}
+          onOpenCustomize={() => {}}
+          onOpenLegacyImport={() => {}}
+          onSendDraft={onSendDraft}
+          onPrimaryAction={() => {}}
+        />
+      </ToastProvider>,
+      { router: "/" },
+    );
+
+    const msg0 = page.getByTestId("onboarding-welcome-message-0");
+    const msg1 = page.getByTestId("onboarding-welcome-message-1");
+    const suggestionBtn = page.getByTestId("onboarding-welcome-suggestion-btn");
+    const input = page.getByTestId("onboarding-composer-input").element() as HTMLTextAreaElement;
+    const bubble = page.getByTestId("onboarding-bubble").element() as HTMLElement;
+
+    await expect.element(msg0).toHaveTextContent(
+      "嘿，我是小瞳。从今天起我来管理你的领航员团队，领航员可以管理你的会话、管理你的项目，需要拍板和管理的事找我就行。",
+    );
+    await expect.element(msg1).toHaveTextContent("现在只有我一个总主管，告诉我你需要做些什么？");
+    await expect.element(suggestionBtn).toHaveTextContent("帮我整理一下我的桌面");
+    expect(msg1.element().getBoundingClientRect().width).toBeLessThan(
+      msg0.element().getBoundingClientRect().width,
+    );
+
+    const beforeBubbleTop = bubble.getBoundingClientRect().top;
+    expect(
+      fetchSpy.mock.calls.every(
+        (call) => typeof call[0] === "string" && call[0].endsWith("/api/xtwork/channels/state"),
+      ),
+    ).toBe(true);
+    fetchSpy.mockClear();
+    await suggestionBtn.click();
+    await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue(
+      "帮我整理一下我的桌面",
+    );
+    expect(onSendDraft).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(useComposerDraftStore.getState().getComposerDraft(initialDraftId)?.files).toHaveLength(1);
+    expect(document.activeElement).toBe(input);
+    expect(input.selectionStart).toBe("帮我整理一下我的桌面".length);
+    expect(input.selectionEnd).toBe("帮我整理一下我的桌面".length);
+    expect(Math.abs(bubble.getBoundingClientRect().top - beforeBubbleTop)).toBeLessThanOrEqual(1);
+
+    await page.getByTestId("onboarding-composer-input").fill("我自己的草稿内容");
+    await suggestionBtn.click();
+    await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue(
+      "我自己的草稿内容",
+    );
+    expect(useComposerDraftStore.getState().getComposerDraft(initialDraftId)?.files).toHaveLength(1);
+    expect(onSendDraft).not.toHaveBeenCalled();
+
+    await page.getByTestId("onboarding-model-picker-btn").click();
+    await page.getByTestId("onboarding-model-manage-item").click();
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+    await page.getByRole("button", { name: "取消" }).click();
+    await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue(
+      "我自己的草稿内容",
+    );
+    expect(onSendDraft).not.toHaveBeenCalled();
+
+    for (const [w, h] of [
+      [320, 610],
+      [520, 358],
+      [1280, 860],
+    ] as const) {
+      await page.viewport(w, h);
+      await new Promise((r) => setTimeout(r, 60));
+      const bubbleRect = bubble.getBoundingClientRect();
+      const toyRect = page.getByTestId("onboarding-plush-slot").element().getBoundingClientRect();
+      expect(bubbleRect.bottom).toBeLessThanOrEqual(toyRect.top + 1);
+    }
+
+    await page.getByTestId("onboarding-send-btn").click();
+    expect(onSendDraft).toHaveBeenCalledTimes(1);
+  }
+
+  {
+    await using _reopen = await render(
+      <ToastProvider>
+        <XtworkOnboardingScreen
+          mode="reopened"
+          draftId={DraftId.make("welcome-conversation-reopened")}
+          chiefDraft={{ name: "小瞳", avatar: "", role: "", defaultProjectId: "" }}
+          submitting={false}
+          onOpenCustomize={() => {}}
+          onOpenLegacyImport={() => {}}
+          onSendDraft={() => {}}
+          onPrimaryAction={() => {}}
+        />
+      </ToastProvider>,
+      { router: "/" },
+    );
+
+    expect(page.getByTestId("onboarding-welcome-conversation").query()).toBeNull();
+    expect(document.body.textContent ?? "").not.toContain("现在只有我一个总主管");
   }
 });

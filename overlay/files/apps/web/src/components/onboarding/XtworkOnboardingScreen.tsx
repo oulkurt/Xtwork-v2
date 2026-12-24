@@ -94,8 +94,14 @@ import {
 } from "./XtworkOnboardingConnectDialog";
 import {
   isValidChannelsState,
+  ONBOARDING_DEFAULT_SUGGESTION_EN,
+  ONBOARDING_DEFAULT_SUGGESTION_ZH,
+  ONBOARDING_INITIAL_PLACEHOLDER_EN,
+  ONBOARDING_INITIAL_PLACEHOLDER_ZH,
   ONBOARDING_QUESTION_EN,
   ONBOARDING_QUESTION_ZH,
+  ONBOARDING_WELCOME_MESSAGES_EN,
+  ONBOARDING_WELCOME_MESSAGES_ZH,
   resolveOnboardingModelOptions,
   resolveOnboardingModelSelection,
   resolveOnboardingModelStatus,
@@ -780,7 +786,40 @@ export function XtworkOnboardingScreen({
           ? "Connect model"
           : "连接模型";
 
-  const questionPlaceholder = isEn ? ONBOARDING_QUESTION_EN : ONBOARDING_QUESTION_ZH;
+  const questionPlaceholder =
+    mode === "initial"
+      ? isEn
+        ? ONBOARDING_INITIAL_PLACEHOLDER_EN
+        : ONBOARDING_INITIAL_PLACEHOLDER_ZH
+      : isEn
+        ? ONBOARDING_QUESTION_EN
+        : ONBOARDING_QUESTION_ZH;
+  const welcomeMessages = isEn ? ONBOARDING_WELCOME_MESSAGES_EN : ONBOARDING_WELCOME_MESSAGES_ZH;
+  const defaultSuggestion = isEn
+    ? ONBOARDING_DEFAULT_SUGGESTION_EN
+    : ONBOARDING_DEFAULT_SUGGESTION_ZH;
+
+  const handleApplySuggestion = () => {
+    if (submitting || claimingInvitation) return;
+    latchQuiet();
+    const store = useComposerDraftStore.getState();
+    const currentPrompt = store.getComposerDraft(draftId)?.prompt ?? "";
+    const nextText = currentPrompt.trim().length === 0 ? defaultSuggestion : currentPrompt;
+    if (currentPrompt.trim().length === 0) {
+      store.setPrompt(draftId, defaultSuggestion);
+    }
+    const focusEnd = () => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus({ preventScroll: true });
+      const end = el.value.length || nextText.length;
+      try {
+        el.setSelectionRange(end, end);
+      } catch {}
+    };
+    focusEnd();
+    window.requestAnimationFrame(focusEnd);
+  };
   const needsModelSelection =
     resolvedModels.options.length > 0 &&
     (resolvedModels.selectedModelUnavailable || resolvedModels.modelSelectionRequired);
@@ -964,6 +1003,35 @@ export function XtworkOnboardingScreen({
           className="xt-onb-stage"
           aria-label={isEn ? "Xiaotong welcome composer" : "小瞳欢迎输入区"}
         >
+          {mode === "initial" ? (
+            <div className="xt-onb-welcome" data-testid="onboarding-welcome-conversation">
+              <div className="xt-onb-messages" role="list">
+                {welcomeMessages.map((text, index) => (
+                  <p
+                    key={index}
+                    role="listitem"
+                    className="xt-onb-msg xtwork-cjk-prose"
+                    data-testid={`onboarding-welcome-message-${index}`}
+                  >
+                    {text}
+                  </p>
+                ))}
+              </div>
+              <div className="xt-onb-suggestions">
+                <button
+                  type="button"
+                  className="xt-onb-suggestion-btn"
+                  data-testid="onboarding-welcome-suggestion-btn"
+                  data-applied={prompt.trim() === defaultSuggestion ? "true" : "false"}
+                  disabled={submitting || claimingInvitation}
+                  onClick={handleApplySuggestion}
+                >
+                  {defaultSuggestion}
+                </button>
+              </div>
+            </div>
+          ) : null}
+
           <div
             className="xt-onb-bubble"
             data-testid="onboarding-bubble"
