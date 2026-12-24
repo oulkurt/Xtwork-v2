@@ -38,6 +38,10 @@ import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
+import {
+  isBuiltInAssistantSnapshot,
+  isProviderProbePending,
+} from "./xtworkProviderPresentation";
 
 export const CODING_AGENT_AUTO_HELPER_ZH =
   "使用内置 agent，跑在当前对话的模型上。要交给 Claude Code 或 ACP agent，请直接选择它。";
@@ -64,6 +68,7 @@ const CODING_AGENT_HEADING = "Coding Agent";
 
 export type CodingAgentReadinessStatus =
   | "ready"
+  | "checking"
   | "not_installed"
   | "update_required"
   | "not_authenticated"
@@ -120,6 +125,9 @@ export function classifyCodingAgentReadiness(
   if (!provider.enabled || provider.status === "disabled") {
     return "disabled";
   }
+  if (isProviderProbePending(provider)) {
+    return "checking";
+  }
   if (!provider.installed) {
     return "not_installed";
   }
@@ -167,7 +175,15 @@ export function buildCodingAgentOptions(input: {
   const seen = new Set<string>();
 
   const addId = (rawId: string, isExplicitCustom = false) => {
-    if (!rawId || rawId === BUILT_IN_ASSISTANT_ID || seen.has(rawId)) return;
+    const provider = providersById.get(rawId);
+    if (
+      !rawId ||
+      rawId === BUILT_IN_ASSISTANT_ID ||
+      isBuiltInAssistantSnapshot(provider) ||
+      seen.has(rawId)
+    ) {
+      return;
+    }
     if (
       !isOrdinaryModeProviderVisible({
         instanceId: rawId,
@@ -234,6 +250,8 @@ function readinessBadgeMeta(
   switch (status) {
     case "ready":
       return { text: pick("已就绪", "Ready"), variant: "success" };
+    case "checking":
+      return { text: pick("探测中", "Checking"), variant: "secondary" };
     case "not_installed":
       return { text: pick("未安装", "Not installed"), variant: "warning" };
     case "update_required":
@@ -336,7 +354,10 @@ export function CodingAgentSettingsSection({
   const selectedBadge = selectedOption
     ? readinessBadgeMeta(selectedOption.readiness, isZh)
     : null;
-  const isSelectedBlocked = selectedOption !== undefined && selectedOption.readiness !== "ready";
+  const isSelectedBlocked =
+    selectedOption !== undefined &&
+    selectedOption.readiness !== "ready" &&
+    selectedOption.readiness !== "checking";
 
   const warningCopy = (() => {
     if (!selectedOption || !isSelectedBlocked) return null;

@@ -1,0 +1,1457 @@
+diff --git a/apps/server/src/provider/ProviderRegistry.ts b/apps/server/src/provider/ProviderRegistry.ts
+index 537c693d..5489be91 100644
+--- a/apps/server/src/provider/ProviderRegistry.ts
++++ b/apps/server/src/provider/ProviderRegistry.ts
+@@ -197,11 +197,10 @@ export function upsertProviderWorkspaceSnapshot(
+ 
+ const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean => {
+   if (provider.driver === ProviderDriverKind.make("pi")) {
+-    // Pi auth becomes known only after inventory discovery: empty means unauthenticated; failed/interactive discovery preserves unknown auth and cached models.
+     return !(
+       provider.installed &&
+       (provider.status === "ready" || provider.status === "warning") &&
+-      provider.auth.status !== "unknown"
++      (provider.auth.status !== "unknown" || provider.auth.type === "builtIn")
+     );
+   }
+ 
+@@ -455,9 +454,8 @@ export const layer = Layer.effect(
+           if (fallbackProvider === undefined) {
+             return undefined;
+           }
+-          // A completed check is seeded by the boot upsert instead, which persists it.
+           const placeholder = awaitingBootInstances.has(bootInstances[index]!)
+-            ? fallbackProvider
++            ? { ...fallbackProvider, probePending: true }
+             : undefined;
+           return yield* readProviderStatusCache(filePath).pipe(
+             Effect.provideService(FileSystem.FileSystem, fileSystem),
+@@ -505,11 +503,22 @@ export const layer = Layer.effect(
+           ? provider
+           : { ...provider, isBuiltInAssistant: true };
+       }
+-      if (provider.isBuiltInAssistant === undefined) {
++      const nextAuth =
++        provider.driver === "pi" && provider.auth.type === "builtIn"
++          ? {
++              ...provider.auth,
++              status:
++                provider.auth.status === "authenticated"
++                  ? ("authenticated" as const)
++                  : ("unauthenticated" as const),
++              type: "pi",
++            }
++          : provider.auth;
++      if (provider.isBuiltInAssistant === undefined && nextAuth === provider.auth) {
+         return provider;
+       }
+       const { isBuiltInAssistant: _isBuiltInAssistant, ...rest } = provider;
+-      return rest;
++      return nextAuth === provider.auth ? rest : { ...rest, auth: nextAuth };
+     };
+     const classifyCompatibility = (
+       provider: ServerProvider,
+@@ -523,7 +532,9 @@ export const layer = Layer.effect(
+         ),
+       );
+     const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>(
+-      bootProviders.map((provider) => classifyCompatibility(provider, initialManifest)),
++      orderProviderSnapshots(
++        bootProviders.map((provider) => classifyCompatibility(provider, initialManifest)),
++      ),
+     );
+     const workspaceRefreshesRef = yield* Ref.make<
+       ReadonlyMap<ProviderInstance, ReadonlyMap<string, Deferred.Deferred<void>>>
+@@ -556,6 +567,7 @@ export const layer = Layer.effect(
+         workspaceSnapshots: _workspaceSnapshots,
+         workspaceRescannedAt: _workspaceRescannedAt,
+         isBuiltInAssistant: _isBuiltInAssistant,
++        probePending: _probePending,
+         ...machineProvider
+       } = provider;
+       yield* writeProviderStatusCache({ filePath, provider: machineProvider }).pipe(
+diff --git a/apps/server/src/provider/providerStatusCache.ts b/apps/server/src/provider/providerStatusCache.ts
+index 66e7d64d..521a58c2 100644
+--- a/apps/server/src/provider/providerStatusCache.ts
++++ b/apps/server/src/provider/providerStatusCache.ts
+@@ -1,4 +1,5 @@
+ import {
++  isBuiltInXtworkAssistant,
+   type ProviderInstanceId,
+   type ServerProvider,
+   ServerProvider as ServerProviderSchema,
+@@ -43,12 +44,17 @@ const driverRank = (driver: string): number => {
+   return index === -1 ? BUILT_IN_DRIVER_ORDER.length : index;
+ };
+ 
++const providerSortRank = (provider: ServerProvider): number =>
++  isBuiltInXtworkAssistant(provider.instanceId, provider.driver, provider.isBuiltInAssistant)
++    ? -1
++    : driverRank(provider.driver);
++
+ export const orderProviderSnapshots = (
+   providers: ReadonlyArray<ServerProvider>,
+ ): ReadonlyArray<ServerProvider> =>
+   [...providers].toSorted(
+     (left, right) =>
+-      driverRank(left.driver) - driverRank(right.driver) ||
++      providerSortRank(left) - providerSortRank(right) ||
+       left.driver.localeCompare(right.driver) ||
+       (left.displayName ?? "").localeCompare(right.displayName ?? "") ||
+       left.instanceId.localeCompare(right.instanceId),
+@@ -76,7 +82,11 @@ export const hydrateCachedProvider = (input: {
+     return input.fallbackProvider;
+   }
+ 
+-  const { message: _fallbackMessage, ...fallbackWithoutMessage } = input.fallbackProvider;
++  const {
++    message: _fallbackMessage,
++    probePending: _fallbackProbePending,
++    ...fallbackWithoutMessage
++  } = input.fallbackProvider;
+   const hydratedProvider: ServerProvider = {
+     ...fallbackWithoutMessage,
+     models: mergeProviderModels(input.fallbackProvider.models, input.cachedProvider.models),
+diff --git a/apps/web/src/components/ChatView.logic.ts b/apps/web/src/components/ChatView.logic.ts
+index aed55e23..9a2fede8 100644
+--- a/apps/web/src/components/ChatView.logic.ts
++++ b/apps/web/src/components/ChatView.logic.ts
+@@ -104,6 +104,7 @@ import type { PreviewMiniPlayerSource } from "../previewMiniPlayerStore";
+ import type { DesktopPreviewOverlay } from "../previewStateStore";
+ import type { RightPanelSurface } from "../rightPanelStore";
+ import {
++  isBuiltInAssistantEntry,
+   NO_PROVIDER_MODEL_SELECTION,
+   resolveSelectableProviderInstanceEntry,
+   type ProviderInstanceEntry,
+@@ -521,6 +522,12 @@ export function resolveComposerProviderSelection(input: {
+       (!lockedContinuationGroupKey || entry.continuationGroupKey === lockedContinuationGroupKey) &&
+       (!requiresExactInstance || entry.instanceId === input.lockedInstanceId),
+   );
++  const builtInEntry =
++    input.lockedProvider === null
++      ? compatibleEntries.find(
++          (entry) => isBuiltInAssistantEntry(entry) && entry.enabled && entry.isAvailable,
++        )
++      : undefined;
+   const selectedProviderEntry =
+     input.candidateInstanceIds
+       .map((candidate) =>
+@@ -529,6 +536,7 @@ export function resolveComposerProviderSelection(input: {
+         ),
+       )
+       .find((entry) => entry !== undefined) ??
++    builtInEntry ??
+     resolveSelectableProviderInstanceEntry(
+       compatibleEntries.filter((entry) => entry.driverKind === requestedDriverKind),
+       undefined,
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index fed0cad2..6af3c66c 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -877,16 +877,20 @@ export default function ChatView(props: ChatViewProps) {
+   const draftInitialModelSelection =
+     (draftFallback ? draftFallback.selection : draftDefaultModelSelection) ??
+     NO_PROVIDER_MODEL_SELECTION;
++  const draftResolvedRuntimeSelection =
++    draftInitialModelSelection.instanceId !== NO_PROVIDER_MODEL_SELECTION.instanceId
++      ? draftInitialModelSelection
++      : (draftModelResolution?.selection ?? draftInitialModelSelection);
+   const draftInitialProvider = draftThread
+     ? (providersByEnvironment.get(draftThread.environmentId) ?? []).find(
+-        (provider) => provider.instanceId === draftInitialModelSelection.instanceId,
++        (provider) => provider.instanceId === draftResolvedRuntimeSelection.instanceId,
+       )
+     : undefined;
+   const draftInitialRuntimeMode = draftThread
+     ? resolveDefaultRuntimeModeForAgent({
+         configuredDefault: resolveProjectSettings(settings, draftThread.projectId).settings
+           .defaultRuntimeMode,
+-        instanceId: draftInitialModelSelection.instanceId,
++        instanceId: draftResolvedRuntimeSelection.instanceId,
+         driver: draftInitialProvider?.driver ?? null,
+         isBuiltInAssistant: draftInitialProvider?.isBuiltInAssistant,
+         supportedRuntimeModes: draftInitialProvider?.supportedRuntimeModes,
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index a521bb81..33174bae 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -1042,8 +1042,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     policy: legacyPolicy,
+     lang: badgeLang,
+   });
++  const unavailableProviderEntry = unavailableProviderInstanceId
++    ? providerInstanceEntries.find((entry) => entry.instanceId === unavailableProviderInstanceId)
++    : undefined;
+   const modelReadiness = evaluateModelReadiness({
+     selectedProviderEntry,
++    unavailableProviderEntry,
+     selectedModel,
+     providerCatalogKnown,
+     channelsState: isPrimaryDesktop ? modelChannelsStore.state : null,
+diff --git a/apps/web/src/components/chat/ModelPickerContent.tsx b/apps/web/src/components/chat/ModelPickerContent.tsx
+index 2845f2aa..c184b21f 100644
+--- a/apps/web/src/components/chat/ModelPickerContent.tsx
++++ b/apps/web/src/components/chat/ModelPickerContent.tsx
+@@ -27,6 +27,7 @@ import { ModelListRow } from "./ModelListRow";
+ import { ModelPickerSidebar } from "./ModelPickerSidebar";
+ import { useProviderWorkspaceSnapshotRefresh } from "./useProviderWorkspaceSnapshotRefresh";
+ import { getProviderStatusMessage, hasProviderSetup } from "./ProviderStatusBanner";
++import { isBuiltInAssistantModelUnconfigured } from "../settings/xtworkProviderPresentation";
+ import {
+   modelPickerLegacySectionKey,
+   modelPickerModelKey,
+@@ -128,6 +129,9 @@ function shouldOfferModelPickerSetup(
+   entry: ProviderInstanceEntry,
+   options: ReadonlyArray<ModelEsque>,
+ ): boolean {
++  if (isBuiltInAssistantModelUnconfigured(entry.snapshot)) {
++    return true;
++  }
+   return (
+     entry.enabled &&
+     entry.status !== "disabled" &&
+@@ -212,30 +216,43 @@ function ModelPickerProviderNotices({
+   onOpenProviderSetup: ((instanceId: ProviderInstanceId) => void) | undefined;
+ }) {
+   const gt = useGT();
++  const locale = useLocale();
++  const isZh = locale.trim().toLowerCase().startsWith("zh");
+   const messages = useMessages();
+   const navigate = useNavigate();
+   return (
+     <>
+       {setupEntries.length > 0 ? (
+         <div className="max-h-44 shrink-0 overflow-y-auto border-t border-border/70 p-2">
+-          {setupEntries.map((entry) => (
+-            <div key={entry.instanceId} className="px-1 py-1.5 text-xs leading-snug">
+-              <p className="line-clamp-3 text-muted-foreground">
+-                {getProviderStatusMessage(entry.snapshot, messages)}
+-              </p>
+-              <InlineButton
+-                className="mt-1"
+-                onClick={() => {
+-                  onRequestClose?.();
+-                  onOpenProviderSetup?.(entry.instanceId);
+-                }}
+-              >
+-                {setupEntries.length > 1
+-                  ? gt("Set up {provider}", { provider: entry.displayName })
+-                  : gt("Open provider setup")}
+-              </InlineButton>
+-            </div>
+-          ))}
++          {setupEntries.map((entry) => {
++            const builtInUnconfigured = isBuiltInAssistantModelUnconfigured(entry.snapshot);
++            return (
++              <div key={entry.instanceId} className="px-1 py-1.5 text-xs leading-snug">
++                <p className="line-clamp-3 text-muted-foreground">
++                  {getProviderStatusMessage(entry.snapshot, messages, locale)}
++                </p>
++                <InlineButton
++                  className="mt-1"
++                  onClick={() => {
++                    onRequestClose?.();
++                    if (builtInUnconfigured) {
++                      void navigate({ to: "/settings/channels" });
++                    } else {
++                      onOpenProviderSetup?.(entry.instanceId);
++                    }
++                  }}
++                >
++                  {builtInUnconfigured
++                    ? isZh
++                      ? "前往配置模型渠道"
++                      : "Open Model Channels"
++                    : setupEntries.length > 1
++                      ? gt("Set up {provider}", { provider: entry.displayName })
++                      : gt("Open provider setup")}
++                </InlineButton>
++              </div>
++            );
++          })}
+         </div>
+       ) : (
+         <ComboboxEmpty className="empty:h-0">{emptyLabel}</ComboboxEmpty>
+diff --git a/apps/web/src/components/chat/ModelPickerSidebar.tsx b/apps/web/src/components/chat/ModelPickerSidebar.tsx
+index 783c4453..51ad5b86 100644
+--- a/apps/web/src/components/chat/ModelPickerSidebar.tsx
++++ b/apps/web/src/components/chat/ModelPickerSidebar.tsx
+@@ -1,7 +1,7 @@
+ import { Toolbar } from "@base-ui/react/toolbar";
+ import { type ProviderInstanceId } from "@t3tools/contracts";
+ import { memo, useLayoutEffect, useRef, useState } from "react";
+-import { msg, T, useMessages } from "gt-react";
++import { msg, T, useLocale, useMessages } from "gt-react";
+ import { StarIcon } from "lucide-react";
+ import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+@@ -12,36 +12,23 @@ import {
+   shouldShowInstanceBadge,
+   type ProviderInstanceEntry,
+ } from "../../providerInstances";
++import { formatProviderStatusPresentation } from "../settings/xtworkProviderPresentation";
+ 
+ function describeUnavailableInstance(
+   entry: ProviderInstanceEntry,
+   resolve: MessageResolver,
++  locale?: string,
+ ): string {
+   const label = entry.displayName;
+-  // An unavailable instance (a driver this build lacks or the policy leaves out) says why instead.
+   if ((!entry.enabled && entry.isAvailable) || entry.status === "disabled") {
+     return resolve(msg("{label}: Disabled in settings.", { label }));
+   }
+   if (entry.status === "ready" && entry.isAvailable) {
+     return label;
+   }
+-  const message = entry.snapshot.message?.trim();
+-  if (message) {
+-    return resolve(
+-      entry.status === "error"
+-        ? msg("{label}: Unavailable. {message}", { label, message })
+-        : entry.status === "warning"
+-          ? msg("{label}: Limited. {message}", { label, message })
+-          : msg("{label}: Not ready. {message}", { label, message }),
+-    );
+-  }
+-  return resolve(
+-    entry.status === "error"
+-      ? msg("{label}: Unavailable.", { label })
+-      : entry.status === "warning"
+-        ? msg("{label}: Limited.", { label })
+-        : msg("{label}: Not ready.", { label }),
+-  );
++  const presentation = formatProviderStatusPresentation(entry.snapshot, { resolve, locale });
++  const detail = presentation.detail?.trim() || presentation.headline;
++  return `${label} · ${detail}`;
+ }
+ 
+ const PICKER_TOOLTIP_SIDE = "left" as const;
+@@ -58,6 +45,7 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
+   getDisabledInstanceTooltip?: (entry: ProviderInstanceEntry) => string;
+ }) {
+   const m = useMessages();
++  const locale = useLocale();
+   const handleSelect = (instanceId: ProviderInstanceId | "favorites") => {
+     props.onSelectInstance(instanceId);
+   };
+@@ -154,7 +142,7 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
+             const showInstanceBadge = shouldShowInstanceBadge(entry, props.instanceEntries);
+ 
+             const tooltip = isUnavailable
+-              ? describeUnavailableInstance(entry, m)
++              ? describeUnavailableInstance(entry, m, locale)
+               : isContextDisabled
+                 ? (props.getDisabledInstanceTooltip?.(entry) ?? entry.displayName)
+                 : entry.displayName;
+diff --git a/apps/web/src/components/chat/ProviderStatusBanner.tsx b/apps/web/src/components/chat/ProviderStatusBanner.tsx
+index c49a1140..d1891ae4 100644
+--- a/apps/web/src/components/chat/ProviderStatusBanner.tsx
++++ b/apps/web/src/components/chat/ProviderStatusBanner.tsx
+@@ -4,7 +4,7 @@ import {
+   type ServerProvider,
+ } from "@t3tools/contracts";
+ import { useAtomValue } from "@effect/atom-react";
+-import { msg, T, useGT, useMessages } from "gt-react";
++import { T, useGT, useLocale, useMessages } from "gt-react";
+ import { memo, useRef, useState, useSyncExternalStore } from "react";
+ import { InfoIcon, XIcon } from "lucide-react";
+ import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
+@@ -15,6 +15,10 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+ import { serverEnvironment } from "../../state/server";
+ import { useAtomCommand } from "../../state/use-atom-command";
+ import { RefreshIcon } from "../ui/refresh-icon";
++import {
++  formatProviderStatusPresentation,
++  isProviderProbePending,
++} from "../settings/xtworkProviderPresentation";
+ import { isXtworkZeroChannelStatus, XtworkZeroChannelBanner } from "./XtworkZeroChannelBanner";
+ 
+ function getIncompatibleVersion(status: ServerProvider) {
+@@ -38,6 +42,7 @@ export function getProviderStatusBannerKey(status: ServerProvider | null): strin
+     ].join("\u0000");
+   }
+   if (status.status === "ready") return null;
++  if (isProviderProbePending(status)) return null;
+   // Antigravity validates credentials at session start; unknown restart auth is not failure.
+   if (
+     status.driver === "antigravity" &&
+@@ -105,6 +110,7 @@ export function hasProviderSetup(status: ServerProvider): boolean {
+ export function getProviderStatusMessage(
+   status: ServerProvider,
+   resolve: MessageResolver = m,
++  locale?: string,
+ ): string {
+   if (
+     status.auth.status !== "unauthenticated" &&
+@@ -113,28 +119,11 @@ export function getProviderStatusMessage(
+   ) {
+     return status.compatibilityAdvisory.message;
+   }
+-  if (status.message) return status.message;
+-  const providerName = status.displayName?.trim() || formatProviderDriverKindLabel(status.driver);
+-  if (!status.installed && hasProviderSetup(status)) {
+-    return resolve(
+-      msg("Open provider setup to install {provider} on this environment.", {
+-        provider: formatProviderDriverKindLabel(status.driver),
+-      }),
+-    );
+-  }
+-  if (status.auth.status === "unauthenticated") {
+-    if (hasProviderSetup(status)) {
+-      return status.driver === "antigravity"
+-        ? resolve(msg("Open provider setup to sign in with Google."))
+-        : resolve(msg("Open provider setup to sign in."));
+-    }
+-    return resolve(msg("Sign in via the CLI to authenticate again."));
++  const presentation = formatProviderStatusPresentation(status, { resolve, locale });
++  if (presentation.detail) {
++    return presentation.detail;
+   }
+-  return status.status === "ready"
+-    ? resolve(msg("No models are available for this provider."))
+-    : status.status === "error"
+-      ? resolve(msg("{provider} provider is unavailable.", { provider: providerName }))
+-      : resolve(msg("{provider} provider has limited availability.", { provider: providerName }));
++  return presentation.headline;
+ }
+ 
+ export const ProviderStatusBanner = memo(function ProviderStatusBanner({
+@@ -149,6 +138,7 @@ export const ProviderStatusBanner = memo(function ProviderStatusBanner({
+   status: ServerProvider | null;
+ }) {
+   const gt = useGT();
++  const locale = useLocale();
+   const messages = useMessages();
+   const canRefresh = useAtomValue(serverEnvironment.refreshProviders.permissionAtom(environmentId));
+   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
+@@ -199,7 +189,7 @@ export const ProviderStatusBanner = memo(function ProviderStatusBanner({
+             version: status.version ?? "",
+           })
+       : gt("{provider} provider status", { provider: providerName });
+-  const message = incompatible?.message ?? getProviderStatusMessage(status, messages);
++  const message = incompatible?.message ?? getProviderStatusMessage(status, messages, locale);
+   const isWarning =
+     incompatible?.status !== "broken" && (status.status === "warning" || incompatible !== null);
+ 
+diff --git a/apps/web/src/components/onboarding/WelcomePage.tsx b/apps/web/src/components/onboarding/WelcomePage.tsx
+index 4aa310c8..7bc91c49 100644
+--- a/apps/web/src/components/onboarding/WelcomePage.tsx
++++ b/apps/web/src/components/onboarding/WelcomePage.tsx
+@@ -1246,7 +1246,7 @@ function AgentRow({
+         : state === "attention"
+           ? (provider.unavailableReason ??
+             brokenMessage ??
+-            provider.message ??
++            getProviderSummary(provider, messages).detail ??
+             getProviderSummary(provider, messages).headline)
+           : (brokenMessage ?? getProviderSummary(provider, messages).headline);
+   return (
+diff --git a/apps/web/src/components/settings/ProviderInstanceCard.tsx b/apps/web/src/components/settings/ProviderInstanceCard.tsx
+index cd5455cc..9b55466a 100644
+--- a/apps/web/src/components/settings/ProviderInstanceCard.tsx
++++ b/apps/web/src/components/settings/ProviderInstanceCard.tsx
+@@ -17,7 +17,7 @@ import {
+ import * as Arr from "effect/Array";
+ import * as Result from "effect/Result";
+ import { Fragment, useState, type ReactElement, type ReactNode } from "react";
+-import { T, useGT, useMessages, Var } from "gt-react";
++import { T, useGT, useLocale, useMessages, Var } from "gt-react";
+ import {
+   isProviderDriverKind,
+   resolveProviderInstanceEnabled,
+@@ -86,6 +86,7 @@ import {
+   getProviderVersionLabel,
+   providerAuthLabel,
+ } from "./providerStatus";
++import { isBuiltInAssistantModelUnconfigured } from "./xtworkProviderPresentation";
+ 
+ const ENVIRONMENT_VARIABLE_NAME_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+ 
+@@ -732,6 +733,7 @@ interface ProviderInstanceCardProps {
+   readonly onInstallRecommended?: (() => void) | undefined;
+   readonly isUpdating?: boolean | undefined;
+   readonly onAcceptUrlAuth?: ((action: AcpRegistryUrlAuthAction) => void) | undefined;
++  readonly onOpenModelChannels?: (() => void) | undefined;
+   readonly environmentId?: EnvironmentId | undefined;
+   readonly secretSources?: ReadonlyArray<SecretSource>;
+   readonly projectOverride?: ProjectOverrideControl | undefined;
+@@ -803,21 +805,26 @@ export function ProviderInstanceCard({
+   onInstallRecommended,
+   isUpdating = false,
+   onAcceptUrlAuth,
++  onOpenModelChannels,
+   environmentId,
+   acpProjects = EMPTY_ACP_PROJECTS,
+   secretSources = NO_SECRET_SOURCES,
+   projectOverride,
+ }: ProviderInstanceCardProps) {
+   const gt = useGT();
++  const locale = useLocale();
+   const m = useMessages();
++  const isZh = locale.trim().toLowerCase().startsWith("zh");
+   const enabled = projectOverride?.effectiveEnabled ?? resolveProviderInstanceEnabled(instance);
+   const effectiveProvider = liveProvider && { ...liveProvider, enabled };
+   const compatibility = enabled ? liveProvider?.compatibilityAdvisory : undefined;
+   const statusKey = enabled ? getProviderStatusKey(effectiveProvider) : "disabled";
+   const statusStyle = PROVIDER_STATUS_STYLES[statusKey];
+   const summary = enabled
+-    ? getProviderSummary(effectiveProvider, m)
++    ? getProviderSummary(effectiveProvider, m, locale)
+     : { headline: gt("Disabled", { $context: "provider status" }), detail: null };
++  const isBuiltInModelUnconfigured =
++    enabled && isBuiltInAssistantModelUnconfigured(effectiveProvider);
+   const authEmail = liveProvider?.auth.email?.trim();
+   const isAuthenticated = enabled && liveProvider?.auth.status === "authenticated";
+   const authLabel =
+@@ -1287,7 +1294,6 @@ export function ProviderInstanceCard({
+     </div>
+   );
+ 
+-  // Provider status gets its own row instead of hanging under the name field.
+   const statusContent = (
+     <>
+       <ProviderStatusDiagnostic detail={statusDiagnostic}>
+@@ -1298,6 +1304,19 @@ export function ProviderInstanceCard({
+           {editorStatusNode}
+         </div>
+       </ProviderStatusDiagnostic>
++      {isBuiltInModelUnconfigured && onOpenModelChannels ? (
++        <div className="pt-1">
++          <Button
++            type="button"
++            size="xs"
++            variant="outline"
++            data-testid="provider-open-model-channels-btn"
++            onClick={onOpenModelChannels}
++          >
++            {isZh ? "前往模型渠道" : "Open Model Channels"}
++          </Button>
++        </div>
++      ) : null}
+       {restartNotice ? (
+         <p aria-live="polite" className="text-xs leading-snug [overflow-wrap:anywhere]">
+           {restartNotice}
+diff --git a/apps/web/src/components/settings/ProviderSettingsPanel.tsx b/apps/web/src/components/settings/ProviderSettingsPanel.tsx
+index 51e958a8..8ab4ca68 100644
+--- a/apps/web/src/components/settings/ProviderSettingsPanel.tsx
++++ b/apps/web/src/components/settings/ProviderSettingsPanel.tsx
+@@ -233,7 +233,7 @@ function ProviderLastChecked({ environmentId }: { environmentId: EnvironmentId }
+   );
+ }
+ 
+-const T3_CONNECT_NAME = "T3 Connect";
++const T3_CONNECT_NAME = "小瞳 Work Connect";
+ 
+ function providerEnvironmentDetail(
+   environment: EnvironmentPresentation,
+@@ -339,6 +339,7 @@ interface ProviderSettingsTarget {
+   readonly scoped?: boolean;
+   readonly environmentIds?: readonly EnvironmentId[];
+   readonly projectIds?: readonly ProjectId[];
++  readonly onOpenModelChannels?: (() => void) | undefined;
+ }
+ 
+ export function ProviderSettingsPanel(target: ProviderSettingsTarget) {
+@@ -495,6 +496,7 @@ function ProviderSettingsPanelContent(target: ProviderSettingsTarget) {
+               : undefined
+           }
+           projectIds={target.projectIds ?? []}
++          onOpenModelChannels={target.onOpenModelChannels}
+         />
+       ) : null}
+     </>
+@@ -506,11 +508,13 @@ function RemoteSessionGatedProviderSettings({
+   deviceTabs,
+   targetInstanceId,
+   projectIds,
++  onOpenModelChannels,
+ }: {
+   readonly environment: EnvironmentPresentation;
+   readonly deviceTabs?: ReactNode;
+   readonly targetInstanceId?: ProviderInstanceId | undefined;
+   readonly projectIds: readonly ProjectId[];
++  readonly onOpenModelChannels?: (() => void) | undefined;
+ }) {
+   const sessionState = useEnvironmentSessionState(environment.environmentId);
+   const operateAccess = resolveRemoteOperateAccess({
+@@ -525,6 +529,7 @@ function RemoteSessionGatedProviderSettings({
+       deviceTabs={deviceTabs}
+       targetInstanceId={targetInstanceId}
+       projectIds={projectIds}
++      onOpenModelChannels={onOpenModelChannels}
+     />
+   );
+ }
+@@ -535,12 +540,14 @@ function AccessGatedProviderSettings({
+   deviceTabs,
+   targetInstanceId,
+   projectIds,
++  onOpenModelChannels,
+ }: {
+   readonly environment: EnvironmentPresentation;
+   readonly operateAccess: ProviderOperateAccess;
+   readonly deviceTabs?: ReactNode;
+   readonly targetInstanceId?: ProviderInstanceId | undefined;
+   readonly projectIds: readonly ProjectId[];
++  readonly onOpenModelChannels?: (() => void) | undefined;
+ }) {
+   const access = classifyProviderEnvironmentAccess({
+     connectionPhase: environment.connection.phase,
+@@ -565,6 +572,7 @@ function AccessGatedProviderSettings({
+       deviceTabs={deviceTabs}
+       targetInstanceId={targetInstanceId}
+       projectIds={projectIds}
++      onOpenModelChannels={onOpenModelChannels}
+     />
+   );
+ }
+@@ -580,6 +588,7 @@ export function EnvironmentProviderSettings({
+   deviceTabs,
+   targetInstanceId,
+   projectIds = NO_PROJECT_IDS,
++  onOpenModelChannels,
+ }: {
+   readonly environmentId: EnvironmentId;
+   readonly environmentLabel: string;
+@@ -588,6 +597,7 @@ export function EnvironmentProviderSettings({
+   readonly targetInstanceId?: ProviderInstanceId | undefined;
+   readonly projectIds?: readonly ProjectId[];
+   readonly readOnly?: boolean;
++  readonly onOpenModelChannels?: (() => void) | undefined;
+ }) {
+   const searchableSetting = useSearchableSetting();
+   const gt = useGT();
+@@ -1019,6 +1029,7 @@ export function EnvironmentProviderSettings({
+     toggleModelFavorite: stableToggleModelFavorite,
+     selectInstance: setSelectedInstanceId,
+     refreshProviders: stableRefreshProviders,
++    onOpenModelChannels,
+   };
+   // resolveModelPreferences falls back to a fresh `[]`; keep it stable for the rows.
+   const favorites = settings.favorites.length > 0 ? settings.favorites : NO_FAVORITES;
+@@ -1351,6 +1362,7 @@ interface ProviderInstanceRowActions {
+   readonly toggleModelFavorite: ReturnType<typeof useToggleEnvironmentModelFavorite>;
+   readonly selectInstance: (instanceId: ProviderInstanceId) => void;
+   readonly refreshProviders: () => void;
++  readonly onOpenModelChannels?: (() => void) | undefined;
+ }
+ 
+ const NO_MODELS: ReadonlyArray<string> = [];
+@@ -1512,6 +1524,7 @@ function ProviderInstanceRow({
+       onAcceptUrlAuth={
+         readOnly ? undefined : (action) => actions.acceptUrlAuthentication(instanceId, action)
+       }
++      onOpenModelChannels={actions.onOpenModelChannels}
+       instanceId={instanceId}
+       instance={instance}
+       driverOption={driverOption}
+diff --git a/apps/web/src/components/settings/providerStatus.test.ts b/apps/web/src/components/settings/providerStatus.test.ts
+index bc4b9674..a9eebaa9 100644
+--- a/apps/web/src/components/settings/providerStatus.test.ts
++++ b/apps/web/src/components/settings/providerStatus.test.ts
+@@ -50,6 +50,130 @@ describe("getProviderSummary", () => {
+   });
+ });
+ 
++describe("zh localized provider presentation and built-in identity", () => {
++  const builtInPi: ServerProvider = {
++    ...provider,
++    instanceId: ProviderInstanceId.make("xtworkPi"),
++    driver: ProviderDriverKind.make("pi"),
++    isBuiltInAssistant: true,
++    displayName: "小瞳",
++    version: "1.10.0",
++    status: "warning",
++    auth: { status: "unknown", type: "builtIn" },
++    models: [{ slug: "default", name: "小瞳 默认", isCustom: false, capabilities: null }],
++  };
++
++  it("distinguishes built-in unconfigured, probing, ready, and broken states without leaking team auth", () => {
++    expect(getProviderSummary(builtInPi, undefined, "zh-CN")).toEqual({
++      headline: "内置 · 待连接模型",
++      detail: "运行环境已就绪，请前往「模型渠道」连接可用模型。",
++    });
++    expect(getProviderStatusKey(builtInPi)).toBe("neutral");
++
++    expect(
++      getProviderSummary({ ...builtInPi, probePending: true, version: null }, undefined, "zh-CN")
++        .headline,
++    ).toBe("探测中");
++
++    expect(
++      getProviderSummary(
++        {
++          ...builtInPi,
++          status: "ready",
++          auth: { status: "authenticated", type: "builtIn" },
++          models: [
++            { slug: "default", name: "小瞳 默认", isCustom: false, capabilities: null },
++            { slug: "deepseek/chat", name: "DeepSeek", isCustom: false, capabilities: null },
++          ],
++        },
++        undefined,
++        "zh-CN",
++      ),
++    ).toEqual({
++      headline: "内置 · 已就绪",
++      detail: null,
++    });
++
++    const broken = getProviderSummary(
++      { ...builtInPi, status: "error", auth: { status: "unknown" } },
++      undefined,
++      "zh-CN",
++    );
++    expect(broken.headline).toBe("不可用");
++    expect(broken.detail).toContain("启动失败");
++    expect(getProviderStatusKey({ ...builtInPi, status: "error" })).toBe("error");
++  });
++
++  it("sanitizes Claude, Codex, and ACP errors into accurate Chinese without leaking paths or env vars", () => {
++    const codexUnauth = getProviderSummary(
++      {
++        ...provider,
++        status: "error",
++        auth: { status: "unauthenticated" },
++        message:
++          'Codex CLI is not authenticated. Run `codex login` with CODEX_HOME set to "/Users/alice/.codex" and try again.',
++      },
++      undefined,
++      "zh-CN",
++    );
++    expect(codexUnauth.headline).toBe("未登录");
++    expect(codexUnauth.detail).not.toMatch(/\/Users|CODEX_HOME|codex login/);
++
++    const claudeMissing = getProviderSummary(
++      {
++        ...provider,
++        instanceId: ProviderInstanceId.make("claudeAgent"),
++        driver: ProviderDriverKind.make("claudeAgent"),
++        installed: false,
++        version: null,
++        status: "error",
++        auth: { status: "unknown" },
++        message: "Claude Agent CLI (`claude`) was not found on PATH.",
++      },
++      undefined,
++      "zh-CN",
++    );
++    expect(claudeMissing.headline).toBe("未安装");
++    expect(claudeMissing.detail).not.toContain("PATH");
++
++    const acpUninstalled = getProviderSummary(
++      {
++        ...provider,
++        instanceId: ProviderInstanceId.make("xtworkCodebuddyCode"),
++        driver: ProviderDriverKind.make("acpRegistry"),
++        displayName: "Codebuddy Code",
++        installed: false,
++        version: "1.0.0",
++        status: "warning",
++        auth: { status: "unknown" },
++        message: "ACP Registry agent 'codebuddy-code' has not been installed on this environment.",
++      },
++      undefined,
++      "zh-CN",
++    );
++    expect(acpUninstalled.headline).toBe("未安装");
++    expect(acpUninstalled.detail).not.toContain("has not been installed");
++
++    const acpProbeFailed = getProviderSummary(
++      {
++        ...provider,
++        instanceId: ProviderInstanceId.make("xtworkCodebuddyCode"),
++        driver: ProviderDriverKind.make("acpRegistry"),
++        displayName: "Codebuddy Code",
++        installed: false,
++        version: null,
++        status: "error",
++        auth: { status: "unknown" },
++        message: "spawn /Users/alice/bin/codebuddy EACCES",
++      },
++      undefined,
++      "zh-CN",
++    );
++    expect(acpProbeFailed.headline).toBe("不可用");
++    expect(acpProbeFailed.detail).not.toMatch(/\/Users|EACCES/);
++  });
++});
++
+ describe("Antigravity with unchecked sign-in", () => {
+   const unchecked: ServerProvider = {
+     ...provider,
+diff --git a/apps/web/src/components/settings/providerStatus.ts b/apps/web/src/components/settings/providerStatus.ts
+index 1209368a..684258d1 100644
+--- a/apps/web/src/components/settings/providerStatus.ts
++++ b/apps/web/src/components/settings/providerStatus.ts
+@@ -6,6 +6,10 @@ import type {
+ import { msg } from "gt-react";
+ 
+ import { m, type MessageResolver } from "../../i18n/messages";
++import {
++  formatProviderStatusPresentation,
++  isAntigravitySignInUncheckedProvider,
++} from "./xtworkProviderPresentation";
+ 
+ export const PROVIDER_STATUS_STYLES = {
+   disabled: {
+@@ -33,97 +37,26 @@ export function providerAuthLabel(
+   resolve: MessageResolver = m,
+ ): string | undefined {
+   if (auth.type === "customEndpoint") return resolve(msg("Custom API endpoint"));
++  if (auth.type === "builtIn") return undefined;
+   if (auth.type === "pi") return "小瞳 Agent";
+   return auth.label ?? auth.type;
+ }
+ 
+-// Antigravity's local health check verifies installation, not Google sign-in.
+-// API-key and Agent Platform warnings still need attention.
+-function isAntigravitySignInUnchecked(provider: ServerProvider): boolean {
+-  return (
+-    provider.driver === "antigravity" &&
+-    provider.installed &&
+-    provider.status === "warning" &&
+-    provider.auth.status === "unknown" &&
+-    (provider.auth.type === undefined ||
+-      provider.auth.type === "oauth-personal" ||
+-      provider.auth.type === "oauth-business")
+-  );
+-}
+-
+ export function getProviderStatusKey(provider: ServerProvider | undefined): ProviderStatusKey {
+   if (provider && !provider.enabled) return "disabled";
+-  if (provider && isAntigravitySignInUnchecked(provider)) return "neutral";
+-  return provider?.status ?? "warning";
++  if (provider && isAntigravitySignInUncheckedProvider(provider)) return "neutral";
++  return formatProviderStatusPresentation(provider).statusKey;
+ }
+ 
+ export function getProviderSummary(
+   provider: ServerProvider | undefined,
+   resolve: MessageResolver = m,
++  locale?: string,
+ ) {
+-  if (!provider) {
+-    return {
+-      headline: resolve(msg("Checking provider status")),
+-      detail: resolve(
+-        msg("Waiting for the server to report installation and authentication details."),
+-      ),
+-    };
+-  }
+-  if (!provider.enabled || provider.status === "disabled") {
+-    return {
+-      headline: resolve(msg("Disabled", { $context: "provider status" })),
+-      detail:
+-        provider.message ??
+-        resolve(msg("This provider is installed but disabled for new sessions in T3 Code.")),
+-    };
+-  }
+-  if (!provider.installed) {
+-    return {
+-      headline: resolve(msg("Not found", { $context: "provider status, CLI is missing" })),
+-      detail: provider.message ?? resolve(msg("CLI not detected on PATH.")),
+-    };
+-  }
+-  if (provider.auth.status === "unauthenticated") {
+-    const authLabel = providerAuthLabel(provider.auth, resolve);
+-    return {
+-      headline: authLabel
+-        ? resolve(msg("Not authenticated · {method}", { method: authLabel }))
+-        : resolve(msg("Not authenticated")),
+-      detail: provider.message ?? null,
+-    };
+-  }
+-  if (isAntigravitySignInUnchecked(provider)) {
+-    return {
+-      headline: resolve(msg("Installed · Sign-in not checked")),
+-      detail: provider.message ?? null,
+-    };
+-  }
+-  if (provider.status === "warning") {
+-    return {
+-      headline: resolve(msg("Needs attention")),
+-      detail:
+-        provider.message ??
+-        resolve(msg("The provider is installed, but the server could not fully verify it.")),
+-    };
+-  }
+-  if (provider.status === "error") {
+-    return {
+-      headline: resolve(msg("Unavailable", { $context: "provider status" })),
+-      detail: provider.message ?? resolve(msg("The provider failed its startup checks.")),
+-    };
+-  }
+-  if (provider.auth.status === "authenticated") {
+-    const authLabel = providerAuthLabel(provider.auth, resolve);
+-    return {
+-      headline: authLabel
+-        ? resolve(msg("Authenticated · {method}", { method: authLabel }))
+-        : resolve(msg("Authenticated")),
+-      detail: provider.message ?? null,
+-    };
+-  }
++  const presentation = formatProviderStatusPresentation(provider, { resolve, locale });
+   return {
+-    headline: resolve(msg("Available", { $context: "provider status" })),
+-    detail: provider.message ?? null,
++    headline: presentation.headline,
++    detail: presentation.detail,
+   };
+ }
+ 
+diff --git a/apps/web/src/providerInstances.test.ts b/apps/web/src/providerInstances.test.ts
+index 891f3312..b5d30847 100644
+--- a/apps/web/src/providerInstances.test.ts
++++ b/apps/web/src/providerInstances.test.ts
+@@ -1,11 +1,13 @@
+ import {
+   DEFAULT_MODEL_BY_PROVIDER,
++  DEFAULT_SERVER_SETTINGS,
+   ProjectId,
+   ProviderDriverKind,
+   ProviderInstanceId,
+   type ServerProvider,
+ } from "@t3tools/contracts";
+ import { describe, expect, it } from "vite-plus/test";
++import { resolveComposerProviderSelection } from "./components/ChatView.logic";
+ import {
+   applyProviderInstanceSettings,
+   brandProviderInstanceEntries,
+@@ -13,7 +15,9 @@ import {
+   deriveProviderInstanceEntries,
+   getDefaultProviderInstanceModel,
+   isProviderInstancePickerReady,
++  providerInstanceEntriesFor,
+   resolveDefaultProviderModelSelection,
++  resolveProjectDefaultProviderModelSelection,
+   resolveSelectableProviderInstance,
+   shouldShowInstanceBadge,
+ } from "./providerInstances";
+@@ -21,28 +25,34 @@ import {
+ function provider(input: {
+   provider: ProviderDriverKind;
+   instanceId: string;
++  isBuiltInAssistant?: boolean;
+   enabled?: boolean;
++  installed?: boolean;
+   availability?: ServerProvider["availability"];
+   displayName?: string;
+   accentColor?: string;
+   status?: ServerProvider["status"];
++  authStatus?: ServerProvider["auth"]["status"];
+   models?: ServerProvider["models"];
+   supportsTextGeneration?: boolean;
+ }): ServerProvider {
+   return {
+     instanceId: ProviderInstanceId.make(input.instanceId),
+     driver: input.provider,
++    ...(input.isBuiltInAssistant !== undefined
++      ? { isBuiltInAssistant: input.isBuiltInAssistant }
++      : {}),
+     ...(input.supportsTextGeneration === undefined
+       ? {}
+       : { supportsTextGeneration: input.supportsTextGeneration }),
+     ...(input.displayName ? { displayName: input.displayName } : {}),
+     ...(input.accentColor ? { accentColor: input.accentColor } : {}),
+     enabled: input.enabled ?? true,
+-    installed: true,
++    installed: input.installed ?? true,
+     version: null,
+     status: input.status ?? "ready",
+     ...(input.availability ? { availability: input.availability } : {}),
+-    auth: { status: "authenticated" },
++    auth: { status: input.authStatus ?? "authenticated" },
+     checkedAt: "2026-01-01T00:00:00.000Z",
+     models: input.models ?? [],
+     slashCommands: [],
+@@ -361,6 +371,99 @@ describe("resolveSelectableProviderInstance", () => {
+     expect(resolveSelectableProviderInstance(providers, unavailable)).toBeUndefined();
+     expect(resolveSelectableProviderInstance(providers, unknown)).toBeUndefined();
+   });
++
++  it("defaults unbound drafts to built-in xtworkPi instead of uninstalled ACP or ready third-party providers", () => {
++    const snapshots = [
++      provider({
++        provider: ProviderDriverKind.make("codex"),
++        instanceId: "codex",
++        installed: true,
++        status: "error",
++        authStatus: "unknown",
++      }),
++      provider({
++        provider: ProviderDriverKind.make("claudeAgent"),
++        instanceId: "claudeAgent",
++        installed: false,
++        status: "error",
++        authStatus: "unknown",
++      }),
++      provider({
++        provider: ProviderDriverKind.make("acpRegistry"),
++        instanceId: "xtworkCodebuddyCode",
++        installed: false,
++        status: "warning",
++        authStatus: "unknown",
++      }),
++      provider({
++        provider: ProviderDriverKind.make("acpRegistry"),
++        instanceId: "xtworkKimiCode",
++        installed: false,
++        status: "warning",
++        authStatus: "unknown",
++      }),
++      provider({
++        provider: ProviderDriverKind.make("pi"),
++        instanceId: "xtworkPi",
++        isBuiltInAssistant: true,
++        installed: true,
++        status: "warning",
++        authStatus: "unknown",
++        models: [model("default")],
++      }),
++    ];
++    const settings = {
++      ...DEFAULT_SERVER_SETTINGS,
++      providerInstances: {
++        [ProviderInstanceId.make("xtworkCodebuddyCode")]: {
++          driver: ProviderDriverKind.make("acpRegistry"),
++          enabled: true,
++        },
++        [ProviderInstanceId.make("xtworkKimiCode")]: {
++          driver: ProviderDriverKind.make("acpRegistry"),
++          enabled: true,
++        },
++        [ProviderInstanceId.make("xtworkPi")]: {
++          driver: ProviderDriverKind.make("pi"),
++          enabled: true,
++        },
++      },
++    };
++    const entries = providerInstanceEntriesFor(snapshots, settings, null);
++    expect(entries[0]?.instanceId).toBe("xtworkPi");
++    expect(resolveSelectableProviderInstance(snapshots, undefined)).toBe("xtworkPi");
++    expect(resolveProjectDefaultProviderModelSelection(snapshots, settings, null)).toEqual({
++      instanceId: "xtworkPi",
++      model: "default",
++    });
++    expect(
++      resolveComposerProviderSelection({
++        entries,
++        candidateInstanceIds: [null, undefined],
++        lockedProvider: null,
++        lockedInstanceId: undefined,
++      }).selectedProviderEntry?.instanceId,
++    ).toBe("xtworkPi");
++
++    const withReadyThirdParty = snapshots.map((item) =>
++      item.instanceId === "claudeAgent"
++        ? { ...item, installed: true, status: "ready" as const, auth: { status: "authenticated" as const } }
++        : item,
++    );
++    expect(resolveSelectableProviderInstance(withReadyThirdParty, undefined)).toBe("xtworkPi");
++
++    const withoutBuiltInYet = snapshots.filter((item) => item.instanceId !== "xtworkPi");
++    expect(resolveSelectableProviderInstance(withoutBuiltInYet, undefined)).toBeUndefined();
++
++    expect(
++      resolveComposerProviderSelection({
++        entries,
++        candidateInstanceIds: [ProviderInstanceId.make("xtworkCodebuddyCode")],
++        lockedProvider: null,
++        lockedInstanceId: undefined,
++      }).selectedProviderEntry?.instanceId,
++    ).toBe("xtworkCodebuddyCode");
++  });
+ });
+ 
+ describe("getDefaultProviderInstanceModel", () => {
+diff --git a/apps/web/src/providerInstances.ts b/apps/web/src/providerInstances.ts
+index fa4cd69a..3e90eaaf 100644
+--- a/apps/web/src/providerInstances.ts
++++ b/apps/web/src/providerInstances.ts
+@@ -2,6 +2,7 @@ import { pipe } from "effect/Function";
+ import {
+   DEFAULT_MODEL_BY_PROVIDER,
+   defaultInstanceIdForDriver,
++  isBuiltInXtworkAssistant,
+   resolveProjectProviderInstanceEnabled,
+   type ModelSelection,
+   type ProjectId,
+@@ -171,11 +172,29 @@ export function providerInstanceEntriesFor(
+   );
+ }
+ 
++export function isBuiltInAssistantEntry(
++  entry: Pick<ProviderInstanceEntry, "snapshot"> | null | undefined,
++): boolean {
++  return (
++    entry != null &&
++    isBuiltInXtworkAssistant(
++      entry.snapshot.instanceId,
++      entry.snapshot.driver,
++      entry.snapshot.isBuiltInAssistant,
++    )
++  );
++}
++
+ function sortProviderInstanceEntries(
+   entries: ReadonlyArray<ProviderInstanceEntry>,
+ ): ReadonlyArray<ProviderInstanceEntry> {
++  const builtIn: ProviderInstanceEntry[] = [];
+   const byKind = new Map<ProviderDriverKind, ProviderInstanceEntry[]>();
+   for (const entry of entries) {
++    if (isBuiltInAssistantEntry(entry)) {
++      builtIn.push(entry);
++      continue;
++    }
+     const bucket = byKind.get(entry.driverKind);
+     if (bucket) {
+       bucket.push(entry);
+@@ -183,7 +202,7 @@ function sortProviderInstanceEntries(
+       byKind.set(entry.driverKind, [entry]);
+     }
+   }
+-  const sorted: ProviderInstanceEntry[] = [];
++  const sorted: ProviderInstanceEntry[] = [...builtIn];
+   for (const bucket of byKind.values()) {
+     const defaults = bucket.filter((entry) => entry.isDefault);
+     const customs = bucket.filter((entry) => !entry.isDefault);
+@@ -226,9 +245,18 @@ export function resolveSelectableProviderInstanceEntry(
+       return requested;
+     }
+   }
++  const builtIn = entries.find(
++    (entry) => isBuiltInAssistantEntry(entry) && isSelectableProviderInstanceEntry(entry),
++  );
++  if (builtIn) {
++    return builtIn;
++  }
+   return (
+     entries.find(isProviderInstancePickerReady) ??
+-    entries.find((entry) => isSelectableProviderInstanceEntry(entry) && entry.status !== "error")
++    entries.find(
++      (entry) =>
++        isSelectableProviderInstanceEntry(entry) && entry.installed && entry.status !== "error",
++    )
+   );
+ }
+ 
+@@ -257,12 +285,16 @@ export function resolveProjectDefaultProviderModelSelection(
+   projectId: ProjectId | null,
+ ): ModelSelection | null {
+   const entries = providerInstanceEntriesFor(providers, settings, projectId);
+-  // Matches resolveComposerProviderSelection: the first driver group wins before any other.
++  const builtIn = entries.find(
++    (candidate) => isBuiltInAssistantEntry(candidate) && isSelectableProviderInstanceEntry(candidate),
++  );
+   const entry =
++    builtIn ??
+     resolveSelectableProviderInstanceEntry(
+       entries.filter((candidate) => candidate.driverKind === entries[0]?.driverKind),
+       undefined,
+-    ) ?? resolveSelectableProviderInstanceEntry(entries, undefined);
++    ) ??
++    resolveSelectableProviderInstanceEntry(entries, undefined);
+   const model = entry ? getDefaultProviderInstanceModel(providers, entry.instanceId) : undefined;
+   return entry && model ? { instanceId: entry.instanceId, model } : null;
+ }
+diff --git a/apps/web/src/routes/_chat.settings.providers.tsx b/apps/web/src/routes/_chat.settings.providers.tsx
+index 8b730584..e442866b 100644
+--- a/apps/web/src/routes/_chat.settings.providers.tsx
++++ b/apps/web/src/routes/_chat.settings.providers.tsx
+@@ -1,4 +1,4 @@
+-import { createFileRoute } from "@tanstack/react-router";
++import { createFileRoute, useNavigate } from "@tanstack/react-router";
+ import { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
+ import { useGT } from "gt-react";
+ 
+@@ -7,6 +7,7 @@ import { useSettingsScope } from "../components/settings/SettingsScopeContext";
+ 
+ function SettingsProvidersRoute() {
+   const target = Route.useSearch();
++  const navigate = useNavigate();
+   const { environment, scope } = useSettingsScope();
+   const gt = useGT();
+   if (!environment) {
+@@ -29,6 +30,7 @@ function SettingsProvidersRoute() {
+               .map((member) => member.id)
+           : []
+       }
++      onOpenModelChannels={() => void navigate({ to: "/settings/channels" })}
+       scoped
+     />
+   );
+diff --git a/packages/contracts/src/server.ts b/packages/contracts/src/server.ts
+index a53abe20..920741b1 100644
+--- a/packages/contracts/src/server.ts
++++ b/packages/contracts/src/server.ts
+@@ -266,6 +266,7 @@ export const ServerProvider = Schema.Struct({
+   status: ServerProviderState,
+   auth: ServerProviderAuth,
+   checkedAt: IsoDateTime,
++  probePending: Schema.optional(Schema.Boolean),
+   message: Schema.optional(TrimmedNonEmptyString),
+   availability: Schema.optional(ServerProviderAvailability),
+   unavailableReason: Schema.optional(TrimmedNonEmptyString),
+diff --git a/packages/provider-pi/src/server/driver.ts b/packages/provider-pi/src/server/driver.ts
+index 531abefe..9f92e9ec 100644
+--- a/packages/provider-pi/src/server/driver.ts
++++ b/packages/provider-pi/src/server/driver.ts
+@@ -75,6 +75,44 @@ function canonicalBinaryPathKey(target: string, platform: NodeJS.Platform): stri
+   return platform === "win32" || platform === "darwin" ? trimmed.toLowerCase() : trimmed;
+ }
+ 
++const resolveIsBuiltInAssistant = Effect.fn("resolveIsBuiltInAssistant")(function* (input: {
++  readonly instanceId: ProviderInstance["instanceId"];
++  readonly bundledPiBinaryPath: string | null;
++  readonly configuredBinaryPath: string;
++  readonly cwd: string;
++  readonly env: NodeJS.ProcessEnv;
++}) {
++  if (
++    String(input.instanceId) !== BUNDLED_PI_INSTANCE_ID ||
++    input.bundledPiBinaryPath === null
++  ) {
++    return false;
++  }
++  const pathService = yield* Path.Path;
++  const fileSystem = yield* FileSystem.FileSystem;
++  const bundledResolved =
++    (yield* resolveCommandPath(input.bundledPiBinaryPath, { env: input.env })) ??
++    pathService.resolve(input.cwd, input.bundledPiBinaryPath);
++  const bundledReal = yield* fileSystem
++    .realPath(bundledResolved)
++    .pipe(Effect.orElseSucceed(() => bundledResolved));
++  const configured = nonEmptyBinaryPath(input.configuredBinaryPath) ?? "pi";
++  const candidateResolved =
++    (yield* resolveCommandPath(configured, { env: input.env })) ??
++    pathService.resolve(input.cwd, configured);
++  const candidateReal = yield* fileSystem
++    .realPath(candidateResolved)
++    .pipe(Effect.orElseSucceed(() => candidateResolved));
++  const bundledKeys = new Set([
++    canonicalBinaryPathKey(bundledResolved, process.platform),
++    canonicalBinaryPathKey(bundledReal, process.platform),
++  ]);
++  return (
++    bundledKeys.has(canonicalBinaryPathKey(candidateResolved, process.platform)) ||
++    bundledKeys.has(canonicalBinaryPathKey(candidateReal, process.platform))
++  );
++});
++
+ function makePiMaintenanceResolver(input: {
+   readonly instanceId: ProviderInstance["instanceId"];
+   readonly bundledPiBinaryPath: string | null;
+@@ -182,6 +220,16 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
+       continuationGroupKey: continuationIdentity.continuationKey,
+     });
+     const effectiveConfig = { ...config, enabled } satisfies PiSettings;
++    const isBuiltInAssistant = yield* resolveIsBuiltInAssistant({
++      instanceId,
++      bundledPiBinaryPath: configuredBundledPiBinaryPath,
++      configuredBinaryPath: effectiveConfig.binaryPath,
++      cwd: host.paths.cwd,
++      env: processEnv,
++    }).pipe(
++      Effect.provideService(FileSystem.FileSystem, fileSystem),
++      Effect.provideService(Path.Path, pathService),
++    );
+     const maintenanceResolver = makePiMaintenanceResolver({
+       instanceId,
+       bundledPiBinaryPath: configuredBundledPiBinaryPath,
+@@ -230,7 +278,9 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
+       .makeDirectory(probeCwd, { recursive: true })
+       .pipe(
+         Effect.ignore,
+-        Effect.andThen(checkPiProviderStatus(effectiveConfig, processEnv, probeCwd)),
++        Effect.andThen(
++          checkPiProviderStatus(effectiveConfig, processEnv, probeCwd, { isBuiltInAssistant }),
++        ),
+         Effect.map(stampIdentity),
+         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+       );
+@@ -243,7 +293,9 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
+       streamSettings: snapshotSettings.streamSettings,
+       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
+       initialSnapshot: (settings) =>
+-        buildInitialPiProviderSnapshot(settings.provider).pipe(Effect.map(stampIdentity)),
++        buildInitialPiProviderSnapshot(settings.provider, { isBuiltInAssistant }).pipe(
++          Effect.map(stampIdentity),
++        ),
+       checkProvider,
+       enrichSnapshot: ({ settings, snapshot: currentSnapshot, publishSnapshot }) =>
+         resolveMaintenance().pipe(
+diff --git a/packages/provider-pi/src/server/status.test.ts b/packages/provider-pi/src/server/status.test.ts
+index 4cfefab0..dee67011 100644
+--- a/packages/provider-pi/src/server/status.test.ts
++++ b/packages/provider-pi/src/server/status.test.ts
+@@ -12,7 +12,11 @@ import * as Stream from "effect/Stream";
+ import * as ChildProcess from "effect/process/ChildProcess";
+ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+ 
+-import { checkPiProviderStatus, MINIMUM_PI_VERSION } from "./status.ts";
++import {
++  buildInitialPiProviderSnapshot,
++  checkPiProviderStatus,
++  MINIMUM_PI_VERSION,
++} from "./status.ts";
+ 
+ const encoder = new TextEncoder();
+ const decodeRpcRequest = Schema.decodeSync(
+@@ -251,6 +255,7 @@ describe("PiProvider", () => {
+       );
+       assert.equal(snapshot.status, "warning");
+       assert.equal(snapshot.auth.status, "unauthenticated");
++      assert.notInclude(snapshot.message ?? "", "团队授权");
+       assert.deepEqual(
+         snapshot.models.map((model) => model.slug),
+         ["default"],
+@@ -258,6 +263,42 @@ describe("PiProvider", () => {
+     }).pipe(Effect.provide(NodeServices.layer)),
+   );
+ 
++  it.effect("marks initial enabled Pi snapshot as probePending and reports built-in assistant without models as builtIn warning without team auth copy", () =>
++    Effect.gen(function* () {
++      const initial = yield* buildInitialPiProviderSnapshot(settings, {
++        isBuiltInAssistant: true,
++      });
++      assert.equal(initial.probePending, true);
++      assert.equal(initial.status, "warning");
++      assert.equal(initial.auth.status, "unknown");
++
++      const emptySpawner = yield* piDiscoverySpawner({ models: [] }, undefined, Effect.void, {
++        version: "1.10.0",
++      });
++      const unconfigured = yield* checkPiProviderStatus(settings, process.env, undefined, {
++        isBuiltInAssistant: true,
++      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, emptySpawner));
++      assert.equal(unconfigured.status, "warning");
++      assert.equal(unconfigured.installed, true);
++      assert.equal(unconfigured.version, "1.10.0");
++      assert.deepEqual(unconfigured.auth, { status: "unknown", type: "builtIn" });
++      assert.equal(unconfigured.probePending, undefined);
++      assert.notInclude(unconfigured.message ?? "", "团队授权");
++
++      const readySpawner = yield* piDiscoverySpawner(
++        { models: [{ provider: "deepseek", id: "deepseek-chat" }] },
++        undefined,
++        Effect.void,
++        { version: "1.10.0" },
++      );
++      const ready = yield* checkPiProviderStatus(settings, process.env, undefined, {
++        isBuiltInAssistant: true,
++      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, readySpawner));
++      assert.equal(ready.status, "ready");
++      assert.deepEqual(ready.auth, { status: "authenticated", type: "builtIn" });
++    }).pipe(Effect.provide(NodeServices.layer)),
++  );
++
+   it.effect.each([
+     {
+       label: "a pinned model without credentials",
+diff --git a/packages/provider-pi/src/server/status.ts b/packages/provider-pi/src/server/status.ts
+index 7ea87359..238f0bf0 100644
+--- a/packages/provider-pi/src/server/status.ts
++++ b/packages/provider-pi/src/server/status.ts
+@@ -400,9 +400,16 @@ const describeUnavailablePiModel = Effect.fn("PiProviderStatus.describeUnavailab
+   },
+ );
+ 
++export interface PiProviderStatusOptions {
++  readonly isBuiltInAssistant?: boolean | undefined;
++}
++
+ export const buildInitialPiProviderSnapshot = Effect.fn(
+   "PiProviderStatus.buildInitialPiProviderSnapshot",
+-)(function* (piSettings: PiSettings): Effect.fn.Return<ServerProviderDraft> {
++)(function* (
++  piSettings: PiSettings,
++  options?: PiProviderStatusOptions,
++): Effect.fn.Return<ServerProviderDraft> {
+   const checkedAt = yield* Effect.map(DateTime.now, DateTime.formatIso);
+   const models = piModelsFromSettings(piSettings.customModels);
+   if (!piSettings.enabled) {
+@@ -420,25 +427,31 @@ export const buildInitialPiProviderSnapshot = Effect.fn(
+       },
+     });
+   }
+-  return buildServerProvider({
+-    presentation: PI_PRESENTATION,
+-    enabled: true,
+-    checkedAt,
+-    models,
+-    probe: {
+-      installed: true,
+-      version: null,
+-      status: "warning",
+-      auth: { status: "unknown" },
+-      message: "Checking 小瞳 Agent runtime availability...",
+-    },
+-  });
++  return {
++    ...buildServerProvider({
++      presentation: PI_PRESENTATION,
++      enabled: true,
++      checkedAt,
++      models,
++      probe: {
++        installed: true,
++        version: null,
++        status: "warning",
++        auth: { status: "unknown" },
++        message: options?.isBuiltInAssistant
++          ? "正在检查内置小瞳运行环境…"
++          : "Checking 小瞳 Agent runtime availability...",
++      },
++    }),
++    probePending: true,
++  };
+ });
+ 
+ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function* (
+   piSettings: PiSettings,
+   environment: NodeJS.ProcessEnv = process.env,
+   cwd?: string,
++  options?: PiProviderStatusOptions,
+ ): Effect.fn.Return<ServerProviderDraft, never, ChildProcessSpawner.ChildProcessSpawner> {
+   const checkedAt = DateTime.formatIso(yield* DateTime.now);
+   const fallbackModels = piModelsFromSettings(piSettings.customModels);
+@@ -622,9 +635,12 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
+   }
+ 
+   const discovery = discoveryExit.value.value;
++  const isBuiltInAssistant = options?.isBuiltInAssistant === true;
+   const models = piModelsFromSettings(piSettings.customModels, discovery.models);
+   const message = !discovery.authenticated
+-    ? "小瞳 Agent 暂无可用模型，请在「设置 → 模型渠道」配置 API Key 或团队授权。"
++    ? isBuiltInAssistant
++      ? "内置运行环境已就绪，请前往「设置 → 模型渠道」连接可用模型。"
++      : "小瞳 Agent 暂无可用模型，请在「设置 → 模型渠道」配置可用模型渠道或凭据。"
+     : discovery.unavailableActiveModel === undefined
+       ? undefined
+       : yield* describeUnavailablePiModel(
+@@ -633,6 +649,11 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
+           resolvedLaunchArgs.args,
+           discovery.unavailableActiveModel,
+         );
++  const auth = discovery.authenticated
++    ? ({ status: "authenticated", type: isBuiltInAssistant ? "builtIn" : "pi" } as const)
++    : isBuiltInAssistant
++      ? ({ status: "unknown", type: "builtIn" } as const)
++      : ({ status: "unauthenticated", type: "pi" } as const);
+   return {
+     ...buildServerProvider({
+       presentation: PI_PRESENTATION,
+@@ -644,9 +665,8 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
+       probe: {
+         installed: true,
+         version,
+-        // Other Pi models still work when only the default is unavailable, so keep the picker usable.
+         status: discovery.authenticated ? "ready" : "warning",
+-        auth: { status: discovery.authenticated ? "authenticated" : "unauthenticated", type: "pi" },
++        auth,
+         ...(message === undefined ? {} : { message }),
+       },
+     }),

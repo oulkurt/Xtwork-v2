@@ -154,6 +154,7 @@ function makePiProvider(models: ServerProvider["models"], status: ServerProvider
   return {
     instanceId: ProviderInstanceId.make("xtworkPi"),
     driver: ProviderDriverKind.make("pi"),
+    isBuiltInAssistant: true,
     displayName: "小瞳 Agent",
     enabled: true,
     installed: true,

@@ -31,26 +31,37 @@ function makeModel(
 function makeProviderEntry(overrides: {
   instanceId?: string;
   driverKind?: ProviderDriverKind;
+  isBuiltInAssistant?: boolean;
+  probePending?: boolean;
   status?: ServerProvider["status"];
   authStatus?: ServerProvider["auth"]["status"];
+  authType?: string;
   models?: ServerProvider["models"];
   enabled?: boolean;
   isAvailable?: boolean;
   installed?: boolean;
+  version?: string | null;
   message?: string;
 } = {}): ProviderInstanceEntry {
   const instanceId = ProviderInstanceId.make(overrides.instanceId ?? "xtworkPi");
   const driverKind = overrides.driverKind ?? ProviderDriverKind.make("pi");
+  const isBuiltInAssistant =
+    overrides.isBuiltInAssistant ?? (instanceId === "xtworkPi" && driverKind === "pi");
   const models = overrides.models ?? [makeModel("default", "小瞳 默认")];
   const snapshot: ServerProvider = {
     instanceId,
     driver: driverKind,
+    ...(isBuiltInAssistant ? { isBuiltInAssistant: true } : {}),
+    ...(overrides.probePending ? { probePending: true } : {}),
     displayName: instanceId === "xtworkPi" ? "小瞳 Agent" : "Codex",
     enabled: overrides.enabled ?? true,
     installed: overrides.installed ?? true,
-    version: "1.0.0",
+    version: overrides.version !== undefined ? overrides.version : "1.0.0",
     status: overrides.status ?? "ready",
-    auth: { status: overrides.authStatus ?? "authenticated" },
+    auth: {
+      status: overrides.authStatus ?? "authenticated",
+      ...(overrides.authType ? { type: overrides.authType } : {}),
+    },
     checkedAt: "2026-01-01T00:00:00.000Z",
     models,
     slashCommands: [],
@@ -699,5 +710,174 @@ describe("evaluateModelReadiness", () => {
     expect(primaryUnknownChannelsBlocked.kind).toBe("selected-model-unavailable");
     expect(primaryUnknownChannelsBlocked.action).toBe("pick-model");
     expect(primaryUnknownChannelsBlocked.shortReason).not.toMatch(/企业微信|工牌|公司/);
+  });
+
+  it("distinguishes built-in runtime failure, probe pending, and imported external xtworkPi from built-in unconfigured", () => {
+    const builtInUnconfigured = makeProviderEntry({
+      status: "warning",
+      authStatus: "unknown",
+      authType: "builtIn",
+      models: [makeModel("default", "小瞳 默认")],
+    });
+    const unconfiguredResult = evaluateModelReadiness({
+      selectedProviderEntry: builtInUnconfigured,
+      selectedModel: "default",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState({ companyAccess: { eligible: false, revision: 0 } }),
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(unconfiguredResult.kind).toBe("no-channel");
+    expect(unconfiguredResult.action).toBe("channels");
+    expect(unconfiguredResult.shortReason).not.toMatch(/企业微信|团队授权|公司/);
+
+    const builtInProbing = makeProviderEntry({
+      status: "warning",
+      authStatus: "unknown",
+      version: null,
+      probePending: true,
+      models: [makeModel("default", "小瞳 默认")],
+    });
+    expect(
+      evaluateModelReadiness({
+        selectedProviderEntry: builtInProbing,
+        selectedModel: "default",
+        providerCatalogKnown: true,
+        channelsState: null,
+        channelsLoaded: false,
+        isPrimaryDesktop: true,
+        lang: "zh",
+      }).kind,
+    ).toBe("checking");
+
+    const builtInBroken = makeProviderEntry({
+      status: "error",
+      authStatus: "unknown",
+      models: [makeModel("default", "小瞳 默认")],
+    });
+    const brokenResult = evaluateModelReadiness({
+      selectedProviderEntry: builtInBroken,
+      selectedModel: "default",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState(),
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(brokenResult.kind).toBe("provider-unavailable");
+    expect(brokenResult.shortReason).toContain("运行环境");
+
+    const importedExternalPi = makeProviderEntry({
+      isBuiltInAssistant: false,
+      status: "warning",
+      authStatus: "unauthenticated",
+      models: [makeModel("default", "小瞳 默认")],
+    });
+    const externalPiResult = evaluateModelReadiness({
+      selectedProviderEntry: importedExternalPi,
+      selectedModel: "default",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState(),
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(externalPiResult.kind).toBe("provider-unavailable");
+    expect(externalPiResult.action).toBe("provider-setup");
+  });
+
+  it("shows accurate Chinese readiness messages for explicit Claude, Codex, and ACP faults without leaking paths or raw errors", () => {
+    const claudeUnauth = makeProviderEntry({
+      instanceId: "claudeAgent",
+      driverKind: ProviderDriverKind.make("claudeAgent"),
+      isBuiltInAssistant: false,
+      installed: true,
+      status: "error",
+      authStatus: "unauthenticated",
+      message:
+        'Claude Code is not authenticated. Run `claude auth login` with CLAUDE_CONFIG_DIR="/Users/alice/.claude" and try again.',
+    });
+    const claudeResult = evaluateModelReadiness({
+      selectedProviderEntry: claudeUnauth,
+      selectedModel: "claude-sonnet-4-5",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState(),
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(claudeResult.kind).toBe("provider-unavailable");
+    expect(claudeResult.action).toBe("provider-setup");
+    expect(claudeResult.shortReason).toContain("尚未登录");
+    expect(claudeResult.shortReason).not.toMatch(/\/Users|CLAUDE_CONFIG_DIR|claude auth login/);
+
+    const codexProbeFailed = makeProviderEntry({
+      instanceId: "codex",
+      driverKind: ProviderDriverKind.make("codex"),
+      isBuiltInAssistant: false,
+      installed: true,
+      status: "error",
+      authStatus: "unknown",
+      message:
+        'Codex app-server provider probe failed: ENOENT /Users/alice/.codex/bin with CODEX_HOME="/Users/alice/.codex".',
+    });
+    const codexResult = evaluateModelReadiness({
+      selectedProviderEntry: codexProbeFailed,
+      selectedModel: "gpt-5.4",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState(),
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(codexResult.kind).toBe("provider-unavailable");
+    expect(codexResult.shortReason).toContain("状态检测失败");
+    expect(codexResult.shortReason).not.toMatch(/\/Users|CODEX_HOME|probe failed|ENOENT/);
+
+    const acpUninstalled = makeProviderEntry({
+      instanceId: "xtworkCodebuddyCode",
+      driverKind: ProviderDriverKind.make("acpRegistry"),
+      isBuiltInAssistant: false,
+      installed: false,
+      version: "1.0.0",
+      status: "warning",
+      authStatus: "unknown",
+      message: "ACP Registry agent 'codebuddy-code' has not been installed on this environment.",
+    });
+    const acpResult = evaluateModelReadiness({
+      selectedProviderEntry: acpUninstalled,
+      selectedModel: "default",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState(),
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(acpResult.kind).toBe("provider-unavailable");
+    expect(acpResult.shortReason).toContain("尚未安装");
+    expect(acpResult.shortReason).not.toContain("has not been installed");
+
+    const codexProbing = makeProviderEntry({
+      instanceId: "codex",
+      driverKind: ProviderDriverKind.make("codex"),
+      isBuiltInAssistant: false,
+      installed: false,
+      version: null,
+      probePending: true,
+      status: "warning",
+      authStatus: "unknown",
+    });
+    expect(
+      evaluateModelReadiness({
+        selectedProviderEntry: codexProbing,
+        selectedModel: "gpt-5.4",
+        providerCatalogKnown: true,
+        channelsState: makeChannelsState(),
+        channelsLoaded: true,
+        isPrimaryDesktop: true,
+        lang: "zh",
+      }).kind,
+    ).toBe("checking");
   });
 });

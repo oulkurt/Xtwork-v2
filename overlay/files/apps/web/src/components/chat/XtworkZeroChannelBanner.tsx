@@ -3,7 +3,6 @@ import { useAtomValue } from "@effect/atom-react";
 import { useNavigate } from "@tanstack/react-router";
 import { AlertCircleIcon, CpuIcon, XIcon } from "lucide-react";
 import { memo, useRef, useState } from "react";
-import { BUILT_IN_ASSISTANT_ID } from "../../desktopFeatureVisibility";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -17,17 +16,11 @@ import {
 } from "../xtwork/modelChannelsStore";
 import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import "../xtwork/xtworkMotion.css";
+import { isBuiltInAssistantModelUnconfigured } from "../settings/xtworkProviderPresentation";
 import { hasCompanyAccess } from "./companyBadge";
 
 export function isXtworkZeroChannelStatus(status: ServerProvider | null): boolean {
-  if (!status || status.instanceId !== BUILT_IN_ASSISTANT_ID || status.status === "disabled") {
-    return false;
-  }
-  if (status.status === "ready") {
-    return false;
-  }
-  const hasRealModel = status.models.some((model) => model.slug !== "default");
-  return status.auth.status === "unauthenticated" || !hasRealModel;
+  return isBuiltInAssistantModelUnconfigured(status);
 }
 
 export const XtworkZeroChannelBanner = memo(function XtworkZeroChannelBanner({

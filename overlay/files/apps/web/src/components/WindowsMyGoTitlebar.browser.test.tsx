@@ -107,6 +107,7 @@ vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
 const PI_PROVIDER = {
   instanceId: ProviderInstanceId.make("xtworkPi"),
   driver: "pi",
+  isBuiltInAssistant: true,
   enabled: true,
   installed: true,
   version: "1.0.0",

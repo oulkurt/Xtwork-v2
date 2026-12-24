@@ -489,12 +489,13 @@ it("renders XtworkZeroChannelBanner inside ProviderStatusBanner for zero-channel
   const unconfiguredPi: ServerProvider = {
     instanceId: ProviderInstanceId.make("xtworkPi"),
     driver: ProviderDriverKind.make("pi"),
+    isBuiltInAssistant: true,
     displayName: "小瞳",
     enabled: true,
     installed: true,
     version: "1.5.2",
     status: "warning",
-    auth: { status: "unauthenticated", type: "pi" },
+    auth: { status: "unknown", type: "builtIn" },
     checkedAt: "2026-11-25T00:00:00.000Z",
     message: "No models configured",
     models: [

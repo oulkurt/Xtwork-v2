@@ -161,15 +161,29 @@ export function XtworkReadinessActions({
 
   if (readiness.action === "provider-setup" && onOpenProviderSetup) {
     return (
-      <Button
-        type="button"
-        size="xs"
-        variant="default"
-        data-testid={`${testIdPrefix}-open-provider-btn`}
-        onClick={onOpenProviderSetup}
-      >
-        {isEn ? "Configure" : "前往配置"}
-      </Button>
+      <>
+        {onRefreshProvider ? (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            data-testid={`${testIdPrefix}-refresh-provider-btn`}
+            onClick={onRefreshProvider}
+          >
+            <RefreshCwIcon className="size-3" aria-hidden="true" />
+            <span>{isEn ? "Refresh" : "刷新状态"}</span>
+          </Button>
+        ) : null}
+        <Button
+          type="button"
+          size="xs"
+          variant="default"
+          data-testid={`${testIdPrefix}-open-provider-btn`}
+          onClick={onOpenProviderSetup}
+        >
+          {isEn ? "Configure" : "前往配置"}
+        </Button>
+      </>
     );
   }
 

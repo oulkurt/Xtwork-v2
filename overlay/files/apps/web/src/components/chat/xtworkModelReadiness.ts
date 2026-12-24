@@ -1,12 +1,16 @@
 import type { ServerProvider } from "@t3tools/contracts";
 import { isClearComposerCommand } from "@t3tools/shared/composerTrigger";
 import { parseFeedbackSlashCommand } from "@t3tools/shared/xtworkFeedback";
-import { BUILT_IN_ASSISTANT_ID } from "../../desktopFeatureVisibility";
 import { formatProviderDriverKindLabel } from "../../providerModels";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { getAntigravitySendBlockReason } from "../ChatView.logic";
 import { parseRememberCommand } from "../leader/leaderMentionParser";
 import type { ModelChannelsStateView } from "../settings/XtworkModelChannelsSettings";
+import {
+  formatProviderStatusPresentation,
+  isBuiltInAssistantSnapshot,
+  isProviderProbePending,
+} from "../settings/xtworkProviderPresentation";
 import { companyChannel, companyModelGranted, hasCompanyAccess } from "./companyBadge";
 import { isXtworkZeroChannelStatus } from "./XtworkZeroChannelBanner";
 
@@ -44,6 +48,7 @@ export interface ModelReadinessEvaluation {
 
 export interface EvaluateModelReadinessInput {
   readonly selectedProviderEntry: ProviderInstanceEntry | undefined;
+  readonly unavailableProviderEntry?: ProviderInstanceEntry | undefined;
   readonly selectedModel: string;
   readonly providerCatalogKnown: boolean;
   readonly channelsState: ModelChannelsStateView | null;
@@ -121,7 +126,7 @@ export function formatSelectedModelSourceLabel(input: {
   if (!selectedProviderEntry) return null;
   const rawSlug = selectedModel.trim();
 
-  if (selectedProviderEntry.instanceId === BUILT_IN_ASSISTANT_ID) {
+  if (isBuiltInAssistantSnapshot(selectedProviderEntry.snapshot)) {
     const effectiveSlug =
       rawSlug && rawSlug !== "default"
         ? rawSlug
@@ -183,6 +188,22 @@ export function evaluateModelReadiness(
   }
 
   if (!selectedProviderEntry) {
+    if (input.unavailableProviderEntry) {
+      const presentation = formatProviderStatusPresentation(
+        input.unavailableProviderEntry.snapshot,
+        { locale: en ? "en" : "zh" },
+      );
+      return blocked(
+        "provider-unavailable",
+        "provider-setup",
+        presentation.detail ??
+          presentation.headline ??
+          (en
+            ? "Selected agent is unavailable. Open provider settings or switch models."
+            : "当前所选智能体暂不可用，请前往智能体设置检查或切换其他模型。"),
+        input.unavailableProviderEntry.displayName,
+      );
+    }
     return blocked(
       "no-channel",
       isPrimaryDesktop ? "connect" : "provider-setup",
@@ -194,24 +215,35 @@ export function evaluateModelReadiness(
   }
 
   const snapshot: ServerProvider = selectedProviderEntry.snapshot;
-  const isXtworkPi = selectedProviderEntry.instanceId === BUILT_IN_ASSISTANT_ID;
+  const isXtworkPi = isBuiltInAssistantSnapshot(snapshot);
 
   if (!isXtworkPi) {
+    if (isProviderProbePending(snapshot)) {
+      const presentation = formatProviderStatusPresentation(snapshot, {
+        locale: en ? "en" : "zh",
+      });
+      return blocked("checking", "none", presentation.detail ?? presentation.headline, activeSourceLabel);
+    }
     const antigravityReason = getAntigravitySendBlockReason(snapshot, selectedModel);
     if (
       !selectedProviderEntry.enabled ||
       !selectedProviderEntry.isAvailable ||
+      !selectedProviderEntry.installed ||
       snapshot.status !== "ready" ||
       antigravityReason
     ) {
+      const presentation = formatProviderStatusPresentation(snapshot, {
+        locale: en ? "en" : "zh",
+      });
       return blocked(
         "provider-unavailable",
         "provider-setup",
         antigravityReason ??
-          snapshot.message?.trim() ??
+          presentation.detail ??
+          presentation.headline ??
           (en
             ? "Selected provider is not ready. Finish setup or switch models."
-            : "当前所选模型渠道尚未就绪，请完成配置或切换可用模型。"),
+            : "当前所选智能体尚未就绪，请完成配置或切换可用模型。"),
         activeSourceLabel,
       );
     }
@@ -225,13 +257,17 @@ export function evaluateModelReadiness(
     snapshot.status === "disabled" ||
     snapshot.status === "error"
   ) {
+    const presentation = formatProviderStatusPresentation(snapshot, {
+      locale: en ? "en" : "zh",
+    });
     return blocked(
       "provider-unavailable",
-      isPrimaryDesktop ? "channels" : "provider-setup",
-      snapshot.message?.trim() ||
+      "provider-setup",
+      presentation.detail ??
+        presentation.headline ??
         (en
-          ? "Xiaotong runtime is unavailable. Check Model Channels or refresh."
-          : "小瞳运行环境暂不可用，请检查模型渠道或稍后重试。"),
+          ? "Built-in Xiaotong runtime is unavailable. Refresh or repair the app."
+          : "内置小瞳运行环境暂不可用，请刷新重试或检查应用完整性。"),
       activeSourceLabel,
     );
   }
@@ -253,11 +289,13 @@ export function evaluateModelReadiness(
     channelsState !== null && channelsState.enabledModelCount === 0 && !devFallbackActiveInChannels;
 
   if (
-    snapshot.status === "warning" &&
-    snapshot.auth.status === "unknown" &&
-    realModels.length === 0 &&
-    channelsState === null &&
-    !channelsLoaded
+    isProviderProbePending(snapshot) ||
+    (snapshot.status === "warning" &&
+      snapshot.auth.status === "unknown" &&
+      snapshot.auth.type !== "builtIn" &&
+      realModels.length === 0 &&
+      channelsState === null &&
+      !channelsLoaded)
   ) {
     return blocked(
       "checking",
