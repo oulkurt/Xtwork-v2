@@ -152,10 +152,26 @@ index 66e7d64d..521a58c2 100644
      ...fallbackWithoutMessage,
      models: mergeProviderModels(input.fallbackProvider.models, input.cachedProvider.models),
 diff --git a/apps/web/src/components/ChatView.logic.ts b/apps/web/src/components/ChatView.logic.ts
-index aed55e23..9745eb03 100644
+index aed55e23..f011b9f9 100644
 --- a/apps/web/src/components/ChatView.logic.ts
 +++ b/apps/web/src/components/ChatView.logic.ts
-@@ -104,6 +104,7 @@ import type { PreviewMiniPlayerSource } from "../previewMiniPlayerStore";
+@@ -72,13 +72,14 @@ import {
+   type TurnDiffSummary,
+ } from "../types";
+ import {
++  type ComposerDraftModelState,
+   type ComposerFileAttachment,
+   type ComposerImageAttachment,
+   type DraftId,
+   type DraftThreadState,
+ } from "../composerDraftStore";
+ import * as Schema from "effect/Schema";
+-import { threadHasStarted } from "../lib/chatThreadActions";
++import { draftModelSelectionApplies, threadHasStarted } from "../lib/chatThreadActions";
+ import { appAtomRegistry } from "../rpc/atomRegistry";
+ import { environmentThreadDetails } from "../state/threads";
+ import {
+@@ -104,6 +105,7 @@ import type { PreviewMiniPlayerSource } from "../previewMiniPlayerStore";
  import type { DesktopPreviewOverlay } from "../previewStateStore";
  import type { RightPanelSurface } from "../rightPanelStore";
  import {
@@ -163,7 +179,54 @@ index aed55e23..9745eb03 100644
    NO_PROVIDER_MODEL_SELECTION,
    resolveSelectableProviderInstanceEntry,
    type ProviderInstanceEntry,
-@@ -495,12 +496,20 @@ export function buildLocalDraftThread(
+@@ -492,15 +494,67 @@ export function buildLocalDraftThread(
+   });
+ }
+ 
++export function resolveDraftProviderTarget(input: {
++  readonly draft: Pick<
++    ComposerDraftModelState,
++    "activeProvider" | "modelSelectionExplicit" | "hasUserContent" | "recoveredTargetInstanceId"
++  >;
++  readonly threadStarted: boolean;
++  readonly boundInstanceId?: ProviderInstanceId | null | undefined;
++}): {
++  readonly candidateInstanceId: ProviderInstanceId | null;
++  readonly explicitInstanceId: ProviderInstanceId | null;
++} {
++  const candidateInstanceId = draftModelSelectionApplies(input.draft, input.threadStarted)
++    ? input.draft.activeProvider
++    : null;
++  if (input.draft.modelSelectionExplicit && input.draft.activeProvider !== null) {
++    return {
++      candidateInstanceId,
++      explicitInstanceId: input.draft.activeProvider,
++    };
++  }
++  if (input.draft.recoveredTargetInstanceId !== null) {
++    return {
++      candidateInstanceId: candidateInstanceId ?? input.draft.recoveredTargetInstanceId,
++      explicitInstanceId: input.draft.recoveredTargetInstanceId,
++    };
++  }
++  if (input.threadStarted) {
++    return {
++      candidateInstanceId,
++      explicitInstanceId: input.boundInstanceId ?? null,
++    };
++  }
++  if (input.draft.hasUserContent && input.draft.activeProvider !== null) {
++    return {
++      candidateInstanceId,
++      explicitInstanceId: input.draft.activeProvider,
++    };
++  }
++  return {
++    candidateInstanceId,
++    explicitInstanceId: null,
++  };
++}
++
  export function resolveComposerProviderSelection(input: {
    entries: ReadonlyArray<ProviderInstanceEntry>;
    candidateInstanceIds: ReadonlyArray<ProviderInstanceId | null | undefined>;
@@ -187,7 +250,7 @@ index aed55e23..9745eb03 100644
    const requestedDriverKind =
      input.lockedProvider ??
      input.entries.find((entry) => entry.instanceId === requestedInstanceId)?.driverKind ??
-@@ -521,24 +530,37 @@ export function resolveComposerProviderSelection(input: {
+@@ -521,24 +575,37 @@ export function resolveComposerProviderSelection(input: {
        (!lockedContinuationGroupKey || entry.continuationGroupKey === lockedContinuationGroupKey) &&
        (!requiresExactInstance || entry.instanceId === input.lockedInstanceId),
    );
@@ -241,10 +304,51 @@ index aed55e23..9745eb03 100644
      selectedProviderEntry,
      requestedInstanceId,
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
-index cfb24ef8..e9c9405f 100644
+index cfb24ef8..a530096c 100644
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx
-@@ -876,16 +876,20 @@ export default function ChatView(props: ChatViewProps) {
+@@ -273,6 +273,7 @@ import {
+   type ComposerFileAttachment,
+   type ComposerImageAttachment,
+   type DraftThreadEnvMode,
++  useComposerDraftModelState,
+   useComposerDraftStore,
+   DraftId,
+ } from "../composerDraftStore";
+@@ -389,6 +390,7 @@ import {
+   shouldRenderPreviewMiniPlayer,
+   deriveLockedProvider,
+   resolveFileAttachmentUrl,
++  resolveDraftProviderTarget,
+   resolveComposerProviderSelection,
+   resolveThreadMetadataUpdateForNextTurn,
+   resolveSendEnvMode,
+@@ -652,18 +654,12 @@ export default function ChatView(props: ChatViewProps) {
+   const composerRuntimeMode = useComposerDraftStore(
+     (store) => store.getComposerDraft(composerDraftTarget)?.runtimeMode ?? null,
+   );
+-  const composerActiveProvider = useComposerDraftStore(
+-    (store) => store.getComposerDraft(composerDraftTarget)?.activeProvider ?? null,
+-  );
+-  const composerModelSelectionExplicit = useComposerDraftStore(
+-    (store) => store.getComposerDraft(composerDraftTarget)?.modelSelectionExplicit === true,
+-  );
+-  const composerSelectedModelSelection = useComposerDraftStore((store) => {
+-    const draft = store.getComposerDraft(composerDraftTarget);
+-    return draft?.activeProvider
+-      ? (draft.modelSelectionByProvider[draft.activeProvider] ?? null)
+-      : null;
+-  });
++  const composerDraftModelState = useComposerDraftModelState(composerDraftTarget);
++  const composerModelSelectionExplicit = composerDraftModelState.modelSelectionExplicit;
++  const composerSelectedModelSelection = composerDraftModelState.activeProvider
++    ? (composerDraftModelState.modelSelectionByProvider[composerDraftModelState.activeProvider] ??
++      null)
++    : null;
+   const composerHasAttachments = useComposerDraftStore((store) => {
+     const draft = store.getComposerDraft(composerDraftTarget);
+     return (draft?.images.length ?? 0) > 0 || (draft?.files.length ?? 0) > 0;
+@@ -876,16 +872,20 @@ export default function ChatView(props: ChatViewProps) {
    const draftInitialModelSelection =
      (draftFallback ? draftFallback.selection : draftDefaultModelSelection) ??
      NO_PROVIDER_MODEL_SELECTION;
@@ -267,7 +371,25 @@ index cfb24ef8..e9c9405f 100644
          driver: draftInitialProvider?.driver ?? null,
          isBuiltInAssistant: draftInitialProvider?.isBuiltInAssistant,
          supportedRuntimeModes: draftInitialProvider?.supportedRuntimeModes,
-@@ -1445,17 +1449,19 @@ export default function ChatView(props: ChatViewProps) {
+@@ -1368,10 +1368,15 @@ export default function ChatView(props: ChatViewProps) {
+     boundInstanceId: boundThreadInstanceId,
+   });
+   const composerModelSelectionApplies = draftModelSelectionApplies(
+-    { modelSelectionExplicit: composerModelSelectionExplicit },
++    composerDraftModelState,
+     threadHasStarted(activeThread),
+   );
+-  const selectedProviderByThreadId = composerModelSelectionApplies ? composerActiveProvider : null;
++  const draftProviderTarget = resolveDraftProviderTarget({
++    draft: composerDraftModelState,
++    threadStarted: threadHasStarted(activeThread),
++    boundInstanceId: boundThreadInstanceId,
++  });
++  const selectedProviderByThreadId = draftProviderTarget.candidateInstanceId;
+   const threadProvider =
+     activeThread?.modelSelection.instanceId ??
+     activeProjectDefaultModelSelection?.instanceId ??
+@@ -1445,17 +1450,19 @@ export default function ChatView(props: ChatViewProps) {
      activeProject?.id ?? null,
    );
    const activeThreadModelInstanceId = activeThread?.modelSelection.instanceId;
@@ -285,9 +407,9 @@ index cfb24ef8..e9c9405f 100644
 +  const { selectedProviderEntry, requestedDriverKind, unavailableProviderInstanceId } =
 +    resolveComposerProviderSelection({
 +      entries: providerInstanceEntries,
-+      explicitInstanceId: selectedProviderByThreadId,
++      explicitInstanceId: draftProviderTarget.explicitInstanceId,
 +      candidateInstanceIds: [
-+        selectedProviderByThreadId,
++        draftProviderTarget.candidateInstanceId,
 +        activeRuntime?.providerInstanceId,
 +        activeThreadModelInstanceId,
 +        activeProjectDefaultModelSelection?.instanceId,
@@ -298,7 +420,7 @@ index cfb24ef8..e9c9405f 100644
    const selectedProvider = selectedProviderEntry?.driverKind ?? requestedDriverKind;
    const activeProviderInstanceId = selectedProviderEntry?.instanceId ?? null;
    const activeProviderStatus = selectedProviderEntry?.snapshot ?? null;
-@@ -1526,11 +1532,12 @@ export default function ChatView(props: ChatViewProps) {
+@@ -1526,11 +1533,12 @@ export default function ChatView(props: ChatViewProps) {
      resolveDefaultRuntimeModeForAgent({
        configuredDefault: configuredDefaultRuntimeMode,
        instanceId:
@@ -690,16 +812,38 @@ index c49a1140..ef94caf4 100644
    return (
      <div className="pointer-events-auto mx-auto w-fit max-w-[calc(100%-2rem)] pt-3">
 diff --git a/apps/web/src/components/chat/useComposerProviderModel.ts b/apps/web/src/components/chat/useComposerProviderModel.ts
-index a3db11d0..54eb12dd 100644
+index a3db11d0..a9ea0dbc 100644
 --- a/apps/web/src/components/chat/useComposerProviderModel.ts
 +++ b/apps/web/src/components/chat/useComposerProviderModel.ts
-@@ -58,14 +58,13 @@ export function useComposerProviderModel(
+@@ -3,7 +3,6 @@ import {
+   deriveEffectiveComposerModelState,
+   useComposerDraftModelState,
+ } from "../../composerDraftStore";
+-import { draftModelSelectionApplies } from "../../lib/chatThreadActions";
+ import {
+   type ModelSelection,
+   type ProjectId,
+@@ -18,7 +17,10 @@ import {
+ } from "../../providerInstances";
+ import { type UnifiedSettings } from "@t3tools/contracts/settings";
+ import { getComposerPromptInjectionState, getComposerProviderState } from "./composerProviderState";
+-import { resolveComposerProviderSelection } from "../ChatView.logic";
++import {
++  resolveComposerProviderSelection,
++  resolveDraftProviderTarget,
++} from "../ChatView.logic";
+ 
+ const NO_PROVIDER_MODELS: ServerProvider["models"] = [];
+ 
+@@ -58,14 +60,15 @@ export function useComposerProviderModel(
      settings,
      activeProjectId,
    );
-+  const explicitDraftInstanceId = draftModelSelectionApplies(draftModelState, threadStarted)
-+    ? draftModelState.activeProvider
-+    : null;
++  const draftProviderTarget = resolveDraftProviderTarget({
++    draft: draftModelState,
++    threadStarted,
++    boundInstanceId: threadStarted ? lockedInstanceId : null,
++  });
    const selection = resolveComposerProviderSelection({
      entries: providerInstanceEntries,
 -    candidateInstanceIds: [
@@ -708,8 +852,8 @@ index a3db11d0..54eb12dd 100644
 -        : null,
 -      ...candidateInstanceIds,
 -    ],
-+    explicitInstanceId: explicitDraftInstanceId,
-+    candidateInstanceIds: [explicitDraftInstanceId, ...candidateInstanceIds],
++    explicitInstanceId: draftProviderTarget.explicitInstanceId,
++    candidateInstanceIds: [draftProviderTarget.candidateInstanceId, ...candidateInstanceIds],
      lockedProvider,
      lockedInstanceId,
    });
@@ -964,7 +1108,7 @@ index 51e958a8..8ab4ca68 100644
        instance={instance}
        driverOption={driverOption}
 diff --git a/apps/web/src/components/settings/providerStatus.test.ts b/apps/web/src/components/settings/providerStatus.test.ts
-index bc4b9674..a7ce2710 100644
+index bc4b9674..38d2ec1a 100644
 --- a/apps/web/src/components/settings/providerStatus.test.ts
 +++ b/apps/web/src/components/settings/providerStatus.test.ts
 @@ -50,6 +50,183 @@ describe("getProviderSummary", () => {
@@ -1271,11 +1415,47 @@ index 1209368a..684258d1 100644
    };
  }
  
+diff --git a/apps/web/src/composerDraftStore.ts b/apps/web/src/composerDraftStore.ts
+index f2512ca3..d68f37a8 100644
+--- a/apps/web/src/composerDraftStore.ts
++++ b/apps/web/src/composerDraftStore.ts
+@@ -2112,10 +2112,12 @@ export interface EffectiveComposerModelState {
+   modelOptions: ProviderOptionSelectionsByProvider | null;
+ }
+ 
+-interface ComposerDraftModelState {
++export interface ComposerDraftModelState {
+   activeProvider: ProviderInstanceId | null;
+   modelSelectionByProvider: Partial<Record<ProviderInstanceId, ModelSelection>>;
+   modelSelectionExplicit: boolean;
++  hasUserContent: boolean;
++  recoveredTargetInstanceId: ProviderInstanceId | null;
+ }
+ 
+ function selectionsByInstance(
+@@ -2224,6 +2226,8 @@ const EMPTY_COMPOSER_DRAFT_MODEL_STATE = Object.freeze<ComposerDraftModelState>(
+   activeProvider: null,
+   modelSelectionByProvider: EMPTY_MODEL_SELECTION_BY_PROVIDER,
+   modelSelectionExplicit: false,
++  hasUserContent: false,
++  recoveredTargetInstanceId: null,
+ });
+ 
+ const EMPTY_THREAD_DRAFT = Object.freeze<ComposerThreadDraftState>({
+@@ -7484,6 +7488,8 @@ export function useComposerDraftModelState(
+             activeProvider: draft.activeProvider,
+             modelSelectionByProvider: draft.modelSelectionByProvider,
+             modelSelectionExplicit: draft.modelSelectionExplicit === true,
++            hasUserContent: composerDraftHasUserContent(draft),
++            recoveredTargetInstanceId: draft.recoveredTargetModelSelection?.instanceId ?? null,
+           }
+         : EMPTY_COMPOSER_DRAFT_MODEL_STATE;
+     }),
 diff --git a/apps/web/src/providerInstances.test.ts b/apps/web/src/providerInstances.test.ts
-index 891f3312..018e39d9 100644
+index 891f3312..389795f6 100644
 --- a/apps/web/src/providerInstances.test.ts
 +++ b/apps/web/src/providerInstances.test.ts
-@@ -1,11 +1,13 @@
+@@ -1,11 +1,16 @@
  import {
    DEFAULT_MODEL_BY_PROVIDER,
 +  DEFAULT_SERVER_SETTINGS,
@@ -1285,11 +1465,14 @@ index 891f3312..018e39d9 100644
    type ServerProvider,
  } from "@t3tools/contracts";
  import { describe, expect, it } from "vite-plus/test";
-+import { resolveComposerProviderSelection } from "./components/ChatView.logic";
++import {
++  resolveComposerProviderSelection,
++  resolveDraftProviderTarget,
++} from "./components/ChatView.logic";
  import {
    applyProviderInstanceSettings,
    brandProviderInstanceEntries,
-@@ -13,7 +15,9 @@ import {
+@@ -13,7 +18,9 @@ import {
    deriveProviderInstanceEntries,
    getDefaultProviderInstanceModel,
    isProviderInstancePickerReady,
@@ -1299,7 +1482,7 @@ index 891f3312..018e39d9 100644
    resolveSelectableProviderInstance,
    shouldShowInstanceBadge,
  } from "./providerInstances";
-@@ -21,28 +25,34 @@ import {
+@@ -21,28 +28,34 @@ import {
  function provider(input: {
    provider: ProviderDriverKind;
    instanceId: string;
@@ -1336,7 +1519,7 @@ index 891f3312..018e39d9 100644
      checkedAt: "2026-01-01T00:00:00.000Z",
      models: input.models ?? [],
      slashCommands: [],
-@@ -361,6 +371,154 @@ describe("resolveSelectableProviderInstance", () => {
+@@ -361,6 +374,220 @@ describe("resolveSelectableProviderInstance", () => {
      expect(resolveSelectableProviderInstance(providers, unavailable)).toBeUndefined();
      expect(resolveSelectableProviderInstance(providers, unknown)).toBeUndefined();
    });
@@ -1487,6 +1670,72 @@ index 891f3312..018e39d9 100644
 +      lockedInstanceId: undefined,
 +    });
 +    expect(validProjectDefault.selectedProviderEntry?.instanceId).toBe("claudeAgent");
++
++    const autoSeededBlankTarget = resolveDraftProviderTarget({
++      draft: {
++        activeProvider: ProviderInstanceId.make("claudeAgent"),
++        modelSelectionExplicit: false,
++        hasUserContent: false,
++        recoveredTargetInstanceId: null,
++      },
++      threadStarted: false,
++    });
++    expect(autoSeededBlankTarget.explicitInstanceId).toBeNull();
++    expect(
++      resolveComposerProviderSelection({
++        entries: entriesWithDisabledClaude,
++        explicitInstanceId: autoSeededBlankTarget.explicitInstanceId,
++        candidateInstanceIds: [
++          autoSeededBlankTarget.candidateInstanceId,
++          ProviderInstanceId.make("removedDefault"),
++        ],
++        lockedProvider: null,
++        lockedInstanceId: undefined,
++      }).selectedProviderEntry?.instanceId,
++    ).toBe("xtworkPi");
++
++    const autoSeededWithContentTarget = resolveDraftProviderTarget({
++      draft: {
++        activeProvider: ProviderInstanceId.make("claudeAgent"),
++        modelSelectionExplicit: false,
++        hasUserContent: true,
++        recoveredTargetInstanceId: null,
++      },
++      threadStarted: false,
++    });
++    expect(autoSeededWithContentTarget.explicitInstanceId).toBe("claudeAgent");
++    expect(
++      resolveComposerProviderSelection({
++        entries: entriesWithDisabledClaude,
++        explicitInstanceId: autoSeededWithContentTarget.explicitInstanceId,
++        candidateInstanceIds: [autoSeededWithContentTarget.candidateInstanceId],
++        lockedProvider: null,
++        lockedInstanceId: undefined,
++      }).selectedProviderEntry,
++    ).toBeUndefined();
++
++    const recoveredTarget = resolveDraftProviderTarget({
++      draft: {
++        activeProvider: null,
++        modelSelectionExplicit: false,
++        hasUserContent: false,
++        recoveredTargetInstanceId: ProviderInstanceId.make("claudeAgent"),
++      },
++      threadStarted: false,
++    });
++    expect(recoveredTarget.explicitInstanceId).toBe("claudeAgent");
++
++    const boundThreadTarget = resolveDraftProviderTarget({
++      draft: {
++        activeProvider: null,
++        modelSelectionExplicit: false,
++        hasUserContent: false,
++        recoveredTargetInstanceId: null,
++      },
++      threadStarted: true,
++      boundInstanceId: ProviderInstanceId.make("claudeAgent"),
++    });
++    expect(boundThreadTarget.explicitInstanceId).toBe("claudeAgent");
 +  });
  });
  

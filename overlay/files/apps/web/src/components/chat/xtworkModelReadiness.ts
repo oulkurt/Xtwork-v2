@@ -191,10 +191,23 @@ export function evaluateModelReadiness(
 
   if (!selectedProviderEntry) {
     if (input.unavailableProviderEntry) {
-      const presentation = formatProviderStatusPresentation(
-        input.unavailableProviderEntry.snapshot,
-        { locale: en ? "en" : "zh" },
-      );
+      const entry = input.unavailableProviderEntry;
+      if (!entry.enabled && entry.snapshot.enabled && entry.snapshot.status !== "disabled") {
+        return blocked(
+          "provider-unavailable",
+          "pick-model",
+          en
+            ? `${entry.displayName} is disabled in this project. Choose another model.`
+            : `当前项目已停用${entry.displayName}，请重新选择模型。`,
+          entry.displayName,
+        );
+      }
+      const effectiveSnapshot: ServerProvider = entry.enabled
+        ? entry.snapshot
+        : { ...entry.snapshot, enabled: false, status: "disabled" };
+      const presentation = formatProviderStatusPresentation(effectiveSnapshot, {
+        locale: en ? "en" : "zh",
+      });
       return blocked(
         "provider-unavailable",
         "provider-setup",
@@ -203,7 +216,7 @@ export function evaluateModelReadiness(
           (en
             ? "Selected agent is unavailable. Open provider settings or switch models."
             : "当前所选智能体暂不可用，请前往智能体设置检查或切换其他模型。"),
-        input.unavailableProviderEntry.displayName,
+        entry.displayName,
       );
     }
     if (input.unavailableProviderInstanceId) {

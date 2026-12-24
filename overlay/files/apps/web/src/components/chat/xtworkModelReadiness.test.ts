@@ -986,6 +986,63 @@ describe("evaluateModelReadiness", () => {
     expect(removedExplicitResult.action).toBe("pick-model");
     expect(removedExplicitResult.shortReason).toContain("已移除或不可用");
 
+    const projectDisabledClaude = {
+      ...makeProviderEntry({
+        instanceId: "claudeAgent",
+        driverKind: ProviderDriverKind.make("claudeAgent"),
+        isBuiltInAssistant: false,
+        enabled: true,
+        installed: true,
+        status: "ready",
+        authStatus: "authenticated",
+      }),
+      enabled: false,
+    };
+    const projectDisabledResult = evaluateModelReadiness({
+      selectedProviderEntry: undefined,
+      unavailableProviderEntry: projectDisabledClaude,
+      unavailableProviderInstanceId: "claudeAgent",
+      selectedModel: "claude-sonnet-4-6",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState(),
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(projectDisabledResult.ready).toBe(false);
+    expect(projectDisabledResult.kind).toBe("provider-unavailable");
+    expect(projectDisabledResult.action).toBe("pick-model");
+    expect(projectDisabledResult.shortReason).toContain("当前项目已停用");
+    expect(projectDisabledResult.shortReason).toContain("重新选择模型");
+    expect(projectDisabledResult.shortReason).not.toContain("已登录");
+    expect(projectDisabledResult.shortReason).not.toContain("已就绪");
+
+    const globallyDisabledClaude = makeProviderEntry({
+      instanceId: "claudeAgent",
+      driverKind: ProviderDriverKind.make("claudeAgent"),
+      isBuiltInAssistant: false,
+      enabled: false,
+      installed: true,
+      status: "disabled",
+      authStatus: "authenticated",
+    });
+    const globallyDisabledResult = evaluateModelReadiness({
+      selectedProviderEntry: undefined,
+      unavailableProviderEntry: globallyDisabledClaude,
+      unavailableProviderInstanceId: "claudeAgent",
+      selectedModel: "claude-sonnet-4-6",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState(),
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(globallyDisabledResult.ready).toBe(false);
+    expect(globallyDisabledResult.kind).toBe("provider-unavailable");
+    expect(globallyDisabledResult.action).toBe("provider-setup");
+    expect(globallyDisabledResult.shortReason).toContain("已停用");
+    expect(globallyDisabledResult.shortReason).not.toContain("当前项目已停用");
+
     const codexProbing = makeProviderEntry({
       instanceId: "codex",
       driverKind: ProviderDriverKind.make("codex"),
