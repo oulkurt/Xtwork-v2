@@ -173,8 +173,27 @@ export function useChannelFormController(options: {
     };
   }, []);
 
+  const setDraftGuarded = useCallback(
+    (
+      next:
+        | ChannelFormDraft
+        | null
+        | ((current: ChannelFormDraft | null) => ChannelFormDraft | null),
+    ) => {
+      if (savingRef.current) return;
+      setDraft(next);
+    },
+    [],
+  );
+
+  const setDiscardArmedGuarded = useCallback((armed: boolean) => {
+    if (savingRef.current) return;
+    setDiscardArmed(armed);
+  }, []);
+
   const openCreate = useCallback(
     (initialProvider = "anthropic") => {
+      if (savingRef.current) return;
       requestEpochRef.current += 1;
       setTesting(false);
       setFetching(false);
@@ -192,6 +211,7 @@ export function useChannelFormController(options: {
   );
 
   const openEdit = useCallback((channel: RedactedChannelView) => {
+    if (savingRef.current) return;
     requestEpochRef.current += 1;
     setTesting(false);
     setFetching(false);
@@ -226,7 +246,7 @@ export function useChannelFormController(options: {
 
   const handleProviderChange = useCallback(
     (nextProvider: string) => {
-      if (!draft) return;
+      if (!draft || savingRef.current) return;
       requestEpochRef.current += 1;
       setTesting(false);
       setFetching(false);
@@ -252,7 +272,7 @@ export function useChannelFormController(options: {
   );
 
   const handleTestConnection = useCallback(async () => {
-    if (!draft || testing) return;
+    if (!draft || testing || savingRef.current) return;
     const epoch = requestEpochRef.current;
     setTesting(true);
     setTestResult(null);
@@ -284,7 +304,7 @@ export function useChannelFormController(options: {
   }, [draft, testing]);
 
   const handleFetchModels = useCallback(async () => {
-    if (!draft || fetching) return;
+    if (!draft || fetching || savingRef.current) return;
     const epoch = requestEpochRef.current;
     setFetching(true);
     setTestResult(null);
@@ -309,7 +329,7 @@ export function useChannelFormController(options: {
         return;
       }
       setDraft((current) => {
-        if (!current) return current;
+        if (!current || savingRef.current) return current;
         const existingEnabled = new Map(current.models.map((m) => [m.id, m.enabled]));
         const merged: ChannelModelView[] = res.models.map((m, idx) => ({
           ...m,
@@ -336,7 +356,7 @@ export function useChannelFormController(options: {
   }, [draft, fetching]);
 
   const handleAddCustomModel = useCallback(() => {
-    if (!draft) return;
+    if (!draft || savingRef.current) return;
     const id = customModelId.trim();
     if (!id) return;
     if (draft.models.some((m) => m.id.toLowerCase() === id.toLowerCase())) {
@@ -352,9 +372,13 @@ export function useChannelFormController(options: {
 
   const handleSave = useCallback(async () => {
     if (!draft || savingRef.current) return { saved: false as const };
+    requestEpochRef.current += 1;
     const epoch = requestEpochRef.current;
     savingRef.current = true;
     setSaving(true);
+    setTesting(false);
+    setFetching(false);
+    setDiscardArmed(false);
     setTestResult(null);
     setError(null);
     try {
@@ -373,10 +397,13 @@ export function useChannelFormController(options: {
         readonly channel?: RedactedChannelView;
         readonly state: ModelChannelsStateView;
       }>(draft.mode === "create" ? "create" : "update", { method: "POST", body: payload });
-      if (!mountedRef.current || requestEpochRef.current !== epoch) {
+      if (!mountedRef.current) {
         return { saved: false as const };
       }
       onSaved(res.state, res.channel);
+      if (requestEpochRef.current !== epoch) {
+        return { saved: false as const };
+      }
       return {
         saved: true as const,
         state: res.state,
@@ -405,10 +432,10 @@ export function useChannelFormController(options: {
     modelSearch,
     customModelId,
     discardArmed,
-    setDraft,
+    setDraft: setDraftGuarded,
     setModelSearch,
     setCustomModelId,
-    setDiscardArmed,
+    setDiscardArmed: setDiscardArmedGuarded,
     isDirty,
     openCreate,
     openEdit,
@@ -436,6 +463,7 @@ export function XtworkChannelFormFields({
 }: XtworkChannelFormFieldsProps) {
   const {
     draft,
+    saving,
     testing,
     fetching,
     testResult,
@@ -477,7 +505,7 @@ export function XtworkChannelFormFields({
         <div className="space-y-1.5 text-xs">
           <span className="block font-medium text-foreground">供应商类型</span>
           <Select
-            disabled={draft.mode === "edit" || providers.length === 0}
+            disabled={saving || draft.mode === "edit" || providers.length === 0}
             value={draft.provider}
             onValueChange={(value) => {
               if (typeof value === "string") handleProviderChange(value);
@@ -505,6 +533,7 @@ export function XtworkChannelFormFields({
           <span className="block font-medium text-foreground">渠道名称</span>
           <Input
             aria-label="渠道名称"
+            disabled={saving}
             value={draft.name}
             onChange={(e) => setDraft({ ...draft, name: e.target.value })}
             placeholder="例如：我的 Claude API"
@@ -529,6 +558,7 @@ export function XtworkChannelFormFields({
           <Switch
             data-testid="mix-mode-switch"
             aria-label="启用 Mix 模式"
+            disabled={saving}
             checked={draft.mixEnabled}
             onCheckedChange={(checked) => setDraft({ ...draft, mixEnabled: checked })}
           />
@@ -540,6 +570,7 @@ export function XtworkChannelFormFields({
           <span className="text-xs font-medium text-foreground">启用该渠道</span>
           <Switch
             aria-label="启用该渠道"
+            disabled={saving}
             checked={draft.enabled}
             onCheckedChange={(checked) => setDraft({ ...draft, enabled: checked })}
           />
@@ -554,6 +585,7 @@ export function XtworkChannelFormFields({
               aria-label="API Key"
               type="password"
               autoComplete="new-password"
+              disabled={saving}
               value={draft.apiKey}
               onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })}
               placeholder={
@@ -572,6 +604,7 @@ export function XtworkChannelFormFields({
                 </span>
                 <Input
                   aria-label="智谱组织 ID"
+                  disabled={saving}
                   value={draft.zhipuOrg}
                   onChange={(e) => setDraft({ ...draft, zhipuOrg: e.target.value })}
                   placeholder="选填，留空则沿用已保存值"
@@ -583,6 +616,7 @@ export function XtworkChannelFormFields({
                 </span>
                 <Input
                   aria-label="智谱项目 ID"
+                  disabled={saving}
                   value={draft.zhipuProject}
                   onChange={(e) => setDraft({ ...draft, zhipuProject: e.target.value })}
                   placeholder="选填，留空则沿用已保存值"
@@ -600,6 +634,7 @@ export function XtworkChannelFormFields({
               </span>
               <Input
                 aria-label="接口地址"
+                disabled={saving}
                 value={draft.baseUrl}
                 onChange={(e) => setDraft({ ...draft, baseUrl: e.target.value })}
                 placeholder={draftSpec?.defaultBaseUrl || "https://api.example.com/v1"}
@@ -613,7 +648,7 @@ export function XtworkChannelFormFields({
               size="sm"
               variant="outline"
               aria-busy={testing}
-              disabled={testing}
+              disabled={saving || testing}
               onClick={() => void handleTestConnection()}
             >
               {testing ? (
@@ -628,7 +663,7 @@ export function XtworkChannelFormFields({
               size="sm"
               variant="outline"
               aria-busy={fetching}
-              disabled={fetching}
+              disabled={saving || fetching}
               onClick={() => void handleFetchModels()}
             >
               {fetching ? (
@@ -697,6 +732,7 @@ export function XtworkChannelFormFields({
               <Input
                 aria-label="添加自定义模型 ID"
                 className="h-7 w-36 text-xs sm:w-44"
+                disabled={saving}
                 value={customModelId}
                 onChange={(e) => setCustomModelId(e.target.value)}
                 onKeyDown={(e) => {
@@ -711,6 +747,7 @@ export function XtworkChannelFormFields({
                 type="button"
                 size="xs"
                 variant="outline"
+                disabled={saving}
                 onClick={handleAddCustomModel}
               >
                 添加
@@ -751,6 +788,7 @@ export function XtworkChannelFormFields({
                 size="sm"
                 className="shrink-0"
                 aria-label={`选择模型 ${model.id}`}
+                disabled={saving}
                 checked={model.enabled}
                 onCheckedChange={(checked) =>
                   setDraft({
@@ -777,6 +815,7 @@ export function XtworkChannelFormFields({
           <Switch
             data-testid="mix-mode-switch"
             aria-label="启用 Mix 模式"
+            disabled={saving}
             checked={draft.mixEnabled}
             onCheckedChange={(checked) => setDraft({ ...draft, mixEnabled: checked })}
           />

@@ -61,7 +61,7 @@ export function oauthProviderShortLabel(provider: OAuthProviderId): string {
 }
 
 export function useOAuthLoginController(options: {
-  readonly onSucceeded: () => Promise<void> | void;
+  readonly onSucceeded: (session: OAuthLoginSessionView) => Promise<void> | void;
 }): OAuthLoginController {
   const { onSucceeded } = options;
 
@@ -84,9 +84,9 @@ export function useOAuthLoginController(options: {
   const onSucceededRef = useRef(onSucceeded);
   onSucceededRef.current = onSucceeded;
 
-  const notifySucceeded = useCallback(() => {
+  const notifySucceeded = useCallback((succeededSession: OAuthLoginSessionView) => {
     revealDesktopWindow();
-    void Promise.resolve(onSucceededRef.current()).catch(() => undefined);
+    void Promise.resolve(onSucceededRef.current(succeededSession)).catch(() => undefined);
   }, []);
 
   const resetSession = useCallback(() => {
@@ -185,7 +185,7 @@ export function useOAuthLoginController(options: {
         activeSessionRef.current = res.session;
         setSession(res.session);
         if (res.session.phase === "succeeded") {
-          notifySucceeded();
+          notifySucceeded(res.session);
           return;
         }
         if (res.session.phase === "failed") {
@@ -233,6 +233,13 @@ export function useOAuthLoginController(options: {
 
   const startSession = useCallback(async () => {
     if (startingRef.current) return;
+    if (activeSessionRef.current && !isPendingOAuthPhase(activeSessionRef.current.phase)) {
+      epochRef.current += 1;
+      activeSessionRef.current = null;
+      setSession(null);
+      setManualInput("");
+      setCopiedCode(false);
+    }
     const epoch = epochRef.current;
     startingRef.current = true;
     setStarting(true);
@@ -256,7 +263,7 @@ export function useOAuthLoginController(options: {
       activeSessionRef.current = res.session;
       setSession(res.session);
       if (res.session.phase === "succeeded") {
-        notifySucceeded();
+        notifySucceeded(res.session);
       } else if (res.session.phase === "failed") {
         setError(res.session.error ?? "OAuth 订阅登录失败，请重试。");
       } else if (res.session.authUrl && isPendingOAuthPhase(res.session.phase)) {
@@ -432,6 +439,25 @@ export function XtworkOAuthLoginPanel({ controller }: XtworkOAuthLoginPanelProps
               ? ` · 已同步 ${session.availableModelCount} 个可用模型`
               : ""}
           </p>
+        </div>
+      ) : session.phase === "failed" || session.phase === "cancelled" ? (
+        <div className="space-y-3">
+          {session.phase === "cancelled" ? (
+            <p className="text-xs text-muted-foreground">本次授权已取消，可重新发起订阅登录。</p>
+          ) : null}
+          <Button
+            type="button"
+            aria-busy={starting}
+            disabled={starting}
+            onClick={() => void startSession()}
+          >
+            {starting ? (
+              <Loader2Icon className="size-4 motion-safe:animate-spin" aria-hidden="true" />
+            ) : (
+              <ModelProviderIcon provider={provider} className="size-4" />
+            )}
+            重新授权登录
+          </Button>
         </div>
       ) : (
         <div className="space-y-3">

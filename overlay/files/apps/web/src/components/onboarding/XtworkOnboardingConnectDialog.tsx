@@ -24,6 +24,7 @@ import {
 } from "../settings/XtworkChannelFormFields";
 import type {
   ModelChannelsStateView,
+  OAuthLoginSessionView,
   OAuthProviderId,
   ProviderCapabilitySpecView,
   RedactedChannelView,
@@ -57,6 +58,8 @@ import {
 } from "../xtwork/modelChannelsStore";
 import type { ChiefProfileDraft } from "./XtworkChiefPersonalizeDialog";
 import {
+  findBuiltInAssistantEntry,
+  isBuiltInAssistantDisabled,
   resolveOnboardingModelOptions,
   type OnboardingModelOption,
   type OnboardingModelStatusKind,
@@ -87,11 +90,10 @@ export function preventRepeatedEnterActivation(event: KeyboardEvent<HTMLElement>
   }
 }
 
-function findSavedPersonalChannel(
+function findSavedApiPersonalChannel(
   prevIds: ReadonlySet<string>,
   nextState: ModelChannelsStateView,
   channelId: string | undefined,
-  provider: string,
   returnedChannel?: RedactedChannelView,
 ): RedactedChannelView | null {
   const personal = nextState.channels.filter((ch) => !ch.isTeamChannel);
@@ -101,12 +103,32 @@ function findSavedPersonalChannel(
   if (channelId) {
     return personal.find((ch) => ch.id === channelId) ?? null;
   }
-  const newlyAdded = personal.find((ch) => !prevIds.has(ch.id));
-  if (newlyAdded) return newlyAdded;
-  for (let i = personal.length - 1; i >= 0; i -= 1) {
-    if (personal[i]?.provider === provider) return personal[i] ?? null;
-  }
-  return personal.at(-1) ?? null;
+  const newlyAdded = personal.filter((ch) => !prevIds.has(ch.id));
+  return newlyAdded.length === 1 ? (newlyAdded[0] ?? null) : null;
+}
+
+function findStrictPersonalChannelById(
+  state: ModelChannelsStateView,
+  channelId: string,
+): RedactedChannelView | null {
+  const normalized = channelId.trim();
+  if (!normalized) return null;
+  return state.channels.find((ch) => !ch.isTeamChannel && ch.id === normalized) ?? null;
+}
+
+function resolveExpectedOAuthChannelId(
+  session: OAuthLoginSessionView,
+  targetChannelId: string | undefined,
+): string | null {
+  const sessionChannelId = session.channelId?.trim() || "";
+  if (!sessionChannelId) return null;
+  if (targetChannelId && sessionChannelId !== targetChannelId) return null;
+  return sessionChannelId;
+}
+
+function channelHasEnabledModels(channel: RedactedChannelView | null): boolean {
+  if (!channel || !channel.enabled || !channel.hasCredentials) return false;
+  return channel.mixEnabled || channel.models.some((model) => model.enabled);
 }
 
 export interface XtworkOnboardingConnectDialogProps {
@@ -136,6 +158,17 @@ export interface XtworkOnboardingConnectDialogProps {
 
 type DialogStep = "choose" | "company" | "personal-choose" | "personal-api" | "personal-oauth";
 type DiscardAction = "close" | "back";
+
+type OAuthSyncState =
+  | { readonly phase: "idle" }
+  | { readonly phase: "syncing"; readonly sessionId: string }
+  | { readonly phase: "ready"; readonly sessionId: string }
+  | {
+      readonly phase: "error";
+      readonly sessionId: string;
+      readonly message: string;
+      readonly canRetrySync: boolean;
+    };
 
 export function XtworkOnboardingConnectDialog({
   open,
@@ -175,9 +208,29 @@ export function XtworkOnboardingConnectDialog({
   const [step, setStep] = useState<DialogStep>(resolveStartStep);
   const [personalNotice, setPersonalNotice] = useState<string | null>(null);
   const [pendingDiscardAction, setPendingDiscardAction] = useState<DiscardAction | null>(null);
+  const [pendingSavedChannelId, setPendingSavedChannelId] = useState<string | null>(null);
+  const [oauthSyncState, setOAuthSyncState] = useState<OAuthSyncState>({ phase: "idle" });
 
   const closeReasonRef = useRef<"dismiss" | "synced">("dismiss");
-  const prevPersonalIdsRef = useRef<ReadonlySet<string>>(new Set());
+  const oauthSyncEpochRef = useRef(0);
+  const oauthTargetChannelRef = useRef<RedactedChannelView | undefined>(undefined);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const stepRef = useRef(step);
+  stepRef.current = step;
+  const providerEntriesRef = useRef(providerEntries);
+  providerEntriesRef.current = providerEntries;
+
+  useEffect(() => {
+    return () => {
+      oauthSyncEpochRef.current += 1;
+    };
+  }, []);
+
+  const builtInPiEntry = useMemo(
+    () => findBuiltInAssistantEntry(providerEntries),
+    [providerEntries],
+  );
 
   const catalogByType = useMemo(() => {
     const map = new Map<string, ProviderCapabilitySpecView>();
@@ -201,18 +254,23 @@ export function XtworkOnboardingConnectDialog({
   );
 
   const personalModelOptions = useMemo(() => {
-    if (!channelsState) return [];
+    if (!channelsState || !builtInPiEntry) return [];
     const personalIds = new Set(memberChannels.map((ch) => ch.id));
     return resolveOnboardingModelOptions({
       channelsState,
       providerEntries,
       isPrimaryDesktop: true,
       isEn,
-    }).filter((option) => personalIds.has(option.model.split("/")[0] ?? ""));
-  }, [channelsState, isEn, memberChannels, providerEntries]);
+    }).filter(
+      (option) =>
+        option.instanceId === builtInPiEntry.instanceId &&
+        personalIds.has(option.model.split("/")[0] ?? ""),
+    );
+  }, [builtInPiEntry, channelsState, isEn, memberChannels, providerEntries]);
 
   const selectOptionAndClose = useCallback(
     (option: OnboardingModelOption) => {
+      setPendingSavedChannelId(null);
       onSelectModel?.(
         createModelSelection(option.instanceId, option.model),
         option.displayLabel,
@@ -223,38 +281,75 @@ export function XtworkOnboardingConnectDialog({
     [onOpenChange, onSelectModel],
   );
 
-  const applySavedPersonalSelection = useCallback(
-    (nextState: ModelChannelsStateView, savedChannel: RedactedChannelView | null) => {
-      const nextOptions = resolveOnboardingModelOptions({
+  const tryApplySavedChannelSelection = useCallback(
+    (
+      nextState: ModelChannelsStateView,
+      savedChannel: RedactedChannelView,
+      currentEntries: ReadonlyArray<ProviderInstanceEntry>,
+    ): "selected" | "choose" | "empty" => {
+      const currentBuiltIn = findBuiltInAssistantEntry(currentEntries);
+      if (!currentBuiltIn) return "empty";
+      const channelOptions = resolveOnboardingModelOptions({
         channelsState: nextState,
-        providerEntries: EMPTY_PROVIDER_ENTRIES,
+        providerEntries: currentEntries,
         isPrimaryDesktop: true,
         isEn,
-      });
-      const channelOptions = savedChannel
-        ? nextOptions.filter((opt) => opt.model.startsWith(`${savedChannel.id}/`))
-        : [];
+      }).filter(
+        (opt) =>
+          opt.instanceId === currentBuiltIn.instanceId &&
+          opt.model.startsWith(`${savedChannel.id}/`),
+      );
+      if (channelOptions.length === 0) return "empty";
       if (channelOptions.length === 1) {
         selectOptionAndClose(channelOptions[0]!);
-        return true;
+        return "selected";
       }
-      if (channelOptions.length > 1) {
-        const defaultSlug = nextState.defaultModelSlug?.trim() || "";
-        const defaultMatch = defaultSlug
-          ? channelOptions.find((opt) => opt.model === defaultSlug)
-          : undefined;
-        if (defaultMatch) {
-          selectOptionAndClose(defaultMatch);
-          return true;
+      const defaultSlug = nextState.defaultModelSlug?.trim() || "";
+      const defaultMatch = defaultSlug
+        ? channelOptions.find((opt) => opt.model === defaultSlug)
+        : undefined;
+      if (defaultMatch) {
+        selectOptionAndClose(defaultMatch);
+        return "selected";
+      }
+      setPendingSavedChannelId(null);
+      setPersonalNotice(
+        isEn ? "Channel saved. Choose a model to use." : "渠道已保存，请选择一个模型继续。",
+      );
+      setStep("personal-choose");
+      return "choose";
+    },
+    [isEn, selectOptionAndClose],
+  );
+
+  const applySavedPersonalSelection = useCallback(
+    (nextState: ModelChannelsStateView, savedChannel: RedactedChannelView | null) => {
+      const currentEntries = providerEntriesRef.current;
+      if (savedChannel) {
+        const outcome = tryApplySavedChannelSelection(nextState, savedChannel, currentEntries);
+        if (outcome !== "empty") {
+          return outcome === "selected";
         }
+      }
+      if (savedChannel && channelHasEnabledModels(savedChannel)) {
+        const currentBuiltIn = findBuiltInAssistantEntry(currentEntries);
+        const runtimeMissingOrBroken =
+          (currentEntries.length > 0 && !currentBuiltIn) ||
+          (currentBuiltIn !== undefined && isBuiltInAssistantDisabled(currentBuiltIn));
+        setPendingSavedChannelId(savedChannel.id);
         setPersonalNotice(
-          isEn
-            ? "Channel saved. Choose a model to use."
-            : "渠道已保存，请选择一个模型继续。",
+          runtimeMissingOrBroken
+            ? isEn
+              ? "Channel saved, but the built-in Xiaotong runtime is unavailable."
+              : "渠道已保存，当前未检测到可用的内置小瞳运行环境，暂无法选用。"
+            : isEn
+              ? "Channel saved. Syncing built-in Xiaotong models…"
+              : "渠道已保存，正在同步内置小瞳模型列表…",
         );
         setStep("personal-choose");
         return false;
       }
+      setPendingSavedChannelId(null);
       setPersonalNotice(
         isEn
           ? "Channel saved, but no model is enabled yet. Edit the channel to enable one."
@@ -263,8 +358,25 @@ export function XtworkOnboardingConnectDialog({
       setStep("personal-choose");
       return false;
     },
-    [isEn, selectOptionAndClose],
+    [isEn, tryApplySavedChannelSelection],
   );
+
+  useEffect(() => {
+    if (!open || step !== "personal-choose" || !pendingSavedChannelId || !channelsState) return;
+    const savedChannel = findStrictPersonalChannelById(channelsState, pendingSavedChannelId);
+    if (!savedChannel) {
+      setPendingSavedChannelId(null);
+      return;
+    }
+    tryApplySavedChannelSelection(channelsState, savedChannel, providerEntries);
+  }, [
+    channelsState,
+    open,
+    pendingSavedChannelId,
+    providerEntries,
+    step,
+    tryApplySavedChannelSelection,
+  ]);
 
   const channelForm = useChannelFormController({
     catalogByType,
@@ -278,12 +390,93 @@ export function XtworkOnboardingConnectDialog({
   const { openCreate: openChannelCreate, openEdit: openChannelEdit, reset: resetChannelForm } =
     channelForm;
 
-  const oauthLogin = useOAuthLoginController({
-    onSucceeded: async () => {
-      const refreshed = await refreshModelChannelsState();
-      if (refreshed) {
-        onChannelsUpdated?.(refreshed);
+  const resetOAuthSync = useCallback(() => {
+    oauthSyncEpochRef.current += 1;
+    setOAuthSyncState({ phase: "idle" });
+  }, []);
+
+  const syncSucceededOAuthSession = useCallback(
+    async (session: OAuthLoginSessionView) => {
+      if (!openRef.current || stepRef.current !== "personal-oauth") {
+        return;
       }
+      const expectedChannelId = resolveExpectedOAuthChannelId(
+        session,
+        oauthTargetChannelRef.current?.id,
+      );
+      if (!expectedChannelId) {
+        oauthSyncEpochRef.current += 1;
+        setOAuthSyncState({
+          phase: "error",
+          sessionId: session.sessionId,
+          message: isEn
+            ? "Sign-in finished, but the returned channel ID was missing or did not match. Please sign in again."
+            : "订阅登录已完成，但未返回匹配的渠道编号。请重新登录。",
+          canRetrySync: false,
+        });
+        return;
+      }
+      oauthSyncEpochRef.current += 1;
+      const syncEpoch = oauthSyncEpochRef.current;
+      const versionBefore = readModelChannelsStoreSnapshot().version;
+      setOAuthSyncState({
+        phase: "syncing",
+        sessionId: session.sessionId,
+      });
+      const refreshed = await refreshModelChannelsState();
+      if (
+        oauthSyncEpochRef.current !== syncEpoch ||
+        !openRef.current ||
+        stepRef.current !== "personal-oauth"
+      ) {
+        return;
+      }
+      const snapshot = readModelChannelsStoreSnapshot();
+      const effectiveState =
+        refreshed ??
+        (!snapshot.loading &&
+        snapshot.loadError === null &&
+        snapshot.version > versionBefore &&
+        snapshot.state !== null
+          ? snapshot.state
+          : null);
+      if (!effectiveState) {
+        setOAuthSyncState({
+          phase: "error",
+          sessionId: session.sessionId,
+          message:
+            snapshot.loadError ??
+            (isEn
+              ? "Failed to refresh the signed-in channel. Retry syncing or sign in again."
+              : "未能同步本次订阅渠道状态，请重试同步或重新登录。"),
+          canRetrySync: true,
+        });
+        return;
+      }
+      onChannelsUpdated?.(effectiveState);
+      const matchedChannel = findStrictPersonalChannelById(effectiveState, expectedChannelId);
+      if (!matchedChannel || !matchedChannel.hasCredentials) {
+        setOAuthSyncState({
+          phase: "error",
+          sessionId: session.sessionId,
+          message: isEn
+            ? "The signed-in channel was not found or has been revoked. Retry syncing or sign in again."
+            : "已刷新渠道列表，但未找到本次登录对应的有效渠道。请重试同步或重新登录。",
+          canRetrySync: true,
+        });
+        return;
+      }
+      setOAuthSyncState({
+        phase: "ready",
+        sessionId: session.sessionId,
+      });
+    },
+    [isEn, onChannelsUpdated],
+  );
+
+  const oauthLogin = useOAuthLoginController({
+    onSucceeded: async (succeededSession) => {
+      await syncSucceededOAuthSession(succeededSession);
     },
   });
 
@@ -296,6 +489,9 @@ export function XtworkOnboardingConnectDialog({
         wasOpenRef.current = false;
         setPendingDiscardAction(null);
         setPersonalNotice(null);
+        setPendingSavedChannelId(null);
+        oauthTargetChannelRef.current = undefined;
+        resetOAuthSync();
         resetChannelForm();
         clearOAuthLocal();
       }
@@ -306,8 +502,11 @@ export function XtworkOnboardingConnectDialog({
     closeReasonRef.current = "dismiss";
     setPersonalNotice(null);
     setPendingDiscardAction(null);
+    setPendingSavedChannelId(null);
+    oauthTargetChannelRef.current = undefined;
+    resetOAuthSync();
     setStep(resolveStartStep());
-  }, [clearOAuthLocal, open, resetChannelForm, resolveStartStep]);
+  }, [clearOAuthLocal, open, resetChannelForm, resetOAuthSync, resolveStartStep]);
 
   useEffect(() => {
     if (open && !companyEligible && (step === "company" || step === "choose")) {
@@ -353,6 +552,8 @@ export function XtworkOnboardingConnectDialog({
       return;
     }
     if (step === "personal-oauth") {
+      resetOAuthSync();
+      oauthTargetChannelRef.current = undefined;
       if (oauthLogin.session?.phase !== "succeeded") {
         void oauthLogin.cancelSession();
       } else {
@@ -364,6 +565,7 @@ export function XtworkOnboardingConnectDialog({
 
   const handleBack = () => {
     if (step === "company") {
+      setPendingSavedChannelId(null);
       setStep("choose");
       return;
     }
@@ -372,6 +574,8 @@ export function XtworkOnboardingConnectDialog({
       return;
     }
     if (step === "personal-oauth") {
+      resetOAuthSync();
+      oauthTargetChannelRef.current = undefined;
       if (oauthLogin.session?.phase !== "succeeded") {
         void oauthLogin.cancelSession();
       } else {
@@ -381,6 +585,7 @@ export function XtworkOnboardingConnectDialog({
       return;
     }
     if (step === "personal-choose" && companyEligible) {
+      setPendingSavedChannelId(null);
       setStep("choose");
     }
   };
@@ -388,6 +593,7 @@ export function XtworkOnboardingConnectDialog({
   const handleEnterApiCreate = () => {
     setPersonalNotice(null);
     setPendingDiscardAction(null);
+    setPendingSavedChannelId(null);
     openChannelCreate(apiProviders[0]?.type ?? "anthropic");
     setStep("personal-api");
   };
@@ -395,6 +601,7 @@ export function XtworkOnboardingConnectDialog({
   const handleEnterApiEdit = (channel: RedactedChannelView) => {
     setPersonalNotice(null);
     setPendingDiscardAction(null);
+    setPendingSavedChannelId(null);
     openChannelEdit(channel);
     setStep("personal-api");
   };
@@ -402,22 +609,35 @@ export function XtworkOnboardingConnectDialog({
   const handleEnterOAuth = (provider: OAuthProviderId, channel?: RedactedChannelView) => {
     setPersonalNotice(null);
     setPendingDiscardAction(null);
-    prevPersonalIdsRef.current = new Set(memberChannels.map((ch) => ch.id));
+    setPendingSavedChannelId(null);
+    resetOAuthSync();
+    oauthTargetChannelRef.current = channel;
     prepareOAuth(provider, channel);
     setStep("personal-oauth");
   };
 
+  const handleSwitchOAuthProvider = (providerId: OAuthProviderId) => {
+    resetOAuthSync();
+    oauthTargetChannelRef.current = undefined;
+    prepareOAuth(providerId);
+  };
+
+  const handleReloginOAuth = () => {
+    resetOAuthSync();
+    prepareOAuth(oauthLogin.provider, oauthTargetChannelRef.current);
+  };
+
   const handleSaveApiForm = async () => {
     const activeDraft = channelForm.draft;
-    if (!activeDraft) return;
-    prevPersonalIdsRef.current = new Set(memberChannels.map((ch) => ch.id));
+    if (!activeDraft || channelForm.saving) return;
+    setPendingDiscardAction(null);
+    const prevPersonalIds = new Set(memberChannels.map((ch) => ch.id));
     const result = await channelForm.handleSave();
     if (!result.saved || !result.state) return;
-    const savedChannel = findSavedPersonalChannel(
-      prevPersonalIdsRef.current,
+    const savedChannel = findSavedApiPersonalChannel(
+      prevPersonalIds,
       result.state,
       activeDraft.channelId,
-      activeDraft.provider,
       result.channel,
     );
     resetChannelForm();
@@ -426,22 +646,44 @@ export function XtworkOnboardingConnectDialog({
   };
 
   const handleCompleteOAuth = () => {
-    const latestState = readModelChannelsStoreSnapshot().state ?? channelsState;
-    const targetId = oauthLogin.targetChannelId;
-    const targetProvider = oauthLogin.provider;
-    clearOAuthLocal();
-    if (latestState) {
-      const targetChannel = findSavedPersonalChannel(
-        prevPersonalIdsRef.current,
-        latestState,
-        targetId,
-        targetProvider,
-      );
-      applySavedPersonalSelection(latestState, targetChannel);
+    if (oauthSyncState.phase !== "ready") return;
+    const currentSession = oauthLogin.session;
+    if (!currentSession || currentSession.phase !== "succeeded") return;
+    if (currentSession.sessionId !== oauthSyncState.sessionId) return;
+    const expectedChannelId = resolveExpectedOAuthChannelId(
+      currentSession,
+      oauthLogin.targetChannelId,
+    );
+    if (!expectedChannelId) {
+      setOAuthSyncState({
+        phase: "error",
+        sessionId: currentSession.sessionId,
+        message: isEn
+          ? "Sign-in finished, but the returned channel ID was missing or did not match. Please sign in again."
+          : "订阅登录已完成，但未返回匹配的渠道编号。请重新登录。",
+        canRetrySync: false,
+      });
       return;
     }
-    closeReasonRef.current = "synced";
-    onOpenChange(false);
+    const latestState = readModelChannelsStoreSnapshot().state;
+    const targetChannel = latestState
+      ? findStrictPersonalChannelById(latestState, expectedChannelId)
+      : null;
+    if (!latestState || !targetChannel || !targetChannel.hasCredentials) {
+      setOAuthSyncState({
+        phase: "error",
+        sessionId: currentSession.sessionId,
+        message: isEn
+          ? "The signed-in channel is no longer available. Retry syncing or sign in again."
+          : "最新渠道列表中未找到本次登录对应的有效渠道，请重试同步或重新登录。",
+        canRetrySync: true,
+      });
+      return;
+    }
+    resetOAuthSync();
+    oauthTargetChannelRef.current = undefined;
+    clearOAuthLocal();
+    applySavedPersonalSelection(latestState, targetChannel);
   };
 
   const companyDescription =
@@ -550,6 +792,7 @@ export function XtworkOnboardingConnectDialog({
                 type="button"
                 size="sm"
                 variant="ghost"
+                disabled={step === "personal-api" && channelForm.saving}
                 data-testid="onboarding-connect-back-btn"
                 className="-ml-2 h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
                 onClick={handleBack}
@@ -675,6 +918,58 @@ export function XtworkOnboardingConnectDialog({
                 <ArrowRightIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
               </button>
             </div>
+          ) : step === "personal-api" && channelForm.draft ? (
+            <div data-testid="onboarding-personal-api-form">
+              <XtworkChannelFormFields
+                controller={channelForm}
+                catalogByType={catalogByType}
+                providers={apiProviders}
+                compact
+              />
+            </div>
+          ) : step === "personal-oauth" ? (
+            <div className="space-y-3" data-testid="onboarding-personal-oauth">
+              {!oauthLogin.targetChannelId ? (
+                <div className="flex flex-wrap gap-1.5">
+                  {OAUTH_PROVIDERS.map((providerId) => (
+                    <Button
+                      key={providerId}
+                      type="button"
+                      size="sm"
+                      variant={oauthLogin.provider === providerId ? "default" : "outline"}
+                      data-testid={`onboarding-oauth-provider-${providerId}`}
+                      onClick={() => handleSwitchOAuthProvider(providerId)}
+                    >
+                      <ModelProviderIcon provider={providerId} className="size-3.5" />
+                      <span>{oauthProviderShortLabel(providerId)}</span>
+                    </Button>
+                  ))}
+                </div>
+              ) : null}
+              <XtworkOAuthLoginPanel controller={oauthLogin} />
+              {oauthLogin.session?.phase === "succeeded" && oauthSyncState.phase === "syncing" ? (
+                <div
+                  role="status"
+                  data-testid="onboarding-oauth-syncing"
+                  className="flex items-center gap-2 rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
+                >
+                  <Loader2Icon className="size-3.5 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
+                  <span>
+                    {isEn ? "Syncing your newly signed-in channel…" : "正在同步本次登录对应的渠道…"}
+                  </span>
+                </div>
+              ) : null}
+              {oauthLogin.session?.phase === "succeeded" && oauthSyncState.phase === "error" ? (
+                <div
+                  role="alert"
+                  data-testid="onboarding-oauth-sync-error"
+                  className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground"
+                >
+                  <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 wrap-anywhere">{oauthSyncState.message}</span>
+                </div>
+              ) : null}
+            </div>
           ) : channelsLoadError !== null ? (
             <div
               role="alert"
@@ -704,36 +999,6 @@ export function XtworkOnboardingConnectDialog({
             >
               <Loader2Icon className="size-4 motion-safe:animate-spin" aria-hidden="true" />
               <span>{isEn ? "Loading channels…" : "正在读取渠道状态…"}</span>
-            </div>
-          ) : step === "personal-api" ? (
-            <div data-testid="onboarding-personal-api-form">
-              <XtworkChannelFormFields
-                controller={channelForm}
-                catalogByType={catalogByType}
-                providers={apiProviders}
-                compact
-              />
-            </div>
-          ) : step === "personal-oauth" ? (
-            <div className="space-y-3" data-testid="onboarding-personal-oauth">
-              {!oauthLogin.targetChannelId ? (
-                <div className="flex flex-wrap gap-1.5">
-                  {OAUTH_PROVIDERS.map((providerId) => (
-                    <Button
-                      key={providerId}
-                      type="button"
-                      size="sm"
-                      variant={oauthLogin.provider === providerId ? "default" : "outline"}
-                      data-testid={`onboarding-oauth-provider-${providerId}`}
-                      onClick={() => prepareOAuth(providerId)}
-                    >
-                      <ModelProviderIcon provider={providerId} className="size-3.5" />
-                      <span>{oauthProviderShortLabel(providerId)}</span>
-                    </Button>
-                  ))}
-                </div>
-              ) : null}
-              <XtworkOAuthLoginPanel controller={oauthLogin} />
             </div>
           ) : (
             <div className="space-y-3" data-testid="onboarding-personal-panel">
@@ -926,7 +1191,7 @@ export function XtworkOnboardingConnectDialog({
         </DialogPanel>
 
         <DialogFooter className="shrink-0 justify-end">
-          {step === "personal-api" && channelsReady ? (
+          {step === "personal-api" && (channelsReady || channelForm.draft !== null) ? (
             <>
               <Button
                 type="button"
@@ -955,14 +1220,51 @@ export function XtworkOnboardingConnectDialog({
               </Button>
             </>
           ) : step === "personal-oauth" && oauthLogin.session?.phase === "succeeded" ? (
-            <Button
-              type="button"
-              size="sm"
-              data-testid="onboarding-oauth-done-btn"
-              onClick={handleCompleteOAuth}
-            >
-              {isEn ? "Done" : "完成"}
-            </Button>
+            oauthSyncState.phase === "error" ? (
+              <>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  data-testid="onboarding-oauth-relogin-btn"
+                  onClick={handleReloginOAuth}
+                >
+                  {isEn ? "Sign in again" : "重新登录"}
+                </Button>
+                {oauthSyncState.canRetrySync ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    data-testid="onboarding-oauth-retry-sync-btn"
+                    onClick={() => {
+                      if (oauthLogin.session) {
+                        void syncSucceededOAuthSession(oauthLogin.session);
+                      }
+                    }}
+                  >
+                    <RefreshCwIcon className="size-3.5" aria-hidden="true" />
+                    {isEn ? "Retry sync" : "重试同步"}
+                  </Button>
+                ) : null}
+              </>
+            ) : (
+              <Button
+                type="button"
+                size="sm"
+                data-testid="onboarding-oauth-done-btn"
+                aria-busy={oauthSyncState.phase === "syncing"}
+                disabled={oauthSyncState.phase !== "ready"}
+                onClick={handleCompleteOAuth}
+              >
+                {oauthSyncState.phase === "syncing"
+                  ? isEn
+                    ? "Syncing…"
+                    : "同步中…"
+                  : isEn
+                    ? "Done"
+                    : "完成"}
+              </Button>
+            )
           ) : (
             <DialogClose
               render={
@@ -976,7 +1278,8 @@ export function XtworkOnboardingConnectDialog({
         <DialogPrimitive.Close
           aria-label={isEn ? "Close" : "关闭"}
           className="absolute end-2 top-2"
-          render={<Button size="icon" variant="ghost" />}
+          disabled={step === "personal-api" && channelForm.saving}
+          render={<Button size="icon" variant="ghost" disabled={step === "personal-api" && channelForm.saving} />}
         >
           <XIcon />
         </DialogPrimitive.Close>

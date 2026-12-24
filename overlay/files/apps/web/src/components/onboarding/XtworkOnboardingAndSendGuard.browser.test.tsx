@@ -1,5 +1,5 @@
 import "~/index.css";
-import { type ComponentProps, StrictMode, useEffect, useRef, useState } from "react";
+import { type ComponentProps, StrictMode, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import {
@@ -15,6 +15,7 @@ import {
 import { COMPANY_INVITATION } from "@t3tools/shared/xtworkCompanyInvitation";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { Atom } from "effect/reactivity";
 import { render } from "../../../test/render";
 import { makeThreadFixture } from "../../test-fixtures";
 import {
@@ -41,6 +42,11 @@ import {
   setPrimaryLeaderState,
 } from "../leader/leaderDirectoryStore";
 import { DEFAULT_IM_DELEGATION_POLICY, type LeaderListItem } from "../leader/leaderTypes";
+import type {
+  ModelChannelsStateView,
+  ProviderCapabilitySpecView,
+  RedactedChannelView,
+} from "../settings/XtworkModelChannelsSettings";
 import { XtworkHelpMenu } from "../sidebar/XtworkHelpMenu";
 import { SidebarProvider } from "../ui/sidebar";
 import { ToastProvider } from "../ui/toast";
@@ -69,11 +75,35 @@ import {
 import { providerInstanceEntriesFor } from "../../providerInstances";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
 
-const testEnv = vi.hoisted(() => ({
-  primaryEnvironmentId: "local" as EnvironmentId | null,
-  desktopToken: "test-desktop-bearer",
-  refreshTokenCalls: 0,
-}));
+const testEnv = vi.hoisted(() => {
+  const listeners = new Set<() => void>();
+  let providersByEnv = new Map<EnvironmentId, ReadonlyArray<ServerProvider>>();
+  return {
+    primaryEnvironmentId: "local" as EnvironmentId | null,
+    desktopToken: "test-desktop-bearer",
+    refreshTokenCalls: 0,
+    getProvidersByEnv: () => providersByEnv,
+    setProviders: (
+      providers: ReadonlyArray<ServerProvider>,
+      envId: EnvironmentId = "local" as EnvironmentId,
+    ) => {
+      const next = new Map(providersByEnv);
+      next.set(envId, providers);
+      providersByEnv = next;
+      for (const listener of listeners) listener();
+    },
+    resetProviders: () => {
+      providersByEnv = new Map();
+      for (const listener of listeners) listener();
+    },
+    subscribeProviders: (listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+});
 
 vi.mock("../../environments/primary/desktopAuth", () => ({
   readDesktopPrimaryBearerToken: async () => testEnv.desktopToken,
@@ -90,6 +120,31 @@ vi.mock("../../state/environments", async (importOriginal) => {
     ...actual,
     usePrimaryEnvironmentId: () => testEnv.primaryEnvironmentId,
     readPrimaryEnvironmentId: () => testEnv.primaryEnvironmentId,
+    useEnvironmentProviders: () =>
+      useSyncExternalStore(
+        testEnv.subscribeProviders,
+        testEnv.getProvidersByEnv,
+        testEnv.getProvidersByEnv,
+      ),
+  };
+});
+
+vi.mock("../../state/server", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../state/server")>();
+  const testPrimaryServerSettingsAtom = Atom.make(() => ({
+    ...DEFAULT_SERVER_SETTINGS,
+    providerInstances: {
+      ...DEFAULT_SERVER_SETTINGS.providerInstances,
+      [ProviderInstanceId.make("xtworkPi")]: {
+        driver: ProviderDriverKind.make("pi"),
+        enabled: true,
+        config: {},
+      },
+    },
+  }));
+  return {
+    ...actual,
+    primaryServerSettingsAtom: testPrimaryServerSettingsAtom,
   };
 });
 
@@ -165,6 +220,60 @@ function makePiProvider(models: ServerProvider["models"], status: ServerProvider
     models,
     slashCommands: [],
     skills: [],
+  };
+}
+
+function setBuiltInPiModels(
+  slugs: ReadonlyArray<readonly [string, string]>,
+  status: ServerProvider["status"] = "ready",
+): void {
+  testEnv.setProviders([
+    makePiProvider(
+      slugs.map(([slug, name]) => ({
+        slug,
+        name,
+        ...(slug.includes("/") ? { subProvider: slug.split("/")[0] } : {}),
+        isCustom: false,
+        capabilities: null,
+      })),
+      status,
+    ),
+  ]);
+}
+
+function makeTestCatalogSpec(
+  overrides: Partial<ProviderCapabilitySpecView> &
+    Pick<ProviderCapabilitySpecView, "type" | "labelZh" | "category" | "api" | "presetModels">,
+): ProviderCapabilitySpecView {
+  return {
+    labelEn: overrides.labelZh,
+    selectable: true,
+    defaultBaseUrl: "",
+    urlMode: overrides.category === "oauth" ? "oauth-managed" : "base",
+    authMode: overrides.category === "oauth" ? `oauth-${overrides.type}` : "bearer-only",
+    requiresCodingPlanUserAgent: false,
+    supportsFetchModels: overrides.category !== "oauth",
+    supportsPlanQuota: false,
+    verificationTier: "v2-verified",
+    verificationNote: overrides.labelZh,
+    ...overrides,
+  };
+}
+
+function makeTestChannel(
+  overrides: Partial<RedactedChannelView> &
+    Pick<RedactedChannelView, "id" | "name" | "provider" | "models">,
+): RedactedChannelView {
+  return {
+    baseUrl: "",
+    enabled: true,
+    mixEnabled: false,
+    hasCredentials: true,
+    isTeamChannel: false,
+    immutableFields: [],
+    createdAt: 1,
+    updatedAt: 1,
+    ...overrides,
   };
 }
 
@@ -298,6 +407,7 @@ afterEach(() => {
   testEnv.primaryEnvironmentId = "local" as EnvironmentId;
   testEnv.desktopToken = "test-desktop-bearer";
   testEnv.refreshTokenCalls = 0;
+  testEnv.resetProviders();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   resetLeaderDirectorySnapshotForTests();
@@ -1159,6 +1269,7 @@ it("shows WeCom badge only after explicit company choice and returns focus to co
     await expect.element(page.getByRole("button", { name: "请稍候…" })).toBeVisible();
 
     currentChannelsState = signedInReadyState;
+    setBuiltInPiModels([["xiaotong-work-team/mix", "混合"]]);
     resolveSync(
       jsonResponse({ state: signedInReadyState, models: [{ id: "mix", name: "混合", enabled: true }] }),
     );
@@ -1259,6 +1370,7 @@ it("preserves legacy open, channels, and send draft targets across 503 retries a
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.endsWith("/api/xtwork/channels/state")) {
         if (channelsReadyForSend) {
+          setBuiltInPiModels([["personal-a/gpt-4o", "GPT-4o"]]);
           return Promise.resolve(
             jsonResponse({
               catalogVersion: "test",
@@ -2204,6 +2316,10 @@ it("uses live edited text and switched model on 503 send retry, waits for in-fli
   );
 
   {
+    setBuiltInPiModels([
+      ["personal-a/gpt-4o", "GPT-4o"],
+      ["xiaotong-work-team/mix", "混合"],
+    ]);
     setModelChannelsStoreForTests({ state: dualChannelsState, loaded: true });
     let revealedPathname: string | null = null;
     function RevealProbe({ getPathname }: { readonly getPathname: () => string | undefined }) {
@@ -2250,6 +2366,10 @@ it("uses live edited text and switched model on 503 send retry, waits for in-fli
   testEnv.primaryEnvironmentId = null;
 
   {
+    setBuiltInPiModels([
+      ["personal-a/gpt-4o", "GPT-4o"],
+      ["xiaotong-work-team/mix", "混合"],
+    ]);
     setModelChannelsStoreForTests({ state: dualChannelsState, loaded: true });
     await using screen = await render(
       <ToastProvider>
@@ -2373,6 +2493,10 @@ it("uses live edited text and switched model on 503 send retry, waits for in-fli
   testEnv.primaryEnvironmentId = EnvironmentId.make("local");
 
   {
+    setBuiltInPiModels([
+      ["personal-a/gpt-4o", "GPT-4o"],
+      ["xiaotong-work-team/mix", "混合"],
+    ]);
     setModelChannelsStoreForTests({ state: dualChannelsState, loaded: true });
     await using screen = await render(
       <ToastProvider>
@@ -2432,6 +2556,7 @@ it("preserves same-name different-content files, keeps reattach replacement, and
     zeroChannelState: false,
   };
 
+  setBuiltInPiModels([["local-demo/lite", "轻量"]]);
   setModelChannelsStoreForTests({ state: readyChannelsState, loaded: true });
 
   vi.stubGlobal(
@@ -2819,6 +2944,10 @@ it("configures personal API channels in place on the welcome screen, preserves d
           enabledModelCount: 2,
           zeroChannelState: false,
         };
+        setBuiltInPiModels([
+          ["deepseek-local/deepseek-chat", "DeepSeek Chat"],
+          ["deepseek-local/deepseek-reasoner", "DeepSeek Reasoner"],
+        ]);
         return jsonResponse({ channel: savedChannel, state: channelsState });
       }
       if (url.endsWith("/api/xtwork/im/leaders/primary") && (!init?.method || init.method === "GET")) {
@@ -3151,10 +3280,12 @@ it("cancels late pending oauth/start sessions across Esc, back, switch, and unmo
         }
         if (sid === "sess-poll" && nextCount === 2) {
           oauthReady = true;
+          setBuiltInPiModels([["xai-oauth-1/grok-4", "Grok 4"]]);
           return jsonResponse({
             session: {
               sessionId: "sess-poll",
               provider: "xai",
+              channelId: "xai-oauth-1",
               method: "device_code",
               phase: "succeeded",
               accountLabel: "grok@example.com",
@@ -3946,4 +4077,570 @@ it("keeps masked handoff visible from caret position on fast 0ms responses, cont
   );
   await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
   expect(page.getByTestId("invitation-claim-feedback").query()).toBeNull();
+});
+
+it("requires host-attested built-in Xiaotong for onboarding channel options, blocks spoofed external xtworkPi, and supports delayed discovery without auto-sending", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  const deepseekCatalog: ReadonlyArray<ProviderCapabilitySpecView> = [
+    makeTestCatalogSpec({
+      type: "deepseek",
+      labelZh: "DeepSeek",
+      category: "api",
+      api: "openai-completions",
+      defaultBaseUrl: "https://api.deepseek.com/v1",
+      presetModels: [{ id: "deepseek-chat", name: "DeepSeek Chat", enabled: true }],
+    }),
+  ];
+
+  const channelsWithBoth: ModelChannelsStateView = {
+    catalogVersion: "pi-1.10.0-v1",
+    catalog: deepseekCatalog,
+    channels: [
+      makeTestChannel({
+        id: "xiaotong-work-team",
+        name: "公司团队",
+        provider: "company-team",
+        isTeamChannel: true,
+        mixEnabled: true,
+        models: [{ id: "mix", name: "混合", enabled: true }],
+      }),
+      makeTestChannel({
+        id: "deepseek-local",
+        name: "我的 DeepSeek",
+        provider: "deepseek",
+        baseUrl: "https://api.deepseek.com/v1",
+        models: [{ id: "deepseek-chat", name: "DeepSeek Chat", enabled: true }],
+      }),
+    ],
+    companyAccess: { eligible: true, revision: 1 },
+    companyAuth: {
+      phase: "signed-in",
+      revision: 2,
+      member: { subject: "u1", userId: 1, name: "Mizu", username: "mizu" },
+    },
+    oauthSessions: [],
+    defaultModelSlug: "deepseek-local/deepseek-chat",
+    enabledModelCount: 2,
+    zeroChannelState: false,
+  };
+
+  expect(
+    resolveOnboardingModelOptions({
+      channelsState: channelsWithBoth,
+      providerEntries: [],
+      isPrimaryDesktop: true,
+      isEn: false,
+    }),
+  ).toEqual([]);
+  const forgedOption = {
+    key: "xtworkPi::deepseek-local/deepseek-chat",
+    instanceId: ProviderInstanceId.make("xtworkPi"),
+    model: "deepseek-local/deepseek-chat",
+    displayLabel: "我的 DeepSeek · DeepSeek Chat",
+  };
+  expect(
+    resolveOnboardingModelSelection({
+      options: [forgedOption],
+      channelsState: channelsWithBoth,
+      providerEntries: [],
+      draftSelection: { instanceId: forgedOption.instanceId, model: forgedOption.model },
+      isPrimaryDesktop: true,
+      isEn: false,
+    }).canSend,
+  ).toBe(false);
+
+  const spoofedPiProvider: ServerProvider = {
+    ...makePiProvider(
+      [
+        { slug: "deepseek-local/deepseek-chat", name: "DeepSeek Chat", isCustom: false, capabilities: null },
+        { slug: "xiaotong-work-team/mix", name: "混合", isCustom: false, capabilities: null },
+        { slug: "spoofed-ext-model", name: "Spoofed Model", isCustom: false, capabilities: null },
+      ],
+      "ready",
+    ),
+    isBuiltInAssistant: false,
+    displayName: "伪装外部小瞳",
+  };
+  const spoofedEntries = providerInstanceEntriesFor(
+    [spoofedPiProvider],
+    {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        ...DEFAULT_SERVER_SETTINGS.providerInstances,
+        [ProviderInstanceId.make("xtworkPi")]: {
+          driver: ProviderDriverKind.make("pi"),
+          enabled: true,
+          config: {},
+        },
+      },
+    },
+    null,
+  );
+  expect(
+    resolveOnboardingModelOptions({
+      channelsState: channelsWithBoth,
+      providerEntries: spoofedEntries,
+      isPrimaryDesktop: true,
+      isEn: false,
+    }),
+  ).toEqual([]);
+  expect(
+    resolveOnboardingModelSelection({
+      options: [forgedOption],
+      channelsState: channelsWithBoth,
+      providerEntries: spoofedEntries,
+      draftSelection: null,
+      isPrimaryDesktop: true,
+      isEn: false,
+    }).canSend,
+  ).toBe(false);
+
+  const emptyPersonalState = (): ModelChannelsStateView => ({
+    catalogVersion: "pi-1.10.0-v1",
+    catalog: deepseekCatalog,
+    channels: [],
+    companyAccess: { eligible: false, revision: 0 },
+    companyAuth: { phase: "signed-out", revision: 1 },
+    oauthSessions: [],
+    defaultModelSlug: null,
+    enabledModelCount: 0,
+    zeroChannelState: true,
+  });
+  let currentChannelsState: ModelChannelsStateView = emptyPersonalState();
+  const leaderCreateBodies: Array<Record<string, unknown>> = [];
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && (!init?.method || init.method === "GET")) {
+        return jsonResponse({ primaryLeaderId: null, leader: null, onboardingRequired: true });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        leaderCreateBodies.push(body);
+        return jsonResponse({
+          primaryLeaderId: "leader-real-pi",
+          leader: makeLeader("leader-real-pi", String(body.name || "小瞳"), "xtwork-leader-real-pi").leader,
+          threadId: "xtwork-leader-real-pi",
+        });
+      }
+      if (url.endsWith("/api/xtwork/channels/state")) {
+        return jsonResponse(currentChannelsState);
+      }
+      if (url.endsWith("/api/xtwork/channels/create") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        const savedChannel = makeTestChannel({
+          id: "deepseek-local",
+          name: String(body.name || "DeepSeek"),
+          provider: String(body.provider || "deepseek"),
+          baseUrl: String(body.baseUrl || "https://api.deepseek.com/v1"),
+          models: Array.isArray(body.models) ? body.models : [],
+        });
+        currentChannelsState = {
+          ...currentChannelsState,
+          channels: [savedChannel],
+          defaultModelSlug: "deepseek-local/deepseek-chat",
+          enabledModelCount: 1,
+          zeroChannelState: false,
+        };
+        return jsonResponse({ channel: savedChannel, state: currentChannelsState });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  testEnv.setProviders([spoofedPiProvider]);
+  {
+    await using _screen = await render(
+      <ToastProvider>
+        <ChiefNavigatorOnboardingGate enabled>
+          <div data-testid="workspace-spoofed">WORKSPACE</div>
+        </ChiefNavigatorOnboardingGate>
+      </ToastProvider>,
+      { router: "/" },
+    );
+
+    await expect.element(page.getByTestId("chief-onboarding-connect-btn")).toBeVisible();
+    await page.getByTestId("onboarding-composer-input").fill("不能发给伪装实例");
+    await page.getByTestId("chief-onboarding-connect-btn").click();
+    await page.getByTestId("onboarding-choose-api-btn").click();
+    await page.getByLabelText("API Key").fill("sk-spoof-check");
+    await page.getByTestId("onboarding-save-channel-btn").click();
+
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+    await expect.element(page.getByTestId("onboarding-personal-notice")).toHaveTextContent(
+      "渠道已保存，当前未检测到可用的内置小瞳运行环境，暂无法选用。",
+    );
+    expect(page.getByTestId("onboarding-select-model-deepseek-local/deepseek-chat").query()).toBeNull();
+
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
+    expect(page.getByTestId("onboarding-send-btn").query()).toBeNull();
+    await expect.element(page.getByTestId("chief-onboarding-connect-btn")).toBeVisible();
+    expect(leaderCreateBodies).toHaveLength(0);
+    expect(peekOnboardingHandoffSend()).toBeNull();
+  }
+
+  resetLeaderDirectorySnapshotForTests();
+  resetModelChannelsStoreForTests();
+  useComposerDraftStore.setState({ draftsByThreadKey: {}, draftThreadsByThreadKey: {} });
+  currentChannelsState = emptyPersonalState();
+  setBuiltInPiModels([["default", "Default"]], "warning");
+
+  {
+    await using _screen = await render(
+      <ToastProvider>
+        <ChiefNavigatorOnboardingGate enabled>
+          <div data-testid="workspace-real-late">WORKSPACE_REAL_LATE</div>
+        </ChiefNavigatorOnboardingGate>
+      </ToastProvider>,
+      { router: "/" },
+    );
+
+    await expect.element(page.getByTestId("chief-onboarding-connect-btn")).toBeVisible();
+    await page.getByTestId("onboarding-composer-input").fill("等待真实模型发现后我再决定发送");
+    await page.getByTestId("chief-onboarding-connect-btn").click();
+    await page.getByTestId("onboarding-choose-api-btn").click();
+    await page.getByLabelText("API Key").fill("sk-real-late");
+    await page.getByTestId("onboarding-save-channel-btn").click();
+
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+    await expect.element(page.getByTestId("onboarding-personal-notice")).toHaveTextContent(
+      "渠道已保存，正在同步内置小瞳模型列表…",
+    );
+    expect(leaderCreateBodies).toHaveLength(0);
+    expect(peekOnboardingHandoffSend()).toBeNull();
+
+    setBuiltInPiModels([["deepseek-local/deepseek-chat", "DeepSeek Chat"]]);
+
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
+    await expect.element(page.getByTestId("onboarding-model-picker-btn")).toHaveTextContent(
+      "DeepSeek · DeepSeek Chat",
+    );
+    await expect.element(page.getByTestId("onboarding-send-btn")).toBeEnabled();
+    await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue(
+      "等待真实模型发现后我再决定发送",
+    );
+    expect(leaderCreateBodies).toHaveLength(0);
+    expect(peekOnboardingHandoffSend()).toBeNull();
+
+    await page.getByTestId("onboarding-send-btn").click();
+    await expect.element(page.getByTestId("workspace-real-late")).toBeVisible();
+    expect(leaderCreateBodies).toHaveLength(1);
+    expect(leaderCreateBodies[0]?.modelSelection).toEqual({
+      instanceId: "xtworkPi",
+      model: "deepseek-local/deepseek-chat",
+    });
+  }
+});
+
+it("matches OAuth completion strictly by session.channelId against live store state, never falls back to old channels, handles revocation/missing id/retry/relogin, and ignores late sync after dismiss", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  const oauthCatalog: ReadonlyArray<ProviderCapabilitySpecView> = [
+    makeTestCatalogSpec({
+      type: "openai-codex",
+      labelZh: "ChatGPT Codex 订阅",
+      category: "oauth",
+      api: "openai-codex-responses",
+      oauthProvider: "openai-codex",
+      supportsPlanQuota: true,
+      presetModels: [{ id: "gpt-5.3-codex", name: "GPT-5.3 Codex", enabled: true }],
+    }),
+  ];
+  const oldChannel = makeTestChannel({
+    id: "codex-old",
+    name: "旧 Codex 订阅",
+    provider: "openai-codex",
+    accountLabel: "old@example.com",
+    models: [{ id: "gpt-5.3-codex", name: "GPT-5.3 Codex", enabled: true }],
+  });
+  const newChannel = makeTestChannel({
+    id: "codex-new",
+    name: "新 Codex 订阅",
+    provider: "openai-codex",
+    accountLabel: "new@example.com",
+    models: [{ id: "gpt-5.3-codex", name: "GPT-5.3 Codex", enabled: true }],
+  });
+  const makeOAuthState = (channels: ReadonlyArray<RedactedChannelView>): ModelChannelsStateView => ({
+    catalogVersion: "pi-1.10.0-v1",
+    catalog: oauthCatalog,
+    channels,
+    companyAccess: { eligible: false, revision: 0 },
+    companyAuth: { phase: "signed-out", revision: 1 },
+    oauthSessions: [],
+    defaultModelSlug: null,
+    enabledModelCount: channels.filter((ch) => ch.hasCredentials).length,
+    zeroChannelState: false,
+  });
+
+  setBuiltInPiModels([
+    ["codex-old/gpt-5.3-codex", "GPT-5.3 Codex"],
+    ["codex-new/gpt-5.3-codex", "GPT-5.3 Codex"],
+  ]);
+
+  let startCall = 0;
+  let holdNextStateFetch = false;
+  const deferredStateResolvers: Array<(resp: Response) => void> = [];
+  let stateMode: "old-only" | "both" = "old-only";
+  const leaderCreateBodies: Array<Record<string, unknown>> = [];
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && (!init?.method || init.method === "GET")) {
+        return jsonResponse({ primaryLeaderId: null, leader: null, onboardingRequired: true });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && init?.method === "POST") {
+        leaderCreateBodies.push(JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>);
+        return jsonResponse({});
+      }
+      if (url.endsWith("/api/xtwork/channels/state")) {
+        if (holdNextStateFetch) {
+          holdNextStateFetch = false;
+          return await new Promise<Response>((resolve) => {
+            deferredStateResolvers.push(resolve);
+          });
+        }
+        return jsonResponse(
+          makeOAuthState(stateMode === "both" ? [oldChannel, newChannel] : [oldChannel]),
+        );
+      }
+      if (url.endsWith("/api/xtwork/channels/oauth/start") && init?.method === "POST") {
+        startCall += 1;
+        if (startCall === 1) {
+          return jsonResponse({
+            session: {
+              sessionId: "sess-missing-id",
+              provider: "openai-codex",
+              method: "browser",
+              phase: "succeeded",
+              accountLabel: "missing@example.com",
+              availableModelCount: 1,
+              updatedAt: Date.now(),
+            },
+          });
+        }
+        holdNextStateFetch = true;
+        return jsonResponse({
+          session: {
+            sessionId: startCall === 2 ? "sess-late-dismiss" : "sess-strict-new",
+            provider: "openai-codex",
+            channelId: "codex-new",
+            method: "browser",
+            phase: "succeeded",
+            accountLabel: "new@example.com",
+            availableModelCount: 1,
+            updatedAt: Date.now(),
+          },
+        });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  await using _screen = await render(
+    <ToastProvider>
+      <ChiefNavigatorOnboardingGate enabled>
+        <div data-testid="workspace-oauth-strict">WORKSPACE</div>
+      </ChiefNavigatorOnboardingGate>
+    </ToastProvider>,
+    { router: "/" },
+  );
+
+  await expect.element(page.getByTestId("onboarding-model-picker-btn")).toHaveTextContent(
+    "旧 Codex 订阅 · GPT-5.3 Codex",
+  );
+  await page.getByTestId("onboarding-composer-input").fill("不要误选旧渠道");
+  await page.getByTestId("onboarding-model-picker-btn").click();
+  await page.getByTestId("onboarding-model-manage-item").click();
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+
+  await page.getByTestId("onboarding-choose-oauth-btn").click();
+  await page.getByRole("button", { name: "开始授权登录" }).click();
+  await expect.element(page.getByTestId("onboarding-oauth-sync-error")).toBeVisible();
+  expect(page.getByTestId("onboarding-oauth-retry-sync-btn").query()).toBeNull();
+  await expect.element(page.getByTestId("onboarding-oauth-relogin-btn")).toBeVisible();
+  expect(document.activeElement?.getAttribute("data-testid")).not.toBe("onboarding-composer-input");
+
+  await page.getByTestId("onboarding-oauth-relogin-btn").click();
+  await expect.element(page.getByRole("button", { name: "开始授权登录" })).toBeVisible();
+
+  await page.getByRole("button", { name: "开始授权登录" }).click();
+  await expect.element(page.getByTestId("onboarding-oauth-syncing")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-oauth-done-btn")).toBeDisabled();
+  await expect.poll(() => deferredStateResolvers.length).toBe(1);
+
+  await page.getByTestId("onboarding-connect-back-btn").click();
+  await expect.element(page.getByTestId("onboarding-choose-oauth-btn")).toBeVisible();
+  stateMode = "both";
+  deferredStateResolvers[0]!(jsonResponse(makeOAuthState([oldChannel, newChannel])));
+  await new Promise((resolve) => window.setTimeout(resolve, 40));
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  expect(document.activeElement?.getAttribute("data-testid")).not.toBe("onboarding-composer-input");
+
+  stateMode = "old-only";
+  await page.getByTestId("onboarding-choose-oauth-btn").click();
+  await page.getByRole("button", { name: "开始授权登录" }).click();
+  await expect.element(page.getByTestId("onboarding-oauth-syncing")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-oauth-done-btn")).toBeDisabled();
+  await expect.poll(() => deferredStateResolvers.length).toBe(2);
+
+  deferredStateResolvers[1]!(jsonResponse(makeOAuthState([oldChannel])));
+  await expect.element(page.getByTestId("onboarding-oauth-sync-error")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-oauth-retry-sync-btn")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+
+  stateMode = "both";
+  await page.getByTestId("onboarding-oauth-retry-sync-btn").click();
+  await expect.element(page.getByTestId("onboarding-oauth-done-btn")).toBeEnabled();
+
+  setModelChannelsStoreForTests({
+    state: makeOAuthState([oldChannel, { ...newChannel, hasCredentials: false }]),
+    loaded: true,
+  });
+  await page.getByTestId("onboarding-oauth-done-btn").click();
+  await expect.element(page.getByTestId("onboarding-oauth-sync-error")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue("不要误选旧渠道");
+
+  await page.getByTestId("onboarding-oauth-retry-sync-btn").click();
+  await expect.element(page.getByTestId("onboarding-oauth-done-btn")).toBeEnabled();
+  await page.getByTestId("onboarding-oauth-done-btn").click();
+
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
+  await expect.element(page.getByTestId("onboarding-model-picker-btn")).toHaveTextContent(
+    "新 Codex 订阅 · GPT-5.3 Codex",
+  );
+  await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue("不要误选旧渠道");
+  expect(leaderCreateBodies).toHaveLength(0);
+  expect(peekOnboardingHandoffSend()).toBeNull();
+});
+
+it("locks provider switch, form fields, and dismiss actions during slow channel save without dropping response or duplicating creates", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  const multiCatalog: ReadonlyArray<ProviderCapabilitySpecView> = [
+    makeTestCatalogSpec({
+      type: "deepseek",
+      labelZh: "DeepSeek",
+      category: "api",
+      api: "openai-completions",
+      defaultBaseUrl: "https://api.deepseek.com/v1",
+      presetModels: [{ id: "deepseek-chat", name: "DeepSeek Chat", enabled: true }],
+    }),
+    makeTestCatalogSpec({
+      type: "openai",
+      labelZh: "OpenAI",
+      category: "api",
+      api: "openai-responses",
+      defaultBaseUrl: "https://api.openai.com/v1",
+      presetModels: [{ id: "gpt-4o", name: "GPT-4o", enabled: true }],
+    }),
+  ];
+
+  let channelsState: ModelChannelsStateView = {
+    catalogVersion: "pi-1.10.0-v1",
+    catalog: multiCatalog,
+    channels: [],
+    companyAccess: { eligible: false, revision: 0 },
+    companyAuth: { phase: "signed-out", revision: 1 },
+    oauthSessions: [],
+    defaultModelSlug: null,
+    enabledModelCount: 0,
+    zeroChannelState: true,
+  };
+  let createCalls = 0;
+  let resolveSlowCreate: (() => void) | null = null;
+
+  setBuiltInPiModels([["default", "Default"]], "warning");
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && (!init?.method || init.method === "GET")) {
+        return jsonResponse({ primaryLeaderId: null, leader: null, onboardingRequired: true });
+      }
+      if (url.endsWith("/api/xtwork/channels/state")) {
+        return jsonResponse(channelsState);
+      }
+      if (url.endsWith("/api/xtwork/channels/create") && init?.method === "POST") {
+        createCalls += 1;
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        return await new Promise<Response>((resolve) => {
+          resolveSlowCreate = () => {
+            const savedChannel = makeTestChannel({
+              id: "deepseek-slow",
+              name: String(body.name || "DeepSeek"),
+              provider: String(body.provider || "deepseek"),
+              baseUrl: String(body.baseUrl || "https://api.deepseek.com/v1"),
+              models: Array.isArray(body.models) ? body.models : [],
+            });
+            channelsState = {
+              ...channelsState,
+              channels: [savedChannel],
+              defaultModelSlug: "deepseek-slow/deepseek-chat",
+              enabledModelCount: 1,
+              zeroChannelState: false,
+            };
+            setBuiltInPiModels([["deepseek-slow/deepseek-chat", "DeepSeek Chat"]]);
+            resolve(jsonResponse({ channel: savedChannel, state: channelsState }));
+          };
+        });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  await using _screen = await render(
+    <ToastProvider>
+      <ChiefNavigatorOnboardingGate enabled>
+        <div data-testid="workspace-slow-save">WORKSPACE</div>
+      </ChiefNavigatorOnboardingGate>
+    </ToastProvider>,
+    { router: "/" },
+  );
+
+  await expect.element(page.getByTestId("chief-onboarding-connect-btn")).toBeVisible();
+  await page.getByTestId("onboarding-composer-input").fill("慢保存不能丢响应");
+  await page.getByTestId("chief-onboarding-connect-btn").click();
+  await page.getByTestId("onboarding-choose-api-btn").click();
+  await page.getByLabelText("渠道名称").fill("慢速 DeepSeek");
+  await page.getByLabelText("API Key").fill("sk-slow-save");
+
+  const saveBtn = page.getByTestId("onboarding-save-channel-btn").element() as HTMLButtonElement;
+  saveBtn.click();
+  saveBtn.click();
+
+  await expect.poll(() => createCalls).toBe(1);
+  await expect.element(page.getByTestId("onboarding-save-channel-btn")).toBeDisabled();
+  await expect.element(page.getByRole("combobox", { name: "供应商类型" })).toBeDisabled();
+  await expect.element(page.getByLabelText("渠道名称")).toBeDisabled();
+  await expect.element(page.getByLabelText("API Key")).toBeDisabled();
+  await expect.element(page.getByRole("button", { name: "测试连接" })).toBeDisabled();
+  await expect.element(page.getByRole("button", { name: "拉取模型列表" })).toBeDisabled();
+  await expect.element(page.getByTestId("onboarding-connect-back-btn")).toBeDisabled();
+  await expect.element(page.getByRole("button", { name: "取消" })).toBeDisabled();
+  await expect.element(page.getByRole("button", { name: "关闭" })).toBeDisabled();
+
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  expect(page.getByTestId("onboarding-channel-discard-alert").query()).toBeNull();
+  expect(createCalls).toBe(1);
+
+  resolveSlowCreate!();
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
+  await expect.element(page.getByTestId("onboarding-model-picker-btn")).toHaveTextContent(
+    "慢速 DeepSeek · DeepSeek Chat",
+  );
+  await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue("慢保存不能丢响应");
+  expect(createCalls).toBe(1);
+  expect(peekOnboardingHandoffSend()).toBeNull();
 });

@@ -1,10 +1,11 @@
-import { ProviderInstanceId, type ModelSelection } from "@t3tools/contracts";
+import { type ModelSelection, type ProviderInstanceId } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
 import { BUILT_IN_ASSISTANT_ID } from "../../desktopFeatureVisibility";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { companyChannel, companyModelGranted, hasCompanyAccess } from "../chat/companyBadge";
 import { evaluateModelReadiness } from "../chat/xtworkModelReadiness";
 import type { ModelChannelsStateView } from "../settings/XtworkModelChannelsSettings";
+import { isBuiltInAssistantSnapshot } from "../settings/xtworkProviderPresentation";
 import type { ModelChannelsStoreSnapshot } from "../xtwork/modelChannelsStore";
 
 export const ONBOARDING_QUESTION_ZH = "今天，想先做点什么？";
@@ -129,6 +130,22 @@ export function isValidChannelsState(
   );
 }
 
+export function findBuiltInAssistantEntry(
+  providerEntries: ReadonlyArray<ProviderInstanceEntry>,
+): ProviderInstanceEntry | undefined {
+  return providerEntries.find((entry) => isBuiltInAssistantSnapshot(entry.snapshot));
+}
+
+export function isBuiltInAssistantDisabled(entry: ProviderInstanceEntry): boolean {
+  return (
+    !entry.enabled ||
+    !entry.isAvailable ||
+    !entry.installed ||
+    entry.status === "disabled" ||
+    entry.status === "error"
+  );
+}
+
 export function resolveOnboardingModelOptions(input: {
   readonly channelsState: ModelChannelsStateView | null;
   readonly providerEntries: ReadonlyArray<ProviderInstanceEntry>;
@@ -139,7 +156,6 @@ export function resolveOnboardingModelOptions(input: {
   const isPrimaryDesktop = input.isPrimaryDesktop !== false;
   const options: OnboardingModelOption[] = [];
   const seenKeys = new Set<string>();
-  const piInstanceId = ProviderInstanceId.make(BUILT_IN_ASSISTANT_ID);
 
   const pushOption = (option: OnboardingModelOption) => {
     if (seenKeys.has(option.key)) return;
@@ -147,19 +163,14 @@ export function resolveOnboardingModelOptions(input: {
     options.push(option);
   };
 
-  const piEntry = providerEntries.find((entry) => entry.instanceId === BUILT_IN_ASSISTANT_ID);
-  const piHardDisabled =
-    piEntry !== undefined &&
-    (!piEntry.enabled ||
-      !piEntry.isAvailable ||
-      !piEntry.installed ||
-      piEntry.status === "disabled" ||
-      piEntry.status === "error");
+  const builtInPiEntry = findBuiltInAssistantEntry(providerEntries);
+  const builtInPiUsable =
+    builtInPiEntry !== undefined && !isBuiltInAssistantDisabled(builtInPiEntry);
 
   const isPiSlugReady = (slug: string): boolean => {
-    if (piEntry === undefined) return true;
+    if (!builtInPiEntry) return false;
     return evaluateModelReadiness({
-      selectedProviderEntry: piEntry,
+      selectedProviderEntry: builtInPiEntry,
       selectedModel: slug,
       providerCatalogKnown: true,
       channelsState,
@@ -169,7 +180,8 @@ export function resolveOnboardingModelOptions(input: {
     }).ready;
   };
 
-  if (!piHardDisabled && channelsState !== null) {
+  if (builtInPiUsable && channelsState !== null) {
+    const piInstanceId = builtInPiEntry.instanceId;
     const companyEligible = hasCompanyAccess(channelsState);
     const grantedCompany = companyEligible ? companyChannel(channelsState) : undefined;
     for (const channel of channelsState.channels) {
@@ -208,8 +220,9 @@ export function resolveOnboardingModelOptions(input: {
         });
       }
     }
-    const catalogHasStandard =
-      piEntry === undefined || piEntry.models.some((model) => model.slug === "xtwork/standard");
+    const catalogHasStandard = builtInPiEntry.models.some(
+      (model) => model.slug === "xtwork/standard",
+    );
     if (
       options.length === 0 &&
       isGenuineDevFallbackChannels(channelsState) &&
@@ -228,7 +241,9 @@ export function resolveOnboardingModelOptions(input: {
   }
 
   for (const entry of providerEntries) {
-    if (entry.instanceId === BUILT_IN_ASSISTANT_ID) continue;
+    if (isBuiltInAssistantSnapshot(entry.snapshot) || entry.instanceId === BUILT_IN_ASSISTANT_ID) {
+      continue;
+    }
     if (!entry.enabled || !entry.isAvailable || !entry.installed || entry.status !== "ready") {
       continue;
     }
@@ -269,32 +284,44 @@ export function resolveOnboardingModelSelection(input: {
   const providerEntries = input.providerEntries ?? [];
   const isPrimaryDesktop = input.isPrimaryDesktop !== false;
   const isEn = input.isEn === true;
+  const builtInPiEntry = findBuiltInAssistantEntry(providerEntries);
 
   const verifyReadyOption = (
     matched: OnboardingModelOption,
     optionsPayload?: ModelSelection["options"],
   ): OnboardingResolvedModels => {
     const entry = providerEntries.find((item) => item.instanceId === matched.instanceId);
-    if (entry !== undefined) {
-      const readiness = evaluateModelReadiness({
-        selectedProviderEntry: entry,
-        selectedModel: matched.model,
-        providerCatalogKnown: true,
-        channelsState,
-        channelsLoaded: channelsState !== null,
-        isPrimaryDesktop,
-        lang: isEn ? "en" : "zh",
-      });
-      if (!readiness.ready) {
-        return {
-          options,
-          selectedOption: null,
-          selectedModelSelection: null,
-          selectedModelUnavailable: options.length > 0,
-          modelSelectionRequired: false,
-          canSend: false,
-        };
-      }
+    if (
+      entry === undefined ||
+      (matched.instanceId === BUILT_IN_ASSISTANT_ID && !isBuiltInAssistantSnapshot(entry.snapshot))
+    ) {
+      return {
+        options,
+        selectedOption: null,
+        selectedModelSelection: null,
+        selectedModelUnavailable: options.length > 0,
+        modelSelectionRequired: false,
+        canSend: false,
+      };
+    }
+    const readiness = evaluateModelReadiness({
+      selectedProviderEntry: entry,
+      selectedModel: matched.model,
+      providerCatalogKnown: true,
+      channelsState,
+      channelsLoaded: channelsState !== null,
+      isPrimaryDesktop,
+      lang: isEn ? "en" : "zh",
+    });
+    if (!readiness.ready) {
+      return {
+        options,
+        selectedOption: null,
+        selectedModelSelection: null,
+        selectedModelUnavailable: options.length > 0,
+        modelSelectionRequired: false,
+        canSend: false,
+      };
     }
     return {
       options,
@@ -341,9 +368,12 @@ export function resolveOnboardingModelSelection(input: {
 
   const defaultSlug = channelsState?.defaultModelSlug?.trim() || "";
   if (defaultSlug.length > 0 && defaultSlug !== "default") {
-    const defaultMatched = options.find(
-      (item) => item.instanceId === BUILT_IN_ASSISTANT_ID && item.model === defaultSlug,
-    );
+    const defaultMatched = builtInPiEntry
+      ? options.find(
+          (item) =>
+            item.instanceId === builtInPiEntry.instanceId && item.model === defaultSlug,
+        )
+      : undefined;
     if (defaultMatched) {
       return verifyReadyOption(defaultMatched);
     }
@@ -357,14 +387,8 @@ export function resolveOnboardingModelSelection(input: {
     };
   }
 
-  const piEntry = providerEntries.find((entry) => entry.instanceId === BUILT_IN_ASSISTANT_ID);
   const piHardDisabled =
-    piEntry !== undefined &&
-    (!piEntry.enabled ||
-      !piEntry.isAvailable ||
-      !piEntry.installed ||
-      piEntry.status === "disabled" ||
-      piEntry.status === "error");
+    builtInPiEntry !== undefined && isBuiltInAssistantDisabled(builtInPiEntry);
   if (options.length > 1 || (channelsState === null && isPrimaryDesktop && !piHardDisabled)) {
     return {
       options,
