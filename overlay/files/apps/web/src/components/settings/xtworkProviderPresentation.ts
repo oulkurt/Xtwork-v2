@@ -309,13 +309,8 @@ export function formatProviderStatusPresentation(
 
     case "unauthenticated": {
       const authLabel = formatAuthMethodLabel(provider.auth, resolve, isZh);
-      const zhDetail =
-        provider.driver === "claudeAgent"
-          ? "本环境尚未登录 Claude Code，请在对应环境登录后刷新。"
-          : provider.driver === "codex"
-            ? "本环境尚未登录 Codex，请在对应环境登录后刷新。"
-            : `本环境尚未登录 ${name}，请在对应环境登录后刷新。`;
-      const enFallback = `${name} is not signed in in this environment. Sign in in that environment and refresh.`;
+      const zhDetail = "已安装，当前环境尚未登录，请在对应环境登录后刷新。";
+      const enFallback = "Installed. Not signed in in this environment; sign in there and refresh.";
       return {
         kind,
         statusKey: "warning",
