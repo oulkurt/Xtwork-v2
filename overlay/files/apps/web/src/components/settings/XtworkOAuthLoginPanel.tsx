@@ -36,6 +36,18 @@ function isPendingOAuthPhase(phase: OAuthLoginSessionView["phase"]): boolean {
   return phase === "starting" || phase === "awaiting_user" || phase === "exchanging";
 }
 
+function cancelPendingOAuthSession(target: OAuthLoginSessionView | null): Promise<void> {
+  if (!target || !target.sessionId || !isPendingOAuthPhase(target.phase)) {
+    return Promise.resolve();
+  }
+  return channelsApi("oauth/cancel", {
+    method: "POST",
+    body: { sessionId: target.sessionId },
+  })
+    .then(() => undefined)
+    .catch(() => undefined);
+}
+
 export function oauthProviderTitle(provider: OAuthProviderId): string {
   if (provider === "openai-codex") return "ChatGPT Subscription (Codex) OAuth 登录";
   if (provider === "github-copilot") return "GitHub Copilot 订阅登录";
@@ -64,53 +76,32 @@ export function useOAuthLoginController(options: {
   const [copiedCode, setCopiedCode] = useState(false);
 
   const epochRef = useRef(0);
-  const pollSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const startingRef = useRef(false);
   const activeSessionRef = useRef<OAuthLoginSessionView | null>(null);
-  const pollTimerRef = useRef<number | null>(null);
-  const pollAbortRef = useRef<AbortController | null>(null);
-  const cancelledSessionIdsRef = useRef<Set<string>>(new Set());
-  const succeededSessionIdsRef = useRef<Set<string>>(new Set());
+  const stopPollRef = useRef<(() => void) | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const onSucceededRef = useRef(onSucceeded);
   onSucceededRef.current = onSucceeded;
 
-  const stopPolling = useCallback(() => {
-    pollSeqRef.current += 1;
-    if (pollTimerRef.current !== null) {
-      window.clearTimeout(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
-    if (pollAbortRef.current) {
-      pollAbortRef.current.abort();
-      pollAbortRef.current = null;
-    }
-  }, []);
-
-  const cancelPendingSessionRemote = useCallback((target: OAuthLoginSessionView | null) => {
-    if (!target || !target.sessionId || !isPendingOAuthPhase(target.phase)) {
-      return Promise.resolve();
-    }
-    if (cancelledSessionIdsRef.current.has(target.sessionId)) {
-      return Promise.resolve();
-    }
-    cancelledSessionIdsRef.current.add(target.sessionId);
-    return channelsApi("oauth/cancel", {
-      method: "POST",
-      body: { sessionId: target.sessionId },
-    })
-      .then(() => undefined)
-      .catch(() => undefined);
-  }, []);
-
-  const notifySucceededOnce = useCallback((sessionId: string) => {
-    if (!sessionId || succeededSessionIdsRef.current.has(sessionId)) {
-      return;
-    }
-    succeededSessionIdsRef.current.add(sessionId);
+  const notifySucceeded = useCallback(() => {
     revealDesktopWindow();
     void Promise.resolve(onSucceededRef.current()).catch(() => undefined);
+  }, []);
+
+  const resetSession = useCallback(() => {
+    const previous = activeSessionRef.current;
+    epochRef.current += 1;
+    startingRef.current = false;
+    activeSessionRef.current = null;
+    stopPollRef.current?.();
+    stopPollRef.current = null;
+    setSession(null);
+    setManualInput("");
+    setError(null);
+    setCopiedCode(false);
+    setStarting(false);
+    return previous;
   }, []);
 
   useEffect(() => {
@@ -119,71 +110,74 @@ export function useOAuthLoginController(options: {
       mountedRef.current = false;
       epochRef.current += 1;
       startingRef.current = false;
-      stopPolling();
+      stopPollRef.current?.();
+      stopPollRef.current = null;
       const pending = activeSessionRef.current;
       activeSessionRef.current = null;
-      void cancelPendingSessionRemote(pending);
+      void cancelPendingOAuthSession(pending);
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
       }
     };
-  }, [cancelPendingSessionRemote, stopPolling]);
+  }, []);
 
   const pollSessionId =
     session && isPendingOAuthPhase(session.phase) ? session.sessionId : null;
 
   useEffect(() => {
     if (!pollSessionId) {
-      stopPolling();
+      stopPollRef.current?.();
+      stopPollRef.current = null;
       return;
     }
     const epoch = epochRef.current;
     let disposed = false;
+    let timerId: number | null = null;
+    let controller: AbortController | null = null;
+
+    const stop = () => {
+      disposed = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+      if (controller) {
+        controller.abort();
+        controller = null;
+      }
+    };
+    stopPollRef.current = stop;
+
+    const isStillCurrent = () => {
+      if (disposed || !mountedRef.current || epochRef.current !== epoch) return false;
+      const current = activeSessionRef.current;
+      return Boolean(
+        current && current.sessionId === pollSessionId && isPendingOAuthPhase(current.phase),
+      );
+    };
 
     const scheduleNext = () => {
-      if (disposed || !mountedRef.current || epochRef.current !== epoch) return;
-      const current = activeSessionRef.current;
-      if (!current || current.sessionId !== pollSessionId || !isPendingOAuthPhase(current.phase)) {
-        return;
-      }
-      pollTimerRef.current = window.setTimeout(() => {
-        pollTimerRef.current = null;
+      if (!isStillCurrent()) return;
+      timerId = window.setTimeout(() => {
+        timerId = null;
         void runPollOnce();
       }, 1000);
     };
 
     const runPollOnce = async () => {
-      if (disposed || !mountedRef.current || epochRef.current !== epoch) return;
-      const before = activeSessionRef.current;
-      if (!before || before.sessionId !== pollSessionId || !isPendingOAuthPhase(before.phase)) {
-        return;
-      }
-      const controller = new AbortController();
-      pollAbortRef.current = controller;
-      const reqSeq = ++pollSeqRef.current;
+      if (!isStillCurrent()) return;
+      const nextController = new AbortController();
+      controller = nextController;
       try {
         const res = await channelsApi<{ readonly session: OAuthLoginSessionView }>(
           `oauth/status?sessionId=${encodeURIComponent(pollSessionId)}`,
-          { signal: controller.signal },
+          { signal: nextController.signal },
         );
-        if (pollAbortRef.current === controller) {
-          pollAbortRef.current = null;
-        }
+        if (controller === nextController) controller = null;
         if (
-          disposed ||
-          controller.signal.aborted ||
-          !mountedRef.current ||
-          epochRef.current !== epoch ||
-          reqSeq !== pollSeqRef.current
-        ) {
-          return;
-        }
-        const live = activeSessionRef.current;
-        if (
-          !live ||
-          live.sessionId !== pollSessionId ||
-          !isPendingOAuthPhase(live.phase) ||
+          nextController.signal.aborted ||
+          !isStillCurrent() ||
           res.session.sessionId !== pollSessionId
         ) {
           return;
@@ -191,7 +185,7 @@ export function useOAuthLoginController(options: {
         activeSessionRef.current = res.session;
         setSession(res.session);
         if (res.session.phase === "succeeded") {
-          notifySucceededOnce(pollSessionId);
+          notifySucceeded();
           return;
         }
         if (res.session.phase === "failed") {
@@ -203,64 +197,39 @@ export function useOAuthLoginController(options: {
         }
         scheduleNext();
       } catch {
-        if (pollAbortRef.current === controller) {
-          pollAbortRef.current = null;
+        if (controller === nextController) controller = null;
+        if (!nextController.signal.aborted && isStillCurrent()) {
+          scheduleNext();
         }
-        if (
-          disposed ||
-          controller.signal.aborted ||
-          !mountedRef.current ||
-          epochRef.current !== epoch ||
-          reqSeq !== pollSeqRef.current
-        ) {
-          return;
-        }
-        scheduleNext();
       }
     };
 
     scheduleNext();
 
     return () => {
-      disposed = true;
-      stopPolling();
+      stop();
+      if (stopPollRef.current === stop) {
+        stopPollRef.current = null;
+      }
     };
-  }, [notifySucceededOnce, pollSessionId, stopPolling]);
+  }, [notifySucceeded, pollSessionId]);
 
   const prepare = useCallback(
     (nextProvider: OAuthProviderId, channel?: RedactedChannelView) => {
-      const previous = activeSessionRef.current;
-      epochRef.current += 1;
-      startingRef.current = false;
-      activeSessionRef.current = null;
-      stopPolling();
-      void cancelPendingSessionRemote(previous);
+      const previous = resetSession();
+      void cancelPendingOAuthSession(previous);
       setProvider(nextProvider);
       setTargetChannelId(channel?.id);
       setEnterpriseUrl(channel?.enterpriseUrl ?? "");
       setCodexMethod("browser");
-      setSession(null);
-      setManualInput("");
-      setError(null);
-      setCopiedCode(false);
-      setStarting(false);
     },
-    [cancelPendingSessionRemote, stopPolling],
+    [resetSession],
   );
 
   const clearLocal = useCallback(() => {
-    const previous = activeSessionRef.current;
-    epochRef.current += 1;
-    startingRef.current = false;
-    activeSessionRef.current = null;
-    stopPolling();
-    void cancelPendingSessionRemote(previous);
-    setSession(null);
-    setManualInput("");
-    setError(null);
-    setCopiedCode(false);
-    setStarting(false);
-  }, [cancelPendingSessionRemote, stopPolling]);
+    const previous = resetSession();
+    void cancelPendingOAuthSession(previous);
+  }, [resetSession]);
 
   const startSession = useCallback(async () => {
     if (startingRef.current) return;
@@ -281,13 +250,13 @@ export function useOAuthLoginController(options: {
         },
       });
       if (!mountedRef.current || epochRef.current !== epoch) {
-        void cancelPendingSessionRemote(res.session);
+        void cancelPendingOAuthSession(res.session);
         return;
       }
       activeSessionRef.current = res.session;
       setSession(res.session);
       if (res.session.phase === "succeeded") {
-        notifySucceededOnce(res.session.sessionId);
+        notifySucceeded();
       } else if (res.session.phase === "failed") {
         setError(res.session.error ?? "OAuth 订阅登录失败，请重试。");
       } else if (res.session.authUrl && isPendingOAuthPhase(res.session.phase)) {
@@ -305,14 +274,7 @@ export function useOAuthLoginController(options: {
         }
       }
     }
-  }, [
-    cancelPendingSessionRemote,
-    codexMethod,
-    enterpriseUrl,
-    notifySucceededOnce,
-    provider,
-    targetChannelId,
-  ]);
+  }, [codexMethod, enterpriseUrl, notifySucceeded, provider, targetChannelId]);
 
   const submitManualCallback = useCallback(async () => {
     const current = activeSessionRef.current;
@@ -344,17 +306,9 @@ export function useOAuthLoginController(options: {
   }, [manualInput]);
 
   const cancelSession = useCallback(async () => {
-    const previous = activeSessionRef.current;
-    epochRef.current += 1;
-    startingRef.current = false;
-    activeSessionRef.current = null;
-    stopPolling();
-    setSession(null);
-    setManualInput("");
-    setError(null);
-    setStarting(false);
-    await cancelPendingSessionRemote(previous);
-  }, [cancelPendingSessionRemote, stopPolling]);
+    const previous = resetSession();
+    await cancelPendingOAuthSession(previous);
+  }, [resetSession]);
 
   const copyUserCode = useCallback((code: string) => {
     void navigator.clipboard?.writeText(code).catch(() => undefined);
