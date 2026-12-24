@@ -703,6 +703,14 @@ it("suppresses click after Escape under 4px movement, keeps clear snapped gaps a
   await expect.element(page.getByRole("button", { name: "用企业微信验证" })).toBeVisible();
 
   const card = document.querySelector<HTMLButtonElement>('[data-testid="onboarding-connect-dialog"] .xt-badge-card')!;
+  await expect
+    .poll(
+      () =>
+        document.querySelector<HTMLButtonElement>(
+          '[data-testid="onboarding-connect-dialog"] [data-badge-drop-target]',
+        ) !== null,
+    )
+    .toBe(true);
   const btn = document.querySelector<HTMLButtonElement>('[data-testid="onboarding-connect-dialog"] [data-badge-drop-target]')!;
 
   const r0 = card.getBoundingClientRect();

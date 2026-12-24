@@ -5000,7 +5000,6 @@ it("completes onboarding handoff send for a verified non-Pi default model across
   const acpProvider: ServerProvider = {
     instanceId: acpInstanceId,
     driver: ProviderDriverKind.make("codex"),
-    provider: ProviderDriverKind.make("codex"),
     displayName: "Codex",
     enabled: true,
     installed: true,
@@ -5191,7 +5190,7 @@ it("renders two local welcome messages and one non-sending suggestion only on in
   await page.viewport(1280, 860);
   stubDesktopBridge();
 
-  const fetchSpy = vi.fn(async () => jsonResponse({}));
+  const fetchSpy = vi.fn(async (_input: RequestInfo | URL) => jsonResponse({}));
   vi.stubGlobal("fetch", fetchSpy);
   testEnv.primaryEnvironmentId = EnvironmentId.make("local");
   setBuiltInPiModels([["personal-a/gpt-4o", "GPT-4o"]]);
@@ -5342,5 +5341,127 @@ it("renders two local welcome messages and one non-sending suggestion only on in
 
     expect(page.getByTestId("onboarding-welcome-conversation").query()).toBeNull();
     expect(document.body.textContent ?? "").not.toContain("现在只有我一个总主管");
+  }
+});
+
+it("preserves server-retained role on initial primary leader creation unless user explicitly edited role across skip, send, and retry", async () => {
+  await page.viewport(1280, 860);
+  stubDesktopBridge();
+  testEnv.primaryEnvironmentId = EnvironmentId.make("local");
+  setBuiltInPiModels([["personal-a/gpt-4o", "GPT-4o"]]);
+  setModelChannelsStoreForTests({
+    state: {
+      catalogVersion: "test",
+      catalog: [],
+      channels: [
+        {
+          id: "personal-a",
+          name: "个人渠道 A",
+          provider: "openai-compatible",
+          baseUrl: "https://api.example.invalid/v1",
+          enabled: true,
+          hasCredentials: true,
+          isTeamChannel: false,
+          mixEnabled: false,
+          immutableFields: [],
+          models: [{ id: "gpt-4o", name: "GPT-4o", enabled: true }],
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      companyAuth: { phase: "signed-out", revision: 1 },
+      companyAccess: { eligible: false, revision: 1 },
+      oauthSessions: [],
+      defaultModelSlug: "personal-a/gpt-4o",
+      enabledModelCount: 1,
+      zeroChannelState: false,
+    },
+    loaded: true,
+  });
+
+  const patchBodies: Array<Record<string, unknown>> = [];
+  let postAttempts = 0;
+  let failFirst = true;
+  const serverPreservedRole = "旧版已迁入的自定义总主管职责";
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && (!init?.method || init.method === "GET")) {
+        return jsonResponse({ primaryLeaderId: null, leader: null, onboardingRequired: true });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && init?.method === "POST") {
+        postAttempts += 1;
+        if (failFirst && postAttempts === 1) {
+          return jsonResponse({ error: "HTTP 503" }, 503);
+        }
+        const parsed = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        return jsonResponse({
+          primaryLeaderId: "leader-migrated",
+          leader: {
+            id: "leader-migrated",
+            name: String(parsed.name ?? "小瞳"),
+            avatar: String(parsed.avatar ?? ""),
+            role: serverPreservedRole,
+            status: "active",
+            pinnedThreadId: "xtwork-leader-migrated",
+            defaultProjectId: null,
+            awarenessScope: { kind: "all_local", projectIds: [] },
+            ownerDmDesktopGrants: [],
+            createdAt: 1,
+            updatedAt: 1,
+          },
+          threadId: "xtwork-leader-migrated",
+        });
+      }
+      if (url.includes("/api/xtwork/im/leaders/leader-migrated") && init?.method === "PATCH") {
+        patchBodies.push(JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>);
+        return jsonResponse({ leader: { id: "leader-migrated" } });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  {
+    await using _screen = await render(
+      <ToastProvider>
+        <ChiefNavigatorOnboardingGate enabled>
+          <div data-testid="workspace-role-preserved-retry">PRESERVED_RETRY</div>
+        </ChiefNavigatorOnboardingGate>
+      </ToastProvider>,
+      { router: "/" },
+    );
+    await expect.element(page.getByTestId("chief-onboarding-submit")).toBeVisible();
+    await page.getByTestId("chief-onboarding-submit").click();
+    await expect.element(page.getByTestId("chief-onboarding-retry-target-btn")).toBeVisible();
+    await page.getByTestId("chief-onboarding-retry-target-btn").click();
+    await expect.element(page.getByTestId("workspace-role-preserved-retry")).toBeVisible();
+    expect(patchBodies).toEqual([]);
+  }
+
+  resetLeaderDirectorySnapshotForTests();
+  resetXtworkOnboardingUiForTests();
+  failFirst = false;
+  patchBodies.length = 0;
+
+  {
+    await using _screen = await render(
+      <ToastProvider>
+        <ChiefNavigatorOnboardingGate enabled>
+          <div data-testid="workspace-role-edited">EDITED</div>
+        </ChiefNavigatorOnboardingGate>
+      </ToastProvider>,
+      { router: "/" },
+    );
+    await expect.element(page.getByTestId("chief-onboarding-customize-btn")).toBeVisible();
+    await page.getByTestId("chief-onboarding-customize-btn").click();
+    const roleInput = page.getByTestId("chief-onboarding-role");
+    await expect.element(roleInput).toBeVisible();
+    await roleInput.fill("用户主动修改后的职责");
+    await page.getByTestId("chief-personalize-save").click();
+    await page.getByTestId("chief-onboarding-submit").click();
+    await expect.element(page.getByTestId("workspace-role-edited")).toBeVisible();
+    expect(patchBodies).toEqual([{ role: "用户主动修改后的职责" }]);
   }
 });

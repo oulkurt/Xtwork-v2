@@ -220,6 +220,7 @@ export function ChiefNavigatorOnboardingGate({
     defaultProjectId: "",
   }));
   const [customizeOpen, setCustomizeOpen] = useState(false);
+  const [roleEdited, setRoleEdited] = useState(false);
   const [legacyImportOpen, setLegacyImportOpen] = useState(false);
   const [pendingTarget, setPendingTarget] = useState<PostOnboardingTarget | null>(null);
   const [failedTarget, setFailedTarget] = useState<FailedOnboardingTarget | null>(null);
@@ -648,7 +649,7 @@ export function ChiefNavigatorOnboardingGate({
           if (returnedLeader.avatar !== submittedAvatar) {
             patchBody.avatar = submittedAvatar;
           }
-          if (returnedLeader.role !== submittedRole) {
+          if (roleEdited && returnedLeader.role !== submittedRole) {
             patchBody.role = submittedRole;
           }
           if ((returnedLeader.defaultProjectId ?? null) !== submittedDefaultProjectId) {
@@ -718,7 +719,7 @@ export function ChiefNavigatorOnboardingGate({
         submittingRef.current = false;
       }
     },
-    [chiefDraft, completeTarget, lang],
+    [chiefDraft, completeTarget, lang, roleEdited],
   );
 
   const workspaceWaitMessage =
@@ -814,6 +815,9 @@ export function ChiefNavigatorOnboardingGate({
         initialDraft={chiefDraft}
         selectableProjects={selectableProjects}
         onSave={(nextDraft) => {
+          if (nextDraft.role.trim() !== chiefDraft.role.trim()) {
+            setRoleEdited(true);
+          }
           setChiefDraft(nextDraft);
           setCustomizeOpen(false);
         }}

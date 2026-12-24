@@ -842,27 +842,53 @@ diff --git a/apps/web/src/components/settings/ProviderModelsSection.tsx b/apps/w
 diff --git a/apps/web/src/components/settings/ScheduledTasksSettings.tsx b/apps/web/src/components/settings/ScheduledTasksSettings.tsx
 --- a/apps/web/src/components/settings/ScheduledTasksSettings.tsx
 +++ b/apps/web/src/components/settings/ScheduledTasksSettings.tsx
-@@ -1604,9 +1604,11 @@ function ScheduledTaskEditorForm({
+@@ -1557,12 +1557,20 @@ function ScheduledTaskEditorForm({
+   );
+ 
+   const firstInstance = instanceEntries[0];
++  const baseModelKey = draft.baseModelSelection
++    ? `${draft.baseModelSelection.instanceId}:${draft.baseModelSelection.model}`
++    : "";
++  const modelExplicitlyChanged = draft.modelKey !== "" && draft.modelKey !== baseModelKey;
+   const draftSelection = draft.modelKey ? splitModelKey(draft.modelKey) : null;
+   const activeSelection =
+-    draftSelection &&
+-    instanceEntries.some((entry) => entry.instanceId === draftSelection.instanceId && entry.enabled)
+-      ? draftSelection
+-      : scheduledTaskDefaultModel(settings, selectedProject ?? null, instanceEntries);
++    !modelExplicitlyChanged && draft.baseModelSelection !== null
++      ? draft.baseModelSelection
++      : draftSelection &&
++          instanceEntries.some(
++            (entry) => entry.instanceId === draftSelection.instanceId && entry.enabled,
++          )
++        ? draftSelection
++        : scheduledTaskDefaultModel(settings, selectedProject ?? null, instanceEntries);
+   const activeInstanceId =
+     activeSelection?.instanceId ?? firstInstance?.instanceId ?? ("" as ProviderInstanceId);
+   const activeModel = activeSelection?.model ?? "";
+@@ -1604,9 +1612,11 @@ function ScheduledTaskEditorForm({
        tasksQuery.data === null
      )
        return;
 -    const selection = developerFeatures
-+    const selection = draftSelection
-       ? activeSelection
+-      ? activeSelection
 -      : (draft.baseModelSelection ?? activeSelection);
-+      : developerFeatures
++    const selection = draft.threadId
++      ? (boundThread?.modelSelection ?? draft.baseModelSelection ?? activeSelection)
++      : modelExplicitlyChanged
 +        ? activeSelection
 +        : (draft.baseModelSelection ?? activeSelection);
      if (
        !draft.title.trim() ||
        !draft.prompt.trim() ||
-@@ -1948,7 +1950,8 @@ function ScheduledTaskEditorForm({
+@@ -1948,7 +1958,8 @@ function ScheduledTaskEditorForm({
              />
            </Field>
  
 -          {developerFeatures ? (
 +          {developerFeatures ||
-+          (draft.threadId === "" && (activeSelection === null || draft.modelKey !== "")) ? (
++          (draft.threadId === "" && (activeSelection === null || modelExplicitlyChanged)) ? (
              <Field label={gt("Model")}>
                <div>
                  <ProviderModelPicker
@@ -978,6 +1004,50 @@ index d68f37a8..efac2147 100644
        resolveAppModelSelection(
          input.selectedProvider,
          input.settings,
+diff --git a/apps/web/src/lib/seedDraftModelSelection.ts b/apps/web/src/lib/seedDraftModelSelection.ts
+--- a/apps/web/src/lib/seedDraftModelSelection.ts
++++ b/apps/web/src/lib/seedDraftModelSelection.ts
+@@ -8,7 +8,7 @@ import {
+   useComposerDraftStore,
+ } from "../composerDraftStore";
+ import { resolveDraftProviderTarget } from "../components/ChatView.logic";
+-import { resolveVisibleProviderStatuses } from "../desktopFeatureVisibility";
++import { BUILT_IN_ASSISTANT_ID, resolveVisibleProviderStatuses } from "../desktopFeatureVisibility";
+ import { readDeveloperFeatures } from "../hooks/useDeveloperFeatures";
+ import {
+   providerInstanceEntriesFor,
+@@ -41,6 +41,21 @@ export function seedDraftModelSelection(draftId: DraftId, projectRef: ScopedProj
+   const project = readProject(projectRef);
+   const settings = readEnvironment(projectRef.environmentId)?.serverConfig?.settings;
+   const allProviders = readEnvironmentProviders(projectRef.environmentId) ?? [];
++  const isPiInstance = (instanceId: string): boolean => {
++    const matched = allProviders.find((provider) => provider.instanceId === instanceId);
++    if (matched) return matched.driver === "pi";
++    return instanceId === BUILT_IN_ASSISTANT_ID;
++  };
++  if (
++    composerDraftHasUserContent(existingDraft) &&
++    existingDraft !== null &&
++    Object.entries(existingDraft.modelSelectionByProvider).some(
++      ([instanceId, selection]) =>
++        selection?.model.trim() === "default" && isPiInstance(instanceId),
++    )
++  ) {
++    return;
++  }
+   const providers = resolveVisibleProviderStatuses({
+     allProviders,
+     developerFeatures: readDeveloperFeatures(),
+@@ -51,6 +66,9 @@ export function seedDraftModelSelection(draftId: DraftId, projectRef: ScopedProj
+         .defaultModelSelection
+     : (project?.defaultModelSelection ?? null);
+   if (protectedTarget.explicitInstanceId !== null) {
++    if (existingDraft?.modelSelectionByProvider[protectedTarget.explicitInstanceId]) {
++      return;
++    }
+     if (
+       defaultSelection === null ||
+       defaultSelection.instanceId !== protectedTarget.explicitInstanceId
 diff --git a/apps/web/src/modelSelection.test.ts b/apps/web/src/modelSelection.test.ts
 --- a/apps/web/src/modelSelection.test.ts
 +++ b/apps/web/src/modelSelection.test.ts

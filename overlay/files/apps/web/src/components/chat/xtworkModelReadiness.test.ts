@@ -1490,6 +1490,40 @@ describe("evaluateModelReadiness", () => {
       ),
     ).toBe(true);
 
+    const externalPiEntry: ProviderInstanceEntry = {
+      ...realEntry,
+      instanceId: ProviderInstanceId.make("external_pi"),
+      displayName: "External Pi",
+      snapshot: {
+        ...realEntry.snapshot,
+        instanceId: ProviderInstanceId.make("external_pi"),
+        isBuiltInAssistant: false,
+      },
+    };
+    const externalPiBareDefault = evaluateModelReadiness({
+      selectedProviderEntry: externalPiEntry,
+      selectedModel: "default",
+      providerCatalogKnown: true,
+      channelsState: channels,
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(externalPiBareDefault.ready).toBe(false);
+    expect(externalPiBareDefault.kind).toBe("model-unselected");
+    expect(externalPiBareDefault.action).toBe("pick-model");
+    expect(
+      evaluateModelReadiness({
+        selectedProviderEntry: externalPiEntry,
+        selectedModel: "acme/default",
+        providerCatalogKnown: true,
+        channelsState: channels,
+        channelsLoaded: true,
+        isPrimaryDesktop: true,
+        lang: "zh",
+      }).ready,
+    ).toBe(true);
+
     const realDefaultReady = evaluateModelReadiness({
       selectedProviderEntry: realEntry,
       selectedModel: "acme/default",
