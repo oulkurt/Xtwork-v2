@@ -3,6 +3,7 @@ import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import {
   EnvironmentId,
   MessageId,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
@@ -37,6 +38,8 @@ import {
 } from "../../../test/fakeEnvironment";
 import { act, render } from "../../../test/render";
 
+const PROJECT_B_ID = ProjectId.make("project-render-b");
+
 const devFeatureState = vi.hoisted(() => ({
   enabled: false,
 }));
@@ -45,13 +48,18 @@ const liveConfigState = vi.hoisted(() => ({
   queues: new Set<Queue.Queue<ServerConfigStreamEvent>>(),
   lastBaseConfig: null as ServerConfig | null,
   overrideProviderInstances: {} as ServerConfig["settings"]["providerInstances"],
+  overrideProjectSettingsOverrides: {} as ServerConfig["settings"]["projectSettingsOverrides"],
 }));
 
 const emitLiveServerConfig = async (
   providers: ReadonlyArray<ServerProvider>,
   providerInstances: ServerConfig["settings"]["providerInstances"],
+  projectSettingsOverrides?: ServerConfig["settings"]["projectSettingsOverrides"],
 ): Promise<void> => {
   liveConfigState.overrideProviderInstances = providerInstances;
+  if (projectSettingsOverrides !== undefined) {
+    liveConfigState.overrideProjectSettingsOverrides = projectSettingsOverrides;
+  }
   const base = liveConfigState.lastBaseConfig;
   if (!base) return;
   const nextConfig: ServerConfig = {
@@ -69,6 +77,10 @@ const emitLiveServerConfig = async (
           enabled: true,
         },
         ...providerInstances,
+      },
+      projectSettingsOverrides: {
+        ...base.settings.projectSettingsOverrides,
+        ...liveConfigState.overrideProjectSettingsOverrides,
       },
     },
   };
@@ -128,6 +140,10 @@ vi.mock(
               enabled: true,
             },
             ...liveConfigState.overrideProviderInstances,
+          },
+          projectSettingsOverrides: {
+            ...config.settings.projectSettingsOverrides,
+            ...liveConfigState.overrideProjectSettingsOverrides,
           },
         },
       };
@@ -234,6 +250,7 @@ beforeEach(() => {
 afterEach(() => {
   devFeatureState.enabled = false;
   liveConfigState.overrideProviderInstances = {};
+  liveConfigState.overrideProjectSettingsOverrides = {};
   __resetDesktopPrimaryAuthForTests();
   resetModelChannelsStoreForTests();
   __setClientSettingsForTests(previousSettings);
@@ -320,6 +337,7 @@ it("keeps an unbound draft on built-in Xiaotong with full access under uninstall
   });
   using _environment = installFakeEnvironment([explicitExternalThread], {
     acceptCommands: true,
+    extraProjects: [{ id: PROJECT_B_ID, title: "Project B" }],
     providers: reproProviders,
   });
 
@@ -436,6 +454,7 @@ it("preserves explicit external draft selection without falling back to Xiaotong
   });
   using _environment = installFakeEnvironment([seedThread], {
     acceptCommands: true,
+    extraProjects: [{ id: PROJECT_B_ID, title: "Project B" }],
     providers: [claudeReady, builtInReady],
   });
 
@@ -683,4 +702,234 @@ it("preserves explicit external draft selection without falling back to Xiaotong
     );
   });
   await expect.element(readinessBar, { timeout: 2500 }).not.toBeInTheDocument();
+});
+
+it("records implicit ready provider for an unbound null-provider draft on text or attachment and preserves it when switching to a project that disables it", async () => {
+  await page.viewport(1280, 900);
+  devFeatureState.enabled = true;
+  const claudeId = ProviderInstanceId.make("claudeAgent");
+  const builtInPiId = ProviderInstanceId.make("xtworkPi");
+  const projectBId = PROJECT_B_ID;
+  const claudeOpusReady: ServerProvider = {
+    instanceId: claudeId,
+    driver: ProviderDriverKind.make("claudeAgent"),
+    displayName: "Claude Code",
+    enabled: true,
+    installed: true,
+    version: "1.0.0",
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-03-17T19:12:28.000Z",
+    availability: "available",
+    supportedRuntimeModes: ["approval-required", "auto", "full-access"],
+    models: [{ slug: "claude-opus-4-6", name: "Claude Opus 4.6", isCustom: false, capabilities: null }],
+    slashCommands: [],
+    skills: [],
+  };
+  const claudeUnauthWarning: ServerProvider = {
+    ...claudeOpusReady,
+    status: "warning",
+    auth: { status: "unauthenticated" },
+  };
+  const builtInReady: ServerProvider = {
+    instanceId: builtInPiId,
+    driver: ProviderDriverKind.make("pi"),
+    isBuiltInAssistant: true,
+    displayName: "小瞳",
+    enabled: true,
+    installed: true,
+    version: "1.10.0",
+    status: "ready",
+    auth: { status: "authenticated", type: "builtIn" },
+    checkedAt: "2026-03-17T19:12:28.000Z",
+    availability: "available",
+    supportedRuntimeModes: ["approval-required", "full-access"],
+    models: [
+      { slug: "default", name: "小瞳 默认", isCustom: false, capabilities: null },
+      { slug: "deepseek/deepseek-chat", name: "DeepSeek Chat", isCustom: false, capabilities: null },
+    ],
+    slashCommands: [],
+    skills: [],
+  };
+  const projectOverrides: ServerConfig["settings"]["projectSettingsOverrides"] = {
+    [PROJECT_ID]: {
+      providerInstances: {
+        [builtInPiId]: { enabled: false },
+        [claudeId]: { enabled: true },
+      },
+    },
+    [projectBId]: {
+      providerInstances: {
+        [builtInPiId]: { enabled: true },
+        [claudeId]: { enabled: false },
+      },
+    },
+  };
+  liveConfigState.overrideProviderInstances = {
+    [claudeId]: {
+      driver: ProviderDriverKind.make("claudeAgent"),
+      displayName: "Claude Code",
+      enabled: true,
+    },
+  };
+  liveConfigState.overrideProjectSettingsOverrides = projectOverrides;
+  const seedThread = threadWithHistory("desktop-project-a-seed", 1, {
+    instanceId: claudeId,
+    model: "claude-opus-4-6",
+  });
+  using _environment = installFakeEnvironment([seedThread], {
+    acceptCommands: true,
+    extraProjects: [{ id: projectBId, title: "Project B" }],
+    providers: [claudeOpusReady, builtInReady],
+  });
+
+  const originalFetch = globalThis.fetch;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes("/api/xtwork/channels/state")) {
+      return Response.json({
+        companyAccess: { eligible: false, revision: 0 },
+        companyAuth: { phase: "signed-out", revision: 0 },
+        channels: [
+          {
+            id: "deepseek",
+            name: "DeepSeek",
+            provider: "deepseek",
+            baseUrl: "https://api.deepseek.com",
+            enabled: true,
+            mixEnabled: false,
+            models: [{ id: "deepseek-chat", name: "DeepSeek Chat", enabled: true }],
+            hasCredentials: true,
+            isTeamChannel: false,
+            immutableFields: [],
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+        enabledModelCount: 1,
+        defaultModelSlug: "deepseek/deepseek-chat",
+        zeroChannelState: false,
+      });
+    }
+    return originalFetch(input, init);
+  });
+
+  const textDraftId = DraftId.make("draft-null-provider-text-move");
+  const draftStore = useComposerDraftStore.getState();
+  draftStore.clearDraftThread(textDraftId);
+  draftStore.setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), textDraftId, {
+    threadId: ThreadId.make("thread-null-provider-text-move"),
+  });
+  expect(draftStore.getComposerDraft(textDraftId)?.activeProvider ?? null).toBeNull();
+
+  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${textDraftId}`] }));
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+
+  await act(async () => {
+    await emitLiveServerConfig(
+      [claudeOpusReady, builtInReady],
+      {
+        [claudeId]: {
+          driver: ProviderDriverKind.make("claudeAgent"),
+          displayName: "Claude Code",
+          enabled: true,
+        },
+      },
+      projectOverrides,
+    );
+  });
+
+  await vi.waitFor(() => {
+    const synced = useComposerDraftStore.getState().getComposerDraft(textDraftId);
+    expect(synced?.activeProvider).toBe(claudeId);
+    expect(synced?.modelSelectionExplicit).not.toBe(true);
+  });
+  await expect.element(page.getByRole("button", { name: /Auto|自动/ }).first(), { timeout: 2500 }).toBeVisible();
+  expect(page.getByRole("button", { name: /Full access|完全访问/ }).query()).toBeNull();
+
+  await userEvent.click(page.getByTestId("composer-editor"));
+  await userEvent.keyboard("记录第一行");
+  await vi.waitFor(() => {
+    expect(useComposerDraftStore.getState().getComposerDraft(textDraftId)?.prompt).toContain("记录第一行");
+  });
+
+  const projectBRef = scopeProjectRef(ENVIRONMENT_ID, projectBId);
+  await act(async () => {
+    useComposerDraftStore
+      .getState()
+      .setLogicalProjectDraftThreadId(`${ENVIRONMENT_ID}:${projectBId}`, projectBRef, textDraftId);
+    seedDraftModelSelection(textDraftId, projectBRef);
+  });
+  expect(useComposerDraftStore.getState().getComposerDraft(textDraftId)?.activeProvider).toBe(claudeId);
+  expect(useComposerDraftStore.getState().getComposerDraft(textDraftId)?.prompt).toContain("记录第一行");
+
+  const readinessBar = page.getByTestId("xtwork-composer-readiness-bar");
+  await expect.element(readinessBar, { timeout: 2500 }).toBeVisible();
+  await expect.element(readinessBar, { timeout: 2500 }).toHaveAttribute("data-readiness-kind", "provider-unavailable");
+  expect(page.getByRole("button", { name: /Full access|完全访问/ }).query()).toBeNull();
+
+  await userEvent.click(page.getByTestId("composer-editor"));
+  await userEvent.keyboard("{Enter}");
+  expect(dispatchedCommands().filter((command) => command.type === "message.dispatch")).toHaveLength(0);
+
+  const attachmentDraftId = DraftId.make("draft-null-provider-attachment-move");
+  useComposerDraftStore
+    .getState()
+    .setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), attachmentDraftId, {
+      threadId: ThreadId.make("thread-null-provider-attachment-move"),
+    });
+  await act(async () => {
+    await emitLiveServerConfig(
+      [claudeUnauthWarning, builtInReady],
+      {
+        [claudeId]: {
+          driver: ProviderDriverKind.make("claudeAgent"),
+          displayName: "Claude Code",
+          enabled: true,
+        },
+      },
+      projectOverrides,
+    );
+    await router.navigate({
+      to: "/draft/$draftId",
+      params: { draftId: attachmentDraftId },
+    });
+  });
+  expect(useComposerDraftStore.getState().getComposerDraft(attachmentDraftId)?.activeProvider ?? null).toBeNull();
+
+  await act(async () => {
+    useComposerDraftStore.getState().addImages(attachmentDraftId, [
+      {
+        type: "image",
+        id: "img-only-1",
+        name: "capture.png",
+        mimeType: "image/png",
+        sizeBytes: 16,
+        previewUrl: "blob:capture",
+        file: new File(["x"], "capture.png", { type: "image/png" }),
+      },
+    ]);
+  });
+  await vi.waitFor(() => {
+    expect(useComposerDraftStore.getState().getComposerDraft(attachmentDraftId)?.activeProvider).toBe(
+      claudeId,
+    );
+  });
+
+  await act(async () => {
+    useComposerDraftStore
+      .getState()
+      .setLogicalProjectDraftThreadId(
+        `${ENVIRONMENT_ID}:${projectBId}:att`,
+        projectBRef,
+        attachmentDraftId,
+      );
+    seedDraftModelSelection(attachmentDraftId, projectBRef);
+  });
+  expect(useComposerDraftStore.getState().getComposerDraft(attachmentDraftId)?.activeProvider).toBe(
+    claudeId,
+  );
+  await expect.element(readinessBar, { timeout: 2500 }).toBeVisible();
+  expect(page.getByRole("button", { name: /Full access|完全访问/ }).query()).toBeNull();
 });

@@ -304,18 +304,19 @@ index aed55e23..f011b9f9 100644
      selectedProviderEntry,
      requestedInstanceId,
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
-index cfb24ef8..23600fb4 100644
+index cfb24ef8..99b5b949 100644
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx
-@@ -243,6 +243,7 @@ import {
+@@ -243,6 +243,8 @@ import {
    type SideChatParentPanel,
  } from "~/lib/sideChatPane";
  import {
 +  getDefaultProviderInstanceModel,
++  isProviderInstancePickerReady,
    NO_PROVIDER_MODEL_SELECTION,
    providerInstanceEntriesFor,
    resolveProjectDefaultProviderModelSelection,
-@@ -273,6 +274,7 @@ import {
+@@ -273,6 +275,7 @@ import {
    type ComposerFileAttachment,
    type ComposerImageAttachment,
    type DraftThreadEnvMode,
@@ -323,7 +324,7 @@ index cfb24ef8..23600fb4 100644
    useComposerDraftStore,
    DraftId,
  } from "../composerDraftStore";
-@@ -389,6 +391,7 @@ import {
+@@ -389,6 +392,7 @@ import {
    shouldRenderPreviewMiniPlayer,
    deriveLockedProvider,
    resolveFileAttachmentUrl,
@@ -331,7 +332,7 @@ index cfb24ef8..23600fb4 100644
    resolveComposerProviderSelection,
    resolveThreadMetadataUpdateForNextTurn,
    resolveSendEnvMode,
-@@ -652,18 +655,12 @@ export default function ChatView(props: ChatViewProps) {
+@@ -652,18 +656,12 @@ export default function ChatView(props: ChatViewProps) {
    const composerRuntimeMode = useComposerDraftStore(
      (store) => store.getComposerDraft(composerDraftTarget)?.runtimeMode ?? null,
    );
@@ -356,7 +357,7 @@ index cfb24ef8..23600fb4 100644
    const composerHasAttachments = useComposerDraftStore((store) => {
      const draft = store.getComposerDraft(composerDraftTarget);
      return (draft?.images.length ?? 0) > 0 || (draft?.files.length ?? 0) > 0;
-@@ -682,6 +679,7 @@ export default function ChatView(props: ChatViewProps) {
+@@ -682,6 +680,7 @@ export default function ChatView(props: ChatViewProps) {
      return draft ? composerDraftHasUserContent({ ...draft, prompt: "" }) : false;
    });
    const setComposerDraftPrompt = useComposerDraftStore((store) => store.setPrompt);
@@ -364,7 +365,7 @@ index cfb24ef8..23600fb4 100644
    const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
    const composerImagesRef = useRef<ComposerImageAttachment[]>([]);
    const composerFilesRef = useRef<ComposerFileAttachment[]>([]);
-@@ -876,16 +874,20 @@ export default function ChatView(props: ChatViewProps) {
+@@ -876,16 +875,20 @@ export default function ChatView(props: ChatViewProps) {
    const draftInitialModelSelection =
      (draftFallback ? draftFallback.selection : draftDefaultModelSelection) ??
      NO_PROVIDER_MODEL_SELECTION;
@@ -387,7 +388,7 @@ index cfb24ef8..23600fb4 100644
          driver: draftInitialProvider?.driver ?? null,
          isBuiltInAssistant: draftInitialProvider?.isBuiltInAssistant,
          supportedRuntimeModes: draftInitialProvider?.supportedRuntimeModes,
-@@ -1368,10 +1370,15 @@ export default function ChatView(props: ChatViewProps) {
+@@ -1368,10 +1371,15 @@ export default function ChatView(props: ChatViewProps) {
      boundInstanceId: boundThreadInstanceId,
    });
    const composerModelSelectionApplies = draftModelSelectionApplies(
@@ -405,7 +406,7 @@ index cfb24ef8..23600fb4 100644
    const threadProvider =
      activeThread?.modelSelection.instanceId ??
      activeProjectDefaultModelSelection?.instanceId ??
-@@ -1445,20 +1452,69 @@ export default function ChatView(props: ChatViewProps) {
+@@ -1445,20 +1453,76 @@ export default function ChatView(props: ChatViewProps) {
      activeProject?.id ?? null,
    );
    const activeThreadModelInstanceId = activeThread?.modelSelection.instanceId;
@@ -437,16 +438,19 @@ index cfb24ef8..23600fb4 100644
    const activeProviderInstanceId = selectedProviderEntry?.instanceId ?? null;
    const activeProviderStatus = selectedProviderEntry?.snapshot ?? null;
 +  useEffect(() => {
-+    if (
-+      serverConfig === null ||
-+      threadHasStarted(activeThread) ||
-+      composerDraftModelState.modelSelectionExplicit ||
-+      composerDraftModelState.hasUserContent ||
-+      composerDraftModelState.recoveredTargetInstanceId !== null ||
-+      composerDraftModelState.activeProvider === null ||
-+      selectedProviderEntry === undefined ||
-+      composerDraftModelState.activeProvider === selectedProviderEntry.instanceId
-+    ) {
++    const shouldSyncImplicitProvider =
++      isLocalDraftThread &&
++      serverConfig !== null &&
++      !threadHasStarted(activeThread) &&
++      !composerDraftModelState.modelSelectionExplicit &&
++      composerDraftModelState.recoveredTargetInstanceId === null &&
++      selectedProviderEntry !== undefined &&
++      composerDraftModelState.activeProvider !== selectedProviderEntry.instanceId &&
++      (composerDraftModelState.activeProvider === null
++        ? composerDraftModelState.hasUserContent ||
++          isProviderInstancePickerReady(selectedProviderEntry)
++        : !composerDraftModelState.hasUserContent);
++    if (!shouldSyncImplicitProvider) {
 +      return;
 +    }
 +    const existingSelection =
@@ -456,7 +460,9 @@ index cfb24ef8..23600fb4 100644
 +      (selectedProviderEntry.models.length === 0 ||
 +        selectedProviderEntry.models.some((candidate) => candidate.slug === existingSelection.model))
 +        ? existingSelection.model
-+        : getDefaultProviderInstanceModel(providerStatuses, selectedProviderEntry.instanceId);
++        : activeProjectDefaultModelSelection?.instanceId === selectedProviderEntry.instanceId
++          ? activeProjectDefaultModelSelection.model
++          : getDefaultProviderInstanceModel(providerStatuses, selectedProviderEntry.instanceId);
 +    if (!fallbackModel) {
 +      return;
 +    }
@@ -471,6 +477,7 @@ index cfb24ef8..23600fb4 100644
 +      { replaceOptions: true },
 +    );
 +  }, [
++    activeProjectDefaultModelSelection,
 +    activeThread,
 +    composerDraftModelState.activeProvider,
 +    composerDraftModelState.hasUserContent,
@@ -478,6 +485,7 @@ index cfb24ef8..23600fb4 100644
 +    composerDraftModelState.modelSelectionExplicit,
 +    composerDraftModelState.recoveredTargetInstanceId,
 +    composerDraftTarget,
++    isLocalDraftThread,
 +    providerStatuses,
 +    selectedProviderEntry,
 +    serverConfig,
@@ -486,7 +494,7 @@ index cfb24ef8..23600fb4 100644
    const configuredDefaultRuntimeMode = resolveProjectSettings(
      settings,
      activeThread?.projectId ?? null,
-@@ -1526,11 +1582,12 @@ export default function ChatView(props: ChatViewProps) {
+@@ -1526,11 +1590,12 @@ export default function ChatView(props: ChatViewProps) {
      resolveDefaultRuntimeModeForAgent({
        configuredDefault: configuredDefaultRuntimeMode,
        instanceId:
