@@ -11,6 +11,8 @@ import { hasCompanyAccess } from "./companyBadge";
 export interface CompanyInvitationAnchor {
   readonly x: number;
   readonly y: number;
+  readonly viewportX?: number | undefined;
+  readonly viewportY?: number | undefined;
 }
 
 export type CompanyInvitationClaimState =
@@ -25,6 +27,8 @@ export type CompanyInvitationClaimState =
       readonly phase: "handoff";
       readonly triggerId: number;
       readonly anchor: CompanyInvitationAnchor | null;
+      readonly startY: number;
+      readonly durationMs: number;
     }
   | {
       readonly phase: "error";
@@ -62,8 +66,37 @@ export interface CompanyInvitationClaimController {
 }
 
 const SLOW_STATUS_MS = 160;
+const VERIFY_LIFT_DURATION_MS = 200;
+const VERIFY_LIFT_FROM_Y = 2;
+const VERIFY_LIFT_TO_Y = -44;
 const HANDOFF_CLEANUP_MS = 240;
+const FAST_HANDOFF_CLEANUP_MS = 300;
 const SENSITIVE_PATH_PATTERN = /(?:\/Users\/|\/home\/|\/private\/|\/var\/|\/tmp\/|[A-Za-z]:\\)/;
+
+function computeCurrentLiftY(elapsedMs: number): number {
+  const progress = Math.max(0, Math.min(1, elapsedMs / VERIFY_LIFT_DURATION_MS));
+  const eased = 1 - (1 - progress) ** 3;
+  return VERIFY_LIFT_FROM_Y + (VERIFY_LIFT_TO_Y - VERIFY_LIFT_FROM_Y) * eased;
+}
+
+function clampViewportAnchor(
+  containerRect: DOMRect,
+  x: number,
+  y: number,
+): CompanyInvitationAnchor {
+  const rawViewportX = containerRect.left + x;
+  const rawViewportY = containerRect.top + y;
+  const maxViewportX =
+    typeof window !== "undefined" ? Math.max(12, window.innerWidth - 148) : rawViewportX;
+  const maxViewportY =
+    typeof window !== "undefined" ? Math.max(12, window.innerHeight - 36) : rawViewportY;
+  return {
+    x,
+    y,
+    viewportX: Math.max(12, Math.min(rawViewportX, maxViewportX)),
+    viewportY: Math.max(12, Math.min(rawViewportY, maxViewportY)),
+  };
+}
 
 function prefersReducedMotion(): boolean {
   return (
@@ -113,10 +146,9 @@ export function measureTextareaCaretAnchor(
     containerRect.top +
     paddingTop +
     Math.max(0, (lines.length - 1) * lineHeight - textarea.scrollTop);
-  return {
-    x: Math.max(12, Math.min(rawX, Math.max(12, containerRect.width - 148))),
-    y: Math.max(8, Math.min(rawY, Math.max(8, containerRect.height - 28))),
-  };
+  const x = Math.max(12, Math.min(rawX, Math.max(12, containerRect.width - 148)));
+  const y = Math.max(8, Math.min(rawY, Math.max(8, containerRect.height - 28)));
+  return clampViewportAnchor(containerRect, x, y);
 }
 
 export function measureSelectionCaretAnchor(
@@ -138,13 +170,18 @@ export function measureSelectionCaretAnchor(
       caretRect.top >= containerRect.top - 8 &&
       caretRect.top <= containerRect.bottom + 8
     ) {
-      return {
-        x: Math.max(12, Math.min(caretRect.left - containerRect.left, Math.max(12, containerRect.width - 148))),
-        y: Math.max(8, Math.min(caretRect.top - containerRect.top, Math.max(8, containerRect.height - 28))),
-      };
+      const x = Math.max(
+        12,
+        Math.min(caretRect.left - containerRect.left, Math.max(12, containerRect.width - 148)),
+      );
+      const y = Math.max(
+        8,
+        Math.min(caretRect.top - containerRect.top, Math.max(8, containerRect.height - 28)),
+      );
+      return clampViewportAnchor(containerRect, x, y);
     }
   }
-  return { x: 14, y: 12 };
+  return clampViewportAnchor(containerRect, 14, 12);
 }
 
 export function useCompanyInvitationClaim(
@@ -159,6 +196,7 @@ export function useCompanyInvitationClaim(
   const mountedRef = useRef(true);
   const enabledRef = useRef(enabled);
   const blockedRef = useRef(blocked);
+  const prevBlockedRef = useRef(blocked);
   const isEnRef = useRef(isEn);
   const stateRef = useRef<CompanyInvitationClaimState>(state);
   const epochRef = useRef(0);
@@ -255,10 +293,19 @@ export function useCompanyInvitationClaim(
   }, [enabled, cancel]);
 
   useEffect(() => {
+    const wasBlocked = prevBlockedRef.current;
+    prevBlockedRef.current = blocked;
     if (blocked && stateRef.current.phase === "verifying") {
       cancel({ restoreFocus: false, announce: false });
+      return;
     }
-  }, [blocked, cancel]);
+    if (wasBlocked && !blocked && stateRef.current.phase === "handoff") {
+      clearTimers();
+      const idle: CompanyInvitationClaimState = { phase: "idle" };
+      stateRef.current = idle;
+      setState(idle);
+    }
+  }, [blocked, cancel, clearTimers]);
 
   const submit = useCallback(
     (
@@ -286,6 +333,8 @@ export function useCompanyInvitationClaim(
       const anchor = submitOptions?.anchor ?? lastAnchorRef.current;
       lastAnchorRef.current = anchor ?? null;
       triggerElRef.current = submitOptions?.triggerEl ?? null;
+      const startedAt =
+        typeof performance !== "undefined" ? performance.now() : Date.now();
 
       const reduced = prefersReducedMotion();
       const verifyingState: CompanyInvitationClaimState = {
@@ -350,10 +399,17 @@ export function useCompanyInvitationClaim(
             stateRef.current = idle;
             setState(idle);
           } else {
+            const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+            const elapsedMs = Math.max(0, now - startedAt);
+            const startY = computeCurrentLiftY(elapsedMs);
+            const durationMs =
+              startY > -20 ? FAST_HANDOFF_CLEANUP_MS : HANDOFF_CLEANUP_MS;
             const handoffState: CompanyInvitationClaimState = {
               phase: "handoff",
               triggerId: myTriggerId,
               anchor: anchor ?? null,
+              startY,
+              durationMs,
             };
             stateRef.current = handoffState;
             setState(handoffState);
@@ -365,7 +421,7 @@ export function useCompanyInvitationClaim(
                 stateRef.current = idle;
                 setState(idle);
               }
-            }, HANDOFF_CLEANUP_MS);
+            }, durationMs);
           }
 
           onSuccessRef.current(result.state, targetTrigger);

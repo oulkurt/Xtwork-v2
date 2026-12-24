@@ -3486,3 +3486,119 @@ it("tracks pointer gaze on shared plush eyes layer, settles to idle, and recente
   await expect.poll(() => eyesLayer!.style.transform).toBe("");
   await page.viewport(1280, 900);
 });
+
+it("keeps masked handoff visible from caret position on fast 0ms responses, continues seamlessly on slow responses, and respects reduced motion", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  let claimDelayMs = 0;
+  let eligible = false;
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/channels/state")) {
+        return jsonResponse(makeEmptyChannelsState(eligible));
+      }
+      if (url.endsWith("/api/xtwork/channels/company/claim")) {
+        if (claimDelayMs > 0) {
+          await new Promise((resolve) => window.setTimeout(resolve, claimDelayMs));
+        }
+        eligible = true;
+        return jsonResponse({
+          accepted: true,
+          companyAccess: { eligible: true, revision: 1 },
+          state: makeEmptyChannelsState(true),
+        });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  const onboardingDraftId = resolveOnboardingDraftId({
+    mode: "initial",
+    environmentId: EnvironmentId.make("local"),
+  });
+
+  await using _screen = await render(
+    <ToastProvider>
+      <XtworkOnboardingScreen
+        mode="initial"
+        draftId={onboardingDraftId}
+        chiefDraft={{ name: "小瞳", avatar: "", role: "总主管", defaultProjectId: "" }}
+        submitting={false}
+        onOpenCustomize={() => undefined}
+        onOpenLegacyImport={() => undefined}
+        onSendDraft={() => undefined}
+        onPrimaryAction={() => undefined}
+      />
+    </ToastProvider>,
+    { router: "/" },
+  );
+
+  const inputEl = page.getByTestId("onboarding-composer-input").element() as HTMLTextAreaElement;
+  await page.getByTestId("onboarding-composer-input").fill("保留原文");
+  const fastPaste = new DataTransfer();
+  fastPaste.setData("text/plain", COMPANY_INVITATION);
+  inputEl.dispatchEvent(
+    new ClipboardEvent("paste", { clipboardData: fastPaste, bubbles: true, cancelable: true }),
+  );
+
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  const fastFeedback = page.getByTestId("invitation-claim-feedback").element() as HTMLElement;
+  expect(fastFeedback.getAttribute("data-phase")).toBe("handoff");
+  expect(fastFeedback.getAttribute("data-portal")).toBe("true");
+  expect(fastFeedback.parentElement).toBe(document.body);
+  expect(fastFeedback.closest(".xt-onb-bubble")).toBeNull();
+  const fastFromY = Number.parseInt(fastFeedback.style.getPropertyValue("--xt-inv-handoff-from-y"), 10);
+  expect(fastFromY).toBeGreaterThan(-15);
+  expect(fastFromY).toBeLessThanOrEqual(2);
+  const fastComputed = window.getComputedStyle(fastFeedback);
+  expect(fastComputed.position).toBe("fixed");
+  expect(fastComputed.pointerEvents).toBe("none");
+  expect(document.body.textContent ?? "").not.toContain(COMPANY_INVITATION);
+  expect(inputEl.value).toBe("保留原文");
+
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
+  await expect.element(page.getByTestId("invitation-claim-feedback")).not.toBeInTheDocument();
+
+  eligible = false;
+  claimDelayMs = 220;
+  const slowPaste = new DataTransfer();
+  slowPaste.setData("text/plain", COMPANY_INVITATION);
+  inputEl.dispatchEvent(
+    new ClipboardEvent("paste", { clipboardData: slowPaste, bubbles: true, cancelable: true }),
+  );
+  await expect.element(page.getByTestId("invitation-claim-feedback")).toBeVisible();
+  expect(
+    page.getByTestId("invitation-claim-feedback").element().getAttribute("data-portal"),
+  ).toBe("false");
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  const slowFeedback = page.getByTestId("invitation-claim-feedback").element() as HTMLElement;
+  expect(slowFeedback.getAttribute("data-phase")).toBe("handoff");
+  expect(slowFeedback.getAttribute("data-portal")).toBe("true");
+  expect(slowFeedback.style.getPropertyValue("--xt-inv-handoff-from-y")).toBe("-44px");
+  await expect.element(page.getByTestId("invitation-claim-feedback")).not.toBeInTheDocument();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
+
+  eligible = false;
+  claimDelayMs = 0;
+  const originalMatchMedia = window.matchMedia.bind(window);
+  vi.spyOn(window, "matchMedia").mockImplementation((query: string) => {
+    const result = originalMatchMedia(query);
+    if (query === "(prefers-reduced-motion: reduce)") {
+      return { ...result, matches: true, media: query } as MediaQueryList;
+    }
+    return result;
+  });
+  const reducedPaste = new DataTransfer();
+  reducedPaste.setData("text/plain", COMPANY_INVITATION);
+  inputEl.dispatchEvent(
+    new ClipboardEvent("paste", { clipboardData: reducedPaste, bubbles: true, cancelable: true }),
+  );
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  expect(page.getByTestId("invitation-claim-feedback").query()).toBeNull();
+});

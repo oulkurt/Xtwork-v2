@@ -1,6 +1,9 @@
 .xt-inv-stage {
   --xt-inv-x: 24px;
   --xt-inv-y: 18px;
+  --xt-inv-handoff-from-y: -44px;
+  --xt-inv-handoff-mid-y: -65px;
+  --xt-inv-handoff-dur: 240ms;
   --xt-inv-card-accent: #a4232e;
   position: absolute;
   left: var(--xt-inv-x);
@@ -8,6 +11,12 @@
   z-index: 16;
   max-width: calc(100% - 24px);
   pointer-events: none;
+}
+
+.xt-inv-stage[data-portal="true"] {
+  position: fixed;
+  z-index: 60;
+  max-width: calc(100vw - 24px);
 }
 
 .xt-inv-token {
@@ -209,7 +218,8 @@
   }
 
   .xt-inv-stage[data-phase="handoff"] .xt-inv-token {
-    animation: xt-inv-card-morph 240ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) both;
+    animation: xt-inv-card-morph var(--xt-inv-handoff-dur, 240ms)
+      var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) both;
   }
 
   @keyframes xt-inv-caret-lift {
@@ -225,16 +235,17 @@
 
   @keyframes xt-inv-card-morph {
     0% {
-      opacity: 1;
-      transform: translate3d(0, -44px, 0) scale(1) rotate(0deg);
+      opacity: 0.96;
+      transform: translate3d(0, var(--xt-inv-handoff-from-y, -44px), 0) scale(0.98) rotate(0deg);
     }
     45% {
-      opacity: 0.96;
-      transform: translate3d(0, -64px, 0) scale(1.04, 1.24) rotate(-3deg);
+      opacity: 1;
+      transform: translate3d(0, var(--xt-inv-handoff-mid-y, -65px), 0) scale(1.04, 1.2)
+        rotate(-3deg);
     }
     100% {
       opacity: 0;
-      transform: translate3d(0, -86px, 0) scale(0.96, 1.38) rotate(-5deg);
+      transform: translate3d(0, -86px, 0) scale(0.96, 1.36) rotate(-5deg);
     }
   }
 
