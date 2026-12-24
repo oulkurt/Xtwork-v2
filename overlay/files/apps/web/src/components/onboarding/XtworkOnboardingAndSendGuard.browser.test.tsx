@@ -479,7 +479,7 @@ it("supports frame-0 typing, IME guard, tail retract on error/input, one-way qui
   await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
   await expect
     .poll(() => document.activeElement?.getAttribute("data-testid"))
-    .toBe("chief-onboarding-connect-btn");
+    .toBe("onboarding-composer-input");
   await expect.element(page.getByTestId("chief-onboarding-persona-name")).toHaveTextContent("小星");
 
   await page.getByTestId("chief-onboarding-submit").click();
@@ -1120,6 +1120,18 @@ it("shows WeCom badge only after explicit company choice and returns focus to co
     await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue("我还A没说完");
 
     await page.getByTestId("chief-onboarding-connect-btn").click();
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
+    await expect
+      .poll(() => document.activeElement?.getAttribute("data-testid"))
+      .toBe("onboarding-composer-input");
+    await userEvent.keyboard("!");
+    await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue("我还A!没说完");
+
+    await page.getByTestId("onboarding-composer-input").fill("");
+    (page.getByTestId("chief-onboarding-connect-btn").element() as HTMLElement).focus();
+    await userEvent.keyboard("{Enter}");
     await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
     await userEvent.keyboard("{Escape}");
     await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
@@ -2887,7 +2899,11 @@ it("configures personal API channels in place on the welcome screen, preserves d
   await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
   await expect
     .poll(() => document.activeElement?.getAttribute("data-testid"))
-    .toBe("chief-onboarding-connect-btn");
+    .toBe("onboarding-composer-input");
+  await page.getByTestId("chief-onboarding-customize-btn").click();
+  await expect.element(page.getByTestId("chief-personalize-dialog")).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByTestId("chief-personalize-dialog")).not.toBeInTheDocument();
 
   await page.getByTestId("chief-onboarding-connect-btn").click();
   await page.getByTestId("onboarding-choose-api-btn").click();

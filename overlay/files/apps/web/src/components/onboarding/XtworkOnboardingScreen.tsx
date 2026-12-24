@@ -876,6 +876,7 @@ export function XtworkOnboardingScreen({
     <div
       data-testid={mode === "initial" ? "chief-navigator-onboarding" : "reopened-onboarding-view"}
       data-mode={mode}
+      data-connect-open={connectOpen ? "true" : "false"}
       data-macos-desktop={mode === "initial" && isMacosDesktop && !windowFullscreen ? "true" : "false"}
       className="xt-onb-shell"
       onKeyDownCapture={(event) => {
@@ -1379,6 +1380,8 @@ export function XtworkOnboardingScreen({
         channelsLoaded={modelStore.loaded}
         channelsLoading={modelStore.loading}
         channelsLoadError={modelStore.loadError}
+        stageMode={mode}
+        preferComposerFocusOnCancel={prompt.trim().length > 0}
         providerEntries={providerEntries}
         selectedModelKey={resolvedModels.selectedOption?.key ?? null}
         initialStep={connectInitialStep}

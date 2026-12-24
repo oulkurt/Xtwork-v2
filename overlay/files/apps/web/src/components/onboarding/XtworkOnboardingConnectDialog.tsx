@@ -1,3 +1,5 @@
+import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
+import { useRender } from "@base-ui/react/use-render";
 import type { ModelSelection } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
 import {
@@ -9,8 +11,10 @@ import {
   KeyRoundIcon,
   Loader2Icon,
   RefreshCwIcon,
+  XIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
+import { cn } from "../../lib/utils";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { XtworkCompanyBadge } from "../chat/XtworkCompanyBadge";
 import { useNavigatorLang } from "../leader/leaderTypes";
@@ -33,14 +37,19 @@ import {
 import { Button } from "../ui/button";
 import {
   Dialog,
+  DialogBackdrop,
   DialogClose,
   DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogPanel,
-  DialogPopup,
+  DialogPortal,
   DialogTitle,
+  DialogViewport,
+  renderRetainedPopup,
+  useDialogActionInitialFocus,
 } from "../ui/dialog";
+import { DIALOG_POPUP_CLASS } from "../ui/dialog-styles";
 import {
   applyModelChannelsState,
   readModelChannelsStoreSnapshot,
@@ -109,6 +118,8 @@ export interface XtworkOnboardingConnectDialogProps {
   readonly channelsLoaded: boolean;
   readonly channelsLoading: boolean;
   readonly channelsLoadError: string | null;
+  readonly stageMode?: "initial" | "reopened" | undefined;
+  readonly preferComposerFocusOnCancel?: boolean | undefined;
   readonly providerEntries?: ReadonlyArray<ProviderInstanceEntry> | undefined;
   readonly selectedModelKey?: string | null | undefined;
   readonly initialStep?: "choose" | "company" | "personal" | undefined;
@@ -134,6 +145,8 @@ export function XtworkOnboardingConnectDialog({
   channelsLoaded,
   channelsLoading,
   channelsLoadError,
+  stageMode = "initial",
+  preferComposerFocusOnCancel = false,
   providerEntries = EMPTY_PROVIDER_ENTRIES,
   selectedModelKey = null,
   initialStep = "choose",
@@ -496,17 +509,34 @@ export function XtworkOnboardingConnectDialog({
             : "连好后，你再决定何时发送。";
 
   const channelsReady = channelsLoaded && channelsState !== null && channelsLoadError === null;
+  const { popupRef, initialFocus } = useDialogActionInitialFocus();
 
-  return (
-    <Dialog open={open} onOpenChange={handleDialogOpenChange}>
-      <DialogPopup
+  const popup = useRender({
+    ref: popupRef,
+    render: (
+      <DialogPrimitive.Popup
         data-testid="onboarding-connect-dialog"
-        className="flex max-h-[calc(100dvh-2rem)] w-[calc(100%-1.5rem)] max-w-lg flex-col overflow-hidden"
-        showCloseButton
+        data-slot="dialog-popup"
+        data-stage-mode={stageMode}
+        className={cn(
+          DIALOG_POPUP_CLASS,
+          "row-start-2 flex flex-col overflow-hidden text-popover-foreground xt-onb-connect-popup",
+        )}
+        initialFocus={initialFocus}
+        render={renderRetainedPopup}
         onKeyDownCapture={preventRepeatedEnterActivation}
         finalFocus={() => {
+          const active = document.activeElement;
+          if (
+            active instanceof HTMLElement &&
+            active !== document.body &&
+            active !== document.documentElement &&
+            !active.closest('[data-testid="onboarding-connect-dialog"]')
+          ) {
+            return false;
+          }
           const reason = closeReasonRef.current;
-          if (reason === "synced") {
+          if (reason === "synced" || preferComposerFocusOnCancel) {
             const target = postSyncFocusRef?.current;
             if (target?.isConnected) return target;
           }
@@ -948,7 +978,31 @@ export function XtworkOnboardingConnectDialog({
             />
           )}
         </DialogFooter>
-      </DialogPopup>
+        <DialogPrimitive.Close
+          aria-label={isEn ? "Close" : "关闭"}
+          className="absolute end-2 top-2"
+          render={<Button size="icon" variant="ghost" />}
+        >
+          <XIcon />
+        </DialogPrimitive.Close>
+      </DialogPrimitive.Popup>
+    ),
+  });
+
+  return (
+    <Dialog open={open} onOpenChange={handleDialogOpenChange}>
+      <DialogPortal>
+        <DialogBackdrop
+          data-stage-mode={stageMode}
+          className="xt-onb-connect-backdrop"
+        />
+        <DialogViewport
+          data-stage-mode={stageMode}
+          className="xt-onb-connect-viewport"
+        >
+          {popup}
+        </DialogViewport>
+      </DialogPortal>
     </Dialog>
   );
 }
