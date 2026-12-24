@@ -182,7 +182,6 @@ export function XtworkOnboardingScreen({
   onRetrySubmit,
   onOpenCustomize,
   onOpenLegacyImport,
-  onOpenChannels,
   onSendDraft,
   onPrimaryAction,
   textareaRef: externalTextareaRef,
@@ -215,7 +214,9 @@ export function XtworkOnboardingScreen({
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [a11yAnnouncement, setA11yAnnouncement] = useState("");
   const [connectOpen, setConnectOpen] = useState(false);
-  const [connectInitialStep, setConnectInitialStep] = useState<"choose" | "company">("choose");
+  const [connectInitialStep, setConnectInitialStep] = useState<"choose" | "company" | "personal">(
+    "choose",
+  );
   const [claimingInvitation, setClaimingInvitation] = useState(false);
   const [claimError, setClaimError] = useState<string | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
@@ -356,7 +357,7 @@ export function XtworkOnboardingScreen({
   }, []);
 
   const openConnectDialog = useCallback(
-    (triggerEl: HTMLElement | null, step: "choose" | "company" = "choose") => {
+    (triggerEl: HTMLElement | null, step: "choose" | "company" | "personal" = "choose") => {
       connectReturnFocusRef.current = triggerEl;
       setA11yAnnouncement("");
       setConnectInitialStep(step);
@@ -367,13 +368,9 @@ export function XtworkOnboardingScreen({
 
   const handleOpenModelSetup = useCallback(
     (triggerEl: HTMLElement | null) => {
-      if (companyEligible) {
-        openConnectDialog(triggerEl, "choose");
-        return;
-      }
-      onOpenChannels?.();
+      openConnectDialog(triggerEl, companyEligible ? "choose" : "personal");
     },
-    [companyEligible, onOpenChannels, openConnectDialog],
+    [companyEligible, openConnectDialog],
   );
 
   const handleClaimInvitation = useCallback(
@@ -1338,15 +1335,45 @@ export function XtworkOnboardingScreen({
         open={connectOpen}
         onOpenChange={(nextOpen) => {
           setConnectOpen(nextOpen);
-          if (!nextOpen) setConnectInitialStep("choose");
+          if (!nextOpen) setConnectInitialStep(companyEligible ? "choose" : "personal");
         }}
         chiefDraft={chiefDraft}
         companyEligible={companyEligible}
+        channelsState={validChannelsState}
+        channelsLoaded={modelStore.loaded}
+        channelsLoading={modelStore.loading}
+        channelsLoadError={modelStore.loadError}
+        providerEntries={providerEntries}
+        selectedModelKey={resolvedModels.selectedOption?.key ?? null}
         initialStep={connectInitialStep}
         modelStatusKind={modelStatus.kind}
         submitting={submitting}
         postSyncFocusRef={inputRef}
         cancelFocusRef={connectReturnFocusRef}
+        onChannelsUpdated={() => {
+          if (primaryEnvironmentId) {
+            void refreshProviderStatuses({
+              environmentId: primaryEnvironmentId,
+              input: { refreshModels: true },
+            });
+          }
+        }}
+        onSelectModel={(selection, displayLabel) => {
+          latchQuiet();
+          setSelectionPrompted(false);
+          useComposerDraftStore
+            .getState()
+            .setModelSelection(draftId, selection, { explicit: true });
+          setA11yAnnouncement(
+            displayLabel
+              ? isEn
+                ? `Selected ${displayLabel}. Your draft is unchanged.`
+                : `已选择 ${displayLabel}，当前草稿已保留。`
+              : isEn
+                ? "Model connected. Your draft is unchanged and ready to send."
+                : "个人模型已连接，当前草稿已保留，由你决定何时发送。",
+          );
+        }}
         onCompanyCompleted={() => {
           setA11yAnnouncement(
             isEn
@@ -1361,9 +1388,6 @@ export function XtworkOnboardingScreen({
               input: { refreshModels: true },
             });
           }
-        }}
-        onOpenChannels={() => {
-          onOpenChannels?.();
         }}
       />
     </div>

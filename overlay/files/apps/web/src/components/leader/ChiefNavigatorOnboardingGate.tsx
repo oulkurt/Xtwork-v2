@@ -19,7 +19,6 @@ import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { useScratchProject } from "../../hooks/useScratchProject";
 import { useProjects } from "../../state/entities";
 import { usePrimaryEnvironmentId } from "../../state/environments";
-import { setAppModalReturnTarget } from "../sidebar/mainAppLocation";
 import {
   CHIEF_ROLE_PRESETS,
   XtworkChiefPersonalizeDialog,
@@ -80,7 +79,6 @@ type PostOnboardingTarget =
       readonly modelSelection?: ModelSelection | null | undefined;
     }
   | { readonly kind: "chief"; readonly intent: "send"; readonly modelSelection: ModelSelection }
-  | { readonly kind: "channels" }
   | { readonly kind: "thread"; readonly threadId: string }
   | { readonly kind: "archived" };
 
@@ -92,7 +90,6 @@ function deferGateNotificationAfterReveal(action: () => void): void {
 type FailedOnboardingTarget =
   | { readonly kind: "chief"; readonly intent: "enter" }
   | { readonly kind: "chief"; readonly intent: "send" }
-  | { readonly kind: "channels" }
   | { readonly kind: "thread"; readonly threadId: string }
   | { readonly kind: "archived" };
 
@@ -108,9 +105,6 @@ function describePendingTarget(target: PostOnboardingTarget | null, isEn: boolea
       ? "Legacy chats are imported. Opening archived chats…"
       : "旧版对话已导入，正在打开已归档对话…";
   }
-  if (target.kind === "channels") {
-    return isEn ? "Opening personal channels…" : "正在前往个人渠道…";
-  }
   if (target.intent === "send") {
     return isEn ? "Preparing conversation to send…" : "正在进入对话并准备发送…";
   }
@@ -124,9 +118,6 @@ function describeRetryLabel(target: FailedOnboardingTarget | null, isEn: boolean
   }
   if (target.kind === "archived") {
     return isEn ? "Open archived chats again" : "重新打开已归档对话";
-  }
-  if (target.kind === "channels") {
-    return isEn ? "Retry opening channels" : "重试前往个人渠道";
   }
   if (target.intent === "send") {
     return isEn ? "Retry sending" : "重试发送";
@@ -149,11 +140,6 @@ function formatOnboardingTargetError(
     return isEn
       ? "Legacy chats are imported, but archived chats couldn't open yet. No need to re-import."
       : "旧版对话已导入，暂时未能打开已归档列表，无需重新导入。";
-  }
-  if (target.kind === "channels") {
-    return isEn
-      ? "Couldn't open personal channels yet. Your draft and settings are kept."
-      : "暂时未能打开个人渠道，输入内容与设置已保留。";
   }
   if (target.intent === "send") {
     return isEn
@@ -467,25 +453,14 @@ export function ChiefNavigatorOnboardingGate({
       const draftStagedForRecovery =
         preserved.kind === "staged-in-reopen" || preserved.kind === "kept-in-onboarding";
       if (target.kind !== "chief") {
-        if (target.kind === "channels" && preserved.kind === "chief" && threadId) {
-          const chiefRef = scopeThreadRef(options.targetEnvId, threadId as ThreadId);
-          const chiefHref = `/${encodeURIComponent(options.targetEnvId)}/${encodeURIComponent(threadId)}`;
-          setAppModalReturnTarget(
-            chiefHref,
-            { kind: "server", threadRef: chiefRef },
-            { focusComposerOnReturn: true },
-          );
-        }
         const navigated = await tryOnboardingNavigate(() =>
-          target.kind === "channels"
-            ? navigate({ to: "/settings/channels", replace: true })
-            : target.kind === "archived"
-              ? navigate({ to: "/settings/archived", replace: true })
-              : navigate({
-                  to: "/$environmentId/$threadId",
-                  params: { environmentId: options.targetEnvId, threadId: target.threadId },
-                  replace: true,
-                }),
+          target.kind === "archived"
+            ? navigate({ to: "/settings/archived", replace: true })
+            : navigate({
+                to: "/$environmentId/$threadId",
+                params: { environmentId: options.targetEnvId, threadId: target.threadId },
+                replace: true,
+              }),
         );
         clearOnboardingHandoffSend();
         options.onReadyToReveal?.();
@@ -806,9 +781,6 @@ export function ChiefNavigatorOnboardingGate({
         }
         onOpenCustomize={() => setCustomizeOpen(true)}
         onOpenLegacyImport={() => setLegacyImportOpen(true)}
-        onOpenChannels={() => {
-          void finalizeOnboarding({ kind: "channels" });
-        }}
         onSendDraft={(modelSelection) => {
           void finalizeOnboarding({ kind: "chief", intent: "send", modelSelection });
         }}

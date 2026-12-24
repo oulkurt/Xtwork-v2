@@ -3,7 +3,6 @@ import {
   AlertTriangleIcon,
   Building2Icon,
   CheckCircle2Icon,
-  CopyIcon,
   ExternalLinkIcon,
   GaugeIcon,
   KeyRoundIcon,
@@ -13,7 +12,6 @@ import {
   PencilIcon,
   PlusIcon,
   RefreshCwIcon,
-  SearchIcon,
   ShieldCheckIcon,
   SparklesIcon,
   Trash2Icon,
@@ -51,12 +49,19 @@ import {
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog";
-import { Input } from "../ui/input";
-import { QRCodeSvg } from "../ui/qr-code";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import "../xtwork/xtworkMotion.css";
+import {
+  formatProtocolBadge,
+  useChannelFormController,
+  XtworkChannelFormFields,
+} from "./XtworkChannelFormFields";
 import { ModelProviderIcon } from "./XtworkModelProviderIcon";
+import {
+  oauthProviderTitle,
+  useOAuthLoginController,
+  XtworkOAuthLoginPanel,
+} from "./XtworkOAuthLoginPanel";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 
 // ============================================================================
@@ -188,23 +193,6 @@ export interface ChannelPlanQuotaView {
   readonly error?: string;
 }
 
-function formatProtocolBadge(api: string): string {
-  switch (api) {
-    case "anthropic-messages":
-      return "Anthropic";
-    case "openai-completions":
-      return "OpenAI Chat";
-    case "openai-responses":
-      return "OpenAI Responses";
-    case "openai-codex-responses":
-      return "Codex OAuth";
-    case "google-generative-ai":
-      return "Gemini";
-    default:
-      return api;
-  }
-}
-
 function formatResetTime(ts?: number): string | undefined {
   if (!ts) return undefined;
   try {
@@ -217,22 +205,6 @@ function formatResetTime(ts?: number): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-interface ChannelFormDraft {
-  readonly mode: "create" | "edit";
-  readonly channelId?: string;
-  readonly hasCredentials: boolean;
-  readonly name: string;
-  readonly provider: string;
-  readonly baseUrl: string;
-  readonly apiKey: string;
-  readonly zhipuOrg: string;
-  readonly zhipuProject: string;
-  readonly enterpriseUrl: string;
-  readonly enabled: boolean;
-  readonly mixEnabled: boolean;
-  readonly models: ReadonlyArray<ChannelModelView>;
 }
 
 export function XtworkModelChannelsSettings() {
@@ -259,34 +231,11 @@ export function XtworkModelChannelsSettings() {
   const [deleteTarget, setDeleteTarget] = useState<RedactedChannelView | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
 
-  // Add/Edit channel dialog state
   const [formOpen, setFormOpen] = useState(false);
-  const [draft, setDraft] = useState<ChannelFormDraft | null>(null);
-  const [formSaving, setFormSaving] = useState(false);
-  const [formTesting, setFormTesting] = useState(false);
-  const [formFetching, setFormFetching] = useState(false);
-  const [formTestResult, setFormTestResult] = useState<ChannelTestResultView | null>(null);
-  const [formError, setFormError] = useState<string | null>(null);
-  const [modelSearch, setModelSearch] = useState("");
-  const [customModelId, setCustomModelId] = useState("");
-  const [formDiscardArmed, setFormDiscardArmed] = useState(false);
-  const initialDraftSnapshotRef = useRef<string | null>(null);
-
-  // OAuth subscription dialog state
   const [oauthDialogOpen, setOauthDialogOpen] = useState(false);
-  const [oauthProvider, setOauthProvider] = useState<OAuthProviderId>("openai-codex");
-  const [oauthTargetChannelId, setOauthTargetChannelId] = useState<string | undefined>(undefined);
-  const [oauthCodexMethod, setOauthCodexMethod] = useState<"browser" | "device_code">("browser");
-  const [oauthEnterpriseUrl, setOauthEnterpriseUrl] = useState("");
-  const [oauthSession, setOauthSession] = useState<OAuthLoginSessionView | null>(null);
-  const [oauthManualInput, setOauthManualInput] = useState("");
-  const [oauthStarting, setOauthStarting] = useState(false);
-  const [oauthError, setOauthError] = useState<string | null>(null);
-  const [copiedCode, setCopiedCode] = useState(false);
 
   const loadSeqRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
-  const formRequestEpochRef = useRef(0);
 
   const applyAuthoritativeState = useCallback((next: ModelChannelsStateView) => {
     loadSeqRef.current += 1;
@@ -384,37 +333,6 @@ export function XtworkModelChannelsSettings() {
     return () => window.clearInterval(timer);
   }, [companyEligible, companyPhase, loadState]);
 
-  // Poll while an OAuth subscription login session is in progress
-  useEffect(() => {
-    if (
-      !oauthSession ||
-      (oauthSession.phase !== "starting" &&
-        oauthSession.phase !== "awaiting_user" &&
-        oauthSession.phase !== "exchanging")
-    ) {
-      return;
-    }
-    const timer = window.setInterval(() => {
-      void (async () => {
-        try {
-          const res = await channelsApi<{ readonly session: OAuthLoginSessionView }>(
-            `oauth/status?sessionId=${encodeURIComponent(oauthSession.sessionId)}`,
-          );
-          setOauthSession(res.session);
-          if (res.session.phase === "succeeded") {
-            revealDesktopWindow();
-            await loadState(true);
-          } else if (res.session.phase === "failed") {
-            setOauthError(res.session.error ?? "OAuth 订阅登录失败，请重试。");
-          }
-        } catch {
-          // ignore transient poll hiccup
-        }
-      })();
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [oauthSession, loadState]);
-
   const catalogByType = useMemo(() => {
     const map = new Map<string, ProviderCapabilitySpecView>();
     for (const item of state?.catalog ?? []) {
@@ -427,6 +345,20 @@ export function XtworkModelChannelsSettings() {
     () => (state?.catalog ?? []).filter((spec) => spec.selectable && spec.category !== "company"),
     [state?.catalog],
   );
+
+  const channelForm = useChannelFormController({
+    catalogByType,
+    selectableProviders,
+    onSaved: (nextState) => {
+      applyAuthoritativeState(nextState);
+    },
+  });
+
+  const oauthLogin = useOAuthLoginController({
+    onSucceeded: async () => {
+      await loadState(true);
+    },
+  });
 
   const teamChannel = useMemo(
     () => (companyEligible ? (state?.channels.find((ch) => ch.isTeamChannel) ?? null) : null),
@@ -744,346 +676,46 @@ export function XtworkModelChannelsSettings() {
     }
   };
 
-  // ============================================================================
-  // Add / Edit Member Channel Form Dialog
-  // ============================================================================
-
   const openCreateDialog = (initialProvider = "anthropic") => {
-    formRequestEpochRef.current += 1;
-    setFormTesting(false);
-    setFormFetching(false);
-    const spec = catalogByType.get(initialProvider) ?? selectableProviders[0];
-    const providerType = spec?.type ?? initialProvider;
-    const nextDraft: ChannelFormDraft = {
-      mode: "create",
-      hasCredentials: false,
-      name: spec?.labelZh ?? "",
-      provider: providerType,
-      baseUrl: spec?.defaultBaseUrl ?? "",
-      apiKey: "",
-      zhipuOrg: "",
-      zhipuProject: "",
-      enterpriseUrl: "",
-      enabled: true,
-      mixEnabled: false,
-      models: (spec?.presetModels ?? []).map((m) => ({
-        id: m.id,
-        name: m.name,
-        enabled: m.enabled,
-        source: "preset",
-      })),
-    };
-    initialDraftSnapshotRef.current = JSON.stringify(nextDraft);
-    setDraft(nextDraft);
-    setFormTestResult(null);
-    setFormError(null);
-    setModelSearch("");
-    setCustomModelId("");
-    setFormDiscardArmed(false);
+    channelForm.openCreate(initialProvider);
     setFormOpen(true);
   };
 
   const openEditDialog = (channel: RedactedChannelView) => {
-    formRequestEpochRef.current += 1;
-    setFormTesting(false);
-    setFormFetching(false);
-    const nextDraft: ChannelFormDraft = {
-      mode: "edit",
-      channelId: channel.id,
-      hasCredentials: channel.hasCredentials,
-      name: channel.name,
-      provider: channel.provider,
-      baseUrl: channel.baseUrl,
-      apiKey: "",
-      zhipuOrg: "",
-      zhipuProject: "",
-      enterpriseUrl: channel.enterpriseUrl ?? "",
-      enabled: channel.enabled,
-      mixEnabled: channel.mixEnabled,
-      models: channel.models.map((m) => ({ ...m })),
-    };
-    initialDraftSnapshotRef.current = JSON.stringify(nextDraft);
-    setDraft(nextDraft);
-    setFormTestResult(null);
-    setFormError(null);
-    setModelSearch("");
-    setCustomModelId("");
-    setFormDiscardArmed(false);
+    channelForm.openEdit(channel);
     setFormOpen(true);
   };
 
-  const isFormDirty = () =>
-    draft !== null &&
-    initialDraftSnapshotRef.current !== null &&
-    JSON.stringify(draft) !== initialDraftSnapshotRef.current;
-
   const resetFormDialog = () => {
-    formRequestEpochRef.current += 1;
-    setFormTesting(false);
-    setFormFetching(false);
-    setFormTestResult(null);
-    setFormError(null);
+    channelForm.reset();
     setFormOpen(false);
-    setDraft(null);
-    setFormDiscardArmed(false);
-    initialDraftSnapshotRef.current = null;
   };
 
   const requestCloseForm = () => {
     if (!formOpen) return;
-    if (formDiscardArmed || !isFormDirty()) {
+    if (channelForm.discardArmed || !channelForm.isDirty()) {
       resetFormDialog();
       return;
     }
-    setFormDiscardArmed(true);
-  };
-
-  const handleDraftProviderChange = (nextProvider: string) => {
-    if (!draft) return;
-    formRequestEpochRef.current += 1;
-    setFormTesting(false);
-    setFormFetching(false);
-    const spec = catalogByType.get(nextProvider);
-    const prevSpec = catalogByType.get(draft.provider);
-    const shouldReplaceName = !draft.name.trim() || draft.name === prevSpec?.labelZh;
-    setDraft({
-      ...draft,
-      provider: nextProvider,
-      name: shouldReplaceName ? (spec?.labelZh ?? nextProvider) : draft.name,
-      baseUrl: spec?.defaultBaseUrl ?? "",
-      models: (spec?.presetModels ?? []).map((m) => ({
-        id: m.id,
-        name: m.name,
-        enabled: m.enabled,
-        source: "preset",
-      })),
-    });
-    setFormTestResult(null);
-    setFormError(null);
-  };
-
-  const buildCredentialPayload = (d: ChannelFormDraft) => {
-    if (d.provider === "zhipu-coding-team") {
-      if (!d.apiKey.trim()) return {};
-      return {
-        zhipuTeam: {
-          apiKey: d.apiKey.trim(),
-          ...(d.zhipuOrg.trim() ? { organization: d.zhipuOrg.trim() } : {}),
-          ...(d.zhipuProject.trim() ? { project: d.zhipuProject.trim() } : {}),
-        },
-      };
-    }
-    return d.apiKey.trim() ? { apiKey: d.apiKey.trim() } : {};
-  };
-
-  const handleFormTestConnection = async () => {
-    if (!draft || formTesting) return;
-    const epoch = formRequestEpochRef.current;
-    setFormTesting(true);
-    setFormTestResult(null);
-    setFormError(null);
-    try {
-      const res = await channelsApi<ChannelTestResultView>("test", {
-        method: "POST",
-        body: {
-          ...(draft.channelId ? { channelId: draft.channelId } : {}),
-          provider: draft.provider,
-          baseUrl: draft.baseUrl,
-          models: draft.models,
-          ...buildCredentialPayload(draft),
-        },
-      });
-      if (formRequestEpochRef.current !== epoch) return;
-      setFormTestResult(res);
-    } catch (error) {
-      if (formRequestEpochRef.current !== epoch) return;
-      setFormTestResult({
-        success: false,
-        message: error instanceof Error ? error.message : "连接测试失败",
-      });
-    } finally {
-      if (formRequestEpochRef.current === epoch) {
-        setFormTesting(false);
-      }
-    }
-  };
-
-  const handleFormFetchModels = async () => {
-    if (!draft || formFetching) return;
-    const epoch = formRequestEpochRef.current;
-    setFormFetching(true);
-    setFormError(null);
-    try {
-      const res = await channelsApi<{
-        readonly success: boolean;
-        readonly message: string;
-        readonly models: ReadonlyArray<ChannelModelView>;
-      }>("fetch-models", {
-        method: "POST",
-        body: {
-          ...(draft.channelId ? { channelId: draft.channelId } : {}),
-          provider: draft.provider,
-          baseUrl: draft.baseUrl,
-          ...buildCredentialPayload(draft),
-        },
-      });
-      if (formRequestEpochRef.current !== epoch) return;
-      if (!res.success) {
-        setFormError(res.message);
-        return;
-      }
-      setDraft((current) => {
-        if (!current) return current;
-        const existingEnabled = new Map(current.models.map((m) => [m.id, m.enabled]));
-        const merged: ChannelModelView[] = res.models.map((m, idx) => ({
-          ...m,
-          enabled: existingEnabled.has(m.id)
-            ? Boolean(existingEnabled.get(m.id))
-            : m.enabled || (existingEnabled.size === 0 && idx === 0),
-        }));
-        for (const m of current.models) {
-          if (m.source === "manual" && !merged.some((item) => item.id === m.id)) {
-            merged.push(m);
-          }
-        }
-        return { ...current, models: merged };
-      });
-      setFormTestResult({ success: true, message: res.message });
-    } catch (error) {
-      if (formRequestEpochRef.current !== epoch) return;
-      setFormError(error instanceof Error ? error.message : "拉取模型列表失败");
-    } finally {
-      if (formRequestEpochRef.current === epoch) {
-        setFormFetching(false);
-      }
-    }
-  };
-
-  const handleAddCustomModel = () => {
-    if (!draft) return;
-    const id = customModelId.trim();
-    if (!id) return;
-    if (draft.models.some((m) => m.id.toLowerCase() === id.toLowerCase())) {
-      setCustomModelId("");
-      return;
-    }
-    setDraft({
-      ...draft,
-      models: [{ id, name: id, enabled: true, source: "manual" }, ...draft.models],
-    });
-    setCustomModelId("");
+    channelForm.setDiscardArmed(true);
   };
 
   const handleSaveForm = async () => {
-    if (!draft) return;
-    setFormSaving(true);
-    setFormError(null);
-    try {
-      const payload = {
-        ...(draft.channelId ? { id: draft.channelId } : {}),
-        name: draft.name.trim(),
-        provider: draft.provider,
-        baseUrl: draft.baseUrl.trim(),
-        enabled: draft.enabled,
-        mixEnabled: draft.mixEnabled,
-        models: draft.models,
-        ...(draft.enterpriseUrl.trim() ? { enterpriseUrl: draft.enterpriseUrl.trim() } : {}),
-        ...buildCredentialPayload(draft),
-      };
-      const res = await channelsApi<{ readonly state: ModelChannelsStateView }>(
-        draft.mode === "create" ? "create" : "update",
-        { method: "POST", body: payload },
-      );
-      applyAuthoritativeState(res.state);
+    const result = await channelForm.handleSave();
+    if (result.saved) {
       resetFormDialog();
-    } catch (error) {
-      setFormError(error instanceof Error ? error.message : "保存渠道失败");
     }
-    setFormSaving(false);
   };
 
-  // ============================================================================
-  // OAuth Subscription Login Dialog Actions
-  // ============================================================================
-
   const openOAuthDialog = (provider: OAuthProviderId, channel?: RedactedChannelView) => {
-    setOauthProvider(provider);
-    setOauthTargetChannelId(channel?.id);
-    setOauthEnterpriseUrl(channel?.enterpriseUrl ?? "");
-    setOauthCodexMethod("browser");
-    setOauthSession(null);
-    setOauthManualInput("");
-    setOauthError(null);
-    setCopiedCode(false);
+    oauthLogin.prepare(provider, channel);
     setOauthDialogOpen(true);
   };
 
-  const handleStartOAuthSession = async () => {
-    setOauthStarting(true);
-    setOauthError(null);
-    try {
-      const res = await channelsApi<{ readonly session: OAuthLoginSessionView }>("oauth/start", {
-        method: "POST",
-        body: {
-          provider: oauthProvider,
-          ...(oauthTargetChannelId ? { channelId: oauthTargetChannelId } : {}),
-          ...(oauthProvider === "openai-codex" ? { method: oauthCodexMethod } : {}),
-          ...(oauthProvider === "github-copilot" && oauthEnterpriseUrl.trim()
-            ? { enterpriseUrl: oauthEnterpriseUrl.trim() }
-            : {}),
-        },
-      });
-      setOauthSession(res.session);
-      if (res.session.authUrl) {
-        openExternalUrl(res.session.authUrl);
-      }
-    } catch (error) {
-      setOauthError(error instanceof Error ? error.message : "启动 OAuth 订阅登录失败");
-    }
-    setOauthStarting(false);
-  };
-
-  const handleSubmitOAuthManualCallback = async () => {
-    if (!oauthSession || !oauthManualInput.trim()) return;
-    setOauthError(null);
-    try {
-      await channelsApi("oauth/submit-callback", {
-        method: "POST",
-        body: { sessionId: oauthSession.sessionId, input: oauthManualInput.trim() },
-      });
-      setOauthManualInput("");
-    } catch (error) {
-      setOauthError(error instanceof Error ? error.message : "提交手动回调失败");
-    }
-  };
-
   const handleCancelOAuthSession = async () => {
-    if (oauthSession) {
-      await channelsApi("oauth/cancel", {
-        method: "POST",
-        body: { sessionId: oauthSession.sessionId },
-      }).catch(() => undefined);
-    }
-    setOauthSession(null);
+    await oauthLogin.cancelSession();
     setOauthDialogOpen(false);
   };
-
-  const handleCopyUserCode = (code: string) => {
-    void navigator.clipboard?.writeText(code).catch(() => undefined);
-    setCopiedCode(true);
-    window.setTimeout(() => setCopiedCode(false), 1800);
-  };
-
-  const draftSpec = draft ? catalogByType.get(draft.provider) : undefined;
-  const draftIsOAuth = draftSpec?.category === "oauth";
-  const filteredDraftModels = useMemo(() => {
-    if (!draft) return [];
-    const q = modelSearch.trim().toLowerCase();
-    if (!q) return draft.models;
-    return draft.models.filter(
-      (m) => m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q),
-    );
-  }, [draft, modelSearch]);
 
   const teamTotalModels = teamChannel?.models.length ?? 0;
   const teamEnabledModels = teamChannel?.models.filter((m) => m.enabled).length ?? 0;
@@ -1693,9 +1325,6 @@ export function XtworkModelChannelsSettings() {
         </AlertDialogPopup>
       </AlertDialog>
 
-      {/* ================================================================== */}
-      {/* Add / Edit Channel Dialog                                          */}
-      {/* ================================================================== */}
       <Dialog
         open={formOpen}
         onOpenChange={(open) => {
@@ -1708,12 +1337,12 @@ export function XtworkModelChannelsSettings() {
       >
         <DialogPopup className="max-w-2xl">
           <DialogHeader>
-            <DialogTitle>{draft?.mode === "edit" ? "编辑模型渠道" : "添加模型渠道"}</DialogTitle>
+            <DialogTitle>{channelForm.draft?.mode === "edit" ? "编辑模型渠道" : "添加模型渠道"}</DialogTitle>
             <DialogDescription>
               所有 API Key 均为只写模式，直接加密存入本机系统钥匙串，不会回显也不会写入配置文件。
             </DialogDescription>
           </DialogHeader>
-          {formDiscardArmed ? (
+          {channelForm.discardArmed ? (
             <div
               role="alert"
               className="mx-6 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
@@ -1724,7 +1353,7 @@ export function XtworkModelChannelsSettings() {
                   type="button"
                   size="xs"
                   variant="outline"
-                  onClick={() => setFormDiscardArmed(false)}
+                  onClick={() => channelForm.setDiscardArmed(false)}
                 >
                   继续编辑
                 </Button>
@@ -1739,257 +1368,13 @@ export function XtworkModelChannelsSettings() {
               </span>
             </div>
           ) : null}
-          {draft ? (
+          {channelForm.draft ? (
             <DialogPanel>
-              <div className="space-y-4">
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="space-y-1.5 text-xs">
-                    <span className="block font-medium text-foreground">供应商类型</span>
-                    <Select
-                      disabled={draft.mode === "edit"}
-                      value={draft.provider}
-                      onValueChange={(value) => {
-                        if (typeof value === "string") handleDraftProviderChange(value);
-                      }}
-                    >
-                      <SelectTrigger aria-label="供应商类型" className="w-full min-w-0">
-                        <SelectValue className="flex min-w-0 items-center gap-2">
-                          <ModelProviderIcon provider={draft.provider} className="size-4 shrink-0" />
-                          <span className="truncate">{draftSpec?.labelZh ?? draft.provider}</span>
-                        </SelectValue>
-                      </SelectTrigger>
-                      <SelectPopup align="start" alignItemWithTrigger={false} className="max-h-72">
-                        {selectableProviders.map((spec) => (
-                          <SelectItem key={spec.type} value={spec.type}>
-                            <span className="flex min-w-0 items-center gap-2">
-                              <ModelProviderIcon provider={spec.type} className="size-4 shrink-0" />
-                              <span className="truncate">{spec.labelZh}</span>
-                            </span>
-                          </SelectItem>
-                        ))}
-                      </SelectPopup>
-                    </Select>
-                  </div>
-                  <label className="block space-y-1.5 text-xs">
-                    <span className="block font-medium text-foreground">渠道名称</span>
-                    <Input
-                      aria-label="渠道名称"
-                      value={draft.name}
-                      onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-                      placeholder="例如：我的 Claude API"
-                    />
-                  </label>
-                </div>
-
-                {draftSpec ? (
-                  <p className="text-xs text-muted-foreground">
-                    协议：{formatProtocolBadge(draftSpec.api)} · {draftSpec.verificationNote}
-                  </p>
-                ) : null}
-
-                <div className="flex items-center justify-between gap-3 rounded-lg border border-border/60 px-3 py-2">
-                  <div className="min-w-0 space-y-0.5">
-                    <span className="block text-xs font-medium text-foreground">Mix 模式</span>
-                    <span className="block text-xs text-muted-foreground">
-                      启用后提供「混合」模型，按本渠道实测连通性与首字节延迟自动选择同协议模型；网络错误、408、429 或 5xx 会在响应开始前改试其他模型。
-                    </span>
-                  </div>
-                  <Switch
-                    data-testid="mix-mode-switch"
-                    aria-label="启用 Mix 模式"
-                    checked={draft.mixEnabled}
-                    onCheckedChange={(checked) => setDraft({ ...draft, mixEnabled: checked })}
-                  />
-                </div>
-
-                {!draftIsOAuth ? (
-                  <>
-                    <label className="block space-y-1.5 text-xs">
-                      <span className="font-medium text-foreground">
-                        {draftSpec?.urlMode === "full-endpoint"
-                          ? "完整请求地址（Full Endpoint URL）"
-                          : "接口地址（Base URL）"}
-                      </span>
-                      <Input
-                        aria-label="接口地址"
-                        value={draft.baseUrl}
-                        onChange={(e) => setDraft({ ...draft, baseUrl: e.target.value })}
-                        placeholder={draftSpec?.defaultBaseUrl || "https://api.example.com/v1"}
-                      />
-                    </label>
-
-                    <label className="block space-y-1.5 text-xs">
-                      <span className="font-medium text-foreground">API Key（只写，不回显）</span>
-                      <Input
-                        aria-label="API Key"
-                        type="password"
-                        autoComplete="new-password"
-                        value={draft.apiKey}
-                        onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })}
-                        placeholder={
-                          draft.hasCredentials
-                            ? "已安全保存在系统钥匙串；留空则保持不变"
-                            : "输入你的 API Key（如 sk-...）"
-                        }
-                      />
-                    </label>
-
-                    {draft.provider === "zhipu-coding-team" ? (
-                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                        <label className="space-y-1.5 text-xs">
-                          <span className="font-medium text-foreground">
-                            组织 ID（bigmodel-organization）
-                          </span>
-                          <Input
-                            aria-label="智谱组织 ID"
-                            value={draft.zhipuOrg}
-                            onChange={(e) => setDraft({ ...draft, zhipuOrg: e.target.value })}
-                            placeholder="选填，留空则沿用已保存值"
-                          />
-                        </label>
-                        <label className="space-y-1.5 text-xs">
-                          <span className="font-medium text-foreground">
-                            项目 ID（bigmodel-project）
-                          </span>
-                          <Input
-                            aria-label="智谱项目 ID"
-                            value={draft.zhipuProject}
-                            onChange={(e) => setDraft({ ...draft, zhipuProject: e.target.value })}
-                            placeholder="选填，留空则沿用已保存值"
-                          />
-                        </label>
-                      </div>
-                    ) : null}
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        aria-busy={formTesting}
-                        disabled={formTesting}
-                        onClick={() => void handleFormTestConnection()}
-                      >
-                        {formTesting ? (
-                          <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
-                        ) : (
-                          <CheckCircle2Icon className="size-3.5" />
-                        )}
-                        测试连接
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        aria-busy={formFetching}
-                        disabled={formFetching}
-                        onClick={() => void handleFormFetchModels()}
-                      >
-                        {formFetching ? (
-                          <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
-                        ) : (
-                          <RefreshCwIcon className="size-3.5" />
-                        )}
-                        {draftSpec?.supportsFetchModels ? "拉取模型列表" : "加载预设模型"}
-                      </Button>
-                    </div>
-                  </>
-                ) : (
-                  <div className="rounded-lg border border-border/60 bg-muted/40 p-3 text-xs text-muted-foreground">
-                    该供应商使用 OAuth 订阅登录，请在外部渠道卡片或上方订阅登录按钮完成授权。
-                  </div>
-                )}
-
-                {formTestResult ? (
-                  <div
-                    className={`xtwork-panel-enter-fade rounded-lg px-3 py-2 text-xs ${
-                      formTestResult.success
-                        ? "bg-success/10 text-success-foreground"
-                        : "bg-destructive/10 text-destructive-foreground"
-                    }`}
-                  >
-                    {formTestResult.message}
-                  </div>
-                ) : null}
-
-                {formError ? (
-                  <div
-                    role="alert"
-                    className="xtwork-panel-enter-fade rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground"
-                  >
-                    {formError}
-                  </div>
-                ) : null}
-
-                {/* Model list & custom model ID editor */}
-                <div className="space-y-2 border-t border-border/60 pt-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-medium text-foreground">
-                      模型列表（已启用 {draft.models.filter((m) => m.enabled).length} /{" "}
-                      {draft.models.length}）
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      <Input
-                        aria-label="添加自定义模型 ID"
-                        className="h-7 w-44 text-xs"
-                        value={customModelId}
-                        onChange={(e) => setCustomModelId(e.target.value)}
-                        placeholder="自定义模型 ID"
-                      />
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        onClick={handleAddCustomModel}
-                      >
-                        添加
-                      </Button>
-                    </div>
-                  </div>
-
-                  {draft.models.length > 4 ? (
-                    <div className="relative">
-                      <SearchIcon className="pointer-events-none absolute top-2 left-2.5 size-3.5 text-muted-foreground" />
-                      <Input
-                        aria-label="筛选模型"
-                        className="h-8 pl-8 text-xs"
-                        value={modelSearch}
-                        onChange={(e) => setModelSearch(e.target.value)}
-                        placeholder="搜索模型 ID 或名称..."
-                      />
-                    </div>
-                  ) : null}
-
-                  <div className="max-h-52 space-y-1.5 overflow-y-auto pr-1">
-                    {filteredDraftModels.map((model) => (
-                      <div
-                        key={model.id}
-                        className="flex items-center justify-between rounded-lg border border-border/50 px-3 py-1.5 text-xs"
-                      >
-                        <div className="min-w-0 truncate">
-                          <span className="font-medium">{model.name}</span>
-                          {model.name !== model.id ? (
-                            <span className="ml-1.5 text-muted-foreground">{model.id}</span>
-                          ) : null}
-                        </div>
-                        <Switch
-                          size="sm"
-                          aria-label={`选择模型 ${model.id}`}
-                          checked={model.enabled}
-                          onCheckedChange={(checked) =>
-                            setDraft({
-                              ...draft,
-                              models: draft.models.map((item) =>
-                                item.id === model.id ? { ...item, enabled: checked } : item,
-                              ),
-                            })
-                          }
-                        />
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
+              <XtworkChannelFormFields
+                controller={channelForm}
+                catalogByType={catalogByType}
+                providers={selectableProviders}
+              />
             </DialogPanel>
           ) : null}
           <DialogFooter>
@@ -1997,18 +1382,15 @@ export function XtworkModelChannelsSettings() {
               取消
             </Button>
             <Button
-              disabled={formSaving || !draft}
+              disabled={channelForm.saving || !channelForm.draft}
               onClick={() => void handleSaveForm()}
             >
-              {formSaving ? "保存中..." : "保存渠道"}
+              {channelForm.saving ? "保存中..." : "保存渠道"}
             </Button>
           </DialogFooter>
         </DialogPopup>
       </Dialog>
 
-      {/* ================================================================== */}
-      {/* OAuth Subscription Login Dialog (Codex / GitHub Copilot / xAI)     */}
-      {/* ================================================================== */}
       <Dialog
         open={oauthDialogOpen}
         onOpenChange={(open) => {
@@ -2020,188 +1402,18 @@ export function XtworkModelChannelsSettings() {
         <DialogPopup className="max-w-lg">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
-              <ModelProviderIcon provider={oauthProvider} className="size-4" />
-              {oauthProvider === "openai-codex"
-                ? "ChatGPT Subscription (Codex) OAuth 登录"
-                : oauthProvider === "github-copilot"
-                  ? "GitHub Copilot 订阅登录"
-                  : "xAI Subscription (Grok) 订阅登录"}
+              <ModelProviderIcon provider={oauthLogin.provider} className="size-4" />
+              {oauthProviderTitle(oauthLogin.provider)}
             </DialogTitle>
             <DialogDescription>
               所有 OAuth 令牌均由本机安全代理托管并加密存储在系统钥匙串中，绝不暴露给底层子进程或前端页面。
             </DialogDescription>
           </DialogHeader>
           <DialogPanel>
-            <div className="space-y-4">
-              {!oauthSession ? (
-                <>
-                  {oauthProvider === "openai-codex" ? (
-                    <div className="flex gap-2">
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={oauthCodexMethod === "browser" ? "default" : "outline"}
-                        onClick={() => setOauthCodexMethod("browser")}
-                      >
-                        浏览器登录（推荐）
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={oauthCodexMethod === "device_code" ? "default" : "outline"}
-                        onClick={() => setOauthCodexMethod("device_code")}
-                      >
-                        设备码登录
-                      </Button>
-                    </div>
-                  ) : null}
-
-                  {oauthProvider === "github-copilot" ? (
-                    <label className="block space-y-1.5 text-xs">
-                      <span className="font-medium text-foreground">
-                        GitHub Enterprise 域名（个人账号请留空）
-                      </span>
-                      <Input
-                        aria-label="GitHub Enterprise 域名"
-                        value={oauthEnterpriseUrl}
-                        onChange={(e) => setOauthEnterpriseUrl(e.target.value)}
-                        placeholder="例如：github.mycompany.com"
-                      />
-                    </label>
-                  ) : null}
-
-                  <Button
-                    disabled={oauthStarting}
-                    onClick={() => void handleStartOAuthSession()}
-                  >
-                    {oauthStarting ? (
-                      <Loader2Icon className="size-4 motion-safe:animate-spin" />
-                    ) : (
-                      <ModelProviderIcon provider={oauthProvider} className="size-4" />
-                    )}
-                    开始授权登录
-                  </Button>
-                </>
-              ) : oauthSession.phase === "succeeded" ? (
-                <div
-                  data-testid="oauth-login-succeeded"
-                  className="rounded-xl border border-success/40 bg-success/10 p-4 text-xs text-success-foreground"
-                >
-                  <p className="font-semibold">订阅登录成功！</p>
-                  <p className="mt-1">
-                    账号：{oauthSession.accountLabel ?? "已认证"}
-                    {oauthSession.availableModelCount !== undefined
-                      ? ` · 已同步 ${oauthSession.availableModelCount} 个可用模型`
-                      : ""}
-                  </p>
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  {oauthSession.userCode && oauthSession.verificationUri ? (
-                    <div
-                      data-testid="oauth-device-code-panel"
-                      className="rounded-xl border border-border/70 bg-muted/40 p-4 text-center"
-                    >
-                      <p className="text-xs text-muted-foreground">
-                        请打开下方验证页面，并输入一次性设备验证码：
-                      </p>
-                      <div className="my-3 flex items-center justify-center gap-2">
-                        <code
-                          data-testid="oauth-user-code"
-                          className="rounded-lg bg-background px-4 py-2 font-mono text-xl font-bold tracking-widest"
-                        >
-                          {oauthSession.userCode}
-                        </code>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          onClick={() => handleCopyUserCode(oauthSession.userCode!)}
-                        >
-                          <CopyIcon className="size-3.5" />
-                          {copiedCode ? "已复制" : "复制"}
-                        </Button>
-                      </div>
-                      <div className="my-3 flex justify-center">
-                        <QRCodeSvg
-                          value={oauthSession.verificationUri}
-                          size={140}
-                          className="rounded-lg bg-white p-2"
-                        />
-                      </div>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="default"
-                        onClick={() => openExternalUrl(oauthSession.verificationUri!)}
-                      >
-                        <ExternalLinkIcon className="size-3.5" />
-                        打开验证页面
-                      </Button>
-                    </div>
-                  ) : null}
-
-                  {oauthSession.authUrl && oauthSession.manualCallbackSupported ? (
-                    <div className="space-y-2 rounded-xl border border-border/70 bg-muted/40 p-4 text-xs">
-                      <p className="font-medium text-foreground">
-                        已打开浏览器授权页，完成后会自动回跳。
-                      </p>
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        onClick={() => openExternalUrl(oauthSession.authUrl!)}
-                      >
-                        <ExternalLinkIcon className="size-3" />
-                        重新打开授权页
-                      </Button>
-                      <div className="pt-2">
-                        <p className="mb-1.5 text-muted-foreground">
-                          若本地 1455 回调端口被占用，请粘贴浏览器重定向后的完整回调 URL 或授权码：
-                        </p>
-                        <div className="flex gap-2">
-                          <Input
-                            aria-label="手动回调 URL 或授权码"
-                            value={oauthManualInput}
-                            onChange={(e) => setOauthManualInput(e.target.value)}
-                            placeholder="http://localhost:1455/auth/callback?code=..."
-                          />
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            onClick={() => void handleSubmitOAuthManualCallback()}
-                          >
-                            提交
-                          </Button>
-                        </div>
-                      </div>
-                    </div>
-                  ) : null}
-
-                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                    <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
-                    <span>
-                      {oauthSession.phase === "exchanging"
-                        ? "正在交换并加密保存订阅凭据..."
-                        : "等待授权确认中..."}
-                    </span>
-                  </div>
-                </div>
-              )}
-
-              {oauthError ? (
-                <div
-                  role="alert"
-                  className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground"
-                >
-                  {oauthError}
-                </div>
-              ) : null}
-            </div>
+            <XtworkOAuthLoginPanel controller={oauthLogin} />
           </DialogPanel>
           <DialogFooter>
-            {oauthSession?.phase === "succeeded" ? (
+            {oauthLogin.session?.phase === "succeeded" ? (
               <Button onClick={() => setOauthDialogOpen(false)}>完成</Button>
             ) : (
               <Button variant="outline" onClick={() => void handleCancelOAuthSession()}>

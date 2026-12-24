@@ -15,7 +15,6 @@ import {
 import { COMPANY_INVITATION } from "@t3tools/shared/xtworkCompanyInvitation";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { useLocation } from "@tanstack/react-router";
 import { render } from "../../../test/render";
 import { makeThreadFixture } from "../../test-fixtures";
 import {
@@ -25,7 +24,6 @@ import {
   useComposerDraftStore,
 } from "../../composerDraftStore";
 import type { TerminalContextDraft } from "../../lib/terminalContext";
-import { AppRouteModal } from "../AppRouteModal";
 import { ChatComposer, type ChatComposerHandle } from "../chat/ChatComposer";
 import { XtworkCompanyBadge } from "../chat/XtworkCompanyBadge";
 import { resetComposerReadinessDismissalForTests } from "../chat/XtworkComposerReadinessBar";
@@ -43,11 +41,6 @@ import {
   setPrimaryLeaderState,
 } from "../leader/leaderDirectoryStore";
 import { DEFAULT_IM_DELEGATION_POLICY, type LeaderListItem } from "../leader/leaderTypes";
-import {
-  consumeAppModalReturnFocusComposer,
-  getAppModalReturnThreadTarget,
-  startMainAppLocationTracking,
-} from "../sidebar/mainAppLocation";
 import { XtworkHelpMenu } from "../sidebar/XtworkHelpMenu";
 import { SidebarProvider } from "../ui/sidebar";
 import { ToastProvider } from "../ui/toast";
@@ -474,6 +467,11 @@ it("supports frame-0 typing, IME guard, tail retract on error/input, one-way qui
   await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
   await expect.element(page.getByTestId("onboarding-choose-company-btn")).toBeVisible();
   await expect.element(page.getByTestId("onboarding-open-channels-btn")).toBeVisible();
+  await page.getByTestId("onboarding-open-channels-btn").click();
+  await expect.element(page.getByTestId("onboarding-choose-api-btn")).toBeVisible();
+  expect(createdBodies).toHaveLength(0);
+  await page.getByTestId("onboarding-connect-back-btn").click();
+  await expect.element(page.getByTestId("onboarding-choose-company-btn")).toBeVisible();
   expect(
     document.querySelector('[data-testid="onboarding-connect-dialog"] .xt-badge-card'),
   ).toBeNull();
@@ -1524,7 +1522,6 @@ it("preserves legacy open, channels, and send draft targets across 503 retries a
   resetLeaderDirectorySnapshotForTests();
   resetModelChannelsStoreForTests();
   postBodies.length = 0;
-  nextPostMode = "slow-503";
 
   {
     await using screen = await render(
@@ -1537,16 +1534,14 @@ it("preserves legacy open, channels, and send draft targets across 503 retries a
     );
 
     await page.getByTestId("chief-onboarding-connect-btn").click();
-    expect(page.getByTestId("onboarding-connect-dialog").query()).toBeNull();
-    resolveSlowPost!(new Response(JSON.stringify({ error: "HTTP 503" }), { status: 503 }));
-    await expect.element(page.getByTestId("chief-onboarding-retry-target-btn")).toHaveTextContent(
-      "重试前往个人渠道",
-    );
-    await page.getByTestId("chief-onboarding-retry-target-btn").click();
-    await expect.element(page.getByTestId("workspace-after-channels")).toBeVisible();
-    await expect
-      .poll(() => screen.router?.state.location.pathname)
-      .toBe("/settings/channels");
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+    await expect.element(page.getByTestId("onboarding-choose-api-btn")).toBeVisible();
+    expect(postBodies).toHaveLength(0);
+    expect(page.getByTestId("workspace-after-channels").query()).toBeNull();
+    expect(screen.router?.state.location.pathname).toBe("/");
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
+    expect(postBodies).toHaveLength(0);
   }
 
   resetLeaderDirectorySnapshotForTests();
@@ -2647,12 +2642,18 @@ it("hides company entry in onboarding for ordinary users while supporting hidden
   );
 
   await expect.element(page.getByTestId("chief-onboarding-connect-btn")).toBeVisible();
-  expect(document.body.textContent ?? "").not.toMatch(/公司模型|企业微信|工牌/);
+  expect(document.body.textContent ?? "").not.toMatch(/公司模型|企业微信|工牌|团队/);
 
   await page.getByTestId("chief-onboarding-connect-btn").click();
-  expect(openChannelsCalls).toBe(1);
-  expect(page.getByTestId("onboarding-connect-dialog").query()).toBeNull();
+  expect(openChannelsCalls).toBe(0);
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-choose-api-btn")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-choose-oauth-btn")).toBeVisible();
+  expect(page.getByTestId("onboarding-choose-company-btn").query()).toBeNull();
+  expect(document.body.textContent ?? "").not.toMatch(/公司模型|企业微信|工牌|团队/);
   expect(companyApiCalls).toBe(0);
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
 
   const inputEl = page.getByTestId("onboarding-composer-input").element() as HTMLTextAreaElement;
   await page.getByTestId("onboarding-composer-input").fill("我原本写的草稿");
@@ -2713,100 +2714,241 @@ it("hides company entry in onboarding for ordinary users while supporting hidden
   expect(companyApiCalls).toBe(0);
 });
 
-it("returns straight to the original Chief thread with draft and attachment on Esc after direct personal channel navigation, without creating a blank draft", async () => {
+it("configures personal API channels in place on the welcome screen, preserves draft and focus across cancel/error/reopen, and sends once with the chosen real model", async () => {
   stubDesktopBridge();
-  await page.viewport(1280, 900);
+  await page.viewport(360, 640);
+
+  const catalog = [
+    {
+      type: "deepseek",
+      labelZh: "DeepSeek",
+      labelEn: "DeepSeek",
+      category: "api",
+      selectable: true,
+      api: "openai-completions",
+      defaultBaseUrl: "https://api.deepseek.com/v1",
+      urlMode: "base",
+      authMode: "bearer-only",
+      requiresCodingPlanUserAgent: false,
+      supportsFetchModels: true,
+      supportsPlanQuota: false,
+      verificationTier: "v2-verified",
+      verificationNote: "DeepSeek 官方兼容接口",
+      presetModels: [
+        { id: "deepseek-chat", name: "DeepSeek Chat", enabled: true },
+        { id: "deepseek-reasoner", name: "DeepSeek Reasoner", enabled: true },
+      ],
+    },
+  ];
+
+  let failStateOnce = true;
+  let failCreateOnce = true;
+  let channelsState: Record<string, unknown> = {
+    catalogVersion: "pi-1.10.0-v1",
+    catalog,
+    channels: [],
+    companyAccess: { eligible: false, revision: 0 },
+    companyAuth: { phase: "signed-out", revision: 1 },
+    oauthSessions: [],
+    defaultModelSlug: null,
+    enabledModelCount: 0,
+    zeroChannelState: true,
+  };
+  const leaderCreateBodies: Array<Record<string, unknown>> = [];
+  const createChannelBodies: Array<Record<string, unknown>> = [];
 
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.endsWith("/api/xtwork/channels/state")) {
-        return jsonResponse(makeEmptyChannelsState(false));
+        if (failStateOnce) {
+          failStateOnce = false;
+          return jsonResponse({ error: "读取渠道状态失败" }, 503);
+        }
+        return jsonResponse(channelsState);
+      }
+      if (url.endsWith("/api/xtwork/channels/create") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        createChannelBodies.push(body);
+        if (failCreateOnce) {
+          failCreateOnce = false;
+          return jsonResponse({ error: "API Key 无效，请检查后重试。" }, 400);
+        }
+        const savedChannel = {
+          id: "deepseek-local",
+          name: String(body.name || "DeepSeek"),
+          provider: String(body.provider || "deepseek"),
+          baseUrl: String(body.baseUrl || "https://api.deepseek.com/v1"),
+          enabled: true,
+          mixEnabled: Boolean(body.mixEnabled),
+          models: Array.isArray(body.models) ? body.models : [],
+          hasCredentials: true,
+          isTeamChannel: false,
+          immutableFields: [],
+          createdAt: 1,
+          updatedAt: 2,
+        };
+        channelsState = {
+          ...channelsState,
+          channels: [savedChannel],
+          defaultModelSlug: null,
+          enabledModelCount: 2,
+          zeroChannelState: false,
+        };
+        return jsonResponse({ channel: savedChannel, state: channelsState });
       }
       if (url.endsWith("/api/xtwork/im/leaders/primary") && (!init?.method || init.method === "GET")) {
         return jsonResponse({ primaryLeaderId: null, leader: null, onboardingRequired: true });
       }
       if (url.endsWith("/api/xtwork/im/leaders/primary") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        leaderCreateBodies.push(body);
         return jsonResponse({
-          primaryLeaderId: "leader-esc",
+          primaryLeaderId: "leader-personal",
           leader: {
-            id: "leader-esc",
-            name: "小瞳",
-            avatar: "",
-            role: "",
+            id: "leader-personal",
+            name: String(body.name || "小瞳"),
+            avatar: String(body.avatar || ""),
+            role: String(body.role || ""),
             status: "active",
-            pinnedThreadId: "xtwork-leader-esc",
+            pinnedThreadId: "xtwork-leader-personal",
             defaultProjectId: null,
             awarenessScope: { kind: "all_local", projectIds: [] },
             ownerDmDesktopGrants: [],
             createdAt: 1,
             updatedAt: 1,
           },
-          threadId: "xtwork-leader-esc",
+          threadId: "xtwork-leader-personal",
         });
       }
       return jsonResponse({});
     }),
   );
 
-  function ShellWithSettingsModal() {
-    const location = useLocation();
-    if (location.pathname === "/settings/channels") {
-      return (
-        <AppRouteModal label="Settings">
-          <div data-testid="channels-settings-modal">CHANNELS_MODAL</div>
-        </AppRouteModal>
-      );
-    }
-    if (location.pathname === "/local/xtwork-leader-esc") {
-      return <div data-testid="chief-thread-view">CHIEF_THREAD</div>;
-    }
-    return <div data-testid="blank-index-view">BLANK_INDEX</div>;
-  }
-
   await using screen = await render(
     <ToastProvider>
       <ChiefNavigatorOnboardingGate enabled>
-        <ShellWithSettingsModal />
+        <div data-testid="workspace-after-personal-send">WORKSPACE_READY</div>
       </ChiefNavigatorOnboardingGate>
     </ToastProvider>,
     { router: "/" },
   );
-  const stopTracking = startMainAppLocationTracking(screen.router!);
-  try {
-    await expect.element(page.getByTestId("chief-navigator-onboarding")).toBeVisible();
-    await page.getByTestId("onboarding-composer-input").fill("回到领航员后还要保留这句");
-    const fileInput = page.getByTestId("onboarding-file-input").element() as HTMLInputElement;
-    const attachDt = new DataTransfer();
-    attachDt.items.add(new File(["doc"], "plan.txt", { type: "text/plain" }));
-    Object.defineProperty(fileInput, "files", { value: attachDt.files, configurable: true });
-    fileInput.dispatchEvent(new Event("change", { bubbles: true }));
-    await expect.element(page.getByTestId("onboarding-attachments-list")).toBeVisible();
 
-    const connectBtn = page.getByTestId("chief-onboarding-connect-btn");
-    (connectBtn.element() as HTMLElement).focus();
-    await userEvent.keyboard("{Enter}");
-    await expect.element(page.getByTestId("channels-settings-modal")).toBeVisible();
-    expect(getAppModalReturnThreadTarget()).toEqual({
-      kind: "server",
-      threadRef: scopeThreadRef(EnvironmentId.make("local"), ThreadId.make("xtwork-leader-esc")),
-    });
+  await expect.element(page.getByTestId("chief-navigator-onboarding")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-plush-slot")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-model-retry-btn")).toBeVisible();
 
-    await userEvent.keyboard("{Escape}");
-    await expect.element(page.getByTestId("chief-thread-view")).toBeVisible();
-    expect(page.getByTestId("blank-index-view").query()).toBeNull();
-    expect(peekOnboardingHandoffSend()).toBeNull();
+  await page.getByTestId("chief-onboarding-customize-btn").click();
+  await page.getByTestId("chief-onboarding-name").fill("阿蓝");
+  await page.getByTestId("chief-personalize-save").click();
+  await expect.element(page.getByTestId("chief-onboarding-persona-name")).toHaveTextContent("阿蓝");
 
-    const chiefRef = scopeThreadRef(EnvironmentId.make("local"), ThreadId.make("xtwork-leader-esc"));
-    expect(consumeAppModalReturnFocusComposer(chiefRef)).toBe(true);
-    expect(consumeAppModalReturnFocusComposer(chiefRef)).toBe(false);
-    const keptDraft = useComposerDraftStore.getState().getComposerDraft(chiefRef);
-    expect(keptDraft?.prompt).toBe("回到领航员后还要保留这句");
-    expect(keptDraft?.files.map((file) => file.name)).toEqual(["plan.txt"]);
-  } finally {
-    stopTracking();
-  }
+  const inputEl = page.getByTestId("onboarding-composer-input").element() as HTMLTextAreaElement;
+  await page.getByTestId("onboarding-composer-input").fill("先帮我列三项今日重点");
+  const fileInput = page.getByTestId("onboarding-file-input").element() as HTMLInputElement;
+  const attachDt = new DataTransfer();
+  attachDt.items.add(new File(["focus"], "notes.txt", { type: "text/plain" }));
+  Object.defineProperty(fileInput, "files", { value: attachDt.files, configurable: true });
+  fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+  await expect.element(page.getByTestId("onboarding-attachments-list")).toBeVisible();
+
+  inputEl.focus();
+  inputEl.setSelectionRange(3, 3);
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-personal-load-error")).toBeVisible();
+  expect(leaderCreateBodies).toHaveLength(0);
+
+  await page.getByTestId("onboarding-personal-retry-btn").click();
+  await expect.element(page.getByTestId("onboarding-choose-api-btn")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-choose-oauth-btn")).toBeVisible();
+  expect(document.body.textContent ?? "").not.toMatch(/公司模型|企业微信|工牌|团队/);
+
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
+  await expect.element(page.getByTestId("chief-navigator-onboarding")).toBeVisible();
+  expect(leaderCreateBodies).toHaveLength(0);
+  expect(screen.router?.state.location.pathname).toBe("/");
+  await expect
+    .poll(() => document.activeElement?.getAttribute("data-testid"))
+    .toBe("onboarding-composer-input");
+  expect(inputEl.selectionStart).toBe(3);
+
+  await page.getByTestId("chief-onboarding-connect-btn").click();
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  await page.getByTestId("onboarding-choose-api-btn").click();
+  await expect.element(page.getByTestId("onboarding-personal-api-form")).toBeVisible();
+  expect(page.getByLabelText("接口地址").query()).toBeNull();
+  await page.getByLabelText("API Key").fill("sk-temp-unsaved");
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByTestId("onboarding-channel-discard-alert")).toBeVisible();
+  await page.getByTestId("onboarding-channel-discard-confirm-btn").click();
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
+  await expect
+    .poll(() => document.activeElement?.getAttribute("data-testid"))
+    .toBe("chief-onboarding-connect-btn");
+
+  await page.getByTestId("chief-onboarding-connect-btn").click();
+  await page.getByTestId("onboarding-choose-api-btn").click();
+  await page.getByLabelText("渠道名称").fill("我的 DeepSeek");
+  await page.getByLabelText("API Key").fill("sk-ds-real-123");
+  await page.getByTestId("onboarding-save-channel-btn").click();
+  await expect.element(page.getByText("API Key 无效，请检查后重试。")).toBeVisible();
+  await expect.element(page.getByLabelText("渠道名称")).toHaveValue("我的 DeepSeek");
+  expect(leaderCreateBodies).toHaveLength(0);
+
+  await page.getByTestId("onboarding-save-channel-btn").click();
+  await expect.element(page.getByTestId("onboarding-personal-notice")).toBeVisible();
+  await expect
+    .element(page.getByTestId("onboarding-select-model-deepseek-local/deepseek-reasoner"))
+    .toBeVisible();
+  expect(leaderCreateBodies).toHaveLength(0);
+  expect(peekOnboardingHandoffSend()).toBeNull();
+  expect(createChannelBodies).toHaveLength(2);
+
+  await page.getByTestId("onboarding-select-model-deepseek-local/deepseek-reasoner").click();
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
+  await expect.element(page.getByTestId("chief-navigator-onboarding")).toBeVisible();
+  await expect.element(page.getByTestId("onboarding-model-picker-btn")).toHaveTextContent(
+    "我的 DeepSeek · DeepSeek Reasoner",
+  );
+  await expect.element(page.getByTestId("onboarding-send-btn")).toBeEnabled();
+  await expect.element(page.getByTestId("onboarding-composer-input")).toHaveValue(
+    "先帮我列三项今日重点",
+  );
+  await expect.element(page.getByTestId("chief-onboarding-persona-name")).toHaveTextContent("阿蓝");
+  await expect
+    .poll(() => document.activeElement?.getAttribute("data-testid"))
+    .toBe("onboarding-composer-input");
+  expect(leaderCreateBodies).toHaveLength(0);
+  expect(peekOnboardingHandoffSend()).toBeNull();
+  expect(screen.router?.state.location.pathname).toBe("/");
+
+  await page.getByTestId("onboarding-model-picker-btn").click();
+  await page.getByTestId("onboarding-model-manage-item").click();
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  await expect
+    .element(page.getByTestId("onboarding-select-model-deepseek-local/deepseek-chat"))
+    .toBeVisible();
+  await page.getByTestId("onboarding-select-model-deepseek-local/deepseek-chat").click();
+  await expect.element(page.getByTestId("onboarding-model-picker-btn")).toHaveTextContent(
+    "我的 DeepSeek · DeepSeek Chat",
+  );
+  expect(leaderCreateBodies).toHaveLength(0);
+  expect(peekOnboardingHandoffSend()).toBeNull();
+
+  await page.getByTestId("onboarding-send-btn").click();
+  await expect.element(page.getByTestId("workspace-after-personal-send")).toBeVisible();
+  expect(leaderCreateBodies).toHaveLength(1);
+  expect(leaderCreateBodies[0]?.name).toBe("阿蓝");
+  expect(leaderCreateBodies[0]?.modelSelection).toMatchObject({
+    model: "deepseek-local/deepseek-chat",
+  });
+  const handoff = peekOnboardingHandoffSend();
+  expect(handoff?.expectedPrompt).toBe("先帮我列三项今日重点");
+  expect(handoff?.expectedModelSelection.model).toBe("deepseek-local/deepseek-chat");
+  expect(handoff?.expectedFileIds).toHaveLength(1);
 });
 
 it("keeps chat readiness and banner free of company copy and supports hidden invitation paste and typed submit in regular ChatComposer", async () => {

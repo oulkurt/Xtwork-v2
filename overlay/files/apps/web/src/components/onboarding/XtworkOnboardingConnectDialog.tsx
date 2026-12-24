@@ -1,8 +1,35 @@
-import { ArrowLeftIcon, ArrowRightIcon, Building2Icon, KeyRoundIcon } from "lucide-react";
-import { useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
+import type { ModelSelection } from "@t3tools/contracts";
+import { createModelSelection } from "@t3tools/shared/model";
+import {
+  AlertCircleIcon,
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  Building2Icon,
+  CheckIcon,
+  KeyRoundIcon,
+  Loader2Icon,
+  RefreshCwIcon,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
+import type { ProviderInstanceEntry } from "../../providerInstances";
 import { XtworkCompanyBadge } from "../chat/XtworkCompanyBadge";
 import { useNavigatorLang } from "../leader/leaderTypes";
-import type { ModelChannelsStateView } from "../settings/XtworkModelChannelsSettings";
+import {
+  useChannelFormController,
+  XtworkChannelFormFields,
+} from "../settings/XtworkChannelFormFields";
+import type {
+  ModelChannelsStateView,
+  OAuthProviderId,
+  ProviderCapabilitySpecView,
+  RedactedChannelView,
+} from "../settings/XtworkModelChannelsSettings";
+import { ModelProviderIcon } from "../settings/XtworkModelProviderIcon";
+import {
+  oauthProviderShortLabel,
+  useOAuthLoginController,
+  XtworkOAuthLoginPanel,
+} from "../settings/XtworkOAuthLoginPanel";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -16,10 +43,23 @@ import {
 } from "../ui/dialog";
 import {
   applyModelChannelsState,
+  readModelChannelsStoreSnapshot,
   refreshModelChannelsState,
 } from "../xtwork/modelChannelsStore";
 import type { ChiefProfileDraft } from "./XtworkChiefPersonalizeDialog";
-import type { OnboardingModelStatusKind } from "./xtworkOnboardingContent";
+import {
+  resolveOnboardingModelOptions,
+  type OnboardingModelOption,
+  type OnboardingModelStatusKind,
+} from "./xtworkOnboardingContent";
+
+const OAUTH_PROVIDERS: readonly OAuthProviderId[] = [
+  "openai-codex",
+  "github-copilot",
+  "xai",
+];
+
+const EMPTY_PROVIDER_ENTRIES: ReadonlyArray<ProviderInstanceEntry> = [];
 
 export function preventRepeatedEnterActivation(event: KeyboardEvent<HTMLElement>): void {
   if (
@@ -38,54 +78,356 @@ export function preventRepeatedEnterActivation(event: KeyboardEvent<HTMLElement>
   }
 }
 
+function findSavedPersonalChannel(
+  prevIds: ReadonlySet<string>,
+  nextState: ModelChannelsStateView,
+  channelId: string | undefined,
+  provider: string,
+  returnedChannel?: RedactedChannelView,
+): RedactedChannelView | null {
+  const personal = nextState.channels.filter((ch) => !ch.isTeamChannel);
+  if (returnedChannel) {
+    return personal.find((ch) => ch.id === returnedChannel.id) ?? returnedChannel;
+  }
+  if (channelId) {
+    return personal.find((ch) => ch.id === channelId) ?? null;
+  }
+  const newlyAdded = personal.find((ch) => !prevIds.has(ch.id));
+  if (newlyAdded) return newlyAdded;
+  for (let i = personal.length - 1; i >= 0; i -= 1) {
+    if (personal[i]?.provider === provider) return personal[i] ?? null;
+  }
+  return personal.at(-1) ?? null;
+}
+
 export interface XtworkOnboardingConnectDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly chiefDraft: ChiefProfileDraft;
   readonly companyEligible: boolean;
-  readonly initialStep?: "choose" | "company" | undefined;
+  readonly channelsState: ModelChannelsStateView | null;
+  readonly channelsLoaded: boolean;
+  readonly channelsLoading: boolean;
+  readonly channelsLoadError: string | null;
+  readonly providerEntries?: ReadonlyArray<ProviderInstanceEntry> | undefined;
+  readonly selectedModelKey?: string | null | undefined;
+  readonly initialStep?: "choose" | "company" | "personal" | undefined;
   readonly modelStatusKind?: OnboardingModelStatusKind | undefined;
   readonly submitting?: boolean | undefined;
-  readonly onOpenChannels: () => void;
+  readonly onChannelsUpdated?: ((nextState: ModelChannelsStateView) => void) | undefined;
+  readonly onSelectModel?: ((selection: ModelSelection, displayLabel?: string) => void) | undefined;
   readonly onCompanySynced?: ((nextState: ModelChannelsStateView) => void) | undefined;
   readonly onCompanyCompleted?: (() => void) | undefined;
   readonly postSyncFocusRef?: RefObject<HTMLElement | null> | undefined;
   readonly cancelFocusRef?: RefObject<HTMLElement | null> | undefined;
 }
 
+type DialogStep = "choose" | "company" | "personal-choose" | "personal-api" | "personal-oauth";
+type DiscardAction = "close" | "back";
+
 export function XtworkOnboardingConnectDialog({
   open,
   onOpenChange,
   chiefDraft,
   companyEligible,
+  channelsState,
+  channelsLoaded,
+  channelsLoading,
+  channelsLoadError,
+  providerEntries = EMPTY_PROVIDER_ENTRIES,
+  selectedModelKey = null,
   initialStep = "choose",
   modelStatusKind = "disconnected",
   submitting = false,
-  onOpenChannels,
+  onChannelsUpdated,
+  onSelectModel,
   onCompanySynced,
   onCompanyCompleted,
   postSyncFocusRef,
   cancelFocusRef,
 }: XtworkOnboardingConnectDialogProps) {
   const isEn = useNavigatorLang() === "en";
-  const [step, setStep] = useState<"choose" | "company">(() =>
-    companyEligible && initialStep === "company" ? "company" : "choose",
-  );
-  const closeReasonRef = useRef<"dismiss" | "synced" | "channels">("dismiss");
 
-  useEffect(() => {
-    if (open) {
-      closeReasonRef.current = "dismiss";
-      setStep(companyEligible && initialStep === "company" ? "company" : "choose");
+  const resolveStartStep = useCallback((): DialogStep => {
+    if (companyEligible) {
+      if (initialStep === "company") return "company";
+      if (initialStep === "personal") return "personal-choose";
+      return "choose";
     }
-  }, [open, companyEligible, initialStep]);
+    return "personal-choose";
+  }, [companyEligible, initialStep]);
+
+  const [step, setStep] = useState<DialogStep>(resolveStartStep);
+  const [personalNotice, setPersonalNotice] = useState<string | null>(null);
+  const [pendingDiscardAction, setPendingDiscardAction] = useState<DiscardAction | null>(null);
+
+  const closeReasonRef = useRef<"dismiss" | "synced">("dismiss");
+  const prevPersonalIdsRef = useRef<ReadonlySet<string>>(new Set());
+
+  const catalogByType = useMemo(() => {
+    const map = new Map<string, ProviderCapabilitySpecView>();
+    for (const item of channelsState?.catalog ?? []) {
+      map.set(item.type, item);
+    }
+    return map;
+  }, [channelsState?.catalog]);
+
+  const apiProviders = useMemo(
+    () =>
+      (channelsState?.catalog ?? []).filter(
+        (spec) => spec.selectable && spec.category !== "company" && spec.category !== "oauth",
+      ),
+    [channelsState?.catalog],
+  );
+
+  const memberChannels = useMemo(
+    () => (channelsState?.channels ?? []).filter((ch) => !ch.isTeamChannel),
+    [channelsState?.channels],
+  );
+
+  const personalModelOptions = useMemo(() => {
+    if (!channelsState) return [];
+    const personalIds = new Set(memberChannels.map((ch) => ch.id));
+    return resolveOnboardingModelOptions({
+      channelsState,
+      providerEntries,
+      isPrimaryDesktop: true,
+      isEn,
+    }).filter((option) => personalIds.has(option.model.split("/")[0] ?? ""));
+  }, [channelsState, isEn, memberChannels, providerEntries]);
+
+  const selectOptionAndClose = useCallback(
+    (option: OnboardingModelOption) => {
+      onSelectModel?.(
+        createModelSelection(option.instanceId, option.model),
+        option.displayLabel,
+      );
+      closeReasonRef.current = "synced";
+      onOpenChange(false);
+    },
+    [onOpenChange, onSelectModel],
+  );
+
+  const applySavedPersonalSelection = useCallback(
+    (nextState: ModelChannelsStateView, savedChannel: RedactedChannelView | null) => {
+      const nextOptions = resolveOnboardingModelOptions({
+        channelsState: nextState,
+        providerEntries: EMPTY_PROVIDER_ENTRIES,
+        isPrimaryDesktop: true,
+        isEn,
+      });
+      const channelOptions = savedChannel
+        ? nextOptions.filter((opt) => opt.model.startsWith(`${savedChannel.id}/`))
+        : [];
+      if (channelOptions.length === 1) {
+        selectOptionAndClose(channelOptions[0]!);
+        return true;
+      }
+      if (channelOptions.length > 1) {
+        const defaultSlug = nextState.defaultModelSlug?.trim() || "";
+        const defaultMatch = defaultSlug
+          ? channelOptions.find((opt) => opt.model === defaultSlug)
+          : undefined;
+        if (defaultMatch) {
+          selectOptionAndClose(defaultMatch);
+          return true;
+        }
+        setPersonalNotice(
+          isEn
+            ? "Channel saved. Choose a model to use."
+            : "渠道已保存，请选择一个模型继续。",
+        );
+        setStep("personal-choose");
+        return false;
+      }
+      setPersonalNotice(
+        isEn
+          ? "Channel saved, but no model is enabled yet. Edit the channel to enable one."
+          : "渠道已保存，尚未启用可用模型，可点「编辑」开启。",
+      );
+      setStep("personal-choose");
+      return false;
+    },
+    [isEn, selectOptionAndClose],
+  );
+
+  const channelForm = useChannelFormController({
+    catalogByType,
+    selectableProviders: apiProviders,
+    onSaved: (nextState) => {
+      applyModelChannelsState(nextState);
+      onChannelsUpdated?.(nextState);
+    },
+  });
+
+  const { openCreate: openChannelCreate, openEdit: openChannelEdit, reset: resetChannelForm } =
+    channelForm;
+
+  const oauthLogin = useOAuthLoginController({
+    onSucceeded: async () => {
+      const refreshed = await refreshModelChannelsState();
+      if (refreshed) {
+        onChannelsUpdated?.(refreshed);
+      }
+    },
+  });
+
+  const { clearLocal: clearOAuthLocal, prepare: prepareOAuth } = oauthLogin;
+
+  const wasOpenRef = useRef(false);
+  useEffect(() => {
+    if (!open) {
+      if (wasOpenRef.current) {
+        wasOpenRef.current = false;
+        setPendingDiscardAction(null);
+        setPersonalNotice(null);
+        resetChannelForm();
+        clearOAuthLocal();
+      }
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+    closeReasonRef.current = "dismiss";
+    setPersonalNotice(null);
+    setPendingDiscardAction(null);
+    setStep(resolveStartStep());
+  }, [clearOAuthLocal, open, resetChannelForm, resolveStartStep]);
 
   useEffect(() => {
-    if (open && !companyEligible && step === "company") {
-      setStep("choose");
-      onOpenChange(false);
+    if (open && !companyEligible && (step === "company" || step === "choose")) {
+      if (step === "company") {
+        onOpenChange(false);
+      } else {
+        setStep("personal-choose");
+      }
     }
   }, [open, companyEligible, step, onOpenChange]);
+
+  const executeDiscardAction = (action: DiscardAction) => {
+    resetChannelForm();
+    setPendingDiscardAction(null);
+    if (action === "close") {
+      onOpenChange(false);
+      return;
+    }
+    setStep("personal-choose");
+  };
+
+  const requestLeaveApiForm = (action: DiscardAction) => {
+    if (channelForm.saving) return;
+    if (channelForm.discardArmed && pendingDiscardAction === action) {
+      executeDiscardAction(action);
+      return;
+    }
+    if (channelForm.isDirty()) {
+      setPendingDiscardAction(action);
+      channelForm.setDiscardArmed(true);
+      return;
+    }
+    executeDiscardAction(action);
+  };
+
+  const handleDialogOpenChange = (nextOpen: boolean) => {
+    if (nextOpen) {
+      onOpenChange(true);
+      return;
+    }
+    if (step === "personal-api") {
+      requestLeaveApiForm("close");
+      return;
+    }
+    if (step === "personal-oauth" && oauthLogin.session) {
+      if (oauthLogin.session.phase !== "succeeded") {
+        void oauthLogin.cancelSession();
+      } else {
+        clearOAuthLocal();
+      }
+    }
+    onOpenChange(false);
+  };
+
+  const handleBack = () => {
+    if (step === "company") {
+      setStep("choose");
+      return;
+    }
+    if (step === "personal-api") {
+      requestLeaveApiForm("back");
+      return;
+    }
+    if (step === "personal-oauth") {
+      if (oauthLogin.session && oauthLogin.session.phase !== "succeeded") {
+        void oauthLogin.cancelSession();
+      } else {
+        clearOAuthLocal();
+      }
+      setStep("personal-choose");
+      return;
+    }
+    if (step === "personal-choose" && companyEligible) {
+      setStep("choose");
+    }
+  };
+
+  const handleEnterApiCreate = () => {
+    setPersonalNotice(null);
+    setPendingDiscardAction(null);
+    openChannelCreate(apiProviders[0]?.type ?? "anthropic");
+    setStep("personal-api");
+  };
+
+  const handleEnterApiEdit = (channel: RedactedChannelView) => {
+    setPersonalNotice(null);
+    setPendingDiscardAction(null);
+    openChannelEdit(channel);
+    setStep("personal-api");
+  };
+
+  const handleEnterOAuth = (provider: OAuthProviderId, channel?: RedactedChannelView) => {
+    setPersonalNotice(null);
+    setPendingDiscardAction(null);
+    prevPersonalIdsRef.current = new Set(memberChannels.map((ch) => ch.id));
+    prepareOAuth(provider, channel);
+    setStep("personal-oauth");
+  };
+
+  const handleSaveApiForm = async () => {
+    const activeDraft = channelForm.draft;
+    if (!activeDraft) return;
+    prevPersonalIdsRef.current = new Set(memberChannels.map((ch) => ch.id));
+    const result = await channelForm.handleSave();
+    if (!result.saved || !result.state) return;
+    const savedChannel = findSavedPersonalChannel(
+      prevPersonalIdsRef.current,
+      result.state,
+      activeDraft.channelId,
+      activeDraft.provider,
+      result.channel,
+    );
+    resetChannelForm();
+    setPendingDiscardAction(null);
+    applySavedPersonalSelection(result.state, savedChannel);
+  };
+
+  const handleCompleteOAuth = () => {
+    const latestState = readModelChannelsStoreSnapshot().state ?? channelsState;
+    const targetId = oauthLogin.targetChannelId;
+    const targetProvider = oauthLogin.provider;
+    clearOAuthLocal();
+    if (latestState) {
+      const targetChannel = findSavedPersonalChannel(
+        prevPersonalIdsRef.current,
+        latestState,
+        targetId,
+        targetProvider,
+      );
+      applySavedPersonalSelection(latestState, targetChannel);
+      return;
+    }
+    closeReasonRef.current = "synced";
+    onOpenChange(false);
+  };
 
   const companyDescription =
     modelStatusKind === "waiting"
@@ -104,16 +446,66 @@ export function XtworkOnboardingConnectDialog({
             ? "Sign in with WeCom."
             : "用企业微信登录。";
 
+  const oauthInFlight = Boolean(
+    oauthLogin.session &&
+      oauthLogin.session.phase !== "succeeded" &&
+      oauthLogin.session.phase !== "failed" &&
+      oauthLogin.session.phase !== "cancelled",
+  );
+
+  const showBackButton =
+    step === "company" ||
+    step === "personal-api" ||
+    step === "personal-oauth" ||
+    (step === "personal-choose" && companyEligible);
+
+  const dialogTitle =
+    step === "company"
+      ? isEn
+        ? "Company models"
+        : "公司模型"
+      : step === "personal-api"
+        ? channelForm.draft?.mode === "edit"
+          ? isEn
+            ? "Edit API channel"
+            : "编辑渠道"
+          : isEn
+            ? "Connect via API Key"
+            : "使用 API 密钥"
+        : step === "personal-oauth"
+          ? isEn
+            ? "Sign in with subscription"
+            : "账号订阅登录"
+          : isEn
+            ? "Connect a model"
+            : "连接模型";
+
+  const dialogDescription =
+    step === "company"
+      ? ""
+      : step === "personal-api"
+        ? isEn
+          ? "Keys are stored write-only in your system keychain. Nothing sends automatically."
+          : "密钥仅加密存入本机系统钥匙串，不会回显，保存后由你决定何时发送。"
+        : step === "personal-oauth"
+          ? isEn
+            ? "Tokens are kept in your system keychain. You decide when to send."
+            : "凭据仅存于本机系统钥匙串，连好后由你决定何时发送。"
+          : isEn
+            ? "Once connected, you decide when to send."
+            : "连好后，你再决定何时发送。";
+
+  const channelsReady = channelsLoaded && channelsState !== null && channelsLoadError === null;
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleDialogOpenChange}>
       <DialogPopup
         data-testid="onboarding-connect-dialog"
-        className="flex max-h-[calc(100dvh-1.5rem)] max-w-lg flex-col overflow-hidden"
+        className="flex max-h-[calc(100dvh-2rem)] w-[calc(100%-1.5rem)] max-w-lg flex-col overflow-hidden"
         showCloseButton
         onKeyDownCapture={preventRepeatedEnterActivation}
         finalFocus={() => {
           const reason = closeReasonRef.current;
-          if (reason === "channels") return false;
           if (reason === "synced") {
             const target = postSyncFocusRef?.current;
             if (target?.isConnected) return target;
@@ -126,32 +518,58 @@ export function XtworkOnboardingConnectDialog({
         }}
       >
         <DialogHeader className="shrink-0 pr-8">
-          {companyEligible && step === "company" ? (
-            <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2">
+            {showBackButton ? (
               <Button
                 type="button"
                 size="sm"
                 variant="ghost"
                 data-testid="onboarding-connect-back-btn"
                 className="-ml-2 h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
-                onClick={() => setStep("choose")}
+                onClick={handleBack}
               >
                 <ArrowLeftIcon className="size-3.5" aria-hidden="true" />
                 <span>{isEn ? "Back" : "返回"}</span>
               </Button>
-              <DialogTitle>{isEn ? "Company models" : "公司模型"}</DialogTitle>
-            </div>
-          ) : (
-            <>
-              <DialogTitle>{isEn ? "Connect a model" : "连接模型"}</DialogTitle>
-              <DialogDescription>
-                {isEn
-                  ? "Once connected, you decide when to send."
-                  : "连好后，你再决定何时发送。"}
-              </DialogDescription>
-            </>
-          )}
+            ) : null}
+            <DialogTitle>{dialogTitle}</DialogTitle>
+          </div>
+          {dialogDescription ? <DialogDescription>{dialogDescription}</DialogDescription> : null}
         </DialogHeader>
+
+        {step === "personal-api" && channelForm.discardArmed ? (
+          <div
+            role="alert"
+            data-testid="onboarding-channel-discard-alert"
+            className="mx-6 mb-2 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+          >
+            <span className="font-medium">
+              {isEn ? "Unsaved changes will be lost." : "有未保存的修改，关闭后将丢失。"}
+            </span>
+            <span className="flex items-center gap-2">
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() => {
+                  channelForm.setDiscardArmed(false);
+                  setPendingDiscardAction(null);
+                }}
+              >
+                {isEn ? "Keep editing" : "继续编辑"}
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="destructive"
+                data-testid="onboarding-channel-discard-confirm-btn"
+                onClick={() => executeDiscardAction(pendingDiscardAction ?? "close")}
+              >
+                {isEn ? "Discard" : "放弃修改"}
+              </Button>
+            </span>
+          </div>
+        ) : null}
 
         <DialogPanel className="min-h-0 flex-1 space-y-3 overflow-y-auto">
           {open && companyEligible && step === "company" ? (
@@ -174,35 +592,33 @@ export function XtworkOnboardingConnectDialog({
                 onOpenChange(false);
               }}
             />
-          ) : (
+          ) : step === "choose" && companyEligible ? (
             <div className="flex flex-col gap-2.5">
-              {companyEligible ? (
-                <button
-                  type="button"
-                  disabled={submitting}
-                  data-testid="onboarding-choose-company-btn"
-                  onClick={() => {
-                    if (submitting) return;
-                    setStep("company");
-                  }}
-                  className="flex w-full items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3.5 text-left transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
-                >
-                  <div className="flex min-w-0 flex-1 items-start gap-3">
-                    <span className="mt-0.5 inline-flex size-9 shrink-0 items-center justify-center rounded-lg border border-border bg-background text-foreground">
-                      <Building2Icon className="size-4" aria-hidden="true" />
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="text-sm font-medium text-foreground">
-                        {isEn ? "Company models" : "公司模型"}
-                      </div>
-                      <p className="xtwork-cjk-prose mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                        {companyDescription}
-                      </p>
+              <button
+                type="button"
+                disabled={submitting}
+                data-testid="onboarding-choose-company-btn"
+                onClick={() => {
+                  if (submitting) return;
+                  setStep("company");
+                }}
+                className="flex w-full items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3.5 text-left transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+              >
+                <div className="flex min-w-0 flex-1 items-start gap-3">
+                  <span className="mt-0.5 inline-flex size-9 shrink-0 items-center justify-center rounded-lg border border-border bg-background text-foreground">
+                    <Building2Icon className="size-4" aria-hidden="true" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-medium text-foreground">
+                      {isEn ? "Company models" : "公司模型"}
                     </div>
+                    <p className="xtwork-cjk-prose mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                      {companyDescription}
+                    </p>
                   </div>
-                  <ArrowRightIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-                </button>
-              ) : null}
+                </div>
+                <ArrowRightIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+              </button>
 
               <button
                 type="button"
@@ -210,9 +626,8 @@ export function XtworkOnboardingConnectDialog({
                 data-testid="onboarding-open-channels-btn"
                 onClick={() => {
                   if (submitting) return;
-                  closeReasonRef.current = "channels";
-                  onOpenChange(false);
-                  onOpenChannels();
+                  setPersonalNotice(null);
+                  setStep("personal-choose");
                 }}
                 className="flex w-full items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3.5 text-left transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
               >
@@ -234,17 +649,304 @@ export function XtworkOnboardingConnectDialog({
                 <ArrowRightIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
               </button>
             </div>
+          ) : channelsLoadError !== null ? (
+            <div
+              role="alert"
+              data-testid="onboarding-personal-load-error"
+              className="flex flex-col items-start gap-3 rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-xs text-destructive-foreground"
+            >
+              <div className="flex items-start gap-2">
+                <AlertCircleIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                <p className="min-w-0 flex-1 wrap-anywhere">{channelsLoadError}</p>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-testid="onboarding-personal-retry-btn"
+                onClick={() => void refreshModelChannelsState()}
+              >
+                <RefreshCwIcon className="size-3.5" aria-hidden="true" />
+                {isEn ? "Retry" : "重试"}
+              </Button>
+            </div>
+          ) : !channelsLoaded || (channelsLoading && channelsState === null) ? (
+            <div
+              role="status"
+              data-testid="onboarding-personal-loading"
+              className="flex items-center gap-2 py-8 text-xs text-muted-foreground"
+            >
+              <Loader2Icon className="size-4 motion-safe:animate-spin" aria-hidden="true" />
+              <span>{isEn ? "Loading channels…" : "正在读取渠道状态…"}</span>
+            </div>
+          ) : step === "personal-api" ? (
+            <div data-testid="onboarding-personal-api-form">
+              <XtworkChannelFormFields
+                controller={channelForm}
+                catalogByType={catalogByType}
+                providers={apiProviders}
+                compact
+              />
+            </div>
+          ) : step === "personal-oauth" ? (
+            <div className="space-y-3" data-testid="onboarding-personal-oauth">
+              {!oauthLogin.targetChannelId ? (
+                <div className="flex flex-wrap gap-1.5">
+                  {OAUTH_PROVIDERS.map((providerId) => (
+                    <Button
+                      key={providerId}
+                      type="button"
+                      size="sm"
+                      variant={oauthLogin.provider === providerId ? "default" : "outline"}
+                      disabled={oauthInFlight}
+                      data-testid={`onboarding-oauth-provider-${providerId}`}
+                      onClick={() => prepareOAuth(providerId)}
+                    >
+                      <ModelProviderIcon provider={providerId} className="size-3.5" />
+                      <span>{oauthProviderShortLabel(providerId)}</span>
+                    </Button>
+                  ))}
+                </div>
+              ) : null}
+              <XtworkOAuthLoginPanel controller={oauthLogin} />
+            </div>
+          ) : (
+            <div className="space-y-3" data-testid="onboarding-personal-panel">
+              {personalNotice ? (
+                <div
+                  role="status"
+                  data-testid="onboarding-personal-notice"
+                  className="rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-xs text-foreground wrap-anywhere"
+                >
+                  {personalNotice}
+                </div>
+              ) : null}
+
+              {personalModelOptions.length > 0 ? (
+                <div className="space-y-1.5" data-testid="onboarding-personal-models-list">
+                  <div className="text-xs font-medium text-muted-foreground">
+                    {isEn ? "Available models" : "已有可用模型"}
+                  </div>
+                  <div className="max-h-44 space-y-1.5 overflow-y-auto pr-0.5">
+                    {personalModelOptions.map((option) => {
+                      const isSelected = selectedModelKey === option.key;
+                      return (
+                        <button
+                          key={option.key}
+                          type="button"
+                          aria-pressed={isSelected}
+                          data-testid={`onboarding-select-model-${option.model}`}
+                          onClick={() => selectOptionAndClose(option)}
+                          className={`flex w-full min-w-0 items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                            isSelected
+                              ? "border-primary bg-primary/8 text-foreground"
+                              : "border-border bg-card text-foreground hover:bg-accent/60"
+                          }`}
+                        >
+                          <span className="min-w-0 flex-1 truncate font-medium">
+                            {option.displayLabel}
+                          </span>
+                          <span className="inline-flex shrink-0 items-center gap-1 text-muted-foreground">
+                            {isSelected ? (
+                              <>
+                                <CheckIcon className="size-3.5 text-primary" aria-hidden="true" />
+                                <span className="text-primary">{isEn ? "Selected" : "已选"}</span>
+                              </>
+                            ) : (
+                              <span>{isEn ? "Use" : "选用"}</span>
+                            )}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+
+              {memberChannels.length > 0 ? (
+                <div className="space-y-1.5" data-testid="onboarding-personal-channels-summary">
+                  <div className="text-xs font-medium text-muted-foreground">
+                    {isEn ? "Saved channels" : "已保存渠道"}
+                  </div>
+                  <div className="space-y-1.5">
+                    {memberChannels.map((channel) => {
+                      const spec = catalogByType.get(channel.provider);
+                      const isOAuth = spec?.category === "oauth";
+                      const enabledCount = channel.models.filter((m) => m.enabled).length;
+                      return (
+                        <div
+                          key={channel.id}
+                          data-testid={`onboarding-personal-channel-${channel.id}`}
+                          className="flex min-w-0 items-center justify-between gap-2 rounded-xl border border-border/70 bg-card/60 px-3 py-2 text-xs"
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <ModelProviderIcon
+                              provider={channel.provider}
+                              className="size-4 shrink-0"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate font-medium text-foreground">
+                                {channel.name}
+                              </div>
+                              <div className="truncate text-muted-foreground">
+                                {!channel.hasCredentials
+                                  ? isEn
+                                    ? "No credentials"
+                                    : "未配置凭据"
+                                  : !channel.enabled
+                                    ? isEn
+                                      ? "Disabled"
+                                      : "已停用"
+                                    : isEn
+                                      ? `${enabledCount} model(s) enabled`
+                                      : `已启用 ${enabledCount} 个模型`}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1">
+                            {isOAuth && spec?.oauthProvider ? (
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="ghost"
+                                onClick={() => handleEnterOAuth(spec.oauthProvider!, channel)}
+                              >
+                                {channel.hasCredentials
+                                  ? isEn
+                                    ? "Re-sign in"
+                                    : "重新登录"
+                                  : isEn
+                                    ? "Sign in"
+                                    : "登录"}
+                              </Button>
+                            ) : (
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="ghost"
+                                data-testid={`onboarding-edit-channel-${channel.id}`}
+                                onClick={() => handleEnterApiEdit(channel)}
+                              >
+                                {isEn ? "Edit" : "编辑"}
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+
+              <div className="space-y-2">
+                {memberChannels.length > 0 ? (
+                  <div className="text-xs font-medium text-muted-foreground">
+                    {isEn ? "Add another connection" : "添加连接方式"}
+                  </div>
+                ) : null}
+                <div className="flex flex-col gap-2">
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    data-testid="onboarding-choose-api-btn"
+                    onClick={handleEnterApiCreate}
+                    className="flex w-full items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3 text-left transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                  >
+                    <div className="flex min-w-0 flex-1 items-start gap-3">
+                      <span className="mt-0.5 inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-background text-foreground">
+                        <KeyRoundIcon className="size-4" aria-hidden="true" />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-sm font-medium text-foreground">
+                          {isEn ? "API Key" : "API 密钥"}
+                        </div>
+                        <p className="xtwork-cjk-prose mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                          {isEn
+                            ? "Anthropic, OpenAI, DeepSeek, Gemini, or custom endpoint."
+                            : "支持 Anthropic、OpenAI、DeepSeek、Gemini 等。"}
+                        </p>
+                      </div>
+                    </div>
+                    <ArrowRightIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    data-testid="onboarding-choose-oauth-btn"
+                    onClick={() => handleEnterOAuth("openai-codex")}
+                    className="flex w-full items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3 text-left transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                  >
+                    <div className="flex min-w-0 flex-1 items-start gap-3">
+                      <span className="mt-0.5 inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-background text-foreground">
+                        <ModelProviderIcon provider="openai-codex" className="size-4" />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-sm font-medium text-foreground">
+                          {isEn ? "Subscription account" : "账号订阅"}
+                        </div>
+                        <p className="xtwork-cjk-prose mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                          {isEn
+                            ? "Sign in with ChatGPT Codex, GitHub Copilot, or xAI."
+                            : "登录 ChatGPT Codex、GitHub Copilot 或 xAI。"}
+                        </p>
+                      </div>
+                    </div>
+                    <ArrowRightIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            </div>
           )}
         </DialogPanel>
 
         <DialogFooter className="shrink-0 justify-end">
-          <DialogClose
-            render={
-              <Button type="button" size="sm" variant="ghost">
+          {step === "personal-api" && channelsReady ? (
+            <>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={channelForm.saving}
+                onClick={() => requestLeaveApiForm("close")}
+              >
                 {isEn ? "Cancel" : "取消"}
               </Button>
-            }
-          />
+              <Button
+                type="button"
+                size="sm"
+                data-testid="onboarding-save-channel-btn"
+                aria-busy={channelForm.saving}
+                disabled={channelForm.saving || !channelForm.draft}
+                onClick={() => void handleSaveApiForm()}
+              >
+                {channelForm.saving
+                  ? isEn
+                    ? "Saving…"
+                    : "保存中…"
+                  : isEn
+                    ? "Save channel"
+                    : "保存渠道"}
+              </Button>
+            </>
+          ) : step === "personal-oauth" && oauthLogin.session?.phase === "succeeded" ? (
+            <Button
+              type="button"
+              size="sm"
+              data-testid="onboarding-oauth-done-btn"
+              onClick={handleCompleteOAuth}
+            >
+              {isEn ? "Done" : "完成"}
+            </Button>
+          ) : (
+            <DialogClose
+              render={
+                <Button type="button" size="sm" variant="ghost">
+                  {isEn ? "Cancel" : "取消"}
+                </Button>
+              }
+            />
+          )}
         </DialogFooter>
       </DialogPopup>
     </Dialog>
