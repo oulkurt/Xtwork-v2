@@ -902,6 +902,90 @@ describe("evaluateModelReadiness", () => {
     expect(acpProbeErrorResult.shortReason).toContain("探测失败或当前不可用");
     expect(acpProbeErrorResult.shortReason).not.toContain("尚未安装");
 
+    const piDiscoveryFailedEmpty = makeProviderEntry({
+      instanceId: "xtworkPi",
+      driverKind: ProviderDriverKind.make("pi"),
+      isBuiltInAssistant: true,
+      installed: true,
+      version: "1.10.0",
+      status: "ready",
+      authStatus: "unknown",
+      models: [{ slug: "default", name: "小瞳 默认", isCustom: false, capabilities: null }],
+    });
+    const piDiscoveryEmptyResult = evaluateModelReadiness({
+      selectedProviderEntry: piDiscoveryFailedEmpty,
+      selectedModel: "default",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState(),
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(piDiscoveryEmptyResult.ready).toBe(false);
+    expect(piDiscoveryEmptyResult.kind).toBe("provider-unavailable");
+    expect(piDiscoveryEmptyResult.shortReason).toContain("模型列表检测失败");
+    expect(piDiscoveryEmptyResult.shortReason).not.toContain("尚未连接");
+
+    const piDiscoveryFailedCached = makeProviderEntry({
+      instanceId: "xtworkPi",
+      driverKind: ProviderDriverKind.make("pi"),
+      isBuiltInAssistant: true,
+      installed: true,
+      version: "1.10.0",
+      status: "ready",
+      authStatus: "unknown",
+      models: [
+        { slug: "default", name: "小瞳 默认", isCustom: false, capabilities: null },
+        { slug: "deepseek/deepseek-chat", name: "DeepSeek", isCustom: false, capabilities: null },
+      ],
+    });
+    const piDiscoveryCachedResult = evaluateModelReadiness({
+      selectedProviderEntry: piDiscoveryFailedCached,
+      selectedModel: "deepseek/deepseek-chat",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState({
+        channels: [
+          {
+            id: "deepseek",
+            name: "DeepSeek",
+            provider: "deepseek",
+            baseUrl: "https://api.deepseek.com",
+            enabled: true,
+            mixEnabled: false,
+            models: [{ id: "deepseek-chat", name: "DeepSeek", enabled: true }],
+            hasCredentials: true,
+            isTeamChannel: false,
+            immutableFields: [],
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+        enabledModelCount: 1,
+        zeroChannelState: false,
+      }),
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(piDiscoveryCachedResult.ready).toBe(false);
+    expect(piDiscoveryCachedResult.kind).toBe("provider-unavailable");
+    expect(piDiscoveryCachedResult.shortReason).toContain("上次缓存结果");
+
+    const removedExplicitResult = evaluateModelReadiness({
+      selectedProviderEntry: undefined,
+      unavailableProviderInstanceId: "removed-external",
+      selectedModel: "gpt-5",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState(),
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(removedExplicitResult.ready).toBe(false);
+    expect(removedExplicitResult.kind).toBe("provider-unavailable");
+    expect(removedExplicitResult.action).toBe("pick-model");
+    expect(removedExplicitResult.shortReason).toContain("已移除或不可用");
+
     const codexProbing = makeProviderEntry({
       instanceId: "codex",
       driverKind: ProviderDriverKind.make("codex"),

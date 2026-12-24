@@ -2,15 +2,19 @@ import { createMemoryHistory } from "@tanstack/react-router";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import {
   EnvironmentId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
   type ServerConfig,
   type ServerConfigStreamEvent,
+  type ServerProvider,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Queue from "effect/Queue";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
 import "~/components/ChatView";
@@ -23,21 +27,62 @@ import {
   CODEX_PROVIDER,
   ENVIRONMENT_ID,
   PROJECT_ID,
+  dispatchedCommands,
   installFakeEnvironment,
   threadWithHistory,
   type FakeDriver,
 } from "../../../test/fakeEnvironment";
 import { act, render } from "../../../test/render";
 
+const devFeatureState = vi.hoisted(() => ({
+  enabled: false,
+}));
+
+const liveConfigState = vi.hoisted(() => ({
+  queues: new Set<Queue.Queue<ServerConfigStreamEvent>>(),
+  lastBaseConfig: null as ServerConfig | null,
+  overrideProviderInstances: {} as ServerConfig["settings"]["providerInstances"],
+}));
+
+const emitLiveServerConfig = async (
+  providers: ReadonlyArray<ServerProvider>,
+  providerInstances: ServerConfig["settings"]["providerInstances"],
+): Promise<void> => {
+  liveConfigState.overrideProviderInstances = providerInstances;
+  const base = liveConfigState.lastBaseConfig;
+  if (!base) return;
+  const nextConfig: ServerConfig = {
+    ...base,
+    providers,
+    settings: {
+      ...base.settings,
+      defaultModelSelection: null,
+      defaultRuntimeMode: null,
+      providerInstances: {
+        ...base.settings.providerInstances,
+        [ProviderInstanceId.make("xtworkPi")]: {
+          driver: ProviderDriverKind.make("pi"),
+          displayName: "小瞳",
+          enabled: true,
+        },
+        ...providerInstances,
+      },
+    },
+  };
+  for (const queue of liveConfigState.queues) {
+    await Effect.runPromise(Queue.offer(queue, { version: 1, type: "snapshot", config: nextConfig }));
+  }
+};
+
 vi.mock("~/hooks/useDeveloperFeatures", async (original) => {
   const actual = await original<typeof import("~/hooks/useDeveloperFeatures")>();
   return {
     ...actual,
-    readDeveloperFeatures: () => false,
-    readDeveloperFeaturesState: () => false,
-    useDeveloperFeatures: () => false,
-    useDesktopDeveloperFeatures: () => false,
-    useDesktopDeveloperFeaturesState: () => false,
+    readDeveloperFeatures: () => devFeatureState.enabled,
+    readDeveloperFeaturesState: () => devFeatureState.enabled,
+    useDeveloperFeatures: () => devFeatureState.enabled,
+    useDesktopDeveloperFeatures: () => devFeatureState.enabled,
+    useDesktopDeveloperFeaturesState: () => devFeatureState.enabled,
     useDeveloperFeaturesEnvironmentId: () => EnvironmentId.make("local"),
   };
 });
@@ -45,55 +90,71 @@ vi.mock("~/hooks/useDeveloperFeatures", async (original) => {
 vi.mock(
   "../../../../../packages/client-runtime/src/connection/driver.ts",
   async (importOriginal) => {
-    const [actual, { fakeDriver }, contracts, Eff, Str, Layer] = await Promise.all([
+    const [actual, { fakeDriver }, contracts, Eff, Q, Str, Layer] = await Promise.all([
       importOriginal<{ readonly ConnectionDriver: Context.Key<unknown, FakeDriver> }>(),
       import("../../../test/fakeEnvironment"),
       import("@t3tools/contracts"),
       import("effect/Effect"),
+      import("effect/Queue"),
       import("effect/Stream"),
       import("effect/Layer"),
     ]);
-    const withReproConfig = (config: ServerConfig): ServerConfig => ({
-      ...config,
-      settings: {
-        ...config.settings,
-        defaultModelSelection: null,
-        defaultRuntimeMode: null,
-        providerInstances: {
-          ...config.settings.providerInstances,
-          [contracts.ProviderInstanceId.make("xtworkPi")]: {
-            driver: contracts.ProviderDriverKind.make("pi"),
-            displayName: "小瞳",
-            enabled: true,
-          },
-          [contracts.ProviderInstanceId.make("xtworkCodebuddyCode")]: {
-            driver: contracts.ProviderDriverKind.make("acpRegistry"),
-            displayName: "Codebuddy Code",
-            enabled: true,
-          },
-          [contracts.ProviderInstanceId.make("xtworkKimiCode")]: {
-            driver: contracts.ProviderDriverKind.make("acpRegistry"),
-            displayName: "Kimi Code",
-            enabled: true,
+    const withReproConfig = (config: ServerConfig): ServerConfig => {
+      liveConfigState.lastBaseConfig = config;
+      return {
+        ...config,
+        settings: {
+          ...config.settings,
+          defaultModelSelection: null,
+          defaultRuntimeMode: null,
+          providerInstances: {
+            ...config.settings.providerInstances,
+            [contracts.ProviderInstanceId.make("xtworkPi")]: {
+              driver: contracts.ProviderDriverKind.make("pi"),
+              displayName: "小瞳",
+              enabled: true,
+            },
+            [contracts.ProviderInstanceId.make("xtworkCodebuddyCode")]: {
+              driver: contracts.ProviderDriverKind.make("acpRegistry"),
+              displayName: "Codebuddy Code",
+              enabled: true,
+            },
+            [contracts.ProviderInstanceId.make("xtworkKimiCode")]: {
+              driver: contracts.ProviderDriverKind.make("acpRegistry"),
+              displayName: "Kimi Code",
+              enabled: true,
+            },
+            ...liveConfigState.overrideProviderInstances,
           },
         },
-      },
-    });
+      };
+    };
     const wrapConfigEvent = (event: ServerConfigStreamEvent): ServerConfigStreamEvent =>
       event.type === "snapshot" ? { ...event, config: withReproConfig(event.config) } : event;
     const wrappedDriver: FakeDriver = {
       ...fakeDriver,
       connect: (entry) =>
         Eff.map(fakeDriver.connect(entry), (lease) => {
+          const wrapSub = () =>
+            Str.unwrap(
+              Eff.map(Q.unbounded<ServerConfigStreamEvent>(), (queue) => {
+                liveConfigState.queues.add(queue);
+                return Str.merge(
+                  lease.session.subscribeServerConfig().pipe(Str.map(wrapConfigEvent)),
+                  Str.fromQueue(queue),
+                ).pipe(
+                  Str.ensuring(
+                    Eff.sync(() => {
+                      liveConfigState.queues.delete(queue);
+                    }),
+                  ),
+                );
+              }),
+            );
           const wrappedClient = new Proxy(lease.session.client, {
             get(target, prop, receiver) {
               if (prop === contracts.WS_METHODS.subscribeServerConfig) {
-                return (...args: unknown[]) =>
-                  (
-                    Reflect.get(target, prop, receiver) as (
-                      ...a: unknown[]
-                    ) => ReturnType<typeof lease.session.subscribeServerConfig>
-                  )(...args).pipe(Str.map(wrapConfigEvent));
+                return () => wrapSub();
               }
               return Reflect.get(target, prop, receiver);
             },
@@ -103,8 +164,7 @@ vi.mock(
             session: {
               ...lease.session,
               initialConfig: Eff.map(lease.session.initialConfig, withReproConfig),
-              subscribeServerConfig: () =>
-                lease.session.subscribeServerConfig().pipe(Str.map(wrapConfigEvent)),
+              subscribeServerConfig: wrapSub,
               client: wrappedClient,
             },
           };
@@ -169,6 +229,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  devFeatureState.enabled = false;
+  liveConfigState.overrideProviderInstances = {};
   __resetDesktopPrimaryAuthForTests();
   resetModelChannelsStoreForTests();
   __setClientSettingsForTests(previousSettings);
@@ -310,4 +372,166 @@ it("keeps an unbound draft on built-in Xiaotong with full access under uninstall
   expect(document.body.textContent ?? "").not.toContain(
     "ACP Registry agent 'codebuddy-code' has not been installed",
   );
+});
+
+it("preserves explicit external draft selection without falling back to Xiaotong, blocks Enter send, and lets user actively repick when disabled", async () => {
+  await page.viewport(1280, 900);
+  devFeatureState.enabled = true;
+  const claudeId = ProviderInstanceId.make("claudeAgent");
+  const builtInPiId = ProviderInstanceId.make("xtworkPi");
+  const claudeReady: ServerProvider = {
+    instanceId: claudeId,
+    driver: ProviderDriverKind.make("claudeAgent"),
+    displayName: "Claude Code",
+    enabled: true,
+    installed: true,
+    version: "1.0.0",
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-03-17T19:12:28.000Z",
+    availability: "available",
+    supportedRuntimeModes: ["approval-required", "auto", "full-access"],
+    models: [{ slug: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", isCustom: false, capabilities: null }],
+    slashCommands: [],
+    skills: [],
+  };
+  const claudeDisabled: ServerProvider = {
+    ...claudeReady,
+    enabled: false,
+    status: "disabled",
+  };
+  const builtInReady: ServerProvider = {
+    instanceId: builtInPiId,
+    driver: ProviderDriverKind.make("pi"),
+    isBuiltInAssistant: true,
+    displayName: "小瞳",
+    enabled: true,
+    installed: true,
+    version: "1.10.0",
+    status: "ready",
+    auth: { status: "authenticated", type: "builtIn" },
+    checkedAt: "2026-03-17T19:12:28.000Z",
+    availability: "available",
+    supportedRuntimeModes: ["approval-required", "full-access"],
+    models: [
+      { slug: "default", name: "小瞳 默认", isCustom: false, capabilities: null },
+      { slug: "deepseek/deepseek-chat", name: "DeepSeek Chat", isCustom: false, capabilities: null },
+    ],
+    slashCommands: [],
+    skills: [],
+  };
+  liveConfigState.overrideProviderInstances = {
+    [claudeId]: {
+      driver: ProviderDriverKind.make("claudeAgent"),
+      displayName: "Claude Code",
+      enabled: true,
+    },
+  };
+  const seedThread = threadWithHistory("desktop-project-seed", 1, {
+    instanceId: builtInPiId,
+    model: "deepseek/deepseek-chat",
+  });
+  using _environment = installFakeEnvironment([seedThread], {
+    acceptCommands: true,
+    providers: [claudeReady, builtInReady],
+  });
+
+  const originalFetch = globalThis.fetch;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes("/api/xtwork/channels/state")) {
+      return Response.json({
+        companyAccess: { eligible: false, revision: 0 },
+        companyAuth: { phase: "signed-out", revision: 0 },
+        channels: [
+          {
+            id: "deepseek",
+            name: "DeepSeek",
+            provider: "deepseek",
+            baseUrl: "https://api.deepseek.com",
+            enabled: true,
+            mixEnabled: false,
+            models: [{ id: "deepseek-chat", name: "DeepSeek Chat", enabled: true }],
+            hasCredentials: true,
+            isTeamChannel: false,
+            immutableFields: [],
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+        enabledModelCount: 1,
+        defaultModelSlug: "deepseek/deepseek-chat",
+        zeroChannelState: false,
+      });
+    }
+    return originalFetch(input, init);
+  });
+
+  const draftId = DraftId.make("draft-explicit-disabled-claude");
+  const draftStore = useComposerDraftStore.getState();
+  draftStore.setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, {
+    threadId: ThreadId.make("thread-explicit-disabled-claude"),
+  });
+  draftStore.setModelSelection(
+    draftId,
+    { instanceId: claudeId, model: "claude-sonnet-4-6" },
+    { explicit: true },
+  );
+  draftStore.setPrompt(draftId, "不要误发给小瞳");
+
+  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+
+  await act(async () => {
+    await emitLiveServerConfig([claudeReady, builtInReady], {
+      [claudeId]: {
+        driver: ProviderDriverKind.make("claudeAgent"),
+        displayName: "Claude Code",
+        enabled: true,
+      },
+    });
+  });
+
+  await expect.element(page.getByRole("button", { name: /Auto|自动/ }).first(), { timeout: 2500 }).toBeVisible();
+  expect(page.getByRole("button", { name: /Full access|完全访问/ }).query()).toBeNull();
+
+  await act(async () => {
+    await emitLiveServerConfig([claudeDisabled, builtInReady], {
+      [claudeId]: {
+        driver: ProviderDriverKind.make("claudeAgent"),
+        displayName: "Claude Code",
+        enabled: false,
+      },
+    });
+  });
+
+  const readinessBar = page.getByTestId("xtwork-composer-readiness-bar");
+  await expect.element(readinessBar, { timeout: 2500 }).toBeVisible();
+  await expect.element(readinessBar, { timeout: 2500 }).toHaveAttribute("data-readiness-kind", "provider-unavailable");
+  await expect.element(page.getByTestId("readiness-pick-model-btn"), { timeout: 2500 }).toBeVisible();
+  expect(page.getByRole("button", { name: /Full access|完全访问/ }).query()).toBeNull();
+  expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.activeProvider).toBe(claudeId);
+
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Enter}");
+  expect(dispatchedCommands().filter((command) => command.type === "message.dispatch")).toHaveLength(
+    0,
+  );
+  expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.activeProvider).toBe(claudeId);
+
+  const repickBtn = page.getByTestId("blocked-alert-pick-model-btn");
+  await expect.element(repickBtn, { timeout: 2500 }).toBeVisible();
+  await userEvent.click(repickBtn);
+  const deepseekOption = page.getByRole("option", { name: /DeepSeek Chat/ }).first();
+  await expect.element(deepseekOption, { timeout: 2500 }).toBeVisible();
+  await userEvent.click(deepseekOption);
+
+  await vi.waitFor(() => {
+    expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.activeProvider).toBe(
+      builtInPiId,
+    );
+  });
+  await expect.element(readinessBar, { timeout: 2500 }).not.toBeInTheDocument();
 });

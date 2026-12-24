@@ -162,6 +162,17 @@ export function XtworkReadinessActions({
   if (readiness.action === "provider-setup" && onOpenProviderSetup) {
     return (
       <>
+        {onOpenModelPicker ? (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            data-testid={`${testIdPrefix}-pick-model-btn`}
+            onClick={onOpenModelPicker}
+          >
+            {isEn ? "Choose model" : "重选模型"}
+          </Button>
+        ) : null}
         {onRefreshProvider ? (
           <Button
             type="button"

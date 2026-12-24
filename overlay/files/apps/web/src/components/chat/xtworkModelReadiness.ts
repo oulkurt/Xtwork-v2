@@ -9,6 +9,7 @@ import type { ModelChannelsStateView } from "../settings/XtworkModelChannelsSett
 import {
   formatProviderStatusPresentation,
   isBuiltInAssistantSnapshot,
+  isPiDiscoveryFailedSnapshot,
   isProviderProbePending,
 } from "../settings/xtworkProviderPresentation";
 import { companyChannel, companyModelGranted, hasCompanyAccess } from "./companyBadge";
@@ -49,6 +50,7 @@ export interface ModelReadinessEvaluation {
 export interface EvaluateModelReadinessInput {
   readonly selectedProviderEntry: ProviderInstanceEntry | undefined;
   readonly unavailableProviderEntry?: ProviderInstanceEntry | undefined;
+  readonly unavailableProviderInstanceId?: string | null | undefined;
   readonly selectedModel: string;
   readonly providerCatalogKnown: boolean;
   readonly channelsState: ModelChannelsStateView | null;
@@ -204,6 +206,16 @@ export function evaluateModelReadiness(
         input.unavailableProviderEntry.displayName,
       );
     }
+    if (input.unavailableProviderInstanceId) {
+      return blocked(
+        "provider-unavailable",
+        "pick-model",
+        en
+          ? "The selected agent was removed or is unavailable. Choose another model before sending."
+          : "当前所选智能体已移除或不可用，请在下方重新选择其他可用模型后再发送。",
+        input.unavailableProviderInstanceId,
+      );
+    }
     return blocked(
       "no-channel",
       isPrimaryDesktop ? "connect" : "provider-setup",
@@ -223,6 +235,17 @@ export function evaluateModelReadiness(
         locale: en ? "en" : "zh",
       });
       return blocked("checking", "none", presentation.detail ?? presentation.headline, activeSourceLabel);
+    }
+    if (isPiDiscoveryFailedSnapshot(snapshot)) {
+      const presentation = formatProviderStatusPresentation(snapshot, {
+        locale: en ? "en" : "zh",
+      });
+      return blocked(
+        "provider-unavailable",
+        "provider-setup",
+        presentation.detail ?? presentation.headline,
+        activeSourceLabel,
+      );
     }
     const antigravityReason = getAntigravitySendBlockReason(snapshot, selectedModel);
     if (
@@ -250,11 +273,34 @@ export function evaluateModelReadiness(
     return { ready: true, kind: "ready", action: "none", shortReason: null, activeSourceLabel };
   }
 
+  if (!selectedProviderEntry.enabled || snapshot.status === "disabled") {
+    const presentation = formatProviderStatusPresentation(snapshot, {
+      locale: en ? "en" : "zh",
+    });
+    return blocked(
+      "provider-unavailable",
+      "provider-setup",
+      presentation.detail ??
+        presentation.headline ??
+        (en
+          ? "Built-in Xiaotong runtime is unavailable. Refresh or repair the app."
+          : "内置小瞳运行环境暂不可用，请刷新重试或检查应用完整性。"),
+      activeSourceLabel,
+    );
+  }
+
+  if (isProviderProbePending(snapshot)) {
+    return blocked(
+      "checking",
+      "none",
+      en ? "Checking available models…" : "正在检测可用模型，请稍候…",
+      activeSourceLabel,
+    );
+  }
+
   if (
-    !selectedProviderEntry.enabled ||
     !selectedProviderEntry.isAvailable ||
     !selectedProviderEntry.installed ||
-    snapshot.status === "disabled" ||
     snapshot.status === "error"
   ) {
     const presentation = formatProviderStatusPresentation(snapshot, {
@@ -268,6 +314,18 @@ export function evaluateModelReadiness(
         (en
           ? "Built-in Xiaotong runtime is unavailable. Refresh or repair the app."
           : "内置小瞳运行环境暂不可用，请刷新重试或检查应用完整性。"),
+      activeSourceLabel,
+    );
+  }
+
+  if (isPiDiscoveryFailedSnapshot(snapshot)) {
+    const presentation = formatProviderStatusPresentation(snapshot, {
+      locale: en ? "en" : "zh",
+    });
+    return blocked(
+      "provider-unavailable",
+      "provider-setup",
+      presentation.detail ?? presentation.headline,
       activeSourceLabel,
     );
   }

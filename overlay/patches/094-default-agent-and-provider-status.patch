@@ -1,5 +1,5 @@
 diff --git a/apps/server/src/provider/ProviderRegistry.ts b/apps/server/src/provider/ProviderRegistry.ts
-index 537c693d..5489be91 100644
+index 537c693d..0a62b4c2 100644
 --- a/apps/server/src/provider/ProviderRegistry.ts
 +++ b/apps/server/src/provider/ProviderRegistry.ts
 @@ -197,11 +197,10 @@ export function upsertProviderWorkspaceSnapshot(
@@ -15,18 +15,34 @@ index 537c693d..5489be91 100644
      );
    }
  
-@@ -455,9 +454,8 @@ export const layer = Layer.effect(
+@@ -455,9 +454,9 @@ export const layer = Layer.effect(
            if (fallbackProvider === undefined) {
              return undefined;
            }
 -          // A completed check is seeded by the boot upsert instead, which persists it.
-           const placeholder = awaitingBootInstances.has(bootInstances[index]!)
+-          const placeholder = awaitingBootInstances.has(bootInstances[index]!)
 -            ? fallbackProvider
++          const awaitingFirstCheck = awaitingBootInstances.has(bootInstances[index]!);
++          const placeholder = awaitingFirstCheck
 +            ? { ...fallbackProvider, probePending: true }
              : undefined;
            return yield* readProviderStatusCache(filePath).pipe(
              Effect.provideService(FileSystem.FileSystem, fileSystem),
-@@ -505,11 +503,22 @@ export const layer = Layer.effect(
+@@ -478,7 +477,12 @@ export const layer = Layer.effect(
+                   cachedDriver: cachedProvider.driver ?? null,
+                 }).pipe(Effect.as(placeholder));
+               }
+-              return Effect.succeed(hydrateCachedProvider(correlation));
++              const hydrated = hydrateCachedProvider(correlation);
++              return Effect.succeed(
++                awaitingFirstCheck && hydrated.enabled && hydrated.status !== "disabled"
++                  ? { ...hydrated, probePending: true }
++                  : hydrated,
++              );
+             }),
+           );
+         }),
+@@ -505,11 +509,22 @@ export const layer = Layer.effect(
            ? provider
            : { ...provider, isBuiltInAssistant: true };
        }
@@ -51,7 +67,7 @@ index 537c693d..5489be91 100644
      };
      const classifyCompatibility = (
        provider: ServerProvider,
-@@ -523,7 +532,9 @@ export const layer = Layer.effect(
+@@ -523,7 +538,9 @@ export const layer = Layer.effect(
          ),
        );
      const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>(
@@ -62,7 +78,7 @@ index 537c693d..5489be91 100644
      );
      const workspaceRefreshesRef = yield* Ref.make<
        ReadonlyMap<ProviderInstance, ReadonlyMap<string, Deferred.Deferred<void>>>
-@@ -556,6 +567,7 @@ export const layer = Layer.effect(
+@@ -556,6 +573,7 @@ export const layer = Layer.effect(
          workspaceSnapshots: _workspaceSnapshots,
          workspaceRescannedAt: _workspaceRescannedAt,
          isBuiltInAssistant: _isBuiltInAssistant,
@@ -70,6 +86,29 @@ index 537c693d..5489be91 100644
          ...machineProvider
        } = provider;
        yield* writeProviderStatusCache({ filePath, provider: machineProvider }).pipe(
+@@ -1018,14 +1036,16 @@ export const layer = Layer.effect(
+             Effect.gen(function* () {
+               const source = buildSnapshotSource(instance);
+               const provider = yield* source.getSnapshot;
+-              // Boot shows the cached status until this instance's first check publishes a result.
+-              if (
+-                awaitingBootInstances.has(instance) &&
+-                (yield* instance.snapshot.isAwaitingFirstCheck ?? Effect.succeed(false))
+-              ) {
++              const awaitingFirstCheck =
++                yield* instance.snapshot.isAwaitingFirstCheck ?? Effect.succeed(false);
++              if (awaitingBootInstances.has(instance) && awaitingFirstCheck) {
+                 return yield* refreshCompatibility;
+               }
+-              yield* correlateSnapshotWithSource(source, provider).pipe(
++              const nextProvider =
++                awaitingFirstCheck && provider.enabled && provider.status !== "disabled"
++                  ? { ...provider, probePending: true }
++                  : provider;
++              yield* correlateSnapshotWithSource(source, nextProvider).pipe(
+                 Effect.flatMap(syncProvider),
+               );
+             }).pipe(Effect.ignoreCause({ log: true })),
 diff --git a/apps/server/src/provider/providerStatusCache.ts b/apps/server/src/provider/providerStatusCache.ts
 index 66e7d64d..521a58c2 100644
 --- a/apps/server/src/provider/providerStatusCache.ts
@@ -113,7 +152,7 @@ index 66e7d64d..521a58c2 100644
      ...fallbackWithoutMessage,
      models: mergeProviderModels(input.fallbackProvider.models, input.cachedProvider.models),
 diff --git a/apps/web/src/components/ChatView.logic.ts b/apps/web/src/components/ChatView.logic.ts
-index aed55e23..9a2fede8 100644
+index aed55e23..9745eb03 100644
 --- a/apps/web/src/components/ChatView.logic.ts
 +++ b/apps/web/src/components/ChatView.logic.ts
 @@ -104,6 +104,7 @@ import type { PreviewMiniPlayerSource } from "../previewMiniPlayerStore";
@@ -124,7 +163,31 @@ index aed55e23..9a2fede8 100644
    NO_PROVIDER_MODEL_SELECTION,
    resolveSelectableProviderInstanceEntry,
    type ProviderInstanceEntry,
-@@ -521,6 +522,12 @@ export function resolveComposerProviderSelection(input: {
+@@ -495,12 +496,20 @@ export function buildLocalDraftThread(
+ export function resolveComposerProviderSelection(input: {
+   entries: ReadonlyArray<ProviderInstanceEntry>;
+   candidateInstanceIds: ReadonlyArray<ProviderInstanceId | null | undefined>;
++  explicitInstanceId?: ProviderInstanceId | null | undefined;
+   lockedProvider: ProviderDriverKind | null;
+   lockedInstanceId: ProviderInstanceId | null | undefined;
+ }) {
+-  const requestedInstanceId = input.candidateInstanceIds.find(
+-    (candidate) => candidate != null && candidate !== NO_PROVIDER_MODEL_SELECTION.instanceId,
+-  );
++  const explicitId =
++    input.explicitInstanceId != null &&
++    input.explicitInstanceId !== NO_PROVIDER_MODEL_SELECTION.instanceId
++      ? input.explicitInstanceId
++      : null;
++  const requestedInstanceId =
++    explicitId ??
++    input.candidateInstanceIds.find(
++      (candidate) => candidate != null && candidate !== NO_PROVIDER_MODEL_SELECTION.instanceId,
++    );
+   const requestedDriverKind =
+     input.lockedProvider ??
+     input.entries.find((entry) => entry.instanceId === requestedInstanceId)?.driverKind ??
+@@ -521,24 +530,37 @@ export function resolveComposerProviderSelection(input: {
        (!lockedContinuationGroupKey || entry.continuationGroupKey === lockedContinuationGroupKey) &&
        (!requiresExactInstance || entry.instanceId === input.lockedInstanceId),
    );
@@ -135,21 +198,53 @@ index aed55e23..9a2fede8 100644
 +        )
 +      : undefined;
    const selectedProviderEntry =
-     input.candidateInstanceIds
-       .map((candidate) =>
-@@ -529,6 +536,7 @@ export function resolveComposerProviderSelection(input: {
-         ),
-       )
-       .find((entry) => entry !== undefined) ??
-+    builtInEntry ??
-     resolveSelectableProviderInstanceEntry(
-       compatibleEntries.filter((entry) => entry.driverKind === requestedDriverKind),
-       undefined,
+-    input.candidateInstanceIds
+-      .map((candidate) =>
+-        compatibleEntries.find(
+-          (entry) => entry.instanceId === candidate && entry.enabled && entry.isAvailable,
+-        ),
+-      )
+-      .find((entry) => entry !== undefined) ??
+-    resolveSelectableProviderInstanceEntry(
+-      compatibleEntries.filter((entry) => entry.driverKind === requestedDriverKind),
+-      undefined,
+-    ) ??
+-    resolveSelectableProviderInstanceEntry(compatibleEntries, undefined);
++    explicitId !== null
++      ? compatibleEntries.find(
++          (entry) => entry.instanceId === explicitId && entry.enabled && entry.isAvailable,
++        )
++      : (input.candidateInstanceIds
++          .map((candidate) =>
++            compatibleEntries.find(
++              (entry) => entry.instanceId === candidate && entry.enabled && entry.isAvailable,
++            ),
++          )
++          .find((entry) => entry !== undefined) ??
++        builtInEntry ??
++        resolveSelectableProviderInstanceEntry(
++          compatibleEntries.filter((entry) => entry.driverKind === requestedDriverKind),
++          undefined,
++        ) ??
++        resolveSelectableProviderInstanceEntry(compatibleEntries, undefined));
+   const unavailableProviderInstanceId = selectedProviderEntry
+     ? undefined
+-    : input.lockedProvider
+-      ? (input.lockedInstanceId ?? requestedInstanceId)
+-      : requestedInstanceId;
++    : explicitId !== null
++      ? explicitId
++      : input.lockedProvider
++        ? (input.lockedInstanceId ?? requestedInstanceId)
++        : requestedInstanceId;
+   return {
+     selectedProviderEntry,
+     requestedInstanceId,
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
-index fed0cad2..6af3c66c 100644
+index cfb24ef8..e9c9405f 100644
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx
-@@ -877,16 +877,20 @@ export default function ChatView(props: ChatViewProps) {
+@@ -876,16 +876,20 @@ export default function ChatView(props: ChatViewProps) {
    const draftInitialModelSelection =
      (draftFallback ? draftFallback.selection : draftDefaultModelSelection) ??
      NO_PROVIDER_MODEL_SELECTION;
@@ -172,11 +267,80 @@ index fed0cad2..6af3c66c 100644
          driver: draftInitialProvider?.driver ?? null,
          isBuiltInAssistant: draftInitialProvider?.isBuiltInAssistant,
          supportedRuntimeModes: draftInitialProvider?.supportedRuntimeModes,
+@@ -1445,17 +1449,19 @@ export default function ChatView(props: ChatViewProps) {
+     activeProject?.id ?? null,
+   );
+   const activeThreadModelInstanceId = activeThread?.modelSelection.instanceId;
+-  const { selectedProviderEntry, requestedDriverKind } = resolveComposerProviderSelection({
+-    entries: providerInstanceEntries,
+-    candidateInstanceIds: [
+-      selectedProviderByThreadId,
+-      activeRuntime?.providerInstanceId,
+-      activeThreadModelInstanceId,
+-      activeProjectDefaultModelSelection?.instanceId,
+-    ],
+-    lockedProvider,
+-    lockedInstanceId: activeRuntime?.providerInstanceId ?? activeThreadModelInstanceId,
+-  });
++  const { selectedProviderEntry, requestedDriverKind, unavailableProviderInstanceId } =
++    resolveComposerProviderSelection({
++      entries: providerInstanceEntries,
++      explicitInstanceId: selectedProviderByThreadId,
++      candidateInstanceIds: [
++        selectedProviderByThreadId,
++        activeRuntime?.providerInstanceId,
++        activeThreadModelInstanceId,
++        activeProjectDefaultModelSelection?.instanceId,
++      ],
++      lockedProvider,
++      lockedInstanceId: activeRuntime?.providerInstanceId ?? activeThreadModelInstanceId,
++    });
+   const selectedProvider = selectedProviderEntry?.driverKind ?? requestedDriverKind;
+   const activeProviderInstanceId = selectedProviderEntry?.instanceId ?? null;
+   const activeProviderStatus = selectedProviderEntry?.snapshot ?? null;
+@@ -1526,11 +1532,12 @@ export default function ChatView(props: ChatViewProps) {
+     resolveDefaultRuntimeModeForAgent({
+       configuredDefault: configuredDefaultRuntimeMode,
+       instanceId:
+-        selectedProviderEntry?.instanceId ?? activeThread?.modelSelection.instanceId ?? null,
++        selectedProviderEntry?.instanceId ??
++        unavailableProviderInstanceId ??
++        activeThread?.modelSelection.instanceId ??
++        null,
+       driver: selectedProviderEntry?.driverKind ?? null,
+-      isBuiltInAssistant:
+-        activeProviderStatus?.isBuiltInAssistant ??
+-        selectedProviderEntry?.snapshot.isBuiltInAssistant,
++      isBuiltInAssistant: selectedProviderEntry?.snapshot.isBuiltInAssistant,
+       supportedRuntimeModes: activeProviderStatus?.supportedRuntimeModes,
+       maxRuntimeMode: managedRuntimeModeCeiling,
+     });
 diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
-index a521bb81..33174bae 100644
+index e2b1a619..206d44d2 100644
 --- a/apps/web/src/components/chat/ChatComposer.tsx
 +++ b/apps/web/src/components/chat/ChatComposer.tsx
-@@ -1042,8 +1042,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -963,11 +963,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     lockedInstanceId:
+       activeThread?.runtime?.providerInstanceId ?? activeThreadModelSelection?.instanceId,
+   });
+-  const showModelPicker = showAssistantModelPicker(providerInstanceEntries, developerFeatures);
+   const noProviderAvailable =
+     selectedProviderEntry === undefined && multipleModelSelections === null;
+   const providerCatalogPending = noProviderAvailable && !providerCatalogKnown;
+   const showProviderUnavailable = noProviderAvailable && !providerCatalogPending;
++  const canRepickUnavailableProvider =
++    showProviderUnavailable &&
++    lockedProvider === null &&
++    providerInstanceEntries.some(
++      (entry) => entry.enabled && entry.isAvailable && entry.installed && entry.status === "ready",
++    );
++  const showModelPicker =
++    showAssistantModelPicker(providerInstanceEntries, developerFeatures) ||
++    canRepickUnavailableProvider;
+   const providerSetupInstanceId = noProviderAvailable
+     ? (unavailableProviderInstanceId ??
+       (lockedProvider === null
+@@ -1049,8 +1057,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
      policy: legacyPolicy,
      lang: badgeLang,
    });
@@ -186,11 +350,76 @@ index a521bb81..33174bae 100644
    const modelReadiness = evaluateModelReadiness({
      selectedProviderEntry,
 +    unavailableProviderEntry,
++    unavailableProviderInstanceId,
      selectedModel,
      providerCatalogKnown,
      channelsState: isPrimaryDesktop ? modelChannelsStore.state : null,
+diff --git a/apps/web/src/components/chat/ComposerControlsBar.tsx b/apps/web/src/components/chat/ComposerControlsBar.tsx
+index cf945d7a..ee94b08f 100644
+--- a/apps/web/src/components/chat/ComposerControlsBar.tsx
++++ b/apps/web/src/components/chat/ComposerControlsBar.tsx
+@@ -211,9 +211,11 @@ export function ComposerControlsBar(props: {
+           : selectedInstanceId
+       }
+       model={
+-        providerCatalogPending
+-          ? (activeThreadModelSelection?.model ?? selectedModelForPickerWithCustomFallback)
+-          : selectedModelForPickerWithCustomFallback
++        showProviderUnavailable
++          ? ""
++          : providerCatalogPending
++            ? (activeThreadModelSelection?.model ?? selectedModelForPickerWithCustomFallback)
++            : selectedModelForPickerWithCustomFallback
+       }
+       lockedProvider={lockedProvider}
+       lockedContinuationGroupKey={lockedContinuationGroupKey}
+@@ -256,22 +258,30 @@ export function ComposerControlsBar(props: {
+       onOpenProviderSetup={onOpenProviderSetup}
+     />
+   );
++  const canRepickUnavailableProvider =
++    showProviderUnavailable &&
++    lockedProvider === null &&
++    props.showModelPicker !== false &&
++    providerInstanceEntries.some((entry) => entry.enabled && entry.isAvailable);
+   if (showProviderUnavailable && props.modelAccessory) return props.modelAccessory;
+   return showProviderUnavailable ? (
+-    <ComposerControl
+-      type="button"
+-      disabled={!providerSetupInstanceId}
+-      onClick={() => {
+-        if (providerSetupInstanceId) {
+-          onOpenProviderSetup(providerSetupInstanceId);
+-        }
+-      }}
+-      data-chat-provider-unavailable="true"
+-      className="shrink-0"
+-    >
+-      <CircleAlertIcon className="size-4" />
+-      {providerSetupInstanceId ? gt("Open provider settings") : gt("No provider available")}
+-    </ComposerControl>
++    <>
++      {canRepickUnavailableProvider ? composerModelPicker : null}
++      <ComposerControl
++        type="button"
++        disabled={!providerSetupInstanceId}
++        onClick={() => {
++          if (providerSetupInstanceId) {
++            onOpenProviderSetup(providerSetupInstanceId);
++          }
++        }}
++        data-chat-provider-unavailable="true"
++        className="shrink-0"
++      >
++        <CircleAlertIcon className="size-4" />
++        {providerSetupInstanceId ? gt("Open provider settings") : gt("No provider available")}
++      </ComposerControl>
++    </>
+   ) : (
+     <>
+       {props.modelAccessory}
 diff --git a/apps/web/src/components/chat/ModelPickerContent.tsx b/apps/web/src/components/chat/ModelPickerContent.tsx
-index 2845f2aa..c184b21f 100644
+index 2845f2aa..0a26fc99 100644
 --- a/apps/web/src/components/chat/ModelPickerContent.tsx
 +++ b/apps/web/src/components/chat/ModelPickerContent.tsx
 @@ -27,6 +27,7 @@ import { ModelListRow } from "./ModelListRow";
@@ -273,6 +502,21 @@ index 2845f2aa..c184b21f 100644
          </div>
        ) : (
          <ComboboxEmpty className="empty:h-0">{emptyLabel}</ComboboxEmpty>
+@@ -477,7 +494,13 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
+           )
+         );
+       });
+-      return hasPickableFavorite ? "favorites" : props.activeInstanceId;
++      const fallbackInstanceId =
++        activeEntry !== undefined
++          ? props.activeInstanceId
++          : (instanceEntries.find((entry) => isProviderInstancePickerReady(entry))?.instanceId ??
++            instanceEntries.find((entry) => entry.enabled && entry.isAvailable)?.instanceId ??
++            props.activeInstanceId);
++      return hasPickableFavorite ? "favorites" : fallbackInstanceId;
+     },
+   );
+   const { scanning: workspaceModelsScanning } = useProviderWorkspaceSnapshotRefresh({
 diff --git a/apps/web/src/components/chat/ModelPickerSidebar.tsx b/apps/web/src/components/chat/ModelPickerSidebar.tsx
 index 783c4453..51ad5b86 100644
 --- a/apps/web/src/components/chat/ModelPickerSidebar.tsx
@@ -346,7 +590,7 @@ index 783c4453..51ad5b86 100644
                  ? (props.getDisabledInstanceTooltip?.(entry) ?? entry.displayName)
                  : entry.displayName;
 diff --git a/apps/web/src/components/chat/ProviderStatusBanner.tsx b/apps/web/src/components/chat/ProviderStatusBanner.tsx
-index c49a1140..d1891ae4 100644
+index c49a1140..76262bf8 100644
 --- a/apps/web/src/components/chat/ProviderStatusBanner.tsx
 +++ b/apps/web/src/components/chat/ProviderStatusBanner.tsx
 @@ -4,7 +4,7 @@ import {
@@ -358,26 +602,29 @@ index c49a1140..d1891ae4 100644
  import { memo, useRef, useState, useSyncExternalStore } from "react";
  import { InfoIcon, XIcon } from "lucide-react";
  import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
-@@ -15,6 +15,10 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+@@ -15,6 +15,11 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
  import { serverEnvironment } from "../../state/server";
  import { useAtomCommand } from "../../state/use-atom-command";
  import { RefreshIcon } from "../ui/refresh-icon";
 +import {
 +  formatProviderStatusPresentation,
++  isPiDiscoveryFailedSnapshot,
 +  isProviderProbePending,
 +} from "../settings/xtworkProviderPresentation";
  import { isXtworkZeroChannelStatus, XtworkZeroChannelBanner } from "./XtworkZeroChannelBanner";
  
  function getIncompatibleVersion(status: ServerProvider) {
-@@ -38,6 +42,7 @@ export function getProviderStatusBannerKey(status: ServerProvider | null): strin
+@@ -37,7 +42,8 @@ export function getProviderStatusBannerKey(status: ServerProvider | null): strin
+       incompatible.message ?? "",
      ].join("\u0000");
    }
-   if (status.status === "ready") return null;
+-  if (status.status === "ready") return null;
++  if (status.status === "ready" && !isPiDiscoveryFailedSnapshot(status)) return null;
 +  if (isProviderProbePending(status)) return null;
    // Antigravity validates credentials at session start; unknown restart auth is not failure.
    if (
      status.driver === "antigravity" &&
-@@ -105,6 +110,7 @@ export function hasProviderSetup(status: ServerProvider): boolean {
+@@ -105,6 +111,7 @@ export function hasProviderSetup(status: ServerProvider): boolean {
  export function getProviderStatusMessage(
    status: ServerProvider,
    resolve: MessageResolver = m,
@@ -385,7 +632,7 @@ index c49a1140..d1891ae4 100644
  ): string {
    if (
      status.auth.status !== "unauthenticated" &&
-@@ -113,28 +119,11 @@ export function getProviderStatusMessage(
+@@ -113,28 +120,11 @@ export function getProviderStatusMessage(
    ) {
      return status.compatibilityAdvisory.message;
    }
@@ -418,7 +665,7 @@ index c49a1140..d1891ae4 100644
  }
  
  export const ProviderStatusBanner = memo(function ProviderStatusBanner({
-@@ -149,6 +138,7 @@ export const ProviderStatusBanner = memo(function ProviderStatusBanner({
+@@ -149,6 +139,7 @@ export const ProviderStatusBanner = memo(function ProviderStatusBanner({
    status: ServerProvider | null;
  }) {
    const gt = useGT();
@@ -426,15 +673,43 @@ index c49a1140..d1891ae4 100644
    const messages = useMessages();
    const canRefresh = useAtomValue(serverEnvironment.refreshProviders.permissionAtom(environmentId));
    const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
-@@ -199,7 +189,7 @@ export const ProviderStatusBanner = memo(function ProviderStatusBanner({
+@@ -199,9 +190,10 @@ export const ProviderStatusBanner = memo(function ProviderStatusBanner({
              version: status.version ?? "",
            })
        : gt("{provider} provider status", { provider: providerName });
 -  const message = incompatible?.message ?? getProviderStatusMessage(status, messages);
 +  const message = incompatible?.message ?? getProviderStatusMessage(status, messages, locale);
    const isWarning =
-     incompatible?.status !== "broken" && (status.status === "warning" || incompatible !== null);
+-    incompatible?.status !== "broken" && (status.status === "warning" || incompatible !== null);
++    incompatible?.status !== "broken" &&
++    (status.status === "warning" || isPiDiscoveryFailedSnapshot(status) || incompatible !== null);
  
+   return (
+     <div className="pointer-events-auto mx-auto w-fit max-w-[calc(100%-2rem)] pt-3">
+diff --git a/apps/web/src/components/chat/useComposerProviderModel.ts b/apps/web/src/components/chat/useComposerProviderModel.ts
+index a3db11d0..54eb12dd 100644
+--- a/apps/web/src/components/chat/useComposerProviderModel.ts
++++ b/apps/web/src/components/chat/useComposerProviderModel.ts
+@@ -58,14 +58,13 @@ export function useComposerProviderModel(
+     settings,
+     activeProjectId,
+   );
++  const explicitDraftInstanceId = draftModelSelectionApplies(draftModelState, threadStarted)
++    ? draftModelState.activeProvider
++    : null;
+   const selection = resolveComposerProviderSelection({
+     entries: providerInstanceEntries,
+-    candidateInstanceIds: [
+-      draftModelSelectionApplies(draftModelState, threadStarted)
+-        ? draftModelState.activeProvider
+-        : null,
+-      ...candidateInstanceIds,
+-    ],
++    explicitInstanceId: explicitDraftInstanceId,
++    candidateInstanceIds: [explicitDraftInstanceId, ...candidateInstanceIds],
+     lockedProvider,
+     lockedInstanceId,
+   });
 diff --git a/apps/web/src/components/onboarding/WelcomePage.tsx b/apps/web/src/components/onboarding/WelcomePage.tsx
 index 4aa310c8..7bc91c49 100644
 --- a/apps/web/src/components/onboarding/WelcomePage.tsx
@@ -448,8 +723,34 @@ index 4aa310c8..7bc91c49 100644
              getProviderSummary(provider, messages).headline)
            : (brokenMessage ?? getProviderSummary(provider, messages).headline);
    return (
+diff --git a/apps/web/src/components/settings/ProviderAuthenticationSection.tsx b/apps/web/src/components/settings/ProviderAuthenticationSection.tsx
+index 17ce2328..ac8d1af4 100644
+--- a/apps/web/src/components/settings/ProviderAuthenticationSection.tsx
++++ b/apps/web/src/components/settings/ProviderAuthenticationSection.tsx
+@@ -28,6 +28,7 @@ import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../
+ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+ import { SettingsRow } from "./settingsLayout";
+ import { RedactedSensitiveText } from "./RedactedSensitiveText";
++import { isProviderProbePending } from "./xtworkProviderPresentation";
+ 
+ const ProviderAuthTerminal = lazy(() => import("./ProviderAuthTerminal"));
+ 
+@@ -64,9 +65,11 @@ export function ProviderAuthenticationSection({
+   const interaction = auth?.interaction;
+   const active =
+     auth?.phase === "starting" || auth?.phase === "waiting" || auth?.phase === "verifying";
++  const probePending = isProviderProbePending(provider);
+   const signedIn =
+-    provider.auth.status === "authenticated" ||
+-    (provider.auth.status === "unknown" && auth?.phase === "succeeded");
++    !probePending &&
++    (provider.auth.status === "authenticated" ||
++      (provider.auth.status === "unknown" && auth?.phase === "succeeded"));
+   const isDiscovering =
+     provider.driver === "acpRegistry" &&
+     !active &&
 diff --git a/apps/web/src/components/settings/ProviderInstanceCard.tsx b/apps/web/src/components/settings/ProviderInstanceCard.tsx
-index cd5455cc..9b55466a 100644
+index cd5455cc..18c4a574 100644
 --- a/apps/web/src/components/settings/ProviderInstanceCard.tsx
 +++ b/apps/web/src/components/settings/ProviderInstanceCard.tsx
 @@ -17,7 +17,7 @@ import {
@@ -461,15 +762,18 @@ index cd5455cc..9b55466a 100644
  import {
    isProviderDriverKind,
    resolveProviderInstanceEnabled,
-@@ -86,6 +86,7 @@ import {
+@@ -86,6 +86,10 @@ import {
    getProviderVersionLabel,
    providerAuthLabel,
  } from "./providerStatus";
-+import { isBuiltInAssistantModelUnconfigured } from "./xtworkProviderPresentation";
++import {
++  isBuiltInAssistantModelUnconfigured,
++  isProviderProbePending,
++} from "./xtworkProviderPresentation";
  
  const ENVIRONMENT_VARIABLE_NAME_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
  
-@@ -732,6 +733,7 @@ interface ProviderInstanceCardProps {
+@@ -732,6 +736,7 @@ interface ProviderInstanceCardProps {
    readonly onInstallRecommended?: (() => void) | undefined;
    readonly isUpdating?: boolean | undefined;
    readonly onAcceptUrlAuth?: ((action: AcpRegistryUrlAuthAction) => void) | undefined;
@@ -477,7 +781,7 @@ index cd5455cc..9b55466a 100644
    readonly environmentId?: EnvironmentId | undefined;
    readonly secretSources?: ReadonlyArray<SecretSource>;
    readonly projectOverride?: ProjectOverrideControl | undefined;
-@@ -803,21 +805,26 @@ export function ProviderInstanceCard({
+@@ -803,25 +808,32 @@ export function ProviderInstanceCard({
    onInstallRecommended,
    isUpdating = false,
    onAcceptUrlAuth,
@@ -500,12 +804,21 @@ index cd5455cc..9b55466a 100644
 -    ? getProviderSummary(effectiveProvider, m)
 +    ? getProviderSummary(effectiveProvider, m, locale)
      : { headline: gt("Disabled", { $context: "provider status" }), detail: null };
+-  const authEmail = liveProvider?.auth.email?.trim();
+-  const isAuthenticated = enabled && liveProvider?.auth.status === "authenticated";
 +  const isBuiltInModelUnconfigured =
 +    enabled && isBuiltInAssistantModelUnconfigured(effectiveProvider);
-   const authEmail = liveProvider?.auth.email?.trim();
-   const isAuthenticated = enabled && liveProvider?.auth.status === "authenticated";
++  const isProbePending = enabled && isProviderProbePending(effectiveProvider);
++  const authEmail = isProbePending ? undefined : liveProvider?.auth.email?.trim();
++  const isAuthenticated =
++    enabled && !isProbePending && liveProvider?.auth.status === "authenticated";
    const authLabel =
-@@ -1287,7 +1294,6 @@ export function ProviderInstanceCard({
+-    enabled && liveProvider?.auth.status === "authenticated"
++    isAuthenticated && liveProvider
+       ? (providerAuthLabel(liveProvider.auth, m) ?? null)
+       : null;
+   const versionLabel = getProviderVersionLabel(liveProvider?.version);
+@@ -1287,7 +1299,6 @@ export function ProviderInstanceCard({
      </div>
    );
  
@@ -513,7 +826,7 @@ index cd5455cc..9b55466a 100644
    const statusContent = (
      <>
        <ProviderStatusDiagnostic detail={statusDiagnostic}>
-@@ -1298,6 +1304,19 @@ export function ProviderInstanceCard({
+@@ -1298,6 +1309,19 @@ export function ProviderInstanceCard({
            {editorStatusNode}
          </div>
        </ProviderStatusDiagnostic>
@@ -648,10 +961,10 @@ index 51e958a8..8ab4ca68 100644
        instance={instance}
        driverOption={driverOption}
 diff --git a/apps/web/src/components/settings/providerStatus.test.ts b/apps/web/src/components/settings/providerStatus.test.ts
-index bc4b9674..a9eebaa9 100644
+index bc4b9674..4e934508 100644
 --- a/apps/web/src/components/settings/providerStatus.test.ts
 +++ b/apps/web/src/components/settings/providerStatus.test.ts
-@@ -50,6 +50,130 @@ describe("getProviderSummary", () => {
+@@ -50,6 +50,159 @@ describe("getProviderSummary", () => {
    });
  });
  
@@ -707,6 +1020,35 @@ index bc4b9674..a9eebaa9 100644
 +    expect(broken.headline).toBe("不可用");
 +    expect(broken.detail).toContain("启动失败");
 +    expect(getProviderStatusKey({ ...builtInPi, status: "error" })).toBe("error");
++
++    const discoveryFailedEmpty = getProviderSummary(
++      { ...builtInPi, status: "ready", auth: { status: "unknown" } },
++      undefined,
++      "zh-CN",
++    );
++    expect(discoveryFailedEmpty.headline).toBe("模型检测失败");
++    expect(discoveryFailedEmpty.detail).toContain("模型列表检测失败");
++    expect(discoveryFailedEmpty.detail).not.toContain("缓存");
++    expect(getProviderStatusKey({ ...builtInPi, status: "ready", auth: { status: "unknown" } })).toBe(
++      "warning",
++    );
++
++    const discoveryFailedCached = getProviderSummary(
++      {
++        ...builtInPi,
++        status: "ready",
++        auth: { status: "unknown" },
++        models: [
++          { slug: "default", name: "小瞳 默认", isCustom: false, capabilities: null },
++          { slug: "deepseek/chat", name: "DeepSeek", isCustom: false, capabilities: null },
++        ],
++      },
++      undefined,
++      "zh-CN",
++    );
++    expect(discoveryFailedCached.headline).toBe("模型检测失败");
++    expect(discoveryFailedCached.detail).toContain("上次缓存结果");
++    expect(discoveryFailedCached.headline).not.toContain("已就绪");
 +  });
 +
 +  it("sanitizes Claude, Codex, and ACP errors into accurate Chinese without leaking paths or env vars", () => {
@@ -903,7 +1245,7 @@ index 1209368a..684258d1 100644
  }
  
 diff --git a/apps/web/src/providerInstances.test.ts b/apps/web/src/providerInstances.test.ts
-index 891f3312..b5d30847 100644
+index 891f3312..018e39d9 100644
 --- a/apps/web/src/providerInstances.test.ts
 +++ b/apps/web/src/providerInstances.test.ts
 @@ -1,11 +1,13 @@
@@ -967,7 +1309,7 @@ index 891f3312..b5d30847 100644
      checkedAt: "2026-01-01T00:00:00.000Z",
      models: input.models ?? [],
      slashCommands: [],
-@@ -361,6 +371,99 @@ describe("resolveSelectableProviderInstance", () => {
+@@ -361,6 +371,154 @@ describe("resolveSelectableProviderInstance", () => {
      expect(resolveSelectableProviderInstance(providers, unavailable)).toBeUndefined();
      expect(resolveSelectableProviderInstance(providers, unknown)).toBeUndefined();
    });
@@ -1059,10 +1401,65 @@ index 891f3312..b5d30847 100644
 +      resolveComposerProviderSelection({
 +        entries,
 +        candidateInstanceIds: [ProviderInstanceId.make("xtworkCodebuddyCode")],
++        explicitInstanceId: ProviderInstanceId.make("xtworkCodebuddyCode"),
 +        lockedProvider: null,
 +        lockedInstanceId: undefined,
 +      }).selectedProviderEntry?.instanceId,
 +    ).toBe("xtworkCodebuddyCode");
++
++    const entriesWithDisabledClaude = providerInstanceEntriesFor(
++      snapshots.map((item) =>
++        item.instanceId === "claudeAgent"
++          ? { ...item, enabled: false, installed: true, status: "disabled" as const }
++          : item,
++      ),
++      {
++        ...settings,
++        providerInstances: {
++          ...settings.providerInstances,
++          [ProviderInstanceId.make("claudeAgent")]: {
++            driver: ProviderDriverKind.make("claudeAgent"),
++            enabled: false,
++          },
++        },
++      },
++      null,
++    );
++    const disabledExplicit = resolveComposerProviderSelection({
++      entries: entriesWithDisabledClaude,
++      explicitInstanceId: ProviderInstanceId.make("claudeAgent"),
++      candidateInstanceIds: [
++        ProviderInstanceId.make("claudeAgent"),
++        ProviderInstanceId.make("xtworkPi"),
++      ],
++      lockedProvider: null,
++      lockedInstanceId: undefined,
++    });
++    expect(disabledExplicit.selectedProviderEntry).toBeUndefined();
++    expect(disabledExplicit.unavailableProviderInstanceId).toBe("claudeAgent");
++
++    const removedExplicit = resolveComposerProviderSelection({
++      entries,
++      explicitInstanceId: ProviderInstanceId.make("removedExternal"),
++      candidateInstanceIds: [
++        ProviderInstanceId.make("removedExternal"),
++        ProviderInstanceId.make("xtworkPi"),
++      ],
++      lockedProvider: null,
++      lockedInstanceId: undefined,
++    });
++    expect(removedExplicit.selectedProviderEntry).toBeUndefined();
++    expect(removedExplicit.unavailableProviderInstanceId).toBe("removedExternal");
++
++    const entriesWithReadyClaude = providerInstanceEntriesFor(withReadyThirdParty, settings, null);
++    const validProjectDefault = resolveComposerProviderSelection({
++      entries: entriesWithReadyClaude,
++      explicitInstanceId: null,
++      candidateInstanceIds: [null, undefined, undefined, ProviderInstanceId.make("claudeAgent")],
++      lockedProvider: null,
++      lockedInstanceId: undefined,
++    });
++    expect(validProjectDefault.selectedProviderEntry?.instanceId).toBe("claudeAgent");
 +  });
  });
  
@@ -1195,6 +1592,86 @@ index a53abe20..920741b1 100644
    message: Schema.optional(TrimmedNonEmptyString),
    availability: Schema.optional(ServerProviderAvailability),
    unavailableReason: Schema.optional(TrimmedNonEmptyString),
+diff --git a/packages/provider-acp-registry/src/server/driver.test.ts b/packages/provider-acp-registry/src/server/driver.test.ts
+index 684eb21d..6cfc8ef6 100644
+--- a/packages/provider-acp-registry/src/server/driver.test.ts
++++ b/packages/provider-acp-registry/src/server/driver.test.ts
+@@ -979,8 +979,47 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
+       );
+       expect(yield* instance.snapshot.getSnapshot).toMatchObject({
+         installed: false,
++        version: null,
++        status: "warning",
++        probePending: true,
+         message: "Checking ACP Registry agent readiness...",
+       });
++      const disabledInstance = yield* AcpRegistryDriver.create({
++        instanceId: ProviderInstanceId.make("acpRegistryDisabledTest"),
++        displayName: "Disabled Agent",
++        enabled: false,
++        environment: [],
++        config: decodeSettings({ agentId: "test-agent", enabled: false }),
++      }).pipe(
++        Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, {
++          ...catalogWithInspection({ status: "unconfigured" }),
++          inspect: () => Effect.die("inspected disabled instance"),
++        }),
++      );
++      expect((yield* disabledInstance.snapshot.getSnapshot).probePending).toBeUndefined();
++    }),
++  );
++
++  it.effect("clears probePending on ACP initial placeholder after the first real check completes", () =>
++    Effect.gen(function* () {
++      const instance = yield* AcpRegistryDriver.create({
++        instanceId: ProviderInstanceId.make("acpRegistryFirstCheckClear"),
++        displayName: "Unconfigured ACP",
++        enabled: true,
++        environment: [],
++        config: decodeSettings({ agentId: "test-agent" }),
++      }).pipe(
++        Effect.provideService(
++          AcpRegistrySupport.AcpRegistryCatalog,
++          catalogWithInspection({ status: "unconfigured" }),
++        ),
++      );
++      expect((yield* instance.snapshot.getSnapshot).probePending).toBe(true);
++      const checked = yield* instance.snapshot.refresh;
++      expect(checked.probePending).toBeUndefined();
++      expect(checked.installed).toBe(false);
++      expect(checked.version).toBeNull();
++      expect(checked.status).toBe("warning");
+     }),
+   );
+ 
+diff --git a/packages/provider-acp-registry/src/server/driver.ts b/packages/provider-acp-registry/src/server/driver.ts
+index 5bdef13c..8f2faf6b 100644
+--- a/packages/provider-acp-registry/src/server/driver.ts
++++ b/packages/provider-acp-registry/src/server/driver.ts
+@@ -290,6 +290,7 @@ function baseSnapshot(
+     readonly version: string | null;
+     readonly status: ServerProvider["status"];
+     readonly auth: ServerProvider["auth"];
++    readonly probePending?: boolean;
+     readonly documentationUrl?: string;
+     readonly message?: string;
+     readonly probe?: AcpRegistryConfigurationProbeResult;
+@@ -314,6 +315,7 @@ function baseSnapshot(
+     version: input.version,
+     status: input.settings.enabled ? input.status : "disabled",
+     auth: { ...input.auth, canLogout: input.auth.canLogout ?? false },
++    ...(input.probePending ? { probePending: true } : {}),
+     checkedAt: input.checkedAt,
+     setup: {
+       canInstall: false,
+@@ -446,6 +448,7 @@ const buildInitialAcpRegistrySnapshot = Effect.fn("AcpRegistryDriver.buildInitia
+       version: null,
+       status: "warning",
+       auth: { status: "unknown" },
++      ...(input.settings.enabled ? { probePending: true } : {}),
+       message: input.settings.enabled
+         ? "Checking ACP Registry agent readiness..."
+         : "ACP Registry is disabled in T3 Code settings.",
 diff --git a/packages/provider-pi/src/server/driver.ts b/packages/provider-pi/src/server/driver.ts
 index 531abefe..9f92e9ec 100644
 --- a/packages/provider-pi/src/server/driver.ts

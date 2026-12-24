@@ -86,6 +86,19 @@ export function isProviderProbePending(
   );
 }
 
+export function isPiDiscoveryFailedSnapshot(
+  provider: ServerProvider | null | undefined,
+): boolean {
+  if (!provider || provider.driver !== "pi") return false;
+  if (!provider.enabled || !provider.installed || isProviderProbePending(provider)) {
+    return false;
+  }
+  if (provider.status === "error" || provider.availability === "unavailable") {
+    return false;
+  }
+  return provider.auth.status === "unknown" && provider.auth.type !== "builtIn";
+}
+
 export function isBuiltInAssistantModelUnconfigured(
   provider: ServerProvider | null | undefined,
 ): boolean {
@@ -130,6 +143,9 @@ export function classifyProviderDisplayKind(
     ) {
       return "unavailable";
     }
+    if (isPiDiscoveryFailedSnapshot(provider)) {
+      return "attention";
+    }
     if (isBuiltInAssistantModelUnconfigured(provider)) {
       return "built_in_unconfigured";
     }
@@ -158,6 +174,7 @@ export function classifyProviderDisplayKind(
   }
 
   if (provider.status === "error") return "unavailable";
+  if (isPiDiscoveryFailedSnapshot(provider)) return "attention";
   if (provider.status === "warning") return "attention";
   return "ready";
 }
@@ -358,6 +375,21 @@ export function formatProviderStatusPresentation(
           statusKey: "neutral",
           headline: resolve(msg("Installed · Sign-in not checked")),
           detail: isZh ? "已安装，将在首次使用时检查登录状态。" : safeEnglishDetail(provider, null),
+        };
+      }
+      if (isPiDiscoveryFailedSnapshot(provider)) {
+        const hasCachedModels = hasRealBuiltInModels(provider);
+        return {
+          kind,
+          statusKey: "warning",
+          headline: isZh ? "模型检测失败" : "Model check failed",
+          detail: hasCachedModels
+            ? isZh
+              ? "运行环境可用，但刷新模型列表失败，当前显示上次缓存结果，请刷新重试。"
+              : "Runtime is available, but model discovery failed. Showing cached models; refresh to retry."
+            : isZh
+              ? "运行环境可用，但模型列表检测失败，请刷新重试。"
+              : "Runtime is available, but model discovery failed. Refresh to retry.",
         };
       }
       const zhDetail = `${name} 已安装，但暂未完成状态或模型校验，请刷新重试。`;
