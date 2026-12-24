@@ -248,7 +248,7 @@ describe("CodingAgentSettingsSection", () => {
 
     await screen.rerender(renderWith(unauthNoDirectLoginId));
     await expect.element(screen.getByTestId("coding-agent-selected-readiness")).toHaveTextContent("需登录");
-    await expect.element(screen.getByTestId("coding-agent-readiness-warning")).toMatchTextContent(/对应环境登录后/);
+    await expect.element(screen.getByTestId("coding-agent-readiness-warning")).toMatchTextContent(/登录后请前往下方卡片刷新状态/);
     await expect.element(screen.getByTestId("coding-agent-jump-to-provider")).toHaveTextContent("查看状态与刷新");
   });
 });

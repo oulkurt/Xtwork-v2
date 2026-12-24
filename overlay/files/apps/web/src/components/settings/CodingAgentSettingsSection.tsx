@@ -385,12 +385,12 @@ export function CodingAgentSettingsSection({
       case "not_authenticated":
         return selectedOption.provider?.setup?.canAuthenticate === true
           ? t(
-              `${selectedOption.displayName} 本环境尚未登录。编码任务委派将被阻断，请先前往下方卡片完成登录。`,
+              `${selectedOption.displayName} 当前环境尚未登录。编码任务委派将被阻断，请先前往下方卡片完成登录。`,
               `${selectedOption.displayName} is not signed in yet. Coding delegation will be blocked until you sign in below.`,
             )
           : t(
-              `${selectedOption.displayName} 本环境尚未登录。请在对应环境登录后前往下方卡片刷新状态。`,
-              `${selectedOption.displayName} is not signed in in this environment. Sign in in that environment and refresh below.`,
+              `${selectedOption.displayName} 当前环境尚未登录，登录后请前往下方卡片刷新状态。`,
+              `${selectedOption.displayName} is installed. Sign in to this environment, then refresh below.`,
             );
       case "disabled":
         return t(

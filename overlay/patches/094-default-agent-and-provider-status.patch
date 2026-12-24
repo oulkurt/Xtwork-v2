@@ -1067,7 +1067,7 @@ index bc4b9674..a7ce2710 100644
 +      "zh-CN",
 +    );
 +    expect(codexUnauth.headline).toBe("未登录");
-+    expect(codexUnauth.detail).toContain("对应环境登录后刷新");
++    expect(codexUnauth.detail).toContain("登录后请刷新");
 +    expect(codexUnauth.detail).not.toContain("前往智能体设置");
 +    expect(codexUnauth.detail).not.toMatch(/\/Users|CODEX_HOME|codex login/);
 +    expect(

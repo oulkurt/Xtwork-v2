@@ -309,8 +309,8 @@ export function formatProviderStatusPresentation(
 
     case "unauthenticated": {
       const authLabel = formatAuthMethodLabel(provider.auth, resolve, isZh);
-      const zhDetail = "已安装，当前环境尚未登录，请在对应环境登录后刷新。";
-      const enFallback = "Installed. Not signed in in this environment; sign in there and refresh.";
+      const zhDetail = `已安装，当前环境尚未登录 ${name}，登录后请刷新。`;
+      const enFallback = `${name} is installed. Sign in to this environment and refresh.`;
       return {
         kind,
         statusKey: "warning",
