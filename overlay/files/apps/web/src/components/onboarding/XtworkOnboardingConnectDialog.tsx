@@ -940,6 +940,7 @@ export function XtworkOnboardingConnectDialog({
         data-testid="onboarding-connect-dialog"
         data-slot="dialog-popup"
         data-stage-mode={stageMode}
+        data-company-step={step === "company" ? "true" : undefined}
         data-allow-plush-gaze={allowPlushGaze ? "true" : undefined}
         className={cn(
           DIALOG_POPUP_CLASS,
@@ -1025,7 +1026,13 @@ export function XtworkOnboardingConnectDialog({
           </div>
         ) : null}
 
-        <DialogPanel className="min-h-0 flex-1 space-y-3 overflow-y-auto">
+        <DialogPanel
+          scrollFade={step !== "company"}
+          className={cn(
+            "min-h-0 flex-1 space-y-3",
+            step === "company" ? "xt-onb-company-panel" : "overflow-y-auto",
+          )}
+        >
           {open && companyEligible && step === "company" ? (
             <XtworkCompanyBadge
               standalone

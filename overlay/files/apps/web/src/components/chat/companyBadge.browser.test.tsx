@@ -1,10 +1,13 @@
+import "~/index.css";
 import { COMPANY_INVITATION, isCompanyInvitationText } from "@t3tools/shared/xtworkCompanyInvitation";
 import {
   makeThreadRequestsResolvedAnnouncer,
   userInputDraftKey,
 } from "@t3tools/client-runtime/state/thread-requests";
 import { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
-import { expect, it } from "vite-plus/test";
+import { afterEach, expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
+import { render } from "../../../test/render";
 import { DraftId, partializeComposerDraftStoreState, useComposerDraftStore } from "../../composerDraftStore";
 import { formatInlineContextReference } from "../../lib/composerContextReferences";
 import { previewAnnotationContextReference } from "../../lib/composerContextRecords";
@@ -27,6 +30,10 @@ import {
 } from "../leader/leaderWorkCardsStore";
 import { interceptWorkCardReplyQuoteSend } from "../leader/useLeaderComposerIntercept";
 import type { ModelChannelsStateView } from "../settings/XtworkModelChannelsSettings";
+import { ToastProvider } from "../ui/toast";
+import { resetModelChannelsStoreForTests } from "../xtwork/modelChannelsStore";
+import { XtworkOnboardingScreen } from "../onboarding/XtworkOnboardingScreen";
+import { XtworkCompanyBadge } from "./XtworkCompanyBadge";
 import {
   companyChannel,
   companyModelGranted,
@@ -358,4 +365,289 @@ it("sanitizes displaced custom answers and stop/timeout returns in both directio
   expect(draftAfterExpire?.prompt).not.toContain(COMPANY_INVITATION);
   expect(draftAfterExpire?.files.map((file) => file.name)).toEqual(["report.txt"]);
   store.clearComposerContent({ environmentId: envId, threadId });
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  resetModelChannelsStoreForTests();
+});
+
+function jsonResponse(payload: unknown): Response {
+  return new Response(JSON.stringify(payload), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function makeBadgeState(overrides?: Partial<ModelChannelsStateView>): ModelChannelsStateView {
+  return {
+    catalogVersion: "test",
+    catalog: [],
+    channels: [],
+    companyAccess: { eligible: true, revision: 1 },
+    companyAuth: { phase: "signed-out", revision: 1 },
+    oauthSessions: [],
+    defaultModelSlug: null,
+    enabledModelCount: 0,
+    zeroChannelState: true,
+    ...overrides,
+  };
+}
+
+function stubBadgeBridge() {
+  vi.stubGlobal("desktopBridge", {
+    xtwork: true,
+    getLocalEnvironmentEnabled: () => true,
+    getLocalEnvironmentBootstraps: () => [],
+    getLocalEnvironmentBearerToken: async () => "test-desktop-bearer",
+    openExternal: vi.fn(async () => true),
+  });
+}
+
+function pointer(
+  el: Element,
+  type: "pointerdown" | "pointermove" | "pointerup" | "pointercancel",
+  x: number,
+  y: number,
+  pointerId: number,
+) {
+  el.dispatchEvent(
+    new PointerEvent(type, {
+      pointerId,
+      isPrimary: true,
+      button: 0,
+      clientX: x,
+      clientY: y,
+      bubbles: true,
+      cancelable: true,
+    }),
+  );
+}
+
+it("drops welcome badge by card or strap once, cancels safely after >100ms on Esc/blur/resize inside real dialog, and keeps click/keyboard/sync paths", async () => {
+  await page.viewport(1280, 900);
+  stubBadgeBridge();
+
+  let eligible = false;
+  let state = makeBadgeState({ companyAccess: { eligible: false, revision: 0 } });
+  let loginCalls = 0;
+  let syncCalls = 0;
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/channels/state")) return jsonResponse(state);
+      if (url.endsWith("/api/xtwork/channels/company/claim") && init?.method === "POST") {
+        eligible = true;
+        state = makeBadgeState({ companyAccess: { eligible: true, revision: 1 } });
+        return jsonResponse({ accepted: true, companyAccess: { eligible: true, revision: 1 }, state });
+      }
+      if (url.endsWith("/api/xtwork/channels/company/login") && init?.method === "POST") {
+        loginCalls += 1;
+        state = makeBadgeState({
+          companyAuth: { phase: "waiting", revision: loginCalls + 1, authUrl: "https://example.invalid/wecom" },
+        });
+        return jsonResponse({ state: state.companyAuth, authUrl: "https://example.invalid/wecom" });
+      }
+      if (url.endsWith("/api/xtwork/channels/company/cancel") && init?.method === "POST") {
+        state = makeBadgeState({ companyAuth: { phase: "signed-out", revision: 10 + loginCalls } });
+        return jsonResponse({ companyAuth: state.companyAuth });
+      }
+      if (url.endsWith("/api/xtwork/channels/company/sync") && init?.method === "POST") {
+        syncCalls += 1;
+        return jsonResponse({ ok: true, state, models: [] });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  await using _screen = await render(
+    <ToastProvider>
+      <XtworkOnboardingScreen
+        mode="initial"
+        draftId={DraftId.make("welcome-badge-minimal")}
+        chiefDraft={{ name: "小瞳", avatar: "", role: "", defaultProjectId: "" }}
+        submitting={false}
+        onOpenCustomize={() => {}}
+        onOpenLegacyImport={() => {}}
+        onSendDraft={() => {}}
+        onPrimaryAction={() => {}}
+      />
+    </ToastProvider>,
+    { router: "/" },
+  );
+
+  const input = page.getByTestId("onboarding-composer-input").element() as HTMLTextAreaElement;
+  const dt = new DataTransfer();
+  dt.setData("text/plain", COMPANY_INVITATION);
+  input.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "用企业微信验证" })).toBeVisible();
+
+  const card = document.querySelector<HTMLButtonElement>('[data-testid="onboarding-connect-dialog"] .xt-badge-card')!;
+  const btn = page.getByRole("button", { name: "用企业微信验证" }).element() as HTMLButtonElement;
+  await expect.poll(() => btn.hasAttribute("data-badge-drop-target")).toBe(true);
+  const dragOverBtn = async (id: number, onStrap = false) => {
+    const startEl = onStrap ? card.querySelector<SVGElement>("[data-strap]")! : card;
+    const sRect = startEl.getBoundingClientRect();
+    const bRect = btn.getBoundingClientRect();
+    pointer(startEl, "pointerdown", sRect.left + sRect.width / 2, sRect.top + sRect.height / 2, id);
+    pointer(card, "pointermove", bRect.left + bRect.width / 2, bRect.top + bRect.height / 2, id);
+    await expect.poll(() => btn.hasAttribute("data-badge-sensing")).toBe(true);
+    return { sRect, bRect };
+  };
+
+  for (const [id, waitMs, cancel] of [
+    [1, 500, () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))],
+    [2, 120, () => window.dispatchEvent(new Event("blur"))],
+    [3, 120, () => window.dispatchEvent(new Event("resize"))],
+    [4, 120, () => pointer(card, "pointercancel", 0, 0, 4)],
+  ] as const) {
+    const { sRect } = await dragOverBtn(id);
+    cancel();
+    expect(btn.hasAttribute("data-badge-sensing")).toBe(false);
+    await new Promise((r) => setTimeout(r, waitMs));
+    pointer(card, "pointerup", sRect.left + sRect.width / 2, sRect.top + sRect.height / 2, id);
+    card.dispatchEvent(new MouseEvent("click", { detail: 1, bubbles: true, cancelable: true }));
+    expect(loginCalls).toBe(0);
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  }
+
+  const { bRect: outRect } = await dragOverBtn(5);
+  const outX = outRect.left - card.offsetWidth / 2 - 20;
+  const outY = outRect.top + outRect.height / 2;
+  pointer(card, "pointermove", outX, outY, 5);
+  expect(btn.hasAttribute("data-badge-sensing")).toBe(false);
+  expect(btn.querySelector(".xt-badge-drop-label")?.textContent).toBe("用企业微信验证");
+  pointer(card, "pointerup", outX, outY, 5);
+  expect(loginCalls).toBe(0);
+
+  const { bRect: jumpOutRect } = await dragOverBtn(8);
+  pointer(card, "pointerup", jumpOutRect.right + 160, jumpOutRect.bottom + 140, 8);
+  expect(loginCalls).toBe(0);
+
+  const { bRect } = await dragOverBtn(6);
+  pointer(card, "pointerup", bRect.left + bRect.width / 2, bRect.top + bRect.height / 2, 6);
+  pointer(card, "pointerup", bRect.left + bRect.width / 2, bRect.top + bRect.height / 2, 6);
+  card.dispatchEvent(new MouseEvent("click", { detail: 1, bubbles: true, cancelable: true }));
+  await expect.element(page.getByRole("button", { name: "取消验证" })).toBeVisible();
+  expect(loginCalls).toBe(1);
+
+  await page.getByRole("button", { name: "取消验证" }).click();
+  await expect.element(page.getByRole("button", { name: "用企业微信验证" })).toBeVisible();
+
+  const { bRect: strapDropRect } = await dragOverBtn(7, true);
+  pointer(card, "pointerup", strapDropRect.left + strapDropRect.width / 2, strapDropRect.top + strapDropRect.height / 2, 7);
+  await expect.element(page.getByRole("button", { name: "取消验证" })).toBeVisible();
+  expect(loginCalls).toBe(2);
+
+  await page.getByRole("button", { name: "取消验证" }).click();
+  await expect.element(page.getByRole("button", { name: "用企业微信验证" })).toBeVisible();
+  card.focus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByRole("button", { name: "取消验证" })).toBeVisible();
+  expect(loginCalls).toBe(3);
+  expect(eligible).toBe(true);
+  expect(syncCalls).toBe(0);
+});
+
+it("blocks drop on async state change or signed-in badge and keeps main chat badge targeting composer picker only", async () => {
+  await page.viewport(1280, 900);
+  stubBadgeBridge();
+
+  let state = makeBadgeState();
+  let loginCalls = 0;
+  let syncCalls = 0;
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/channels/state")) return jsonResponse(state);
+      if (url.endsWith("/api/xtwork/channels/company/login") && init?.method === "POST") {
+        loginCalls += 1;
+        return jsonResponse({
+          state: { phase: "waiting", revision: 9, authUrl: "https://example.invalid/wecom" },
+          authUrl: "https://example.invalid/wecom",
+        });
+      }
+      if (url.endsWith("/api/xtwork/channels/company/sync") && init?.method === "POST") {
+        syncCalls += 1;
+        return jsonResponse({ ok: true, state, models: [] });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  const standalone = await render(
+    <ToastProvider>
+      <XtworkCompanyBadge standalone catalog={[]} onClose={() => {}} />
+    </ToastProvider>,
+    { router: "/" },
+  );
+  await expect.element(page.getByRole("button", { name: "用企业微信验证" })).toBeVisible();
+  const card = document.querySelector<HTMLButtonElement>(".xt-badge-card")!;
+  const btn = page.getByRole("button", { name: "用企业微信验证" }).element() as HTMLButtonElement;
+  const cRect = card.getBoundingClientRect();
+  const bRect = btn.getBoundingClientRect();
+
+  pointer(card, "pointerdown", cRect.left + cRect.width / 2, cRect.top + cRect.height / 2, 10);
+  pointer(card, "pointermove", bRect.left + bRect.width / 2, bRect.top + bRect.height / 2, 10);
+  await expect.poll(() => btn.hasAttribute("data-badge-sensing")).toBe(true);
+
+  state = makeBadgeState({
+    companyAuth: {
+      phase: "signed-in",
+      revision: 3,
+      member: { subject: "u1", userId: 1, name: "Test", username: "test" },
+    },
+  });
+  await standalone.rerender(
+    <ToastProvider>
+      <XtworkCompanyBadge standalone catalog={[{ slug: "a" }] as never} onClose={() => {}} />
+    </ToastProvider>,
+  );
+  await expect.element(page.getByRole("button", { name: "重新同步" })).toBeVisible();
+  expect(btn.hasAttribute("data-badge-sensing")).toBe(false);
+  pointer(card, "pointerup", bRect.left + bRect.width / 2, bRect.top + bRect.height / 2, 10);
+  expect(loginCalls).toBe(0);
+  await page.getByRole("button", { name: "重新同步" }).click();
+  await expect.poll(() => syncCalls).toBe(1);
+  await standalone.unmount();
+
+  state = makeBadgeState();
+  await using _chat = await render(
+    <ToastProvider>
+      <form style={{ padding: 40, display: "flex", flexDirection: "column", gap: 60 }}>
+        <XtworkCompanyBadge catalog={[]} threadId="chat-target" modelName="GPT-5" canSelect={false} onClose={() => {}} />
+        <button type="button" data-chat-provider-model-picker="" style={{ width: 160, height: 36 }}>
+          GPT-5
+        </button>
+      </form>
+    </ToastProvider>,
+    { router: "/" },
+  );
+
+  await expect.element(page.getByRole("button", { name: "用企业微信验证" })).toBeVisible();
+  const chatCard = document.querySelector<HTMLButtonElement>(".xt-badge-card")!;
+  const ownBtn = page.getByRole("button", { name: "用企业微信验证" }).element() as HTMLButtonElement;
+  const picker = document.querySelector<HTMLButtonElement>("[data-chat-provider-model-picker]")!;
+  const chatCardRect = chatCard.getBoundingClientRect();
+  const ownBtnRect = ownBtn.getBoundingClientRect();
+  pointer(chatCard, "pointerdown", chatCardRect.left + chatCardRect.width / 2, chatCardRect.top + chatCardRect.height / 2, 20);
+  pointer(chatCard, "pointermove", ownBtnRect.left + ownBtnRect.width / 2, ownBtnRect.top + ownBtnRect.height / 2, 20);
+  expect(ownBtn.hasAttribute("data-badge-sensing")).toBe(false);
+  pointer(chatCard, "pointerup", ownBtnRect.left + ownBtnRect.width / 2, ownBtnRect.top + ownBtnRect.height / 2, 20);
+  expect(loginCalls).toBe(0);
+
+  const pickerRect = picker.getBoundingClientRect();
+  pointer(chatCard, "pointerdown", chatCardRect.left + chatCardRect.width / 2, chatCardRect.top + chatCardRect.height / 2, 21);
+  pointer(chatCard, "pointermove", pickerRect.left + pickerRect.width / 2, pickerRect.top + pickerRect.height / 2, 21);
+  await expect.poll(() => picker.hasAttribute("data-badge-sensing")).toBe(true);
+  expect(ownBtn.hasAttribute("data-badge-sensing")).toBe(false);
+  pointer(chatCard, "pointerup", pickerRect.left + pickerRect.width / 2, pickerRect.top + pickerRect.height / 2, 21);
+  await expect.poll(() => loginCalls).toBe(1);
 });

@@ -660,6 +660,22 @@
   max-height: calc(100dvh - 2rem);
 }
 
+@media (min-height: 440px) {
+  .xt-onb-connect-popup[data-company-step="true"],
+  .xt-onb-connect-popup[data-company-step="true"] [data-slot="scroll-area"],
+  .xt-onb-connect-popup[data-company-step="true"] [data-slot="scroll-area-viewport"] {
+    overflow: visible;
+  }
+
+  .xt-onb-connect-popup[data-company-step="true"] [data-slot="scroll-area"] {
+    z-index: 2;
+  }
+}
+
+.xt-onb-company-panel {
+  overflow: visible;
+}
+
 @media (min-width: 960px) {
   .xt-onb-shell[data-mode="initial"][data-connect-open="true"] .xt-onb-toy {
     position: fixed;

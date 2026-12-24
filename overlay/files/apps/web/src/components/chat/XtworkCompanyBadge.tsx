@@ -96,15 +96,28 @@ function BadgeCard(props: {
   avatar?: string | undefined;
   chiefName?: string | undefined;
   disabled: boolean;
+  standalone?: boolean | undefined;
+  canDrop?: boolean | undefined;
+  onSensingChange?: ((sensing: boolean) => void) | undefined;
   onVerify: () => void;
 }) {
   const card = useRef<HTMLButtonElement>(null);
   const id = useId();
   const en = useNavigatorLang() === "en";
   const verify = useStableCallback(props.onVerify);
+  const onSensingChange = useStableCallback((sensing: boolean) => {
+    props.onSensingChange?.(sensing);
+  });
+  const draggable = !props.disabled && props.canDrop !== false;
   useLayoutEffect(() => {
-    if (card.current) return attachBadgeMotion(card.current, verify);
-  }, [verify]);
+    if (card.current) {
+      return attachBadgeMotion(card.current, verify, {
+        standalone: props.standalone,
+        draggable,
+        onSensingChange,
+      });
+    }
+  }, [verify, props.standalone, draggable, onSensingChange]);
   return (
     <div className="xt-badge-pocket">
       <button
@@ -113,6 +126,7 @@ function BadgeCard(props: {
         draggable={false}
         aria-label={props.label}
         className="xt-badge-card"
+        data-draggable={draggable ? "true" : "false"}
         aria-disabled={props.disabled}
         onClick={props.onVerify}
       >
@@ -160,12 +174,14 @@ export function XtworkCompanyBadge(props: {
   const primary = useRef<HTMLButtonElement>(null);
   const request = useRef<AbortController | null>(null);
   const ownedLogin = useRef<number | undefined>(undefined);
+  const verifyInFlight = useRef(false);
   const completed = useRef(false);
   const [state, setState] = useState<ModelChannelsStateView>();
   const [error, setError] = useState<{ message: string; revision?: number }>();
   const [ownsLogin, setOwnsLogin] = useState(false);
   const [busy, setBusy] = useState(true);
   const [success, setSuccess] = useState(false);
+  const [dropSensing, setDropSensing] = useState(false);
   const phase = state?.companyAuth.phase;
   const waiting = phase === "waiting" || phase === "connecting";
   const signedIn = phase === "signed-in";
@@ -209,11 +225,13 @@ export function XtworkCompanyBadge(props: {
   });
 
   const update = useStableCallback(async (action: "load" | "verify" | "cancel") => {
+    verifyInFlight.current = action === "verify";
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
     const { signal } = controller;
     setBusy(true);
+    setDropSensing(false);
     if (action !== "load") setError(undefined);
     if (action === "verify") primary.current?.focus({ preventScroll: true });
     const verifying = action === "verify";
@@ -330,6 +348,10 @@ export function XtworkCompanyBadge(props: {
       setError({
         message: cause instanceof Error ? cause.message : en ? "Verification failed." : "验证失败，请重试。",
       });
+    } finally {
+      if (verifying && request.current === controller) {
+        verifyInFlight.current = false;
+      }
     }
   });
 
@@ -351,6 +373,7 @@ export function XtworkCompanyBadge(props: {
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => {
+      verifyInFlight.current = false;
       request.current?.abort();
       request.current = null;
       void cancelOwnedLogin()?.catch((cause) => {
@@ -365,8 +388,13 @@ export function XtworkCompanyBadge(props: {
   const failure = busy || waiting ? undefined : (error?.message ?? state?.companyAuth.error);
   const syncingSignedIn = busy && signedIn;
   const disabled = busy || success || waiting;
+  const canDropVerify = Boolean(
+    props.standalone && !disabled && state && hasCompanyAccess(state) && !signedIn,
+  );
+  const sensingDrop = canDropVerify && dropSensing;
   const verify = () => {
-    if (!disabled) void update(state ? "verify" : "load");
+    if (disabled || verifyInFlight.current) return;
+    void update(state ? "verify" : "load");
   };
   const retry = signedIn ? (en ? "Sync again" : "重新同步") : (en ? "Try again" : "重试");
   const action = waiting ? ownsLogin ? en ? "Cancel" : "取消验证" : en ? "Close" : "收起"
@@ -374,6 +402,7 @@ export function XtworkCompanyBadge(props: {
     : failure ? retry
     : signedIn ? en ? "Sync again" : "重新同步"
     : en ? "Verify with WeCom" : "用企业微信验证";
+  const dropReleaseLabel = en ? "Release to verify" : "松开验证";
   const target = props.modelName || (en ? "Connect a model" : "连接模型");
   const heading = syncingSignedIn ? en ? "Syncing company models" : "正在同步公司模型"
     : failure
@@ -391,13 +420,15 @@ export function XtworkCompanyBadge(props: {
     : signedIn
       ? team ? en ? "Connected to company models. Manage your account in Settings." : "已连接公司模型。可以在模型渠道中管理或退出登录。"
         : en ? "Verified with WeCom, but no company models are enabled yet." : "已验证企业微信，但暂无可用公司模型，可点「重新同步」或前往模型渠道查看。"
-      : props.standalone ? en ? "Click the badge or button below to verify with WeCom. You can switch models anytime." : "点击工牌或下方按钮即可用企业微信验证，随时可切换其他模型。"
+      : props.standalone ? en ? "Drag the badge to the button, or click to verify." : "把工牌拖到按钮上，或直接点击验证。"
       : props.canSelect ? en ? "Or click the badge. This empty chat will use a company model after verification." : "也可以直接点卡身。验证通过后，这段空白对话将用公司模型。"
         : en ? "Or click the badge. Your model and draft will stay as they are." : "也可以直接点卡身。验证后保留当前模型和草稿，由你选择是否切换。");
   const badgeCardLabel = props.standalone
     ? signedIn
       ? en ? "WeCom company badge, click to sync company models" : "企业微信工牌，点击同步公司模型"
-      : en ? "WeCom company badge, click to verify with WeCom" : "企业微信工牌，点击用企业微信验证"
+      : canDropVerify
+        ? en ? "WeCom company badge, drag to the verify button or click to verify" : "企业微信工牌，拖到验证按钮或点击用企业微信验证"
+        : en ? "WeCom company badge, click to verify with WeCom" : "企业微信工牌，点击用企业微信验证"
     : en ? "Drag the badge or strap to the model, or click to verify" : "拎挂绳或卡身拖到模型处，也可点卡身验证";
   return (
     <div
@@ -410,6 +441,7 @@ export function XtworkCompanyBadge(props: {
         aria-labelledby={titleId}
         className="xt-badge-tray"
         data-company-badge=""
+        data-standalone-droppable={canDropVerify ? "true" : undefined}
         data-success={success || undefined}
         onAnimationEnd={(event) => {
           if (event.animationName === "xt-badge-close") close();
@@ -421,6 +453,9 @@ export function XtworkCompanyBadge(props: {
           avatar={props.avatar}
           chiefName={props.chiefName}
           disabled={disabled}
+          standalone={props.standalone}
+          canDrop={props.standalone ? canDropVerify : !disabled}
+          onSensingChange={props.standalone ? setDropSensing : undefined}
           onVerify={verify}
         />
         <div className="xt-badge-copy">
@@ -434,6 +469,8 @@ export function XtworkCompanyBadge(props: {
             <button
               ref={primary}
               type="button"
+              className={canDropVerify ? "xt-badge-drop-btn" : undefined}
+              data-badge-drop-target={canDropVerify ? "" : undefined}
               aria-disabled={busy || success}
               onClick={() => {
                 if (busy || success) return;
@@ -442,7 +479,15 @@ export function XtworkCompanyBadge(props: {
                 else verify();
               }}
             >
-              {action}
+              {canDropVerify ? (
+                <>
+                  <span className="xt-badge-drop-sizer" aria-hidden="true">{action}</span>
+                  <span className="xt-badge-drop-sizer" aria-hidden="true">{dropReleaseLabel}</span>
+                  <span className="xt-badge-drop-label">{sensingDrop ? dropReleaseLabel : action}</span>
+                </>
+              ) : (
+                action
+              )}
             </button>
             {!props.standalone && (signedIn || failure) ? (
               <button type="button" onClick={() => void navigate({ to: "/settings/channels" })}>

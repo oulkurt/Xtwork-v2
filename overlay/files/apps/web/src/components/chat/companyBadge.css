@@ -6,6 +6,10 @@
   margin-bottom: 10px;
 }
 
+.dark .xt-badge-dock {
+  --badge-red: #c43642;
+}
+
 .xt-badge-dock-standalone {
   margin-bottom: 0;
 }
@@ -83,6 +87,7 @@
 .xt-badge-close { position: absolute; top: 8px; right: 8px; padding: 0; width: 31px; color: var(--muted-foreground); }
 .xt-badge-actions button:hover, .xt-badge-close:hover, .xt-badge-mini:hover { background: var(--accent); }
 .xt-badge-actions button:first-child {
+  position: relative;
   color: var(--background);
   background: var(--foreground);
   box-shadow: inset 0 1px #ffffff24, 0 1px 2px #22191a22;
@@ -90,6 +95,57 @@
 .xt-badge-actions button:first-child:hover { opacity: .9; }
 .xt-badge-actions button:active, .xt-badge-close:active { transform: scale(.97); }
 .xt-badge-actions button[aria-disabled="true"] { opacity: .65; cursor: progress; }
+.xt-badge-actions button.xt-badge-drop-btn {
+  display: inline-grid;
+  place-items: center;
+  transition:
+    transform var(--xtwork-dur-press) var(--xtwork-ease-out),
+    background-color 140ms var(--xtwork-ease-out),
+    color 140ms var(--xtwork-ease-out);
+}
+.xt-badge-drop-sizer,
+.xt-badge-drop-label {
+  grid-area: 1 / 1;
+  white-space: nowrap;
+}
+.xt-badge-drop-sizer {
+  visibility: hidden;
+  pointer-events: none;
+}
+.xt-badge-actions button[data-badge-drop-target]::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: 13px;
+  border: 1.5px dashed color-mix(in oklab, var(--foreground) 54%, transparent);
+  pointer-events: none;
+  opacity: 0;
+  transition:
+    border-color 140ms var(--xtwork-ease-out),
+    opacity 140ms var(--xtwork-ease-out);
+}
+.xt-badge-tray[data-lift] .xt-badge-actions button[data-badge-drop-target]::after {
+  opacity: 1;
+}
+.xt-badge-actions button[data-badge-drop-target][data-badge-sensing] {
+  background: #fffaf0;
+  color: #3a2d1e;
+  opacity: 1;
+  box-shadow: 0 0 0 2px #ecc98c, 0 0 0 6px #ffefcd99, 0 6px 20px -2px #f2cf8a88;
+}
+.xt-badge-actions button[data-badge-drop-target][data-badge-sensing]::after {
+  border-style: solid;
+  border-color: #d9b06a;
+  opacity: 1;
+}
+.dark .xt-badge-actions button[data-badge-drop-target][data-badge-sensing] {
+  background: #47361d;
+  color: #fff5df;
+  box-shadow: 0 0 0 2px #f0c878, 0 0 0 6px rgb(245 204 126 / 0.28), 0 6px 22px -2px rgb(245 204 126 / 0.34);
+}
+.dark .xt-badge-actions button[data-badge-drop-target][data-badge-sensing]::after {
+  border-color: #f0c878;
+}
 .xt-badge-tray button:focus-visible, .xt-badge-mini:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
 
 .xt-badge-pocket {
@@ -115,6 +171,8 @@
 
 .xt-badge-card *, .xt-badge-mini * { pointer-events: none; }
 .xt-badge-card :is(.xt-badge-clip, .xt-badge-sleeve) { pointer-events: auto; }
+.xt-badge-card[data-draggable="false"] { cursor: pointer; touch-action: manipulation; }
+.xt-badge-card[data-draggable="false"] .xt-badge-strap [data-strap] { pointer-events: none; }
 .xt-badge-card[aria-disabled="true"] { cursor: progress; }
 .xt-badge-card .xt-badge-strap {
   position: absolute;
@@ -131,6 +189,8 @@
 }
 
 .xt-badge-strap g:first-child { color: #711423; }
+.dark .xt-badge-strap { filter: drop-shadow(0 1px 1px rgb(0 0 0 / 0.55)) drop-shadow(0 0 1px rgb(255 214 198 / 0.28)); }
+.dark .xt-badge-strap g:first-child { color: #9a2230; }
 .xt-badge-strap [data-strap] { pointer-events: stroke; touch-action: none; }
 .xt-badge-tray[data-lift] .xt-badge-pocket { z-index: 1; }
 .xt-badge-tray[data-lift] .xt-badge-card { cursor: grabbing; }
@@ -355,6 +415,22 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .xt-badge-dock .xt-badge-tray, .xt-badge-dock button { animation: none; transition: none; }
+  .xt-badge-dock .xt-badge-tray,
+  .xt-badge-dock button,
+  .xt-badge-actions button[data-badge-drop-target]::after { animation: none; transition: none; }
   .xt-badge-dock button:active { transform: none; }
+}
+
+@media (forced-colors: active) {
+  .xt-badge-actions button[data-badge-drop-target]::after {
+    border-color: CanvasText;
+  }
+  .xt-badge-actions button[data-badge-drop-target][data-badge-sensing] {
+    background: Highlight;
+    color: HighlightText;
+    box-shadow: none;
+  }
+  .xt-badge-actions button[data-badge-drop-target][data-badge-sensing]::after {
+    border-color: Highlight;
+  }
 }

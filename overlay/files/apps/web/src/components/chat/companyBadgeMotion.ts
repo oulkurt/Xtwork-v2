@@ -1,11 +1,41 @@
-export function attachBadgeMotion(card: HTMLButtonElement, verify: () => void) {
+export interface BadgeMotionOptions {
+  readonly standalone?: boolean | undefined;
+  readonly draggable?: boolean | undefined;
+  readonly onSensingChange?: ((sensing: boolean) => void) | undefined;
+}
+
+function distToRect(px: number, py: number, rect: DOMRect): number {
+  const dx = px < rect.left ? rect.left - px : px > rect.right ? px - rect.right : 0;
+  const dy = py < rect.top ? rect.top - py : py > rect.bottom ? py - rect.bottom : 0;
+  return Math.hypot(dx, dy);
+}
+
+function rectToRectDist(
+  left: number,
+  top: number,
+  right: number,
+  bottom: number,
+  rect: DOMRect,
+): number {
+  const dx = right < rect.left ? rect.left - right : left > rect.right ? left - rect.right : 0;
+  const dy = bottom < rect.top ? rect.top - bottom : top > rect.bottom ? top - rect.bottom : 0;
+  return Math.hypot(dx, dy);
+}
+
+export function attachBadgeMotion(
+  card: HTMLButtonElement,
+  verify: () => void,
+  options?: BadgeMotionOptions,
+) {
   const [back, front] = card.querySelectorAll<SVGPathElement>("path[id]");
   const tray = card.closest<HTMLElement>(".xt-badge-tray");
-  const form = card.form;
-  if (!back || !front || !tray || !form) return;
-  const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
-  const events = new AbortController();
-  const options = { signal: events.signal };
+  const standalone = options?.standalone === true;
+  const draggable = options?.draggable !== false;
+  const form = standalone ? null : card.form;
+  if (!back || !front || !tray || (!standalone && !form)) return;
+  const motion = typeof window.matchMedia === "function"
+    ? window.matchMedia("(prefers-reduced-motion: reduce)")
+    : undefined;
   const spring = () => ({ position: 0, velocity: 0, target: 0 });
   const x = spring();
   const y = spring();
@@ -13,22 +43,6 @@ export function attachBadgeMotion(card: HTMLButtonElement, verify: () => void) {
   const ribbonX = spring();
   const ribbonY = spring();
   const springs = [x, y, tilt, ribbonX, ribbonY];
-  let frame = 0;
-  let previous = 0;
-  let reader: HTMLElement | undefined;
-  let suppressClick = false;
-  let grip: {
-    id: number;
-    startX: number;
-    startY: number;
-    offsetX: number;
-    offsetY: number;
-    centerX: number;
-    centerY: number;
-    strap: boolean;
-    moved: boolean;
-    target: HTMLElement | undefined;
-  } | undefined;
 
   const paint = () => {
     const dx = ribbonX.position;
@@ -44,11 +58,60 @@ export function attachBadgeMotion(card: HTMLButtonElement, verify: () => void) {
     card.style.setProperty("--glint", tilt.position * 1.8 + "px");
   };
 
+  paint();
+  if (!draggable) {
+    tray.removeAttribute("data-lift");
+    tray.removeAttribute("data-sensing");
+    options?.onSensingChange?.(false);
+    return;
+  }
+
+  const events = new AbortController();
+  const listenerOptions = { signal: events.signal };
+  let frame = 0;
+  let previous = 0;
+  let reader: HTMLElement | undefined;
+  let suppressClick = false;
+  let grip: {
+    id: number;
+    startX: number;
+    startY: number;
+    offsetX: number;
+    offsetY: number;
+    centerX: number;
+    centerY: number;
+    originX: number;
+    originY: number;
+    halfWidth: number;
+    halfHeight: number;
+    strap: boolean;
+    moved: boolean;
+    target: HTMLElement | undefined;
+  } | undefined;
+
+  const canDropNow = () => card.isConnected && card.ariaDisabled !== "true";
+
+  const resolveTarget = (): HTMLElement | undefined => {
+    if (!canDropNow()) return undefined;
+    if (standalone) {
+      const el = tray.querySelector<HTMLElement>("[data-badge-drop-target]");
+      if (!el || !el.isConnected || el.ariaDisabled === "true" || el.closest("[inert]")) {
+        return undefined;
+      }
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 ? el : undefined;
+    }
+    return Array.from(form!.querySelectorAll<HTMLElement>(
+      "[data-chat-provider-model-picker], [data-company-connect]",
+    )).find((el) => el.getBoundingClientRect().width && !el.closest("[inert]"));
+  };
+
   const advance = (axis: ReturnType<typeof spring>, dt: number, force: number, damping: number) => {
     axis.velocity += (axis.target - axis.position) * force * dt;
     axis.velocity *= Math.exp(-damping * dt);
     axis.position += axis.velocity * dt;
   };
+
   const tick = (time: number) => {
     const dt = Math.min(2, (time - previous) / (1000 / 60));
     previous = time;
@@ -76,11 +139,14 @@ export function attachBadgeMotion(card: HTMLButtonElement, verify: () => void) {
     }
     paint();
   };
+
   const animate = () => {
-    if (motion.matches) {
+    if (motion?.matches) {
       x.position = x.target;
       y.position = y.target;
-      for (const axis of [tilt, ribbonX, ribbonY]) axis.position = 0;
+      tilt.position = reader ? 6 : 0;
+      ribbonX.position = 0;
+      ribbonY.position = 0;
       if (!grip) tray.removeAttribute("data-lift");
       paint();
     } else if (!frame) {
@@ -88,13 +154,20 @@ export function attachBadgeMotion(card: HTMLButtonElement, verify: () => void) {
       frame = requestAnimationFrame(tick);
     }
   };
+
   const sense = (next?: HTMLElement) => {
     if (reader === next) return;
+    const wasSensing = Boolean(reader);
     reader?.removeAttribute("data-badge-sensing");
     reader = next;
     reader?.setAttribute("data-badge-sensing", "");
     tray.toggleAttribute("data-sensing", !!reader);
+    const isSensing = Boolean(reader);
+    if (wasSensing !== isSensing) {
+      options?.onSensingChange?.(isSensing);
+    }
   };
+
   const release = () => {
     if (!grip) return;
     const id = grip.id;
@@ -105,9 +178,84 @@ export function attachBadgeMotion(card: HTMLButtonElement, verify: () => void) {
     animate();
   };
 
+  const evaluatePosition = (
+    clientX: number,
+    clientY: number,
+    activeGrip: NonNullable<typeof grip>,
+  ) => {
+    const dx = clientX - activeGrip.startX;
+    const dy = clientY - activeGrip.startY;
+    const distance = Math.hypot(dx, dy);
+    const give = activeGrip.strap ? Math.min(.82, 26 / Math.max(1, distance)) : 0;
+    const rawX = activeGrip.offsetX + dx * (1 - give);
+    const rawY = activeGrip.offsetY + dy * (1 - give);
+    const target = standalone ? resolveTarget() : (activeGrip.target?.isConnected ? activeGrip.target : undefined);
+    if (!target) {
+      return { dx, dy, distance, give, rawX, rawY, target: undefined, snapped: false, dockX: rawX, dockY: rawY };
+    }
+    const rect = target.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0 || target.closest("[inert]")) {
+      return { dx, dy, distance, give, rawX, rawY, target: undefined, snapped: false, dockX: rawX, dockY: rawY };
+    }
+    if (standalone) {
+      const cardCx = activeGrip.originX + rawX;
+      const cardCy = activeGrip.originY + rawY;
+      const coreHalfH = activeGrip.halfHeight * 0.45;
+      const snapped =
+        distToRect(clientX, clientY, rect) <= 14 ||
+        rectToRectDist(
+          cardCx - activeGrip.halfWidth,
+          cardCy - coreHalfH,
+          cardCx + activeGrip.halfWidth,
+          cardCy + coreHalfH,
+          rect,
+        ) <= 4;
+      const anchorX = rect.left - activeGrip.halfWidth - 6 - activeGrip.originX;
+      const anchorY = (rect.top + rect.height / 2 - activeGrip.halfHeight * 0.14) - activeGrip.originY;
+      const dockX =
+        rawX < anchorX
+          ? rawX + (anchorX - rawX) * 0.55
+          : anchorX + Math.tanh((rawX - anchorX) / 48) * 6;
+      const dockY = anchorY + Math.tanh((rawY - anchorY) / 44) * 12;
+      return {
+        dx,
+        dy,
+        distance,
+        give,
+        rawX,
+        rawY,
+        target,
+        snapped,
+        dockX,
+        dockY,
+      };
+    }
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const near = (px: number, py: number) =>
+      Math.hypot(Math.max(0, Math.abs(px - cx) - rect.width / 2), py - cy) < (reader ? 62 : 46);
+    const snapped = near(clientX, clientY) || near(activeGrip.centerX + rawX, activeGrip.centerY + rawY);
+    return {
+      dx,
+      dy,
+      distance,
+      give,
+      rawX,
+      rawY,
+      target,
+      snapped,
+      dockX: cx - activeGrip.centerX,
+      dockY: cy - activeGrip.centerY - 50,
+    };
+  };
+
   card.addEventListener("pointerdown", (event) => {
-    if (!event.isPrimary || event.button !== 0 || grip || card.ariaDisabled === "true") return;
+    if (!event.isPrimary || event.button !== 0 || grip || !canDropNow()) return;
     const rect = card.getBoundingClientRect();
+    const pocket = card.parentElement?.getBoundingClientRect();
+    const scale = Number.parseFloat(getComputedStyle(tray).getPropertyValue("--badge-scale")) || 1;
+    const halfWidth = ((card.offsetWidth || 112) * scale) / 2;
+    const halfHeight = ((card.offsetHeight || 150) * scale) / 2;
     const strap = event.target instanceof Element && !!event.target.closest("[data-strap]");
     suppressClick = strap;
     grip = {
@@ -116,15 +264,19 @@ export function attachBadgeMotion(card: HTMLButtonElement, verify: () => void) {
       startY: event.clientY,
       centerX: rect.left + rect.width / 2 - x.position,
       centerY: rect.top + rect.height / 2 - y.position,
+      originX: pocket ? pocket.left + pocket.width / 2 : rect.left + rect.width / 2 - x.position,
+      originY: pocket ? pocket.top + 34 * scale + halfHeight : rect.top + rect.height / 2 - y.position,
+      halfWidth,
+      halfHeight,
       offsetX: x.position,
       offsetY: y.position,
       strap,
       moved: false,
-      target: Array.from(form.querySelectorAll<HTMLElement>(
-        "[data-chat-provider-model-picker], [data-company-connect]",
-      )).find((el) => el.getBoundingClientRect().width && !el.closest("[inert]")),
+      target: resolveTarget(),
     };
-    card.setPointerCapture(event.pointerId);
+    try {
+      card.setPointerCapture(event.pointerId);
+    } catch {}
     x.target = x.position;
     y.target = y.position;
     x.velocity = y.velocity = 0;
@@ -134,63 +286,77 @@ export function attachBadgeMotion(card: HTMLButtonElement, verify: () => void) {
     }
     tray.setAttribute("data-lift", "");
     animate();
-  }, options);
+  }, listenerOptions);
+
   card.addEventListener("pointermove", (event) => {
     if (!grip || grip.id !== event.pointerId) return;
-    const dx = event.clientX - grip.startX;
-    const dy = event.clientY - grip.startY;
-    const distance = Math.hypot(dx, dy);
-    if (distance < 4 && !grip.moved) return;
-    grip.moved = suppressClick = true;
-    const give = grip.strap ? Math.min(.82, 26 / Math.max(1, distance)) : 0;
-    x.target = grip.offsetX + dx * (1 - give);
-    y.target = grip.offsetY + dy * (1 - give);
-    if (grip.strap) {
-      ribbonX.target = dx * give;
-      ribbonY.target = dy * give;
+    if (!canDropNow()) {
+      release();
+      return;
     }
-    const target = grip.target;
-    if (target?.isConnected) {
-      const rect = target.getBoundingClientRect();
-      const cx = rect.left + rect.width / 2;
-      const cy = rect.top + rect.height / 2;
-      const near = (px: number, py: number) =>
-        Math.hypot(Math.max(0, Math.abs(px - cx) - rect.width / 2), py - cy) < (reader ? 62 : 46);
-      const snapped = near(event.clientX, event.clientY) || near(grip.centerX + x.target, grip.centerY + y.target);
-      sense(snapped ? target : undefined);
-      if (snapped) {
-        x.target = cx - grip.centerX;
-        y.target = cy - grip.centerY - 50;
-      }
-    } else sense();
+    const evaluated = evaluatePosition(event.clientX, event.clientY, grip);
+    if (evaluated.distance < 4 && !grip.moved) return;
+    grip.moved = suppressClick = true;
+    x.target = evaluated.snapped ? evaluated.dockX : evaluated.rawX;
+    y.target = evaluated.snapped ? evaluated.dockY : evaluated.rawY;
+    if (grip.strap) {
+      ribbonX.target = Math.max(-44, Math.min(54, evaluated.dx * evaluated.give));
+      ribbonY.target = Math.max(-34, Math.min(36, evaluated.dy * evaluated.give));
+    }
+    sense(evaluated.snapped ? evaluated.target : undefined);
     animate();
-  }, options);
+  }, listenerOptions);
+
   card.addEventListener("pointerup", (event) => {
-    if (event.pointerId !== grip?.id) return;
-    const hit = reader?.isConnected;
+    if (!grip || event.pointerId !== grip.id) return;
+    const activeGrip = grip;
+    let hit = false;
+    if (activeGrip.moved && canDropNow()) {
+      const evaluated = evaluatePosition(event.clientX, event.clientY, activeGrip);
+      hit = Boolean(evaluated.snapped && evaluated.target?.isConnected);
+    }
     release();
     if (hit) verify();
-  }, options);
+  }, listenerOptions);
+
   card.addEventListener("click", (event) => {
     if (suppressClick && event.detail > 0) {
+      suppressClick = false;
       event.preventDefault();
       event.stopPropagation();
     }
-  }, { ...options, capture: true });
-  card.addEventListener("lostpointercapture", release, options);
-  card.addEventListener("pointercancel", release, options);
-  window.addEventListener("blur", release, options);
-  window.addEventListener("resize", release, options);
-  motion.addEventListener("change", () => {
+  }, { ...listenerOptions, capture: true });
+
+  window.addEventListener("keydown", (event) => {
+    if (!grip || event.key !== "Escape") return;
+    release();
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+  }, { ...listenerOptions, capture: true });
+
+  card.addEventListener("lostpointercapture", release, listenerOptions);
+  card.addEventListener("pointercancel", release, listenerOptions);
+  window.addEventListener("blur", release, listenerOptions);
+  window.addEventListener("resize", release, listenerOptions);
+  motion?.addEventListener?.("change", () => {
     cancelAnimationFrame(frame);
     frame = 0;
     release();
     animate();
-  }, options);
-  paint();
+  }, listenerOptions);
+
   return () => {
     events.abort();
     release();
     cancelAnimationFrame(frame);
+    frame = 0;
+    for (const axis of springs) {
+      axis.position = 0;
+      axis.velocity = 0;
+      axis.target = 0;
+    }
+    tray.removeAttribute("data-lift");
+    paint();
   };
 }
