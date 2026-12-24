@@ -2991,6 +2991,350 @@ it("configures personal API channels in place on the welcome screen, preserves d
   expect(handoff?.expectedFileIds).toHaveLength(1);
 });
 
+it("cancels late pending oauth/start sessions across Esc, back, switch, and unmount, and serializes oauth/status polling without reverting succeeded state", async () => {
+  const openExternal = vi.fn(async () => true);
+  stubDesktopBridge();
+  (window.desktopBridge as unknown as { openExternal: typeof openExternal }).openExternal =
+    openExternal;
+  await page.viewport(1280, 900);
+
+  let stateFetches = 0;
+  let oauthReady = false;
+  const cancelledIds: string[] = [];
+  const startResolvers: Array<(resp: Response) => void> = [];
+  const statusCallsBySession = new Map<string, number>();
+  const statusResolvers: Array<(resp: Response) => void> = [];
+  let startCount = 0;
+  const leaderCreateBodies: Array<Record<string, unknown>> = [];
+
+  const buildState = () => ({
+    catalogVersion: "pi-1.10.0-v1",
+    catalog: [
+      {
+        type: "openai-codex",
+        labelZh: "ChatGPT Codex 订阅",
+        labelEn: "ChatGPT Codex",
+        category: "oauth",
+        selectable: true,
+        api: "openai-codex-responses",
+        defaultBaseUrl: "",
+        urlMode: "oauth-managed",
+        authMode: "oauth-codex",
+        oauthProvider: "openai-codex",
+        requiresCodingPlanUserAgent: false,
+        supportsFetchModels: false,
+        supportsPlanQuota: true,
+        verificationTier: "v2-verified",
+        verificationNote: "Codex OAuth",
+        presetModels: [{ id: "gpt-5.3-codex", name: "GPT-5.3 Codex", enabled: true }],
+      },
+      {
+        type: "github-copilot",
+        labelZh: "GitHub Copilot 订阅",
+        labelEn: "GitHub Copilot",
+        category: "oauth",
+        selectable: true,
+        api: "openai-completions",
+        defaultBaseUrl: "",
+        urlMode: "oauth-managed",
+        authMode: "oauth-copilot",
+        oauthProvider: "github-copilot",
+        requiresCodingPlanUserAgent: false,
+        supportsFetchModels: false,
+        supportsPlanQuota: true,
+        verificationTier: "v2-verified",
+        verificationNote: "Copilot OAuth",
+        presetModels: [{ id: "gpt-5", name: "GPT-5", enabled: true }],
+      },
+      {
+        type: "xai",
+        labelZh: "xAI Grok 订阅",
+        labelEn: "xAI Grok",
+        category: "oauth",
+        selectable: true,
+        api: "openai-completions",
+        defaultBaseUrl: "",
+        urlMode: "oauth-managed",
+        authMode: "oauth-xai",
+        oauthProvider: "xai",
+        requiresCodingPlanUserAgent: false,
+        supportsFetchModels: false,
+        supportsPlanQuota: false,
+        verificationTier: "v2-verified",
+        verificationNote: "xAI OAuth",
+        presetModels: [{ id: "grok-4", name: "Grok 4", enabled: true }],
+      },
+    ],
+    channels: oauthReady
+      ? [
+          {
+            id: "xai-oauth-1",
+            name: "xAI Grok 订阅",
+            provider: "xai",
+            baseUrl: "",
+            enabled: true,
+            mixEnabled: false,
+            models: [{ id: "grok-4", name: "Grok 4", enabled: true }],
+            hasCredentials: true,
+            isTeamChannel: false,
+            immutableFields: [],
+            accountLabel: "grok@example.com",
+            createdAt: 1,
+            updatedAt: 2,
+          },
+        ]
+      : [],
+    companyAccess: { eligible: false, revision: 0 },
+    companyAuth: { phase: "signed-out", revision: 1 },
+    oauthSessions: [],
+    defaultModelSlug: oauthReady ? "xai-oauth-1/grok-4" : null,
+    enabledModelCount: oauthReady ? 1 : 0,
+    zeroChannelState: !oauthReady,
+  });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && (!init?.method || init.method === "GET")) {
+        return jsonResponse({ primaryLeaderId: null, leader: null, onboardingRequired: true });
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && init?.method === "POST") {
+        leaderCreateBodies.push(JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>);
+        return jsonResponse({});
+      }
+      if (url.endsWith("/api/xtwork/channels/state")) {
+        stateFetches += 1;
+        return jsonResponse(buildState());
+      }
+      if (url.endsWith("/api/xtwork/channels/oauth/start") && init?.method === "POST") {
+        startCount += 1;
+        if (startCount === 2) {
+          return jsonResponse({
+            session: {
+              sessionId: "sess-fresh",
+              provider: "github-copilot",
+              method: "device_code",
+              phase: "awaiting_user",
+              userCode: "FRESH-8888",
+              verificationUri: "https://github.com/login/device",
+              updatedAt: Date.now(),
+            },
+          });
+        }
+        if (startCount === 5) {
+          return jsonResponse({
+            session: {
+              sessionId: "sess-poll",
+              provider: "xai",
+              method: "device_code",
+              phase: "awaiting_user",
+              userCode: "POLL-1001",
+              verificationUri: "https://x.ai/device",
+              updatedAt: Date.now(),
+            },
+          });
+        }
+        return await new Promise<Response>((resolve) => {
+          startResolvers.push(resolve);
+        });
+      }
+      if (url.includes("/api/xtwork/channels/oauth/status")) {
+        const sid = new URL(url, "http://localhost").searchParams.get("sessionId") ?? "";
+        const nextCount = (statusCallsBySession.get(sid) ?? 0) + 1;
+        statusCallsBySession.set(sid, nextCount);
+        if (sid === "sess-poll" && nextCount === 1) {
+          return await new Promise<Response>((resolve) => {
+            statusResolvers.push(resolve);
+          });
+        }
+        if (sid === "sess-poll" && nextCount === 2) {
+          oauthReady = true;
+          return jsonResponse({
+            session: {
+              sessionId: "sess-poll",
+              provider: "xai",
+              method: "device_code",
+              phase: "succeeded",
+              accountLabel: "grok@example.com",
+              availableModelCount: 1,
+              updatedAt: Date.now(),
+            },
+          });
+        }
+        return jsonResponse({
+          session: {
+            sessionId: sid,
+            provider: "github-copilot",
+            method: "device_code",
+            phase: "awaiting_user",
+            userCode: "FRESH-8888",
+            verificationUri: "https://github.com/login/device",
+            updatedAt: Date.now(),
+          },
+        });
+      }
+      if (url.endsWith("/api/xtwork/channels/oauth/cancel") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as { sessionId?: string };
+        if (body.sessionId) cancelledIds.push(body.sessionId);
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  {
+    await using _screen = await render(
+      <ToastProvider>
+        <ChiefNavigatorOnboardingGate enabled>
+          <div data-testid="workspace-oauth">WORKSPACE</div>
+        </ChiefNavigatorOnboardingGate>
+      </ToastProvider>,
+      { router: "/" },
+    );
+
+    await expect.element(page.getByTestId("chief-onboarding-connect-btn")).toBeVisible();
+    await page.getByTestId("chief-onboarding-connect-btn").click();
+    await page.getByTestId("onboarding-choose-oauth-btn").click();
+    await page.getByRole("button", { name: "开始授权登录" }).click();
+    await expect.poll(() => startResolvers.length).toBe(1);
+
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
+    expect(cancelledIds).toEqual([]);
+
+    await page.getByTestId("chief-onboarding-connect-btn").click();
+    await page.getByTestId("onboarding-choose-oauth-btn").click();
+    await page.getByTestId("onboarding-oauth-provider-github-copilot").click();
+    await page.getByRole("button", { name: "开始授权登录" }).click();
+    await expect.element(page.getByTestId("oauth-user-code")).toHaveTextContent("FRESH-8888");
+
+    startResolvers[0]!(
+      jsonResponse({
+        session: {
+          sessionId: "sess-stale-esc",
+          provider: "openai-codex",
+          method: "browser",
+          phase: "awaiting_user",
+          authUrl: "https://stale.example/auth",
+          updatedAt: Date.now(),
+        },
+      }),
+    );
+    await expect.poll(() => cancelledIds).toEqual(["sess-stale-esc"]);
+    expect(openExternal).not.toHaveBeenCalledWith("https://stale.example/auth");
+    await expect.element(page.getByTestId("oauth-user-code")).toHaveTextContent("FRESH-8888");
+
+    await page.getByTestId("onboarding-oauth-provider-xai").click();
+    await expect.poll(() => cancelledIds).toEqual(["sess-stale-esc", "sess-fresh"]);
+
+    await page.getByRole("button", { name: "开始授权登录" }).click();
+    await expect.poll(() => startResolvers.length).toBe(2);
+    await page.getByTestId("onboarding-connect-back-btn").click();
+    await expect.element(page.getByTestId("onboarding-choose-oauth-btn")).toBeVisible();
+    startResolvers[1]!(
+      jsonResponse({
+        session: {
+          sessionId: "sess-stale-back",
+          provider: "xai",
+          method: "device_code",
+          phase: "awaiting_user",
+          updatedAt: Date.now(),
+        },
+      }),
+    );
+    await expect
+      .poll(() => cancelledIds)
+      .toEqual(["sess-stale-esc", "sess-fresh", "sess-stale-back"]);
+
+    await page.getByTestId("onboarding-choose-oauth-btn").click();
+    await page.getByTestId("onboarding-oauth-provider-xai").click();
+    const stateFetchesBeforeStaleDone = stateFetches;
+    await page.getByRole("button", { name: "开始授权登录" }).click();
+    await expect.poll(() => startResolvers.length).toBe(3);
+    await page.getByTestId("onboarding-oauth-provider-github-copilot").click();
+    startResolvers[2]!(
+      jsonResponse({
+        session: {
+          sessionId: "sess-stale-already-succeeded",
+          provider: "xai",
+          method: "device_code",
+          phase: "succeeded",
+          accountLabel: "late@example.com",
+          updatedAt: Date.now(),
+        },
+      }),
+    );
+    await new Promise((resolve) => window.setTimeout(resolve, 60));
+    expect(cancelledIds).toEqual(["sess-stale-esc", "sess-fresh", "sess-stale-back"]);
+    expect(stateFetches).toBe(stateFetchesBeforeStaleDone);
+    expect(page.getByTestId("oauth-login-succeeded").query()).toBeNull();
+
+    await page.getByTestId("onboarding-oauth-provider-xai").click();
+    await page.getByRole("button", { name: "开始授权登录" }).click();
+    await expect.element(page.getByTestId("oauth-user-code")).toHaveTextContent("POLL-1001");
+
+    await expect.poll(() => statusResolvers.length, { timeout: 3000 }).toBe(1);
+    await new Promise((resolve) => window.setTimeout(resolve, 1250));
+    expect(statusCallsBySession.get("sess-poll")).toBe(1);
+
+    const stateFetchesBeforeSuccess = stateFetches;
+    statusResolvers[0]!(jsonResponse({ error: "transient" }, 503));
+
+    await expect.element(page.getByTestId("oauth-login-succeeded"), { timeout: 3000 }).toBeVisible();
+    await expect.element(page.getByTestId("onboarding-oauth-done-btn")).toBeVisible();
+    await expect.poll(() => stateFetches).toBe(stateFetchesBeforeSuccess + 1);
+    await new Promise((resolve) => window.setTimeout(resolve, 1250));
+    expect(statusCallsBySession.get("sess-poll")).toBe(2);
+    expect(stateFetches).toBe(stateFetchesBeforeSuccess + 1);
+    await expect.element(page.getByTestId("onboarding-oauth-done-btn")).toBeVisible();
+
+    await page.getByTestId("onboarding-oauth-done-btn").click();
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
+    await expect.element(page.getByTestId("onboarding-model-picker-btn")).toHaveTextContent(
+      "xAI Grok 订阅 · Grok 4",
+    );
+    expect(leaderCreateBodies).toHaveLength(0);
+    expect(cancelledIds).toEqual(["sess-stale-esc", "sess-fresh", "sess-stale-back"]);
+  }
+
+  resetLeaderDirectorySnapshotForTests();
+  resetModelChannelsStoreForTests();
+  oauthReady = false;
+
+  {
+    const screen = await render(
+      <ToastProvider>
+        <ChiefNavigatorOnboardingGate enabled>
+          <div>WORKSPACE</div>
+        </ChiefNavigatorOnboardingGate>
+      </ToastProvider>,
+      { router: "/" },
+    );
+    await expect.element(page.getByTestId("chief-onboarding-connect-btn")).toBeVisible();
+    await page.getByTestId("chief-onboarding-connect-btn").click();
+    await page.getByTestId("onboarding-choose-oauth-btn").click();
+    await page.getByRole("button", { name: "开始授权登录" }).click();
+    await expect.poll(() => startResolvers.length).toBe(4);
+    await screen.unmount();
+
+    startResolvers[3]!(
+      jsonResponse({
+        session: {
+          sessionId: "sess-stale-unmount",
+          provider: "openai-codex",
+          method: "browser",
+          phase: "awaiting_user",
+          updatedAt: Date.now(),
+        },
+      }),
+    );
+    await expect
+      .poll(() => cancelledIds)
+      .toEqual(["sess-stale-esc", "sess-fresh", "sess-stale-back", "sess-stale-unmount"]);
+  }
+});
+
 it("keeps chat readiness and banner free of company copy and supports hidden invitation paste and typed submit in regular ChatComposer", async () => {
   stubDesktopBridge();
   await page.viewport(1280, 900);

@@ -352,8 +352,8 @@ export function XtworkOnboardingConnectDialog({
       requestLeaveApiForm("close");
       return;
     }
-    if (step === "personal-oauth" && oauthLogin.session) {
-      if (oauthLogin.session.phase !== "succeeded") {
+    if (step === "personal-oauth") {
+      if (oauthLogin.session?.phase !== "succeeded") {
         void oauthLogin.cancelSession();
       } else {
         clearOAuthLocal();
@@ -372,7 +372,7 @@ export function XtworkOnboardingConnectDialog({
       return;
     }
     if (step === "personal-oauth") {
-      if (oauthLogin.session && oauthLogin.session.phase !== "succeeded") {
+      if (oauthLogin.session?.phase !== "succeeded") {
         void oauthLogin.cancelSession();
       } else {
         clearOAuthLocal();
@@ -460,13 +460,6 @@ export function XtworkOnboardingConnectDialog({
           : isEn
             ? "Sign in with WeCom."
             : "用企业微信登录。";
-
-  const oauthInFlight = Boolean(
-    oauthLogin.session &&
-      oauthLogin.session.phase !== "succeeded" &&
-      oauthLogin.session.phase !== "failed" &&
-      oauthLogin.session.phase !== "cancelled",
-  );
 
   const showBackButton =
     step === "company" ||
@@ -731,7 +724,6 @@ export function XtworkOnboardingConnectDialog({
                       type="button"
                       size="sm"
                       variant={oauthLogin.provider === providerId ? "default" : "outline"}
-                      disabled={oauthInFlight}
                       data-testid={`onboarding-oauth-provider-${providerId}`}
                       onClick={() => prepareOAuth(providerId)}
                     >

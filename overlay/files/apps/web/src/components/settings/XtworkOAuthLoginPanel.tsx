@@ -32,6 +32,10 @@ export interface OAuthLoginController {
   readonly copyUserCode: (code: string) => void;
 }
 
+function isPendingOAuthPhase(phase: OAuthLoginSessionView["phase"]): boolean {
+  return phase === "starting" || phase === "awaiting_user" || phase === "exchanging";
+}
+
 export function oauthProviderTitle(provider: OAuthProviderId): string {
   if (provider === "openai-codex") return "ChatGPT Subscription (Codex) OAuth 登录";
   if (provider === "github-copilot") return "GitHub Copilot 订阅登录";
@@ -60,80 +64,208 @@ export function useOAuthLoginController(options: {
   const [copiedCode, setCopiedCode] = useState(false);
 
   const epochRef = useRef(0);
+  const pollSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const startingRef = useRef(false);
+  const activeSessionRef = useRef<OAuthLoginSessionView | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const pollAbortRef = useRef<AbortController | null>(null);
+  const cancelledSessionIdsRef = useRef<Set<string>>(new Set());
+  const succeededSessionIdsRef = useRef<Set<string>>(new Set());
   const copyTimerRef = useRef<number | null>(null);
   const onSucceededRef = useRef(onSucceeded);
   onSucceededRef.current = onSucceeded;
+
+  const stopPolling = useCallback(() => {
+    pollSeqRef.current += 1;
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (pollAbortRef.current) {
+      pollAbortRef.current.abort();
+      pollAbortRef.current = null;
+    }
+  }, []);
+
+  const cancelPendingSessionRemote = useCallback((target: OAuthLoginSessionView | null) => {
+    if (!target || !target.sessionId || !isPendingOAuthPhase(target.phase)) {
+      return Promise.resolve();
+    }
+    if (cancelledSessionIdsRef.current.has(target.sessionId)) {
+      return Promise.resolve();
+    }
+    cancelledSessionIdsRef.current.add(target.sessionId);
+    return channelsApi("oauth/cancel", {
+      method: "POST",
+      body: { sessionId: target.sessionId },
+    })
+      .then(() => undefined)
+      .catch(() => undefined);
+  }, []);
+
+  const notifySucceededOnce = useCallback((sessionId: string) => {
+    if (!sessionId || succeededSessionIdsRef.current.has(sessionId)) {
+      return;
+    }
+    succeededSessionIdsRef.current.add(sessionId);
+    revealDesktopWindow();
+    void Promise.resolve(onSucceededRef.current()).catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       epochRef.current += 1;
+      startingRef.current = false;
+      stopPolling();
+      const pending = activeSessionRef.current;
+      activeSessionRef.current = null;
+      void cancelPendingSessionRemote(pending);
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
       }
     };
-  }, []);
+  }, [cancelPendingSessionRemote, stopPolling]);
+
+  const pollSessionId =
+    session && isPendingOAuthPhase(session.phase) ? session.sessionId : null;
 
   useEffect(() => {
-    if (
-      !session ||
-      (session.phase !== "starting" &&
-        session.phase !== "awaiting_user" &&
-        session.phase !== "exchanging")
-    ) {
+    if (!pollSessionId) {
+      stopPolling();
       return;
     }
-    const sessionId = session.sessionId;
     const epoch = epochRef.current;
-    const timer = window.setInterval(() => {
-      void (async () => {
-        try {
-          const res = await channelsApi<{ readonly session: OAuthLoginSessionView }>(
-            `oauth/status?sessionId=${encodeURIComponent(sessionId)}`,
-          );
-          if (!mountedRef.current || epochRef.current !== epoch) return;
-          setSession(res.session);
-          if (res.session.phase === "succeeded") {
-            revealDesktopWindow();
-            await onSucceededRef.current();
-          } else if (res.session.phase === "failed") {
-            setError(res.session.error ?? "OAuth 订阅登录失败，请重试。");
-          }
-        } catch {
+    let disposed = false;
+
+    const scheduleNext = () => {
+      if (disposed || !mountedRef.current || epochRef.current !== epoch) return;
+      const current = activeSessionRef.current;
+      if (!current || current.sessionId !== pollSessionId || !isPendingOAuthPhase(current.phase)) {
+        return;
+      }
+      pollTimerRef.current = window.setTimeout(() => {
+        pollTimerRef.current = null;
+        void runPollOnce();
+      }, 1000);
+    };
+
+    const runPollOnce = async () => {
+      if (disposed || !mountedRef.current || epochRef.current !== epoch) return;
+      const before = activeSessionRef.current;
+      if (!before || before.sessionId !== pollSessionId || !isPendingOAuthPhase(before.phase)) {
+        return;
+      }
+      const controller = new AbortController();
+      pollAbortRef.current = controller;
+      const reqSeq = ++pollSeqRef.current;
+      try {
+        const res = await channelsApi<{ readonly session: OAuthLoginSessionView }>(
+          `oauth/status?sessionId=${encodeURIComponent(pollSessionId)}`,
+          { signal: controller.signal },
+        );
+        if (pollAbortRef.current === controller) {
+          pollAbortRef.current = null;
+        }
+        if (
+          disposed ||
+          controller.signal.aborted ||
+          !mountedRef.current ||
+          epochRef.current !== epoch ||
+          reqSeq !== pollSeqRef.current
+        ) {
           return;
         }
-      })();
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [session]);
+        const live = activeSessionRef.current;
+        if (
+          !live ||
+          live.sessionId !== pollSessionId ||
+          !isPendingOAuthPhase(live.phase) ||
+          res.session.sessionId !== pollSessionId
+        ) {
+          return;
+        }
+        activeSessionRef.current = res.session;
+        setSession(res.session);
+        if (res.session.phase === "succeeded") {
+          notifySucceededOnce(pollSessionId);
+          return;
+        }
+        if (res.session.phase === "failed") {
+          setError(res.session.error ?? "OAuth 订阅登录失败，请重试。");
+          return;
+        }
+        if (res.session.phase === "cancelled") {
+          return;
+        }
+        scheduleNext();
+      } catch {
+        if (pollAbortRef.current === controller) {
+          pollAbortRef.current = null;
+        }
+        if (
+          disposed ||
+          controller.signal.aborted ||
+          !mountedRef.current ||
+          epochRef.current !== epoch ||
+          reqSeq !== pollSeqRef.current
+        ) {
+          return;
+        }
+        scheduleNext();
+      }
+    };
 
-  const prepare = useCallback((nextProvider: OAuthProviderId, channel?: RedactedChannelView) => {
-    epochRef.current += 1;
-    setProvider(nextProvider);
-    setTargetChannelId(channel?.id);
-    setEnterpriseUrl(channel?.enterpriseUrl ?? "");
-    setCodexMethod("browser");
-    setSession(null);
-    setManualInput("");
-    setError(null);
-    setCopiedCode(false);
-    setStarting(false);
-  }, []);
+    scheduleNext();
+
+    return () => {
+      disposed = true;
+      stopPolling();
+    };
+  }, [notifySucceededOnce, pollSessionId, stopPolling]);
+
+  const prepare = useCallback(
+    (nextProvider: OAuthProviderId, channel?: RedactedChannelView) => {
+      const previous = activeSessionRef.current;
+      epochRef.current += 1;
+      startingRef.current = false;
+      activeSessionRef.current = null;
+      stopPolling();
+      void cancelPendingSessionRemote(previous);
+      setProvider(nextProvider);
+      setTargetChannelId(channel?.id);
+      setEnterpriseUrl(channel?.enterpriseUrl ?? "");
+      setCodexMethod("browser");
+      setSession(null);
+      setManualInput("");
+      setError(null);
+      setCopiedCode(false);
+      setStarting(false);
+    },
+    [cancelPendingSessionRemote, stopPolling],
+  );
 
   const clearLocal = useCallback(() => {
+    const previous = activeSessionRef.current;
     epochRef.current += 1;
+    startingRef.current = false;
+    activeSessionRef.current = null;
+    stopPolling();
+    void cancelPendingSessionRemote(previous);
     setSession(null);
     setManualInput("");
     setError(null);
     setCopiedCode(false);
     setStarting(false);
-  }, []);
+  }, [cancelPendingSessionRemote, stopPolling]);
 
   const startSession = useCallback(async () => {
+    if (startingRef.current) return;
     const epoch = epochRef.current;
+    startingRef.current = true;
     setStarting(true);
     setError(null);
     try {
@@ -148,9 +280,17 @@ export function useOAuthLoginController(options: {
             : {}),
         },
       });
-      if (!mountedRef.current || epochRef.current !== epoch) return;
+      if (!mountedRef.current || epochRef.current !== epoch) {
+        void cancelPendingSessionRemote(res.session);
+        return;
+      }
+      activeSessionRef.current = res.session;
       setSession(res.session);
-      if (res.session.authUrl) {
+      if (res.session.phase === "succeeded") {
+        notifySucceededOnce(res.session.sessionId);
+      } else if (res.session.phase === "failed") {
+        setError(res.session.error ?? "OAuth 订阅登录失败，请重试。");
+      } else if (res.session.authUrl && isPendingOAuthPhase(res.session.phase)) {
         void openExternalUrl(res.session.authUrl);
       }
     } catch (cause) {
@@ -158,45 +298,63 @@ export function useOAuthLoginController(options: {
         setError(cause instanceof Error ? cause.message : "启动 OAuth 订阅登录失败");
       }
     } finally {
-      if (mountedRef.current && epochRef.current === epoch) {
-        setStarting(false);
+      if (epochRef.current === epoch) {
+        startingRef.current = false;
+        if (mountedRef.current) {
+          setStarting(false);
+        }
       }
     }
-  }, [codexMethod, enterpriseUrl, provider, targetChannelId]);
+  }, [
+    cancelPendingSessionRemote,
+    codexMethod,
+    enterpriseUrl,
+    notifySucceededOnce,
+    provider,
+    targetChannelId,
+  ]);
 
   const submitManualCallback = useCallback(async () => {
-    if (!session || !manualInput.trim()) return;
+    const current = activeSessionRef.current;
+    if (!current || !isPendingOAuthPhase(current.phase) || !manualInput.trim()) return;
     const epoch = epochRef.current;
+    const targetSessionId = current.sessionId;
     setError(null);
     try {
       await channelsApi("oauth/submit-callback", {
         method: "POST",
-        body: { sessionId: session.sessionId, input: manualInput.trim() },
+        body: { sessionId: targetSessionId, input: manualInput.trim() },
       });
-      if (mountedRef.current && epochRef.current === epoch) {
+      if (
+        mountedRef.current &&
+        epochRef.current === epoch &&
+        activeSessionRef.current?.sessionId === targetSessionId
+      ) {
         setManualInput("");
       }
     } catch (cause) {
-      if (mountedRef.current && epochRef.current === epoch) {
+      if (
+        mountedRef.current &&
+        epochRef.current === epoch &&
+        activeSessionRef.current?.sessionId === targetSessionId
+      ) {
         setError(cause instanceof Error ? cause.message : "提交手动回调失败");
       }
     }
-  }, [manualInput, session]);
+  }, [manualInput]);
 
   const cancelSession = useCallback(async () => {
-    const activeSessionId = session?.sessionId;
+    const previous = activeSessionRef.current;
     epochRef.current += 1;
+    startingRef.current = false;
+    activeSessionRef.current = null;
+    stopPolling();
     setSession(null);
     setManualInput("");
     setError(null);
     setStarting(false);
-    if (activeSessionId) {
-      await channelsApi("oauth/cancel", {
-        method: "POST",
-        body: { sessionId: activeSessionId },
-      }).catch(() => undefined);
-    }
-  }, [session]);
+    await cancelPendingSessionRemote(previous);
+  }, [cancelPendingSessionRemote, stopPolling]);
 
   const copyUserCode = useCallback((code: string) => {
     void navigator.clipboard?.writeText(code).catch(() => undefined);
