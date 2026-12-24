@@ -1,0 +1,422 @@
+diff --git a/apps/server/src/provider/ClaudeProvider.ts b/apps/server/src/provider/ClaudeProvider.ts
+index b657a2b8..9441d876 100644
+--- a/apps/server/src/provider/ClaudeProvider.ts
++++ b/apps/server/src/provider/ClaudeProvider.ts
+@@ -680,7 +680,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
+   never,
+   ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
+ > {
+-  const resolvedEnvironment = environment ?? process.env;
++  const resolvedEnvironment = environment ?? (yield* HostProcess.Environment);
+   const checkedAt = DateTime.formatIso(yield* DateTime.now);
+   const allModels = claudeProviderModels(
+     modelCatalog.models.map((entry) => entry.model),
+diff --git a/apps/server/src/provider/CodexProvider.test.ts b/apps/server/src/provider/CodexProvider.test.ts
+index a70ea15a..e21d6e58 100644
+--- a/apps/server/src/provider/CodexProvider.test.ts
++++ b/apps/server/src/provider/CodexProvider.test.ts
+@@ -1,9 +1,15 @@
+ import { assert, it } from "@effect/vitest";
++import { vi } from "vite-plus/test";
++import * as NodeServices from "@effect/platform-node/NodeServices";
++import { CodexSettings } from "@t3tools/contracts";
+ import * as Cause from "effect/Cause";
+ import * as Deferred from "effect/Deferred";
+ import * as Effect from "effect/Effect";
+ import * as Exit from "effect/Exit";
++import * as FileSystem from "effect/FileSystem";
++import * as Path from "effect/Path";
+ import * as Queue from "effect/Queue";
++import * as Schema from "effect/Schema";
+ import * as Scope from "effect/Scope";
+ import * as Sink from "effect/Sink";
+ import * as Stream from "effect/Stream";
+@@ -13,6 +19,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
+ 
+ import {
+   applyPreferredCodexDefaultModel,
++  checkCodexProviderStatus,
+   codexCustomEndpoint,
+   codexRoutesSpendNativeQuota,
+   makeCodexSkillsProbe,
+@@ -340,3 +347,211 @@ it("reports native quota only for an OpenAI login on a native route", () => {
+   assert.strictEqual(codexCustomEndpoint({ openai_base_url: "https://chatgpt.com/x" }), undefined);
+   assert.strictEqual(codexCustomEndpoint({}), undefined);
+ });
++
++it.effect("does not leak ambient process.env.CODEX_HOME into isolated Codex probes", () =>
++  Effect.gen(function* () {
++    if ((yield* HostProcess.Platform) === "win32") return;
++    const fs = yield* FileSystem.FileSystem;
++    const path = yield* Path.Path;
++    const hostEnv = yield* HostProcess.Environment;
++    const decodeCodexSettings = Schema.decodeEffect(CodexSettings);
++    const tmp = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-env-isolation-" });
++    const fakeBin = path.join(tmp, "fake-codex");
++    const emptyCodex = path.join(tmp, "empty-codex");
++    yield* fs.makeDirectory(emptyCodex, { recursive: true });
++    yield* fs.writeFileString(
++      fakeBin,
++      [
++        `#!${process.execPath}`,
++        `const readline = require("node:readline");`,
++        `if (process.argv.includes("--version")) {`,
++        `  console.log("codex-cli 0.180.0");`,
++        `  process.exit(0);`,
++        `}`,
++        `if (process.env.CODEX_HOME === "/ambient-leaked-codex-home") {`,
++        `  console.error("Error: leaked ambient CODEX_HOME");`,
++        `  process.exit(1);`,
++        `}`,
++        `const rl = readline.createInterface({ input: process.stdin });`,
++        `rl.on("line", (line) => {`,
++        `  if (!line.trim()) return;`,
++        `  const msg = JSON.parse(line);`,
++        `  if (msg.id === undefined) return;`,
++        `  if (msg.method === "initialize") {`,
++        `    console.log(JSON.stringify({ id: msg.id, result: { userAgent: "T3 Code/0.180.0", codexHome: process.env.CODEX_HOME || "", platformFamily: "unix", platformOs: "macos" } }));`,
++        `  } else if (msg.method === "account/read") {`,
++        `    console.log(JSON.stringify({ id: msg.id, result: { account: null, requiresOpenaiAuth: true } }));`,
++        `  }`,
++        `});`,
++      ].join("\n"),
++    );
++    yield* fs.chmod(fakeBin, 0o755);
++
++    vi.stubEnv("CODEX_HOME", "/ambient-leaked-codex-home");
++    try {
++      const settings = yield* decodeCodexSettings({ binaryPath: fakeBin });
++      const isolatedWithoutCodexHome = yield* checkCodexProviderStatus(
++        settings,
++        undefined,
++        { PATH: hostEnv.PATH, HOME: tmp },
++      );
++      assert.strictEqual(isolatedWithoutCodexHome.installed, true);
++      assert.strictEqual(isolatedWithoutCodexHome.version, "0.180.0");
++      assert.strictEqual(isolatedWithoutCodexHome.status, "error");
++      assert.strictEqual(isolatedWithoutCodexHome.auth.status, "unauthenticated");
++      assert.strictEqual(
++        isolatedWithoutCodexHome.message,
++        "Codex CLI is not authenticated. Run `codex login` and try again.",
++      );
++
++      const isolatedWithInheritedCodexHome = yield* checkCodexProviderStatus(
++        settings,
++        undefined,
++        { PATH: hostEnv.PATH, HOME: tmp, CODEX_HOME: emptyCodex },
++      );
++      assert.strictEqual(isolatedWithInheritedCodexHome.installed, true);
++      assert.strictEqual(isolatedWithInheritedCodexHome.status, "error");
++      assert.strictEqual(isolatedWithInheritedCodexHome.auth.status, "unauthenticated");
++      assert.include(
++        isolatedWithInheritedCodexHome.message ?? "",
++        `with CODEX_HOME set to ${JSON.stringify(emptyCodex)}`,
++      );
++    } finally {
++      vi.unstubAllEnvs();
++    }
++  }).pipe(Effect.provide(NodeServices.layer)),
++);
++
++it.effect("distinguishes missing binary, invalid CODEX_HOME path, unauthenticated, configured, and crash states", () =>
++  Effect.gen(function* () {
++    if ((yield* HostProcess.Platform) === "win32") return;
++    const fs = yield* FileSystem.FileSystem;
++    const path = yield* Path.Path;
++    const hostEnv = yield* HostProcess.Environment;
++    const decodeCodexSettings = Schema.decodeEffect(CodexSettings);
++    const tmp = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-probe-states-" });
++    const fakeBin = path.join(tmp, "fake-codex-matrix");
++    const emptyCodex = path.join(tmp, "empty-codex");
++    const authedCodex = path.join(tmp, "authed-codex");
++    const missingCodex = path.join(tmp, "missing-codex");
++    const fileCodex = path.join(tmp, "file-codex");
++    yield* fs.makeDirectory(emptyCodex, { recursive: true });
++    yield* fs.makeDirectory(authedCodex, { recursive: true });
++    yield* fs.writeFileString(path.join(authedCodex, "auth.json"), JSON.stringify({ mode: "apiKey" }));
++    yield* fs.writeFileString(fileCodex, "not-a-directory\n");
++    yield* fs.writeFileString(
++      fakeBin,
++      [
++        `#!${process.execPath}`,
++        `const fs = require("node:fs");`,
++        `const path = require("node:path");`,
++        `const readline = require("node:readline");`,
++        `if (process.argv.includes("--version")) {`,
++        `  console.log("codex-cli 0.180.0");`,
++        `  process.exit(0);`,
++        `}`,
++        `if (process.env.FAKE_CODEX_CRASH === "1") {`,
++        `  console.error("Error: simulated startup crash");`,
++        `  process.exit(1);`,
++        `}`,
++        `const codexHome = process.env.CODEX_HOME;`,
++        `if (codexHome) {`,
++        `  if (!fs.existsSync(codexHome)) {`,
++        `    console.error(\`Error: CODEX_HOME points to "\${codexHome}", but that path does not exist\`);`,
++        `    process.exit(1);`,
++        `  }`,
++        `  if (!fs.statSync(codexHome).isDirectory()) {`,
++        `    console.error(\`Error: CODEX_HOME points to "\${codexHome}", but that path is not a directory\`);`,
++        `    process.exit(1);`,
++        `  }`,
++        `}`,
++        `const hasAuth = Boolean(codexHome && fs.existsSync(path.join(codexHome, "auth.json")));`,
++        `const rl = readline.createInterface({ input: process.stdin });`,
++        `rl.on("line", (line) => {`,
++        `  if (!line.trim()) return;`,
++        `  const msg = JSON.parse(line);`,
++        `  if (msg.id === undefined) return;`,
++        `  if (msg.method === "initialize") {`,
++        `    console.log(JSON.stringify({ id: msg.id, result: { userAgent: "T3 Code/0.180.0", codexHome: codexHome || "", platformFamily: "unix", platformOs: "macos" } }));`,
++        `  } else if (msg.method === "account/read") {`,
++        `    console.log(JSON.stringify({ id: msg.id, result: { account: hasAuth ? { type: "apiKey" } : null, requiresOpenaiAuth: true } }));`,
++        `  } else if (msg.method === "model/list") {`,
++        `    console.log(JSON.stringify({ id: msg.id, result: { data: [], nextCursor: null } }));`,
++        `  } else if (msg.method === "skills/list") {`,
++        `    console.log(JSON.stringify({ id: msg.id, result: { data: [] } }));`,
++        `  } else if (msg.method === "config/read") {`,
++        `    console.log(JSON.stringify({ id: msg.id, result: { config: {} } }));`,
++        `  } else {`,
++        `    console.log(JSON.stringify({ id: msg.id, result: {} }));`,
++        `  }`,
++        `});`,
++      ].join("\n"),
++    );
++    yield* fs.chmod(fakeBin, 0o755);
++
++    const baseEnv = { PATH: hostEnv.PATH, HOME: tmp };
++
++    const notInstalled = yield* checkCodexProviderStatus(
++      yield* decodeCodexSettings({ binaryPath: path.join(tmp, "missing-codex-bin") }),
++      undefined,
++      baseEnv,
++    );
++    assert.strictEqual(notInstalled.installed, false);
++    assert.strictEqual(notInstalled.version, null);
++    assert.strictEqual(notInstalled.status, "error");
++    assert.strictEqual(notInstalled.auth.status, "unknown");
++
++    const missingDir = yield* checkCodexProviderStatus(
++      yield* decodeCodexSettings({ binaryPath: fakeBin, homePath: missingCodex }),
++      undefined,
++      baseEnv,
++    );
++    assert.strictEqual(missingDir.installed, true);
++    assert.strictEqual(missingDir.version, "0.180.0");
++    assert.strictEqual(missingDir.status, "error");
++    assert.strictEqual(missingDir.auth.status, "unknown");
++    assert.include(missingDir.message ?? "", "does not exist");
++
++    const filePath = yield* checkCodexProviderStatus(
++      yield* decodeCodexSettings({ binaryPath: fakeBin, homePath: fileCodex }),
++      undefined,
++      baseEnv,
++    );
++    assert.strictEqual(filePath.installed, true);
++    assert.strictEqual(filePath.version, "0.180.0");
++    assert.strictEqual(filePath.status, "error");
++    assert.strictEqual(filePath.auth.status, "unknown");
++    assert.include(filePath.message ?? "", "not a directory");
++
++    const unauthenticated = yield* checkCodexProviderStatus(
++      yield* decodeCodexSettings({ binaryPath: fakeBin, homePath: emptyCodex }),
++      undefined,
++      baseEnv,
++    );
++    assert.strictEqual(unauthenticated.installed, true);
++    assert.strictEqual(unauthenticated.version, "0.180.0");
++    assert.strictEqual(unauthenticated.status, "error");
++    assert.strictEqual(unauthenticated.auth.status, "unauthenticated");
++
++    const configured = yield* checkCodexProviderStatus(
++      yield* decodeCodexSettings({ binaryPath: fakeBin, homePath: authedCodex }),
++      undefined,
++      baseEnv,
++    );
++    assert.strictEqual(configured.installed, true);
++    assert.strictEqual(configured.version, "0.180.0");
++    assert.strictEqual(configured.status, "ready");
++    assert.strictEqual(configured.auth.status, "authenticated");
++
++    const crashed = yield* checkCodexProviderStatus(
++      yield* decodeCodexSettings({ binaryPath: fakeBin, homePath: emptyCodex }),
++      undefined,
++      { ...baseEnv, FAKE_CODEX_CRASH: "1" },
++    );
++    assert.strictEqual(crashed.installed, true);
++    assert.strictEqual(crashed.version, "0.180.0");
++    assert.strictEqual(crashed.status, "error");
++    assert.strictEqual(crashed.auth.status, "unknown");
++    assert.include(crashed.message ?? "", "simulated startup crash");
++  }).pipe(Effect.provide(NodeServices.layer)),
++);
+diff --git a/apps/server/src/provider/CodexProvider.ts b/apps/server/src/provider/CodexProvider.ts
+index 5606e413..a5e07c08 100644
+--- a/apps/server/src/provider/CodexProvider.ts
++++ b/apps/server/src/provider/CodexProvider.ts
+@@ -630,11 +630,12 @@ const codexProcessEnvironment = Effect.fn("codexProcessEnvironment")(function* (
+   readonly environment?: NodeJS.ProcessEnv | undefined;
+ }) {
+   // Expand CODEX_HOME explicitly: spawn passes a literal ~ that Codex rejects.
++  const baseEnvironment = input.environment ?? (yield* HostProcess.Environment);
+   const resolvedHomePath = input.homePath
+     ? expandHomePath(input.homePath, yield* HostProcess.HomeDirectory)
+     : undefined;
+   return {
+-    ...codexAppServerEnvironment(input.environment),
++    ...codexAppServerEnvironment(baseEnvironment),
+     ...(resolvedHomePath ? { CODEX_HOME: resolvedHomePath } : {}),
+   };
+ });
+@@ -651,14 +652,13 @@ export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(fu
+   const spawnCommand = yield* resolveSpawnCommand(
+     input.binaryPath,
+     codexAppServerArgs(input.launchArgs),
+-    { env: environment, extendEnv: true },
++    { env: environment },
+   );
+   const child = yield* spawner
+     .spawn(
+       ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+         cwd: input.cwd,
+         env: environment,
+-        extendEnv: true,
+         forceKillAfter: CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER,
+         shell: spawnCommand.shell,
+       }),
+@@ -838,14 +838,12 @@ const probeCodexCliVersion = Effect.fn("probeCodexCliVersion")(
+     const environment = yield* codexProcessEnvironment(input);
+     const spawnCommand = yield* resolveSpawnCommand(input.binaryPath, ["--version"], {
+       env: environment,
+-      extendEnv: true,
+     });
+     const result = yield* spawnAndCollect(
+       input.binaryPath,
+       ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+         cwd: input.cwd,
+         env: environment,
+-        extendEnv: true,
+         forceKillAfter: CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER,
+         shell: spawnCommand.shell,
+       }),
+@@ -874,7 +872,9 @@ export const probeCodexSkillsForCwd = Effect.fn("probeCodexSkillsForCwd")(functi
+ }) {
+   const { client } = yield* withCodexAppServerClient({
+     ...input,
+-    environment: providerProbeEnvironment(input.environment ?? process.env),
++    environment: providerProbeEnvironment(
++      input.environment ?? (yield* HostProcess.Environment),
++    ),
+   });
+   const skillsResponse = yield* client.request("skills/list", { cwds: [input.cwd] });
+   return parseCodexSkillsListResponse(skillsResponse, input.cwd);
+@@ -908,7 +908,9 @@ export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function*
+     const { cwd, ...rest } = input;
+     const launch = {
+       ...rest,
+-      environment: providerProbeEnvironment(rest.environment ?? process.env),
++      environment: providerProbeEnvironment(
++        rest.environment ?? (yield* HostProcess.Environment),
++      ),
+     };
+     // Retire helpers for a previous binary, home, credentials, or launch options.
+     const stale = Array.from(yield* RcMap.keys(helpers)).filter(
+@@ -1032,7 +1034,9 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
+   ServerSettingsError,
+   ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
+ > {
+-  const resolvedEnvironment = providerProbeEnvironment(environment ?? process.env);
++  const resolvedEnvironment = providerProbeEnvironment(
++    environment ?? (yield* HostProcess.Environment),
++  );
+   const checkedAt = DateTime.formatIso(yield* DateTime.now);
+   const emptyModels = emptyCodexModelsFromSettings(codexSettings);
+ 
+@@ -1123,14 +1127,12 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
+   }
+ 
+   const snapshot = probeResult.success.value;
++  const effectiveCodexHome = codexSettings.homePath.trim()
++    ? expandHomePath(codexSettings.homePath, yield* HostProcess.HomeDirectory)
++    : resolvedEnvironment.CODEX_HOME?.trim() || undefined;
+   const accountStatus = managedAuth
+     ? { status: "ready" as const, auth: managedAuth, message: undefined }
+-    : accountProbeStatus(
+-        snapshot,
+-        codexSettings.homePath
+-          ? expandHomePath(codexSettings.homePath, yield* HostProcess.HomeDirectory)
+-          : undefined,
+-      );
++    : accountProbeStatus(snapshot, effectiveCodexHome);
+   // Sign-in guidance still applies when Codex itself says it needs an OpenAI login.
+   const usageLimits =
+     !snapshot.nativeUsage && !accountStatus.message
+diff --git a/apps/server/src/provider/Drivers/ClaudeDriver.ts b/apps/server/src/provider/Drivers/ClaudeDriver.ts
+index 5bedffe9..8311fc0b 100644
+--- a/apps/server/src/provider/Drivers/ClaudeDriver.ts
++++ b/apps/server/src/provider/Drivers/ClaudeDriver.ts
+@@ -118,7 +118,8 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
+     const modelCatalog = catalogService
+       .current(DRIVER_KIND)
+       .pipe(Effect.map(resolveClaudeModelCatalog));
+-    const processEnv = yield* mergeClaudeProcessEnvironment(config, environment, process.env);
++    const hostEnvironment = yield* HostProcess.Environment;
++    const processEnv = yield* mergeClaudeProcessEnvironment(config, environment, hostEnvironment);
+     const fallbackContinuationIdentity = defaultProviderContinuationIdentity({
+       driverKind: DRIVER_KIND,
+       instanceId,
+@@ -156,7 +157,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
+     // The SDK's user source is the host's home, not a custom one; same rule as the adapter.
+     const customHome =
+       effectiveConfig.homePath.trim().length > 0 ||
+-      processEnv.CLAUDE_CONFIG_DIR !== (yield* HostProcess.Environment).CLAUDE_CONFIG_DIR;
++      processEnv.CLAUDE_CONFIG_DIR !== hostEnvironment.CLAUDE_CONFIG_DIR;
+     // Only a successful probe records routes, so a failed one never sends turns back to slugs
+     // the backend rejects.
+     const modelRoutes = yield* makeClaudeCodeModelRoutes(
+diff --git a/apps/server/src/provider/Drivers/ClaudeHome.test.ts b/apps/server/src/provider/Drivers/ClaudeHome.test.ts
+index c772b79e..317aa9a0 100644
+--- a/apps/server/src/provider/Drivers/ClaudeHome.test.ts
++++ b/apps/server/src/provider/Drivers/ClaudeHome.test.ts
+@@ -1,6 +1,7 @@
+ import * as NodeOS from "node:os";
+ 
+ import * as NodeServices from "@effect/platform-node/NodeServices";
++import * as HostProcess from "@t3tools/shared/HostProcess";
+ import { describe, expect, it } from "@effect/vitest";
+ import * as Effect from "effect/Effect";
+ import * as FileSystem from "effect/FileSystem";
+@@ -100,4 +101,19 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
+         ).toBe("custom");
+       }),
+   );
++
++  it.effect("defaults makeClaudeEnvironment to HostProcess.Environment when baseEnv is omitted", () =>
++    Effect.gen(function* () {
++      const env = yield* makeClaudeEnvironment({ homePath: "" }).pipe(
++        Effect.provideService(HostProcess.Environment, {
++          CLAUDE_CONFIG_DIR: "/isolated/claude-config",
++          KEEP_ONLY_HOST: "1",
++        }),
++      );
++      expect(env).toEqual({
++        CLAUDE_CONFIG_DIR: "/isolated/claude-config",
++        KEEP_ONLY_HOST: "1",
++      });
++    }),
++  );
+ });
+diff --git a/apps/server/src/provider/Drivers/ClaudeHome.ts b/apps/server/src/provider/Drivers/ClaudeHome.ts
+index 1dfb94bb..c74ad21a 100644
+--- a/apps/server/src/provider/Drivers/ClaudeHome.ts
++++ b/apps/server/src/provider/Drivers/ClaudeHome.ts
+@@ -34,7 +34,7 @@ export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function
+   config: Pick<ClaudeSettings, "homePath">,
+   baseEnv?: NodeJS.ProcessEnv,
+ ): Effect.fn.Return<NodeJS.ProcessEnv, never, Path.Path> {
+-  const resolvedBaseEnv = baseEnv ?? process.env;
++  const resolvedBaseEnv = baseEnv ?? (yield* HostProcess.Environment);
+   const homePath = config.homePath.trim();
+   if (homePath.length === 0) return resolvedBaseEnv;
+   const resolvedHomePath = yield* resolveClaudeHomePath(config);
