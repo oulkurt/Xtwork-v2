@@ -30,7 +30,19 @@ index a521bb81..e2b1a619 100644
  import { useOnboardingHandoffSendEffect } from "../onboarding/useOnboardingHandoffSend";
  import { evaluateModelReadiness, isLocalOnlyComposerCommand } from "./xtworkModelReadiness";
  import { XtworkComposerReadinessBar } from "./XtworkComposerReadinessBar";
-@@ -349,7 +356,10 @@ export interface ChatComposerHandle {
+@@ -38,6 +45,10 @@ import { isLocalEnvironmentDisabled } from "../../localEnvironment";
+ import { usePrimaryEnvironmentId } from "../../state/environments";
+ import { useRightPanelStore } from "~/rightPanelStore";
+-import { importPastedComposerText, readPastedComposerContext } from "../composerInlineTokenPaste";
++import {
++  hasExplicitPastedComposerContext,
++  importPastedComposerText,
++  readPastedComposerContext,
++} from "../composerInlineTokenPaste";
+ import {
+   questionAttachmentDraftId,
+   trackOpenQuestionAttachmentDraft,
+@@ -349,7 +360,10 @@ export interface ChatComposerHandle {
      text: string,
      options?: { ensureLeadingBoundary?: boolean; clipboardData?: DataTransfer },
    ) => boolean;
@@ -58,7 +70,7 @@ index a521bb81..e2b1a619 100644
    if (badge && (!canOpenBadge || badge.target !== composerDraftTargetKey)) setBadge(null);
    const rawProviderBlockReason = !modelReadiness.ready
      ? modelReadiness.shortReason
-@@ -2873,38 +2871,22 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2873,38 +2871,29 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        empty: emptyForCompany && !showAssistantModelPicker(providerInstanceEntries, false),
      });
    };
@@ -103,7 +115,14 @@ index a521bb81..e2b1a619 100644
 +      openBadge();
 +    },
 +    onRestoreFocus: () => {
-+      composerEditorRef.current?.focus();
++      const editorEl = composerSurfaceRef.current?.querySelector<HTMLElement>(
++        '[data-testid="composer-editor"]',
++      );
++      if (editorEl) {
++        editorEl.focus({ preventScroll: true });
++      } else {
++        composerEditorRef.current?.focus();
++      }
 +    },
 +  });
 +  const claimCompanyAndOpenBadge = useStableCallback((invitationText: string) => {
@@ -113,11 +132,34 @@ index a521bb81..e2b1a619 100644
    });
    const composerControls = (
      <ComposerControlsBar
-@@ -3280,12 +3265,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -3268,35 +3262,43 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     const { files, folders } = splitTransferredFiles(event.clipboardData);
+     const plainText = event.clipboardData.getData("text/plain");
+     const bypassAutoAttachment = consumePasteAsTextShortcut(pasteAsTextShortcutUntilRef);
++    const explicitPastedContext =
++      !isLiteralPendingAnswer && hasExplicitPastedComposerContext(event.clipboardData);
+     const pastedContext =
+       !isLiteralPendingAnswer &&
+       (readPastedComposerContext(event.clipboardData)?.records.length ?? 0) > 0;
+     if (
+       folders.length > 0 ||
+       (!pastedContext &&
+         activeThreadId &&
+         files.length > 0 &&
+         shouldHandleComposerAttachmentPaste({ files, plainText, bypassAutoAttachment }))
+     ) {
+       event.preventDefault();
+       event.stopPropagation();
+       if (folders.length > 0) addComposerFoldersStable(folders);
+       if (files.length > 0) {
+         void addComposerAttachments(files, { skipImageInlineChip: bypassAutoAttachment });
+       }
+       return;
      }
  
-     if (pastedContext) return;
+-    if (pastedContext) return;
 -    if (badgeAvailable && files.length === 0 && isCompanyInvitation(plainText, event.clipboardData)) {
++    if (explicitPastedContext) return;
 +    const pastedInvitation =
 +      badgeAvailable && files.length === 0
 +        ? extractCompanyInvitationFromPaste(plainText, event.clipboardData)
@@ -133,7 +175,11 @@ index a521bb81..e2b1a619 100644
        }
        return;
      }
-@@ -3560,6 +3550,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
++    if (pastedContext) return;
+     if (!foldPastedText(plainText, bypassAutoAttachment)) {
+       return;
+     }
+@@ -3560,6 +3562,31 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        insertTextAtEnd: insertComposerTextAtEndStable,
        pasteTextAtEnd: (text: string, options) => {
          const shortcutArmed = consumePasteAsTextShortcut(pasteAsTextShortcutUntilRef);
@@ -143,10 +189,24 @@ index a521bb81..e2b1a619 100644
 +            : null;
 +        if (pastedInvitation !== null) {
 +          if (!badge) {
++            const editorEl = composerSurfaceRef.current?.querySelector<HTMLElement>(
++              '[data-testid="composer-editor"]',
++            );
++            if (editorEl) {
++              editorEl.focus({ preventScroll: true });
++            } else {
++              composerEditorRef.current?.focus();
++            }
 +            composerEditorRef.current?.syncSelectionFromDOM();
 +            void claimCompanyAndOpenBadge(pastedInvitation);
 +          }
 +          return true;
++        }
++        if (
++          options?.clipboardData &&
++          (readPastedComposerContext(options.clipboardData)?.records.length ?? 0) > 0
++        ) {
++          return false;
 +        }
          const bypassAutoAttachment = options?.bypassAutoAttachment === true || shortcutArmed;
          const promptLength = promptRef.current.length;
@@ -196,14 +256,50 @@ index a521bb81..e2b1a619 100644
          <ComposerSurface.Main
            ref={composerMainSurfaceRef}
            data-inline-resting-controls="true"
+diff --git a/apps/web/src/components/composerInlineTokenPaste.ts b/apps/web/src/components/composerInlineTokenPaste.ts
+--- a/apps/web/src/components/composerInlineTokenPaste.ts
++++ b/apps/web/src/components/composerInlineTokenPaste.ts
+@@ -24,6 +24,23 @@ export function readPastedPlainText(clipboardData: Pick<DataTransfer, "getData">
+   return clipboardData.getData("text/plain").replace(/\r\n?/g, "\n");
+ }
+ 
++export function hasExplicitPastedComposerContext(
++  clipboardData: Pick<DataTransfer, "getData">,
++): boolean {
++  const decodedFragment =
++    decodeComposerContextFragment(clipboardData.getData(COMPOSER_CONTEXT_CLIPBOARD_MIME)) ??
++    decodeComposerContextClipboardHtml(clipboardData.getData("text/html"));
++  if (decodedFragment === null || decodedFragment.records.length === 0) {
++    return false;
++  }
++  const pastedIds = new Set<string>(
++    collectComposerContextReferences(clipboardData.getData("text/plain")).map(
++      (occurrence) => occurrence.contextId,
++    ),
++  );
++  return decodedFragment.records.some((record) => pastedIds.has(record.contextId));
++}
++
+ /** Pasted thread links count as context too, so they become chips like a copied chip does. */
+ export function readPastedComposerContext(
+   clipboardData: Pick<DataTransfer, "getData">,
 diff --git a/apps/web/src/components/chat/usePasteToFocusComposer.ts b/apps/web/src/components/chat/usePasteToFocusComposer.ts
 --- a/apps/web/src/components/chat/usePasteToFocusComposer.ts
 +++ b/apps/web/src/components/chat/usePasteToFocusComposer.ts
-@@ -39,11 +39,12 @@ export function usePasteToFocusComposer(
+@@ -1,5 +1,5 @@
+ import { pasteTextToFocusComposer, shouldRedirectInputToComposer } from "./composerFocusRedirect";
+-import { readPastedComposerContext } from "../composerInlineTokenPaste";
++import { hasExplicitPastedComposerContext } from "../composerInlineTokenPaste";
+ import { isPasteAsTextShortcut } from "@t3tools/client-runtime/text-paste";
+ import { useEffect, useRef } from "react";
+ import { isMacPlatform } from "../../lib/utils";
+@@ -38,12 +38,13 @@ export function usePasteToFocusComposer(
+       const bypassAutoAttachment = Date.now() <= pasteAsTextShortcutUntilRef.current;
        pasteAsTextShortcutUntilRef.current = 0;
        if (
-         ((readPastedComposerContext(clipboardData)?.records.length ?? 0) === 0 &&
+-        ((readPastedComposerContext(clipboardData)?.records.length ?? 0) === 0 &&
 -          composerRef.current?.pasteTextAtEnd(text, { bypassAutoAttachment })) ||
++        (!hasExplicitPastedComposerContext(clipboardData) &&
 +          composerRef.current?.pasteTextAtEnd(text, { bypassAutoAttachment, clipboardData })) ||
          composerRef.current?.insertTextAtEnd(text, { clipboardData })
        ) {

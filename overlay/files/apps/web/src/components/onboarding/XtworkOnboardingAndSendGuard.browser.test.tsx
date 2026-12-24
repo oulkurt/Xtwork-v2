@@ -27,7 +27,14 @@ import {
 } from "../../composerDraftStore";
 import type { TerminalContextDraft } from "../../lib/terminalContext";
 import { deriveProviderInstanceEntries } from "../../providerInstances";
+import {
+  COMPOSER_CONTEXT_CLIPBOARD_MIME,
+  encodeComposerContextFragment,
+} from "@t3tools/shared/composerContextClipboard";
+import { formatComposerContextReference } from "@t3tools/shared/composerContextReferences";
 import { ChatComposer, type ChatComposerHandle } from "../chat/ChatComposer";
+import { usePasteToFocusComposer } from "../chat/usePasteToFocusComposer";
+import { hasExplicitPastedComposerContext } from "../composerInlineTokenPaste";
 import { XtworkCompanyBadge } from "../chat/XtworkCompanyBadge";
 import { resetComposerReadinessDismissalForTests } from "../chat/XtworkComposerReadinessBar";
 import { XtworkZeroChannelBanner } from "../chat/XtworkZeroChannelBanner";
@@ -5884,4 +5891,181 @@ it("claims canonical invitation once when pasting full HTML+plain share copy in 
   await expect.poll(() => document.querySelector(".xt-badge-card") !== null).toBe(true);
   expect(claimBodies).toEqual([{ invitation: COMPANY_INVITATION }]);
   expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.prompt).toBe("普通对话已有草稿");
+});
+
+it("prioritizes invitation extraction over plain-text thread links and restores composer focus on unfocused paste so Escape cancels verification", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  const envId = EnvironmentId.make("local");
+  const threadId = ThreadId.make("thr-link-and-esc");
+  const threadRef = scopeThreadRef(envId, threadId);
+  const threadUrl = "https://app.t3.codes/threads/env-9/t9";
+  const shareWithThreadUrl = `推荐你看这个会话 ${threadUrl}\n工牌标记：${COMPANY_INVITATION}\n私密说明不要发出去`;
+
+  const plainLinkDt = new DataTransfer();
+  plainLinkDt.setData("text/plain", shareWithThreadUrl);
+  plainLinkDt.setData("text/html", `<p>${shareWithThreadUrl}</p>`);
+  expect(hasExplicitPastedComposerContext(plainLinkDt)).toBe(false);
+
+  const explicitContextDt = new DataTransfer();
+  const explicitContextId = "ctx-explicit-1" as never;
+  const explicitContextToken = formatComposerContextReference({
+    kind: "terminal",
+    contextId: explicitContextId,
+    label: "Build",
+  });
+  explicitContextDt.setData("text/plain", `${explicitContextToken} ${COMPANY_INVITATION}`);
+  const encodedExplicitFragment = encodeComposerContextFragment({
+    version: 1,
+    source: { environmentId: envId },
+    records: [
+      {
+        version: 1,
+        contextId: explicitContextId,
+        kind: "terminal",
+        label: "Build",
+        terminalId: "build",
+        terminalLabel: "Build",
+        lineStart: 1,
+        lineEnd: 1,
+        text: "ok",
+      },
+    ],
+  });
+  explicitContextDt.setData(COMPOSER_CONTEXT_CLIPBOARD_MIME, encodedExplicitFragment ?? "");
+  expect(hasExplicitPastedComposerContext(explicitContextDt)).toBe(true);
+
+  interface DeferredClaim {
+    readonly body: Record<string, unknown>;
+    readonly signal: AbortSignal | null | undefined;
+    readonly resolve: (response: Response) => void;
+  }
+
+  let eligible = false;
+  const deferredClaims: DeferredClaim[] = [];
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/channels/state")) {
+        return jsonResponse(makeEmptyChannelsState(eligible));
+      }
+      if (url.endsWith("/api/xtwork/channels/company/claim") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        return await new Promise<Response>((resolve) => {
+          deferredClaims.push({ body, signal: init.signal, resolve });
+        });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  useComposerDraftStore.getState().setPrompt(threadRef, "保留已有草稿和选区");
+  const onSend = vi.fn();
+  const composerRef = { current: null as ChatComposerHandle | null };
+  const piProvider = makePiProvider([], "warning");
+
+  function ChatWithPasteToFocusHarness() {
+    usePasteToFocusComposer(threadId, composerRef);
+    return (
+      <ToastProvider>
+        <TooltipProvider>
+          <div data-testid="timeline-area" tabIndex={0}>
+            消息区
+          </div>
+          <ChatComposer
+            {...makeChatComposerTestProps({
+              environmentId: envId,
+              activeThreadId: threadId,
+              composerDraftTarget: threadRef,
+              routeThreadRef: threadRef,
+              providerStatuses: [piProvider],
+              activeThreadModelSelection: {
+                instanceId: ProviderInstanceId.make("xtworkPi"),
+                model: "default",
+              },
+              promptRef: { current: "保留已有草稿和选区" },
+              composerImagesRef: { current: [] },
+              composerFilesRef: { current: [] },
+              composerTerminalContextsRef: { current: [] },
+              composerRef,
+              onSend,
+            })}
+          />
+        </TooltipProvider>
+      </ToastProvider>
+    );
+  }
+
+  await using _screen = await render(<ChatWithPasteToFocusHarness />, { router: "/" });
+
+  const editor = page.getByTestId("composer-editor").element() as HTMLElement;
+  editor.focus();
+  const focusedLinkDt = new DataTransfer();
+  focusedLinkDt.setData("text/plain", shareWithThreadUrl);
+  focusedLinkDt.setData("text/html", `<a href="${threadUrl}">${threadUrl}</a> ${COMPANY_INVITATION}`);
+  editor.dispatchEvent(
+    new ClipboardEvent("paste", { clipboardData: focusedLinkDt, bubbles: true, cancelable: true }),
+  );
+
+  await expect.poll(() => deferredClaims.length).toBe(1);
+  expect(deferredClaims[0]?.body).toEqual({ invitation: COMPANY_INVITATION });
+  expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.prompt).toBe("保留已有草稿和选区");
+  expect(
+    JSON.stringify(partializeComposerDraftStoreState(useComposerDraftStore.getState())),
+  ).not.toContain(COMPANY_INVITATION);
+
+  await userEvent.keyboard("{Escape}");
+  await expect.poll(() => deferredClaims[0]?.signal?.aborted).toBe(true);
+  deferredClaims[0]?.resolve(
+    jsonResponse({
+      accepted: true,
+      companyAccess: { eligible: true, revision: 1 },
+      state: makeEmptyChannelsState(true),
+    }),
+  );
+  await new Promise((resolve) => window.setTimeout(resolve, 40));
+  expect(document.querySelector(".xt-badge-card")).toBeNull();
+
+  const timelineArea = page.getByTestId("timeline-area").element() as HTMLElement;
+  timelineArea.focus();
+  expect(document.activeElement).toBe(timelineArea);
+
+  const unfocusedLinkDt = new DataTransfer();
+  unfocusedLinkDt.setData("text/plain", shareWithThreadUrl);
+  unfocusedLinkDt.setData("text/html", `<p>${shareWithThreadUrl}</p>`);
+  window.dispatchEvent(
+    new ClipboardEvent("paste", { clipboardData: unfocusedLinkDt, bubbles: true, cancelable: true }),
+  );
+
+  await expect.poll(() => deferredClaims.length).toBe(2);
+  expect(deferredClaims[1]?.body).toEqual({ invitation: COMPANY_INVITATION });
+  expect(document.activeElement).toBe(editor);
+  expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.prompt).toBe("保留已有草稿和选区");
+
+  await userEvent.keyboard("{Escape}");
+  await expect.poll(() => deferredClaims[1]?.signal?.aborted).toBe(true);
+  eligible = true;
+  deferredClaims[1]?.resolve(
+    jsonResponse({
+      accepted: true,
+      companyAccess: { eligible: true, revision: 2 },
+      state: makeEmptyChannelsState(true),
+    }),
+  );
+  await new Promise((resolve) => window.setTimeout(resolve, 40));
+  expect(document.querySelector(".xt-badge-card")).toBeNull();
+  expect(onSend).not.toHaveBeenCalled();
+
+  const normalThreadLinkOnlyDt = new DataTransfer();
+  normalThreadLinkOnlyDt.setData("text/plain", `看看普通会话 ${threadUrl}`);
+  expect(
+    composerRef.current?.pasteTextAtEnd(`看看普通会话 ${threadUrl}`, {
+      clipboardData: normalThreadLinkOnlyDt,
+    }),
+  ).toBe(false);
+  expect(deferredClaims.length).toBe(2);
 });
