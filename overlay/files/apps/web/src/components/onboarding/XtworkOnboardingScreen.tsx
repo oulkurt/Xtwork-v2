@@ -69,12 +69,18 @@ import {
   isCompanyInvitationText,
 } from "../chat/companyBadge";
 import { stripCompanyInvitationIgnoringContextReferences } from "../chat/companyInvitationSanitizer";
+import {
+  measureTextareaCaretAnchor,
+  useCompanyInvitationClaim,
+} from "../chat/useCompanyInvitationClaim";
+import {
+  XtworkInvitationClaimErrorBanner,
+  XtworkInvitationClaimOverlay,
+} from "../chat/XtworkInvitationClaimOverlay";
 import { useNavigatorLang } from "../leader/leaderTypes";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { XtworkBrandWordmark } from "../xtwork/XtworkBrandWordmark";
-import { claimCompanyAccess } from "../xtwork/modelChannelsApi";
 import {
-  applyModelChannelsState,
   refreshModelChannelsState,
   useModelChannelsState,
 } from "../xtwork/modelChannelsStore";
@@ -217,8 +223,6 @@ export function XtworkOnboardingScreen({
   const [connectInitialStep, setConnectInitialStep] = useState<"choose" | "company" | "personal">(
     "choose",
   );
-  const [claimingInvitation, setClaimingInvitation] = useState(false);
-  const [claimError, setClaimError] = useState<string | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [selectionPrompted, setSelectionPrompted] = useState(false);
   const [windowFullscreen, setWindowFullscreen] = useState(() => {
@@ -232,6 +236,7 @@ export function XtworkOnboardingScreen({
 
   const internalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const inputRef = externalTextareaRef ?? internalTextareaRef;
+  const inputRowRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const connectButtonRef = useRef<HTMLButtonElement | null>(null);
   const modelPickerTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -241,8 +246,6 @@ export function XtworkOnboardingScreen({
   const composingRef = useRef(false);
   const dragDepthRef = useRef(0);
   const mountedRef = useRef(true);
-  const claimAbortRef = useRef<AbortController | null>(null);
-  const claimingInvitationRef = useRef(false);
   const pendingAttachmentSlotsRef = useRef(0);
   const draftIdRef = useRef(draftId);
   draftIdRef.current = draftId;
@@ -251,9 +254,6 @@ export function XtworkOnboardingScreen({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      claimAbortRef.current?.abort();
-      claimAbortRef.current = null;
-      claimingInvitationRef.current = false;
     };
   }, []);
 
@@ -366,54 +366,25 @@ export function XtworkOnboardingScreen({
     [],
   );
 
+  const invitationClaim = useCompanyInvitationClaim({
+    enabled: !submitting,
+    blocked: connectOpen,
+    lang: isEn ? "en" : "zh",
+    scopeKey: String(draftId),
+    onSuccess: (_state, triggerEl) => {
+      openConnectDialog(triggerEl ?? inputRef.current, "company");
+    },
+    onRestoreFocus: () => {
+      inputRef.current?.focus({ preventScroll: true });
+    },
+  });
+
   const handleOpenModelSetup = useCallback(
     (triggerEl: HTMLElement | null) => {
+      invitationClaim.cancel({ restoreFocus: false, announce: false });
       openConnectDialog(triggerEl, companyEligible ? "choose" : "personal");
     },
-    [companyEligible, openConnectDialog],
-  );
-
-  const handleClaimInvitation = useCallback(
-    async (invitationText: string, triggerEl: HTMLElement | null) => {
-      if (submitting || claimingInvitationRef.current) return;
-      latchQuiet();
-      claimAbortRef.current?.abort();
-      const controller = new AbortController();
-      claimAbortRef.current = controller;
-      claimingInvitationRef.current = true;
-      setClaimingInvitation(true);
-      setClaimError(null);
-      try {
-        const result = await claimCompanyAccess(invitationText, controller.signal);
-        if (controller.signal.aborted || !mountedRef.current) return;
-        applyModelChannelsState(result.state);
-        if (hasCompanyAccess(result.state)) {
-          openConnectDialog(triggerEl ?? inputRef.current, "company");
-        } else {
-          setClaimError(
-            isEn ? "Could not activate access. Try again." : "未能完成验证，请重试。",
-          );
-        }
-      } catch (cause) {
-        if (controller.signal.aborted || !mountedRef.current) return;
-        setClaimError(
-          cause instanceof Error && cause.message.trim()
-            ? cause.message
-            : isEn
-              ? "Could not activate access. Try again."
-              : "未能完成验证，请重试。",
-        );
-      } finally {
-        if (claimAbortRef.current === controller) {
-          claimAbortRef.current = null;
-        }
-        claimingInvitationRef.current = false;
-        if (mountedRef.current) {
-          setClaimingInvitation(false);
-        }
-      }
-    },
-    [inputRef, isEn, latchQuiet, openConnectDialog, submitting],
+    [companyEligible, invitationClaim, openConnectDialog],
   );
 
   const addAttachmentFiles = useCallback(
@@ -651,7 +622,11 @@ export function XtworkOnboardingScreen({
     if (pastedFiles.length === 0 && isCompanyInvitation(plainText, event.clipboardData)) {
       event.preventDefault();
       event.stopPropagation();
-      void handleClaimInvitation(plainText, inputRef.current);
+      latchQuiet();
+      invitationClaim.submit(plainText, {
+        triggerEl: inputRef.current,
+        anchor: measureTextareaCaretAnchor(inputRef.current, inputRowRef.current),
+      });
       return;
     }
     latchQuiet();
@@ -697,6 +672,7 @@ export function XtworkOnboardingScreen({
 
   const chiefDisplayName = chiefDraft.name.trim() || (isEn ? "Xiaotong" : "小瞳");
   const isPreparingAttachments = preparingImagesCount > 0;
+  const claimingInvitation = invitationClaim.state.phase === "verifying";
   const promptIsCompanyInvitation = isCompanyInvitationText(prompt);
   const canDispatchSend =
     !submitting &&
@@ -712,8 +688,10 @@ export function XtworkOnboardingScreen({
     if (submitting || claimingInvitation) return;
     if (isCompanyInvitationText(prompt)) {
       const invitationText = prompt;
+      const anchor = measureTextareaCaretAnchor(inputRef.current, inputRowRef.current);
+      latchQuiet();
       useComposerDraftStore.getState().setPrompt(draftId, "");
-      void handleClaimInvitation(invitationText, inputRef.current);
+      invitationClaim.submit(invitationText, { triggerEl: inputRef.current, anchor });
       return;
     }
     if (stripCompanyInvitationIgnoringContextReferences(prompt).matched) {
@@ -724,6 +702,7 @@ export function XtworkOnboardingScreen({
       return;
     }
     latchQuiet();
+    invitationClaim.cancel({ restoreFocus: false, announce: false });
     if (resolvedModels.canSend && resolvedModels.selectedModelSelection) {
       onSendDraft(resolvedModels.selectedModelSelection);
       return;
@@ -745,6 +724,12 @@ export function XtworkOnboardingScreen({
       event.keyCode === 229 ||
       event.key === "Process"
     ) {
+      return;
+    }
+    if (event.key === "Escape" && claimingInvitation && !connectOpen && !modelMenuOpen) {
+      event.preventDefault();
+      event.stopPropagation();
+      invitationClaim.cancel({ restoreFocus: true, announce: true });
       return;
     }
     if (event.key !== "Enter") return;
@@ -789,22 +774,26 @@ export function XtworkOnboardingScreen({
     resolvedModels.selectedModelUnavailable && (hasUserContent || selectionPrompted);
   const showSelectionRequiredHint =
     resolvedModels.modelSelectionRequired && selectionPrompted;
+  const hasClaimError = invitationClaim.state.phase === "error";
   const hasFeedback =
     Boolean(submitting && submittingLabel) ||
     Boolean(statusNotice) ||
     Boolean(submitError) ||
     Boolean(attachmentError) ||
-    Boolean(claimError) ||
+    hasClaimError ||
     modelStatus.kind === "error" ||
     showUnavailableHint ||
     showSelectionRequiredHint;
-  const engaged = hasUserContent || composing || hasFeedback;
+  const engaged = hasUserContent || composing || hasFeedback || claimingInvitation;
 
   const renderModelMenu = (elevated: boolean) => (
     <Menu
       open={modelMenuOpen}
       onOpenChange={(nextOpen) => {
-        if (nextOpen) latchQuiet();
+        if (nextOpen) {
+          latchQuiet();
+          invitationClaim.cancel({ restoreFocus: false, announce: false });
+        }
         setModelMenuOpen(nextOpen);
       }}
     >
@@ -823,7 +812,22 @@ export function XtworkOnboardingScreen({
         align={elevated ? "end" : "start"}
         side="top"
         sideOffset={8}
-        onKeyDownCapture={preventRepeatedEnterActivation}
+        onKeyDownCapture={(event) => {
+        if (
+          event.key === "Escape" &&
+          claimingInvitation &&
+          !connectOpen &&
+          !modelMenuOpen &&
+          !event.nativeEvent.isComposing &&
+          event.keyCode !== 229
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+          invitationClaim.cancel({ restoreFocus: true, announce: true });
+          return;
+        }
+        preventRepeatedEnterActivation(event);
+      }}
       >
         {resolvedModels.options.map((option) => {
           const isSelected = resolvedModels.selectedOption?.key === option.key;
@@ -874,7 +878,22 @@ export function XtworkOnboardingScreen({
       data-mode={mode}
       data-macos-desktop={mode === "initial" && isMacosDesktop && !windowFullscreen ? "true" : "false"}
       className="xt-onb-shell"
-      onKeyDownCapture={preventRepeatedEnterActivation}
+      onKeyDownCapture={(event) => {
+        if (
+          event.key === "Escape" &&
+          claimingInvitation &&
+          !connectOpen &&
+          !modelMenuOpen &&
+          !event.nativeEvent.isComposing &&
+          event.keyCode !== 229
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+          invitationClaim.cancel({ restoreFocus: true, announce: true });
+          return;
+        }
+        preventRepeatedEnterActivation(event);
+      }}
     >
       <header className={mode === "initial" ? "xt-onb-header drag-region" : "xt-onb-header"}>
         <XtworkBrandWordmark size="sidebar" classicOverride className="xt-onb-brand" />
@@ -885,6 +904,7 @@ export function XtworkOnboardingScreen({
           disabled={submitting || (mode === "initial" && !chiefDraft.name.trim())}
           onClick={() => {
             latchQuiet();
+            invitationClaim.cancel({ restoreFocus: false, announce: false });
             onPrimaryAction(resolvedModels.selectedModelSelection);
           }}
         >
@@ -937,7 +957,14 @@ export function XtworkOnboardingScreen({
               <path d="M9 1.2 C17 1.2 18 1.2 18.5 5.4 C19.2 14.6 12 29.9 3.3 38.7 C1.2 41 2.5 43.5 6.4 42.9 C30.9 38.5 51.5 27.7 65.7 11.8 C72.9 3.7 75.5 1.2 83 1.2" />
             </svg>
 
-            <div className="xt-onb-row">
+            <div ref={inputRowRef} className="xt-onb-row">
+              <XtworkInvitationClaimOverlay
+                state={invitationClaim.state}
+                lang={isEn ? "en" : "zh"}
+                variant="onboarding"
+                announcement={invitationClaim.announcement}
+                onCancel={() => invitationClaim.cancel({ restoreFocus: true, announce: true })}
+              />
               <textarea
                 ref={inputRef}
                 rows={1}
@@ -1087,8 +1114,15 @@ export function XtworkOnboardingScreen({
                       latchQuiet();
                       if (isCompanyInvitationText(prompt)) {
                         const invitationText = prompt;
+                        const anchor = measureTextareaCaretAnchor(
+                          inputRef.current,
+                          inputRowRef.current,
+                        );
                         useComposerDraftStore.getState().setPrompt(draftId, "");
-                        void handleClaimInvitation(invitationText, connectButtonRef.current);
+                        invitationClaim.submit(invitationText, {
+                          triggerEl: connectButtonRef.current,
+                          anchor,
+                        });
                         return;
                       }
                       if (stripCompanyInvitationIgnoringContextReferences(prompt).matched) {
@@ -1202,23 +1236,20 @@ export function XtworkOnboardingScreen({
                 </div>
               ) : null}
 
-              {claimError ? (
-                <div role="alert" data-testid="onboarding-claim-error" className="xt-onb-error-banner">
-                  <span className="inline-flex min-w-0 flex-1 items-center gap-2">
-                    <AlertCircleIcon className="size-4 shrink-0" aria-hidden="true" />
-                    <span className="xtwork-cjk-prose min-w-0 flex-1 break-words">
-                      {claimError}
-                    </span>
-                  </span>
-                  <button
-                    type="button"
-                    className="xt-onb-chip-remove"
-                    aria-label={isEn ? "Dismiss" : "关闭提示"}
-                    onClick={() => setClaimError(null)}
-                  >
-                    <XIcon className="size-3.5" aria-hidden="true" />
-                  </button>
-                </div>
+              {invitationClaim.state.phase === "error" ? (
+                <XtworkInvitationClaimErrorBanner
+                  message={invitationClaim.state.message}
+                  lang={isEn ? "en" : "zh"}
+                  testId="onboarding-claim-error"
+                  variant="onboarding"
+                  onRetry={() =>
+                    invitationClaim.retry({
+                      triggerEl: inputRef.current,
+                      anchor: measureTextareaCaretAnchor(inputRef.current, inputRowRef.current),
+                    })
+                  }
+                  onDismiss={() => invitationClaim.dismissError({ restoreFocus: true })}
+                />
               ) : null}
 
               {modelStatus.kind === "error" ? (
@@ -1283,7 +1314,10 @@ export function XtworkOnboardingScreen({
             data-testid="onboarding-plush-slot"
             data-plush-quiet={plushQuiet ? "true" : "false"}
           >
-            <XtworkBluePlush quiet={plushQuiet} />
+            <XtworkBluePlush
+              quiet={plushQuiet}
+              gazePaused={connectOpen || modelMenuOpen || submitting || claimingInvitation}
+            />
           </div>
         </section>
       </main>
@@ -1296,6 +1330,7 @@ export function XtworkOnboardingScreen({
           disabled={submitting}
           onClick={() => {
             latchQuiet();
+            invitationClaim.cancel({ restoreFocus: false, announce: false });
             onOpenLegacyImport();
           }}
         >
@@ -1311,6 +1346,7 @@ export function XtworkOnboardingScreen({
           title={isEn ? `Customize ${chiefDisplayName}` : `自定义${chiefDisplayName}`}
           onClick={() => {
             latchQuiet();
+            invitationClaim.cancel({ restoreFocus: false, announce: false });
             onOpenCustomize();
           }}
         >

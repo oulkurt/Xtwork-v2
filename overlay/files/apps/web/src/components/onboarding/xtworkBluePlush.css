@@ -8,7 +8,8 @@
 }
 
 .xtwork-blue-plush-character,
-.xtwork-blue-plush-image {
+.xtwork-blue-plush-image,
+.xtwork-blue-plush-eyes {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -27,6 +28,11 @@
 .xtwork-blue-plush-image {
   display: block;
   object-fit: contain;
+}
+
+.xtwork-blue-plush-eyes {
+  pointer-events: none;
+  user-select: none;
 }
 
 .xtwork-blue-plush-shadow {
@@ -135,4 +141,10 @@
   top: 67.24%;
   width: 7.66%;
   height: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xtwork-blue-plush-eyes {
+    transform: none !important;
+  }
 }

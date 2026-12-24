@@ -1,0 +1,145 @@
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index a521bb81..e2b1a619 100644
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -2,8 +2,7 @@ import { useDesktopDeveloperFeatures } from "../../hooks/useDeveloperFeatures";
+ import { showAssistantModelPicker, BUILT_IN_ASSISTANT_ID } from "../../desktopFeatureVisibility";
+ import { isPrimaryDesktopEnvironment, useLeaderDirectory } from "../leader/leaderDirectoryStore";
+ import { useNavigatorLang } from "../leader/leaderTypes";
+-import { claimCompanyAccess } from "../xtwork/modelChannelsApi";
+-import { applyModelChannelsState, useModelChannelsState } from "../xtwork/modelChannelsStore";
++import { useModelChannelsState } from "../xtwork/modelChannelsStore";
+ import { CompanyBadgeControl, XtworkCompanyBadge } from "./XtworkCompanyBadge";
+ import {
+   hasAssignedModel,
+@@ -13,6 +12,14 @@ import {
+   useCompanySelection,
+ } from "./companyBadge";
+ import { stripCompanyInvitationIgnoringContextReferences } from "./companyInvitationSanitizer";
++import {
++  measureSelectionCaretAnchor,
++  useCompanyInvitationClaim,
++} from "./useCompanyInvitationClaim";
++import {
++  XtworkInvitationClaimErrorBanner,
++  XtworkInvitationClaimOverlay,
++} from "./XtworkInvitationClaimOverlay";
+ import { useOnboardingHandoffSendEffect } from "../onboarding/useOnboardingHandoffSend";
+ import { evaluateModelReadiness, isLocalOnlyComposerCommand } from "./xtworkModelReadiness";
+ import { XtworkComposerReadinessBar } from "./XtworkComposerReadinessBar";
+@@ -1081,15 +1088,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+     readonly message: string;
+   } | null>(null);
+   const badgeEnterHeld = useRef(false);
+-  const claimAbortRef = useRef<AbortController | null>(null);
+-  const claimingCompanyRef = useRef(false);
+-  useEffect(() => {
+-    return () => {
+-      claimAbortRef.current?.abort();
+-      claimAbortRef.current = null;
+-      claimingCompanyRef.current = false;
+-    };
+-  }, [composerDraftTargetKey]);
+   if (badge && (!canOpenBadge || badge.target !== composerDraftTargetKey)) setBadge(null);
+   const rawProviderBlockReason = !modelReadiness.ready
+     ? modelReadiness.shortReason
+@@ -2873,38 +2871,22 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+       empty: emptyForCompany && !showAssistantModelPicker(providerInstanceEntries, false),
+     });
+   };
+-  const claimCompanyAndOpenBadge = useStableCallback(async (invitationText: string) => {
+-    if (!badgeAvailable || claimingCompanyRef.current) return;
+-    const targetKey = composerDraftTargetKey;
+-    claimAbortRef.current?.abort();
+-    const controller = new AbortController();
+-    claimAbortRef.current = controller;
+-    claimingCompanyRef.current = true;
+-    try {
+-      const result = await claimCompanyAccess(invitationText, controller.signal);
+-      if (controller.signal.aborted || composerDraftTargetKeyRef.current !== targetKey) return;
+-      applyModelChannelsState(result.state);
+-      if (hasCompanyAccess(result.state)) {
+-        openBadge();
+-      }
+-    } catch (cause) {
+-      if (controller.signal.aborted) return;
+-      toastManager.add({
+-        type: "error",
+-        title: badgeLang === "en" ? "Verification failed" : "验证未通过",
+-        description:
+-          cause instanceof Error && cause.message.trim()
+-            ? cause.message
+-            : badgeLang === "en"
+-              ? "Could not activate access. Try again."
+-              : "未能完成验证，请重试。",
+-      });
+-    } finally {
+-      if (claimAbortRef.current === controller) {
+-        claimAbortRef.current = null;
+-      }
+-      claimingCompanyRef.current = false;
+-    }
++  const invitationClaim = useCompanyInvitationClaim({
++    enabled: badgeAvailable,
++    blocked: badge !== null,
++    lang: badgeLang,
++    scopeKey: composerDraftTargetKey,
++    onSuccess: () => {
++      openBadge();
++    },
++    onRestoreFocus: () => {
++      composerEditorRef.current?.focus();
++    },
++  });
++  const claimCompanyAndOpenBadge = useStableCallback((invitationText: string) => {
++    invitationClaim.submit(invitationText, {
++      anchor: measureSelectionCaretAnchor(composerSurfaceRef.current),
++    });
+   });
+   const composerControls = (
+     <ComposerControlsBar
+@@ -4083,7 +4065,43 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+           onDismissBlockedAttempt={() => setModelBlockedAttemptNotice(null)}
+         />
+       ) : null}
+-      <div className="relative">
++      {invitationClaim.state.phase === "error" ? (
++        <XtworkInvitationClaimErrorBanner
++          message={invitationClaim.state.message}
++          lang={badgeLang}
++          testId="composer-claim-error"
++          variant="composer"
++          onRetry={() =>
++            invitationClaim.retry({
++              anchor: measureSelectionCaretAnchor(composerSurfaceRef.current),
++            })
++          }
++          onDismiss={() => invitationClaim.dismissError({ restoreFocus: true })}
++        />
++      ) : null}
++      <div
++        className="relative"
++        onKeyDownCapture={(event) => {
++          if (
++            event.key === "Escape" &&
++            !badge &&
++            invitationClaim.state.phase === "verifying" &&
++            !event.nativeEvent.isComposing &&
++            event.keyCode !== 229
++          ) {
++            event.preventDefault();
++            event.stopPropagation();
++            invitationClaim.cancel({ restoreFocus: true, announce: true });
++          }
++        }}
++      >
++        <XtworkInvitationClaimOverlay
++          state={invitationClaim.state}
++          lang={badgeLang}
++          variant="composer"
++          announcement={invitationClaim.announcement}
++          onCancel={() => invitationClaim.cancel({ restoreFocus: true, announce: true })}
++        />
+         <ComposerSurface.Main
+           ref={composerMainSurfaceRef}
+           data-inline-resting-controls="true"

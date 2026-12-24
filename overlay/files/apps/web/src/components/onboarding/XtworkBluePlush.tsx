@@ -15,6 +15,15 @@ const REST_SHADOW_OPACITY = 0.52;
 const EASE_OUT = "cubic-bezier(0.22, 1, 0.36, 1)";
 const NORMAL_EYE_TRANSFORM = "rotate(11deg) scale(1, 1)";
 
+const GAZE_MAX_X_RATIO = 0.016;
+const GAZE_MAX_UP_RATIO = 0.0075;
+const GAZE_MAX_DOWN_RATIO = 0.0135;
+const GAZE_CENTER_X_RATIO = 0.468;
+const GAZE_CENTER_Y_RATIO = 0.655;
+const GAZE_FOLLOW_LAMBDA = 14;
+const GAZE_RETURN_LAMBDA = 11;
+const GAZE_STOP_EPSILON = 0.03;
+
 function eyeVerticalScale(transform: string) {
   if (transform === "none") return 1;
   try {
@@ -52,16 +61,252 @@ function restoreEyes(eyes: HTMLElement[], arcs: HTMLElement[]) {
   });
 }
 
-export function XtworkBluePlush({ quiet }: { readonly quiet: boolean }) {
+function isPointerInsideExternalOverlay(target: EventTarget | null, root: HTMLElement): boolean {
+  if (!(target instanceof Element)) return false;
+  const overlay = target.closest(
+    '[role="dialog"]:not([data-ending-style]), [role="alertdialog"]:not([data-ending-style]), [role="menu"]:not([data-ending-style]), [role="listbox"]:not([data-ending-style])',
+  );
+  return overlay !== null && !overlay.contains(root);
+}
+
+export function XtworkBluePlush({
+  quiet,
+  gazePaused = false,
+}: {
+  readonly quiet: boolean;
+  readonly gazePaused?: boolean | undefined;
+}) {
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const characterRef = useRef<HTMLDivElement | null>(null);
   const shadowRef = useRef<HTMLSpanElement | null>(null);
+  const eyesLayerRef = useRef<HTMLDivElement | null>(null);
   const quietRef = useRef(quiet);
+  const gazePausedRef = useRef(gazePaused);
+  const recenterGazeRef = useRef<((instant?: boolean) => void) | null>(null);
   const startedRef = useRef(false);
   const settledRef = useRef(false);
   const [assetsReady, setAssetsReady] = useState(false);
   const assetsSeenRef = useRef(new Set<string>());
 
   quietRef.current = quiet;
+  gazePausedRef.current = gazePaused;
+
+  useEffect(() => {
+    if (gazePaused) {
+      recenterGazeRef.current?.(false);
+    }
+  }, [gazePaused]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof document === "undefined") return;
+    const root = rootRef.current;
+    if (!root) return;
+
+    const reduceQuery =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-reduced-motion: reduce)")
+        : null;
+    const finePointerQuery =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia("(hover: hover) and (pointer: fine)")
+        : null;
+
+    let reducedMotion = reduceQuery?.matches ?? false;
+    let finePointer = finePointerQuery ? finePointerQuery.matches : true;
+    let touchBlocked = !finePointer;
+    let cachedRect: DOMRect | null = null;
+    let pendingPointer: { readonly x: number; readonly y: number } | null = null;
+    let rafId = 0;
+    let lastTimestamp = 0;
+    let returning = false;
+    let curX = 0;
+    let curY = 0;
+    let targetX = 0;
+    let targetY = 0;
+
+    const applyTransform = () => {
+      const layer = eyesLayerRef.current;
+      if (!layer) return;
+      layer.style.transform =
+        Math.abs(curX) < 0.005 && Math.abs(curY) < 0.005
+          ? ""
+          : `translate3d(${curX.toFixed(2)}px, ${curY.toFixed(2)}px, 0)`;
+    };
+
+    const stopLoop = () => {
+      if (rafId !== 0) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      lastTimestamp = 0;
+    };
+
+    const snapCenter = () => {
+      stopLoop();
+      pendingPointer = null;
+      returning = false;
+      curX = 0;
+      curY = 0;
+      targetX = 0;
+      targetY = 0;
+      applyTransform();
+    };
+
+    const step = (now: number) => {
+      rafId = 0;
+      if (reducedMotion || document.hidden) {
+        snapCenter();
+        return;
+      }
+      if (pendingPointer !== null) {
+        const pointer = pendingPointer;
+        pendingPointer = null;
+        if (!gazePausedRef.current && !touchBlocked && finePointer) {
+          if (!cachedRect) cachedRect = root.getBoundingClientRect();
+          if (cachedRect.width > 0 && cachedRect.height > 0) {
+            const centerX = cachedRect.left + cachedRect.width * GAZE_CENTER_X_RATIO;
+            const centerY = cachedRect.top + cachedRect.height * GAZE_CENTER_Y_RATIO;
+            const radius = Math.max(cachedRect.width * 1.15, 220);
+            const rawX = (pointer.x - centerX) / radius;
+            const rawY = (pointer.y - centerY) / radius;
+            const mag = Math.hypot(rawX, rawY);
+            const scale = mag > 1e-4 ? Math.tanh(mag) / mag : 0;
+            const nx = rawX * scale;
+            const ny = rawY * scale;
+            targetX = nx * cachedRect.width * GAZE_MAX_X_RATIO;
+            targetY = ny * cachedRect.height * (ny < 0 ? GAZE_MAX_UP_RATIO : GAZE_MAX_DOWN_RATIO);
+            returning = false;
+          }
+        }
+      }
+
+      const dt =
+        lastTimestamp > 0 ? Math.min(0.05, Math.max(0.001, (now - lastTimestamp) / 1000)) : 1 / 60;
+      lastTimestamp = now;
+      const alpha = 1 - Math.exp(-(returning ? GAZE_RETURN_LAMBDA : GAZE_FOLLOW_LAMBDA) * dt);
+
+      curX += (targetX - curX) * alpha;
+      curY += (targetY - curY) * alpha;
+
+      if (
+        Math.abs(targetX - curX) < GAZE_STOP_EPSILON &&
+        Math.abs(targetY - curY) < GAZE_STOP_EPSILON
+      ) {
+        curX = targetX;
+        curY = targetY;
+        applyTransform();
+        lastTimestamp = 0;
+        return;
+      }
+
+      applyTransform();
+      rafId = window.requestAnimationFrame(step);
+    };
+
+    const scheduleStep = () => {
+      if (rafId === 0) rafId = window.requestAnimationFrame(step);
+    };
+
+    const recenter = (instant = false) => {
+      pendingPointer = null;
+      if (instant || reducedMotion) {
+        snapCenter();
+        return;
+      }
+      targetX = 0;
+      targetY = 0;
+      returning = true;
+      if (Math.abs(curX) < GAZE_STOP_EPSILON && Math.abs(curY) < GAZE_STOP_EPSILON) {
+        snapCenter();
+        return;
+      }
+      scheduleStep();
+    };
+
+    recenterGazeRef.current = recenter;
+
+    const invalidateRect = () => {
+      cachedRect = null;
+    };
+
+    const onPointerMove = (event: PointerEvent) => {
+      if (reducedMotion || document.hidden) return;
+      if (event.pointerType === "touch" || event.pointerType === "pen") {
+        touchBlocked = true;
+        recenter(false);
+        return;
+      }
+      if (event.pointerType === "mouse") {
+        if (!finePointer) return;
+        touchBlocked = false;
+      } else if (touchBlocked || !finePointer) {
+        return;
+      }
+      if (gazePausedRef.current || isPointerInsideExternalOverlay(event.target, root)) {
+        recenter(false);
+        return;
+      }
+      if (rafId === 0) cachedRect = null;
+      pendingPointer = { x: event.clientX, y: event.clientY };
+      scheduleStep();
+    };
+
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.pointerType === "touch" || event.pointerType === "pen") {
+        touchBlocked = true;
+        recenter(false);
+      }
+    };
+
+    const onMouseLeave = () => recenter(false);
+    const onWindowBlur = () => recenter(false);
+    const onVisibilityChange = () => {
+      if (document.hidden) recenter(true);
+    };
+    const onReduceChange = (event: MediaQueryListEvent) => {
+      reducedMotion = event.matches;
+      if (reducedMotion) snapCenter();
+    };
+    const onFinePointerChange = (event: MediaQueryListEvent) => {
+      finePointer = event.matches;
+      if (!finePointer) {
+        touchBlocked = true;
+        recenter(false);
+      }
+    };
+
+    const resizeObserver =
+      typeof ResizeObserver === "function" ? new ResizeObserver(invalidateRect) : null;
+    resizeObserver?.observe(root);
+
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
+    window.addEventListener("pointerdown", onPointerDown, { passive: true });
+    document.addEventListener("mouseleave", onMouseLeave);
+    window.addEventListener("blur", onWindowBlur);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("resize", invalidateRect, { passive: true });
+    reduceQuery?.addEventListener?.("change", onReduceChange);
+    finePointerQuery?.addEventListener?.("change", onFinePointerChange);
+
+    if (reducedMotion || gazePausedRef.current || touchBlocked) {
+      snapCenter();
+    }
+
+    return () => {
+      recenterGazeRef.current = null;
+      stopLoop();
+      resizeObserver?.disconnect();
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("mouseleave", onMouseLeave);
+      window.removeEventListener("blur", onWindowBlur);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("resize", invalidateRect);
+      reduceQuery?.removeEventListener?.("change", onReduceChange);
+      finePointerQuery?.removeEventListener?.("change", onFinePointerChange);
+      snapCenter();
+    };
+  }, []);
 
   useLayoutEffect(() => {
     if (!assetsReady || startedRef.current || quietRef.current) return;
@@ -241,6 +486,7 @@ export function XtworkBluePlush({ quiet }: { readonly quiet: boolean }) {
 
   return (
     <div
+      ref={rootRef}
       aria-hidden="true"
       className={`xtwork-blue-plush${assetsReady ? " xtwork-blue-plush-ready" : ""}`}
     >
@@ -258,50 +504,52 @@ export function XtworkBluePlush({ quiet }: { readonly quiet: boolean }) {
           onLoad={() => markAssetReady("base")}
           onError={markAssetFailed}
         />
-        {(
-          [
-            ["left", eyeLeftUrl, 144, 216, "50% 50%"],
-            ["right", eyeRightUrl, 146, 224, "50% 50%"],
-          ] as const
-        ).map(([eye, source, width, height, origin]) => (
-          <div key={eye} className={`xtwork-blue-plush-eye xtwork-blue-plush-eye-${eye}`}>
-            <div className="xtwork-blue-plush-eye-squash" style={{ transformOrigin: origin }}>
-              <img
-                className="xtwork-blue-plush-eye-image"
-                src={source}
-                alt=""
-                width={width}
-                height={height}
-                draggable={false}
-                decoding="async"
-                onLoad={() => markAssetReady(eye)}
-                onError={markAssetFailed}
-              />
+        <div ref={eyesLayerRef} className="xtwork-blue-plush-eyes">
+          {(
+            [
+              ["left", eyeLeftUrl, 144, 216, "50% 50%"],
+              ["right", eyeRightUrl, 146, 224, "50% 50%"],
+            ] as const
+          ).map(([eye, source, width, height, origin]) => (
+            <div key={eye} className={`xtwork-blue-plush-eye xtwork-blue-plush-eye-${eye}`}>
+              <div className="xtwork-blue-plush-eye-squash" style={{ transformOrigin: origin }}>
+                <img
+                  className="xtwork-blue-plush-eye-image"
+                  src={source}
+                  alt=""
+                  width={width}
+                  height={height}
+                  draggable={false}
+                  decoding="async"
+                  onLoad={() => markAssetReady(eye)}
+                  onError={markAssetFailed}
+                />
+              </div>
             </div>
-          </div>
-        ))}
-        <svg
-          className="xtwork-blue-plush-arc xtwork-blue-plush-arc-left"
-          viewBox="0 0 92 30"
-          width="92"
-          height="30"
-          focusable="false"
-          aria-hidden="true"
-        >
-          <path d="M 10.2 7.4 Q 41.9 27.8 78.9 20.7" />
-          <path className="xtwork-blue-plush-arc-highlight" d="M 15.8 8.2 Q 42.1 23.9 72.7 18.8" />
-        </svg>
-        <svg
-          className="xtwork-blue-plush-arc xtwork-blue-plush-arc-right"
-          viewBox="0 0 96 31"
-          width="96"
-          height="31"
-          focusable="false"
-          aria-hidden="true"
-        >
-          <path d="M 10.5 7.5 Q 44.1 28.3 83.1 21.6" />
-          <path className="xtwork-blue-plush-arc-highlight" d="M 16.3 8.3 Q 44.4 24.2 76.7 19.6" />
-        </svg>
+          ))}
+          <svg
+            className="xtwork-blue-plush-arc xtwork-blue-plush-arc-left"
+            viewBox="0 0 92 30"
+            width="92"
+            height="30"
+            focusable="false"
+            aria-hidden="true"
+          >
+            <path d="M 10.2 7.4 Q 41.9 27.8 78.9 20.7" />
+            <path className="xtwork-blue-plush-arc-highlight" d="M 15.8 8.2 Q 42.1 23.9 72.7 18.8" />
+          </svg>
+          <svg
+            className="xtwork-blue-plush-arc xtwork-blue-plush-arc-right"
+            viewBox="0 0 96 31"
+            width="96"
+            height="31"
+            focusable="false"
+            aria-hidden="true"
+          >
+            <path d="M 10.5 7.5 Q 44.1 28.3 83.1 21.6" />
+            <path className="xtwork-blue-plush-arc-highlight" d="M 16.3 8.3 Q 44.4 24.2 76.7 19.6" />
+          </svg>
+        </div>
       </div>
     </div>
   );

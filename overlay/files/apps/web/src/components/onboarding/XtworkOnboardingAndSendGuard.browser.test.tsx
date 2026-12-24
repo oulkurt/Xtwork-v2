@@ -3088,3 +3088,340 @@ it("keeps chat readiness and banner free of company copy and supports hidden inv
     "keep-chat.txt",
   ]);
 });
+
+it("provides masked in-place invitation feedback, deduplicates in-flight pastes, cancels stale responses without hijacking, and retries cleanly in onboarding and ChatComposer", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  interface DeferredClaim {
+    readonly signal: AbortSignal | null | undefined;
+    readonly resolve: (response: Response) => void;
+  }
+
+  let eligible = false;
+  let claimCalls = 0;
+  const deferredClaims: DeferredClaim[] = [];
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && (!init?.method || init.method === "GET")) {
+        return jsonResponse({ primaryLeaderId: null, leader: null, onboardingRequired: true });
+      }
+      if (url.endsWith("/api/xtwork/channels/state")) {
+        return jsonResponse(makeEmptyChannelsState(eligible));
+      }
+      if (url.endsWith("/api/xtwork/channels/company/claim")) {
+        claimCalls += 1;
+        return await new Promise<Response>((resolve) => {
+          deferredClaims.push({ signal: init?.signal, resolve });
+        });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  const onboardingDraftId = resolveOnboardingDraftId({
+    mode: "initial",
+    environmentId: EnvironmentId.make("local"),
+  });
+
+  await using onboardingScreen = await render(
+    <ToastProvider>
+      <XtworkOnboardingScreen
+        mode="initial"
+        draftId={onboardingDraftId}
+        chiefDraft={{ name: "小瞳", avatar: "", role: "总主管", defaultProjectId: "" }}
+        submitting={false}
+        onOpenCustomize={() => undefined}
+        onOpenLegacyImport={() => undefined}
+        onOpenChannels={() => undefined}
+        onSendDraft={() => undefined}
+        onPrimaryAction={() => undefined}
+      />
+    </ToastProvider>,
+    { router: "/" },
+  );
+
+  expect(page.getByTestId("invitation-claim-feedback").query()).toBeNull();
+  const inputEl = page.getByTestId("onboarding-composer-input").element() as HTMLTextAreaElement;
+  await page.getByTestId("onboarding-composer-input").fill("保留这段文字和选区");
+  inputEl.setSelectionRange(2, 6);
+  const fileInput = page.getByTestId("onboarding-file-input").element() as HTMLInputElement;
+  const attachDt = new DataTransfer();
+  attachDt.items.add(new File(["payload"], "keep-selection.txt", { type: "text/plain" }));
+  Object.defineProperty(fileInput, "files", { value: attachDt.files, configurable: true });
+  fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+  await expect.element(page.getByTestId("onboarding-attachments-list")).toBeVisible();
+
+  const pasteDt1 = new DataTransfer();
+  pasteDt1.setData("text/plain", COMPANY_INVITATION);
+  inputEl.dispatchEvent(
+    new ClipboardEvent("paste", { clipboardData: pasteDt1, bubbles: true, cancelable: true }),
+  );
+
+  await expect.poll(() => claimCalls).toBe(1);
+  await expect.element(page.getByTestId("invitation-claim-feedback")).toBeVisible();
+  await expect.element(page.getByTestId("invitation-claim-mask")).toBeVisible();
+  expect(page.getByTestId("invitation-claim-feedback").element().textContent ?? "").not.toContain(
+    COMPANY_INVITATION,
+  );
+  expect(document.querySelectorAll('[role="status"]').length).toBeLessThanOrEqual(2);
+  expect(inputEl.value).toBe("保留这段文字和选区");
+  expect(inputEl.selectionStart).toBe(2);
+  expect(inputEl.selectionEnd).toBe(6);
+
+  await expect.element(page.getByTestId("invitation-claim-cancel-btn")).toBeVisible();
+  const pasteDup = new DataTransfer();
+  pasteDup.setData("text/plain", COMPANY_INVITATION);
+  inputEl.dispatchEvent(
+    new ClipboardEvent("paste", { clipboardData: pasteDup, bubbles: true, cancelable: true }),
+  );
+  expect(claimCalls).toBe(1);
+
+  await page.getByTestId("invitation-claim-cancel-btn").click();
+  await expect.element(page.getByTestId("invitation-claim-feedback")).not.toBeInTheDocument();
+  expect(deferredClaims[0]?.signal?.aborted).toBe(true);
+
+  eligible = true;
+  deferredClaims[0]?.resolve(
+    jsonResponse({
+      accepted: true,
+      companyAccess: { eligible: true, revision: 1 },
+      state: makeEmptyChannelsState(true),
+    }),
+  );
+  await new Promise((resolve) => window.setTimeout(resolve, 40));
+  expect(page.getByTestId("onboarding-connect-dialog").query()).toBeNull();
+  eligible = false;
+
+  const partialDt = new DataTransfer();
+  partialDt.setData("text/plain", "普通片段文本");
+  inputEl.dispatchEvent(
+    new ClipboardEvent("paste", { clipboardData: partialDt, bubbles: true, cancelable: true }),
+  );
+  expect(claimCalls).toBe(1);
+
+  const pasteFail = new DataTransfer();
+  pasteFail.setData("text/plain", COMPANY_INVITATION);
+  inputEl.dispatchEvent(
+    new ClipboardEvent("paste", { clipboardData: pasteFail, bubbles: true, cancelable: true }),
+  );
+  await expect.poll(() => claimCalls).toBe(2);
+  deferredClaims[1]?.resolve(jsonResponse({ error: "服务暂时不可用" }, 503));
+  await expect.element(page.getByTestId("onboarding-claim-error")).toBeVisible();
+  expect(page.getByTestId("onboarding-connect-dialog").query()).toBeNull();
+
+  await page.getByTestId("invitation-claim-retry-btn").click();
+  await expect.poll(() => claimCalls).toBe(3);
+  eligible = true;
+  deferredClaims[2]?.resolve(
+    jsonResponse({
+      accepted: true,
+      companyAccess: { eligible: true, revision: 1 },
+      state: makeEmptyChannelsState(true),
+    }),
+  );
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  expect(useComposerDraftStore.getState().getComposerDraft(onboardingDraftId)?.prompt).toBe(
+    "保留这段文字和选区",
+  );
+  expect(useComposerDraftStore.getState().getComposerDraft(onboardingDraftId)?.files).toHaveLength(1);
+  await onboardingScreen[Symbol.asyncDispose]();
+
+  eligible = false;
+  const envId = EnvironmentId.make("local");
+  const threadId = ThreadId.make("thread-claim-feedback");
+  const threadRef = scopeThreadRef(envId, threadId);
+  const store = useComposerDraftStore.getState();
+  store.setPrompt(threadRef, "主会话原草稿");
+  const chatFile = new File(["chat"], "chat-keep.txt", { type: "text/plain" });
+  store.addFiles(threadRef, [
+    {
+      type: "file",
+      id: "chat-keep-file-feedback",
+      name: "chat-keep.txt",
+      mimeType: "text/plain",
+      sizeBytes: chatFile.size,
+      file: chatFile,
+    },
+  ]);
+
+  const onSend = vi.fn();
+  function ComposerFeedbackHarness() {
+    const promptRef = useRef("主会话原草稿");
+    const imagesRef = useRef<ComposerImageAttachment[]>([]);
+    const filesRef = useRef<ComposerFileAttachment[]>([]);
+    const terminalRef = useRef<TerminalContextDraft[]>([]);
+    const composerRef = useRef<ChatComposerHandle | null>(null);
+    return (
+      <ToastProvider>
+        <TooltipProvider>
+          <ChatComposer
+            {...makeChatComposerTestProps({
+              composerDraftTarget: threadRef,
+              environmentId: envId,
+              routeThreadRef: threadRef,
+              activeThreadId: threadId,
+              threadTitle: "口令反馈测试",
+              providerStatuses: [
+                makePiProvider(
+                  [{ slug: "default", name: "小瞳 默认", isCustom: false, capabilities: null }],
+                  "warning",
+                ),
+              ],
+              activeThreadModelSelection: null,
+              promptRef,
+              composerImagesRef: imagesRef,
+              composerFilesRef: filesRef,
+              composerTerminalContextsRef: terminalRef,
+              composerRef,
+              onSend,
+            })}
+          />
+        </TooltipProvider>
+      </ToastProvider>
+    );
+  }
+
+  await using _chatScreen = await render(<ComposerFeedbackHarness />, {
+    router: "/local/thread-claim-feedback",
+  });
+  const editor = page.getByTestId("composer-editor").element() as HTMLElement;
+  const chatPaste1 = new DataTransfer();
+  chatPaste1.setData("text/plain", COMPANY_INVITATION);
+  editor.dispatchEvent(
+    new ClipboardEvent("paste", { clipboardData: chatPaste1, bubbles: true, cancelable: true }),
+  );
+  await expect.poll(() => claimCalls).toBe(4);
+  await expect.element(page.getByTestId("invitation-claim-feedback")).toBeVisible();
+  await expect.element(page.getByTestId("invitation-claim-cancel-btn")).toBeVisible();
+  editor.dispatchEvent(
+    new ClipboardEvent("paste", { clipboardData: chatPaste1, bubbles: true, cancelable: true }),
+  );
+  await new Promise((resolve) => window.setTimeout(resolve, 20));
+  expect(claimCalls).toBe(4);
+
+  await page.getByTestId("invitation-claim-cancel-btn").click();
+  expect(deferredClaims[3]?.signal?.aborted).toBe(true);
+  deferredClaims[3]?.resolve(
+    jsonResponse({
+      accepted: true,
+      companyAccess: { eligible: true, revision: 1 },
+      state: makeEmptyChannelsState(true),
+    }),
+  );
+  await new Promise((resolve) => window.setTimeout(resolve, 40));
+  expect(document.querySelector(".xt-badge-card")).toBeNull();
+
+  editor.dispatchEvent(
+    new ClipboardEvent("paste", { clipboardData: chatPaste1, bubbles: true, cancelable: true }),
+  );
+  await expect.poll(() => claimCalls).toBe(5);
+  deferredClaims[4]?.resolve(jsonResponse({ error: "服务暂时不可用" }, 503));
+  await expect.element(page.getByTestId("composer-claim-error")).toBeVisible();
+  expect(document.querySelector(".xt-badge-card")).toBeNull();
+
+  await page.getByTestId("invitation-claim-retry-btn").click();
+  await expect.poll(() => claimCalls).toBe(6);
+  eligible = true;
+  deferredClaims[5]?.resolve(
+    jsonResponse({
+      accepted: true,
+      companyAccess: { eligible: true, revision: 1 },
+      state: makeEmptyChannelsState(true),
+    }),
+  );
+  await expect.poll(() => document.querySelector(".xt-badge-card") !== null).toBe(true);
+  expect(onSend).not.toHaveBeenCalled();
+  expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.prompt).toBe("主会话原草稿");
+  expect(
+    useComposerDraftStore.getState().getComposerDraft(threadRef)?.files.map((file) => file.name),
+  ).toEqual(["chat-keep.txt"]);
+});
+
+it("tracks pointer gaze on shared plush eyes layer, settles to idle, and recenters on leave, blur, touch, and overlay open", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 900);
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/channels/state")) {
+        return jsonResponse(makeEmptyChannelsState(true));
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  const onboardingDraftId = resolveOnboardingDraftId({
+    mode: "initial",
+    environmentId: EnvironmentId.make("local"),
+  });
+
+  await using _screen = await render(
+    <ToastProvider>
+      <XtworkOnboardingScreen
+        mode="initial"
+        draftId={onboardingDraftId}
+        chiefDraft={{ name: "小瞳", avatar: "", role: "总主管", defaultProjectId: "" }}
+        submitting={false}
+        onOpenCustomize={() => undefined}
+        onOpenLegacyImport={() => undefined}
+        onOpenChannels={() => undefined}
+        onSendDraft={() => undefined}
+        onPrimaryAction={() => undefined}
+      />
+    </ToastProvider>,
+    { router: "/" },
+  );
+
+  const eyesLayer = document.querySelector(".xtwork-blue-plush-eyes") as HTMLElement | null;
+  expect(eyesLayer).not.toBeNull();
+
+  const moveMouse = (clientX: number, clientY: number) => {
+    window.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerType: "mouse",
+        clientX,
+        clientY,
+        bubbles: true,
+      }),
+    );
+  };
+
+  moveMouse(40, 40);
+  await expect.poll(() => eyesLayer!.style.transform).toContain("translate3d(");
+
+  const settledTransform = await (async () => {
+    await new Promise((resolve) => window.setTimeout(resolve, 420));
+    const snapshot = eyesLayer!.style.transform;
+    await new Promise((resolve) => window.setTimeout(resolve, 120));
+    expect(eyesLayer!.style.transform).toBe(snapshot);
+    return snapshot;
+  })();
+  expect(settledTransform).toContain("translate3d(");
+
+  document.dispatchEvent(new MouseEvent("mouseleave", { bubbles: false }));
+  await expect.poll(() => eyesLayer!.style.transform).toBe("");
+
+  moveMouse(1200, 120);
+  await expect.poll(() => eyesLayer!.style.transform).toContain("translate3d(");
+  window.dispatchEvent(new Event("blur"));
+  await expect.poll(() => eyesLayer!.style.transform).toBe("");
+
+  moveMouse(1200, 120);
+  await expect.poll(() => eyesLayer!.style.transform).toContain("translate3d(");
+  window.dispatchEvent(
+    new PointerEvent("pointerdown", { pointerType: "touch", clientX: 600, clientY: 400, bubbles: true }),
+  );
+  await expect.poll(() => eyesLayer!.style.transform).toBe("");
+
+  moveMouse(1200, 120);
+  await expect.poll(() => eyesLayer!.style.transform).toContain("translate3d(");
+  await page.getByTestId("chief-onboarding-connect-btn").click();
+  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  await expect.poll(() => eyesLayer!.style.transform).toBe("");
+});

@@ -1,0 +1,278 @@
+.xt-inv-stage {
+  --xt-inv-x: 24px;
+  --xt-inv-y: 18px;
+  --xt-inv-card-accent: #a4232e;
+  position: absolute;
+  left: var(--xt-inv-x);
+  top: var(--xt-inv-y);
+  z-index: 16;
+  max-width: calc(100% - 24px);
+  pointer-events: none;
+}
+
+.xt-inv-token {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 10px;
+  border: 1px solid color-mix(in oklab, var(--xt-onb-stroke, var(--border)) 24%, transparent);
+  background: var(--xt-onb-field, var(--popover));
+  color: var(--xt-onb-fg, var(--popover-foreground));
+  box-shadow:
+    0 2px 6px rgb(29 39 52 / 0.08),
+    0 8px 20px -6px rgb(29 39 52 / 0.16);
+  transform-origin: left bottom;
+  pointer-events: auto;
+}
+
+.dark .xt-inv-token {
+  border-color: rgb(255 255 255 / 0.16);
+  box-shadow:
+    0 2px 8px rgb(0 0 0 / 0.34),
+    0 10px 24px -6px rgb(0 0 0 / 0.48);
+}
+
+.xt-inv-stage[data-phase="handoff"] .xt-inv-token {
+  pointer-events: none;
+}
+
+.xt-inv-card-top {
+  display: block;
+  height: 0;
+  width: 100%;
+  background: linear-gradient(120deg, #7b1824, var(--xt-inv-card-accent) 45%, #b9323c);
+  opacity: 0;
+  transition:
+    height 180ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1)),
+    opacity 150ms ease-out;
+}
+
+.xt-inv-stage[data-slow="true"] .xt-inv-card-top,
+.xt-inv-stage[data-phase="handoff"] .xt-inv-card-top {
+  height: 4px;
+  opacity: 1;
+}
+
+.xt-inv-token-body {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12.5px;
+  line-height: 1.2;
+}
+
+.xt-inv-mask {
+  display: inline-flex;
+  align-items: center;
+  gap: 3.5px;
+  flex: none;
+}
+
+.xt-inv-dot {
+  width: 4.5px;
+  height: 4.5px;
+  border-radius: 9999px;
+  background: currentColor;
+  opacity: 0.82;
+}
+
+.xt-inv-label {
+  color: var(--xt-onb-muted, var(--muted-foreground));
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.xt-inv-cancel {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 22px;
+  padding: 0 7px;
+  border: none;
+  border-radius: 7px;
+  background: var(--xt-onb-sub, var(--muted));
+  color: var(--xt-onb-fg, var(--foreground));
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  flex: none;
+  transition:
+    background-color 120ms ease-out,
+    color 120ms ease-out;
+}
+
+.xt-inv-cancel:focus-visible,
+.xt-inv-composer-retry:focus-visible,
+.xt-inv-composer-dismiss:focus-visible {
+  outline: 2px solid var(--xt-onb-key, var(--ring));
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .xt-inv-cancel:hover {
+    background: var(--xt-onb-sub-hover, var(--accent));
+  }
+}
+
+.xt-inv-retry-btn {
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 12.5px;
+  font-weight: 540;
+  color: var(--xt-onb-danger-fg);
+}
+
+.xt-inv-composer-error {
+  margin: 0 12px 6px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in oklab, var(--destructive) 32%, transparent);
+  background: color-mix(in oklab, var(--destructive) 9%, var(--background));
+  color: var(--destructive);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.xt-inv-composer-retry {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 26px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in oklab, var(--destructive) 28%, transparent);
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease-out;
+}
+
+.xt-inv-composer-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 9999px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  transition: background-color 120ms ease-out;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .xt-inv-composer-retry:hover,
+  .xt-inv-composer-dismiss:hover {
+    background: color-mix(in oklab, var(--destructive) 12%, transparent);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .xt-inv-stage[data-phase="verifying"] .xt-inv-token {
+    animation: xt-inv-caret-lift 200ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) both;
+  }
+
+  .xt-inv-stage[data-phase="verifying"] .xt-inv-dot {
+    animation: xt-inv-dot-pulse 1.1s ease-in-out infinite;
+  }
+
+  .xt-inv-stage[data-phase="verifying"] .xt-inv-dot:nth-child(2) {
+    animation-delay: 80ms;
+  }
+
+  .xt-inv-stage[data-phase="verifying"] .xt-inv-dot:nth-child(3) {
+    animation-delay: 160ms;
+  }
+
+  .xt-inv-stage[data-phase="verifying"] .xt-inv-dot:nth-child(4) {
+    animation-delay: 240ms;
+  }
+
+  .xt-inv-stage[data-phase="verifying"] .xt-inv-dot:nth-child(5) {
+    animation-delay: 320ms;
+  }
+
+  .xt-inv-stage[data-phase="verifying"] .xt-inv-dot:nth-child(6) {
+    animation-delay: 400ms;
+  }
+
+  .xt-inv-stage[data-phase="handoff"] .xt-inv-token {
+    animation: xt-inv-card-morph 240ms var(--xtwork-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) both;
+  }
+
+  @keyframes xt-inv-caret-lift {
+    0% {
+      opacity: 0.85;
+      transform: translate3d(0, 2px, 0) scale(0.96);
+    }
+    100% {
+      opacity: 1;
+      transform: translate3d(0, -44px, 0) scale(1);
+    }
+  }
+
+  @keyframes xt-inv-card-morph {
+    0% {
+      opacity: 1;
+      transform: translate3d(0, -44px, 0) scale(1) rotate(0deg);
+    }
+    45% {
+      opacity: 0.96;
+      transform: translate3d(0, -64px, 0) scale(1.04, 1.24) rotate(-3deg);
+    }
+    100% {
+      opacity: 0;
+      transform: translate3d(0, -86px, 0) scale(0.96, 1.38) rotate(-5deg);
+    }
+  }
+
+  @keyframes xt-inv-dot-pulse {
+    0%,
+    100% {
+      opacity: 0.45;
+    }
+    50% {
+      opacity: 0.95;
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xt-inv-stage {
+    top: -12px;
+  }
+
+  .xt-inv-token,
+  .xt-inv-card-top,
+  .xt-inv-dot,
+  .xt-inv-cancel,
+  .xt-inv-composer-retry,
+  .xt-inv-composer-dismiss {
+    animation: none;
+    transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .xt-inv-token {
+    border-color: CanvasText;
+    background: Canvas;
+    color: CanvasText;
+  }
+
+  .xt-inv-cancel {
+    border: 1px solid ButtonText;
+  }
+}
