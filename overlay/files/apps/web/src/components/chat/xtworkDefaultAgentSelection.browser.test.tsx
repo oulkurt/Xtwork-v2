@@ -21,6 +21,7 @@ import "~/components/ChatView";
 import { resetModelChannelsStoreForTests } from "~/components/xtwork/modelChannelsStore";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { __resetDesktopPrimaryAuthForTests } from "~/environments/primary/desktopAuth";
+import { createNewThreadHandler } from "~/hooks/useHandleNewThread";
 import { __setClientSettingsForTests, getClientSettings } from "~/hooks/useSettings";
 import { getRouter } from "~/router";
 import {
@@ -472,12 +473,13 @@ it("preserves explicit external draft selection without falling back to Xiaotong
   draftStore.setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, {
     threadId: ThreadId.make("thread-explicit-disabled-claude"),
   });
+  draftStore.setStickyModelSelection({ instanceId: claudeId, model: "claude-sonnet-4-6" });
   draftStore.setModelSelection(
     draftId,
     { instanceId: claudeId, model: "claude-sonnet-4-6" },
     { explicit: true },
   );
-  draftStore.setPrompt(draftId, "不要误发给小瞳");
+  draftStore.setPrompt(draftId, "留给原助手");
 
   const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
   await router.load();
@@ -521,7 +523,77 @@ it("preserves explicit external draft selection without falling back to Xiaotong
   );
   expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.activeProvider).toBe(claudeId);
 
-  const repickBtn = page.getByTestId("blocked-alert-pick-model-btn");
+  let createdDraftId: DraftId | null = null;
+  await act(async () => {
+    const opened = await createNewThreadHandler(router)(
+      scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID),
+      { envMode: "local" },
+    );
+    createdDraftId = opened?.draftId ?? null;
+  });
+  expect(createdDraftId).not.toBeNull();
+  expect(createdDraftId).not.toBe(draftId);
+  const freshDraftBeforeType = useComposerDraftStore
+    .getState()
+    .getComposerDraft(createdDraftId!);
+  expect(freshDraftBeforeType?.activeProvider).toBe(builtInPiId);
+  expect(freshDraftBeforeType?.modelSelectionExplicit).not.toBe(true);
+  await expect.element(readinessBar, { timeout: 2500 }).not.toBeInTheDocument();
+
+  const freshEditor = page.getByTestId("composer-editor");
+  await userEvent.click(freshEditor);
+  await userEvent.keyboard("新的一句话");
+  await vi.waitFor(() => {
+    const freshDraftAfterType = useComposerDraftStore
+      .getState()
+      .getComposerDraft(createdDraftId!);
+    expect(freshDraftAfterType?.prompt).toContain("新的一句话");
+    expect(freshDraftAfterType?.activeProvider).toBe(builtInPiId);
+  });
+  await expect.element(readinessBar, { timeout: 2500 }).not.toBeInTheDocument();
+
+  const staleBlankDraftId = DraftId.make("draft-stale-auto-seeded-blank");
+  useComposerDraftStore
+    .getState()
+    .setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), staleBlankDraftId, {
+      threadId: ThreadId.make("thread-stale-auto-seeded-blank"),
+    });
+  useComposerDraftStore.getState().setModelSelection(
+    staleBlankDraftId,
+    { instanceId: claudeId, model: "claude-sonnet-4-6" },
+    { replaceOptions: true },
+  );
+  await act(async () => {
+    await router.navigate({
+      to: "/draft/$draftId",
+      params: { draftId: staleBlankDraftId },
+    });
+  });
+  await vi.waitFor(() => {
+    expect(useComposerDraftStore.getState().getComposerDraft(staleBlankDraftId)?.activeProvider).toBe(
+      builtInPiId,
+    );
+  });
+  await userEvent.click(page.getByTestId("composer-editor"));
+  await userEvent.keyboard("首字不回弹");
+  await vi.waitFor(() => {
+    const draftAfterType = useComposerDraftStore.getState().getComposerDraft(staleBlankDraftId);
+    expect(draftAfterType?.prompt).toContain("首字不回弹");
+    expect(draftAfterType?.activeProvider).toBe(builtInPiId);
+  });
+  await expect.element(readinessBar, { timeout: 2500 }).not.toBeInTheDocument();
+
+  await act(async () => {
+    await router.navigate({
+      to: "/draft/$draftId",
+      params: { draftId },
+    });
+  });
+  await expect.element(readinessBar, { timeout: 2500 }).toBeVisible();
+  expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.activeProvider).toBe(claudeId);
+  expect(page.getByRole("button", { name: /Full access|完全访问/ }).query()).toBeNull();
+
+  const repickBtn = page.getByTestId("readiness-pick-model-btn");
   await expect.element(repickBtn, { timeout: 2500 }).toBeVisible();
   await userEvent.click(repickBtn);
   const deepseekOption = page.getByRole("option", { name: /DeepSeek Chat/ }).first();

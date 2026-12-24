@@ -304,10 +304,18 @@ index aed55e23..f011b9f9 100644
      selectedProviderEntry,
      requestedInstanceId,
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
-index cfb24ef8..a530096c 100644
+index cfb24ef8..23600fb4 100644
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx
-@@ -273,6 +273,7 @@ import {
+@@ -243,6 +243,7 @@ import {
+   type SideChatParentPanel,
+ } from "~/lib/sideChatPane";
+ import {
++  getDefaultProviderInstanceModel,
+   NO_PROVIDER_MODEL_SELECTION,
+   providerInstanceEntriesFor,
+   resolveProjectDefaultProviderModelSelection,
+@@ -273,6 +274,7 @@ import {
    type ComposerFileAttachment,
    type ComposerImageAttachment,
    type DraftThreadEnvMode,
@@ -315,7 +323,7 @@ index cfb24ef8..a530096c 100644
    useComposerDraftStore,
    DraftId,
  } from "../composerDraftStore";
-@@ -389,6 +390,7 @@ import {
+@@ -389,6 +391,7 @@ import {
    shouldRenderPreviewMiniPlayer,
    deriveLockedProvider,
    resolveFileAttachmentUrl,
@@ -323,7 +331,7 @@ index cfb24ef8..a530096c 100644
    resolveComposerProviderSelection,
    resolveThreadMetadataUpdateForNextTurn,
    resolveSendEnvMode,
-@@ -652,18 +654,12 @@ export default function ChatView(props: ChatViewProps) {
+@@ -652,18 +655,12 @@ export default function ChatView(props: ChatViewProps) {
    const composerRuntimeMode = useComposerDraftStore(
      (store) => store.getComposerDraft(composerDraftTarget)?.runtimeMode ?? null,
    );
@@ -348,7 +356,15 @@ index cfb24ef8..a530096c 100644
    const composerHasAttachments = useComposerDraftStore((store) => {
      const draft = store.getComposerDraft(composerDraftTarget);
      return (draft?.images.length ?? 0) > 0 || (draft?.files.length ?? 0) > 0;
-@@ -876,16 +872,20 @@ export default function ChatView(props: ChatViewProps) {
+@@ -682,6 +679,7 @@ export default function ChatView(props: ChatViewProps) {
+     return draft ? composerDraftHasUserContent({ ...draft, prompt: "" }) : false;
+   });
+   const setComposerDraftPrompt = useComposerDraftStore((store) => store.setPrompt);
++  const setComposerDraftModelSelection = useComposerDraftStore((store) => store.setModelSelection);
+   const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
+   const composerImagesRef = useRef<ComposerImageAttachment[]>([]);
+   const composerFilesRef = useRef<ComposerFileAttachment[]>([]);
+@@ -876,16 +874,20 @@ export default function ChatView(props: ChatViewProps) {
    const draftInitialModelSelection =
      (draftFallback ? draftFallback.selection : draftDefaultModelSelection) ??
      NO_PROVIDER_MODEL_SELECTION;
@@ -371,7 +387,7 @@ index cfb24ef8..a530096c 100644
          driver: draftInitialProvider?.driver ?? null,
          isBuiltInAssistant: draftInitialProvider?.isBuiltInAssistant,
          supportedRuntimeModes: draftInitialProvider?.supportedRuntimeModes,
-@@ -1368,10 +1368,15 @@ export default function ChatView(props: ChatViewProps) {
+@@ -1368,10 +1370,15 @@ export default function ChatView(props: ChatViewProps) {
      boundInstanceId: boundThreadInstanceId,
    });
    const composerModelSelectionApplies = draftModelSelectionApplies(
@@ -389,7 +405,7 @@ index cfb24ef8..a530096c 100644
    const threadProvider =
      activeThread?.modelSelection.instanceId ??
      activeProjectDefaultModelSelection?.instanceId ??
-@@ -1445,17 +1450,19 @@ export default function ChatView(props: ChatViewProps) {
+@@ -1445,20 +1452,69 @@ export default function ChatView(props: ChatViewProps) {
      activeProject?.id ?? null,
    );
    const activeThreadModelInstanceId = activeThread?.modelSelection.instanceId;
@@ -420,7 +436,57 @@ index cfb24ef8..a530096c 100644
    const selectedProvider = selectedProviderEntry?.driverKind ?? requestedDriverKind;
    const activeProviderInstanceId = selectedProviderEntry?.instanceId ?? null;
    const activeProviderStatus = selectedProviderEntry?.snapshot ?? null;
-@@ -1526,11 +1533,12 @@ export default function ChatView(props: ChatViewProps) {
++  useEffect(() => {
++    if (
++      serverConfig === null ||
++      threadHasStarted(activeThread) ||
++      composerDraftModelState.modelSelectionExplicit ||
++      composerDraftModelState.hasUserContent ||
++      composerDraftModelState.recoveredTargetInstanceId !== null ||
++      composerDraftModelState.activeProvider === null ||
++      selectedProviderEntry === undefined ||
++      composerDraftModelState.activeProvider === selectedProviderEntry.instanceId
++    ) {
++      return;
++    }
++    const existingSelection =
++      composerDraftModelState.modelSelectionByProvider[selectedProviderEntry.instanceId];
++    const fallbackModel =
++      existingSelection &&
++      (selectedProviderEntry.models.length === 0 ||
++        selectedProviderEntry.models.some((candidate) => candidate.slug === existingSelection.model))
++        ? existingSelection.model
++        : getDefaultProviderInstanceModel(providerStatuses, selectedProviderEntry.instanceId);
++    if (!fallbackModel) {
++      return;
++    }
++    setComposerDraftModelSelection(
++      composerDraftTarget,
++      existingSelection && existingSelection.model === fallbackModel
++        ? existingSelection
++        : {
++            instanceId: selectedProviderEntry.instanceId,
++            model: fallbackModel,
++          },
++      { replaceOptions: true },
++    );
++  }, [
++    activeThread,
++    composerDraftModelState.activeProvider,
++    composerDraftModelState.hasUserContent,
++    composerDraftModelState.modelSelectionByProvider,
++    composerDraftModelState.modelSelectionExplicit,
++    composerDraftModelState.recoveredTargetInstanceId,
++    composerDraftTarget,
++    providerStatuses,
++    selectedProviderEntry,
++    serverConfig,
++    setComposerDraftModelSelection,
++  ]);
+   const configuredDefaultRuntimeMode = resolveProjectSettings(
+     settings,
+     activeThread?.projectId ?? null,
+@@ -1526,11 +1582,12 @@ export default function ChatView(props: ChatViewProps) {
      resolveDefaultRuntimeModeForAgent({
        configuredDefault: configuredDefaultRuntimeMode,
        instanceId:
@@ -1451,8 +1517,158 @@ index f2512ca3..d68f37a8 100644
            }
          : EMPTY_COMPOSER_DRAFT_MODEL_STATE;
      }),
+diff --git a/apps/web/src/hooks/useHandleNewThread.test.ts b/apps/web/src/hooks/useHandleNewThread.test.ts
+index a71891a8..53fee73f 100644
+--- a/apps/web/src/hooks/useHandleNewThread.test.ts
++++ b/apps/web/src/hooks/useHandleNewThread.test.ts
+@@ -209,7 +209,15 @@ vi.mock("../lib/chatThreadActions", async (importOriginal) => ({
+   hasExplicitComposerModelSelection: () => false,
+   resolveNewThreadModelSelectionOverride: () => null,
+ }));
+-vi.mock("../providerInstances", () => ({ resolveDefaultProviderModelSelection: () => null }));
++vi.mock("../providerInstances", () => ({
++  resolveDefaultProviderModelSelection: () => null,
++  resolveProjectDefaultProviderModelSelection: () => null,
++  resolveAutoSeededDraftModelSelection: ({
++    preferredSelection,
++  }: {
++    preferredSelection: unknown;
++  }) => preferredSelection,
++}));
+ vi.mock("../lib/t3ProjectFileDefaults", () => ({
+   readT3ProjectFile: () => testState.projectFileRead,
+ }));
+diff --git a/apps/web/src/hooks/useHandleNewThread.ts b/apps/web/src/hooks/useHandleNewThread.ts
+index 47730a8d..d5df2fa7 100644
+--- a/apps/web/src/hooks/useHandleNewThread.ts
++++ b/apps/web/src/hooks/useHandleNewThread.ts
+@@ -1,5 +1,5 @@
+ import { readDeveloperFeatures } from "./useDeveloperFeatures";
+-import { isXtworkDesktop } from "../desktopFeatureVisibility";
++import { isXtworkDesktop, resolveVisibleProviderStatuses } from "../desktopFeatureVisibility";
+ import {
+   scopedProjectKey,
+   scopeProjectRef,
+@@ -52,7 +52,10 @@ import { useAtomValue } from "@effect/atom-react";
+ import { defaultProjectFallbackReadyAtom } from "../state/projects";
+ import { useThreadRouteTarget } from "./useThreadRouteTarget";
+ import { readUnloadedThreadCount } from "../state/olderSettledShelf";
+-import { resolveProjectDefaultProviderModelSelection } from "../providerInstances";
++import {
++  resolveAutoSeededDraftModelSelection,
++  resolveProjectDefaultProviderModelSelection,
++} from "../providerInstances";
+ import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
+ 
+ export const LAST_USED_PROJECT_STORAGE_KEY = "t3code:last-used-project:v1";
+@@ -170,6 +173,12 @@ export function createNewThreadHandler(router: AnyRouter) {
+       project?.id ?? null,
+       project,
+     );
++    const allProviders = environmentServerConfigs.get(projectRef.environmentId)?.providers ?? [];
++    const visibleProviders = resolveVisibleProviderStatuses({
++      allProviders,
++      developerFeatures: readDeveloperFeatures(),
++      boundInstanceId: null,
++    });
+     const configuredDefaultModelSelection = projectSettings.settings.defaultModelSelection ?? null;
+     const fallbackResolution = resolveNewThreadModelSelection({
+       defaultSelection:
+@@ -177,12 +186,12 @@ export function createNewThreadHandler(router: AnyRouter) {
+         (carryModelSelection || useComposerDraftStore.getState().stickyActiveProvider !== null
+           ? null
+           : resolveProjectDefaultProviderModelSelection(
+-              environmentServerConfigs.get(projectRef.environmentId)?.providers ?? [],
++              visibleProviders,
+               targetServerSettings,
+               projectRef.projectId,
+             )),
+       fallbackSelection: targetServerSettings.fallbackModelSelection ?? null,
+-      providers: environmentServerConfigs.get(projectRef.environmentId)?.providers ?? [],
++      providers: visibleProviders,
+       settings: targetServerSettings,
+       projectId: projectRef.projectId,
+       now: Date.now(),
+@@ -191,14 +200,24 @@ export function createNewThreadHandler(router: AnyRouter) {
+       ? fallbackResolution.selection
+       : configuredDefaultModelSelection;
+     const defaultRuntimeMode = null;
+-    const resolveModelSelectionOverride = (destinationDraftId: DraftId) =>
+-      resolveNewThreadModelSelectionOverride({
++    const resolveModelSelectionOverride = (destinationDraftId: DraftId) => {
++      const preferredSelection = resolveNewThreadModelSelectionOverride({
+         projectDefaultSelection: projectDefaultModelSelection ?? null,
+         carrySelection: carryModelSelection,
+         carrySourceDraftId:
+           currentRouteTarget?.kind === "draft" ? currentRouteTarget.draftId : null,
+         destinationDraftId,
+       });
++      const draftStoreState = useComposerDraftStore.getState();
++      return resolveAutoSeededDraftModelSelection({
++        providers: visibleProviders,
++        settings: targetServerSettings,
++        projectId: projectRef.projectId,
++        preferredSelection,
++        stickyActiveProvider: draftStoreState.stickyActiveProvider ?? null,
++        stickyModelSelectionByProvider: draftStoreState.stickyModelSelectionByProvider ?? {},
++      });
++    };
+     const resolveDefaultEnvMode = async (): Promise<DraftThreadEnvMode> => {
+       if (isXtworkDesktop() && !readDeveloperFeatures()) return "local";
+       // Environment queries wait for a connection, so reading the project file on an
+diff --git a/apps/web/src/lib/seedDraftModelSelection.ts b/apps/web/src/lib/seedDraftModelSelection.ts
+index 2e781a93..6018b92b 100644
+--- a/apps/web/src/lib/seedDraftModelSelection.ts
++++ b/apps/web/src/lib/seedDraftModelSelection.ts
+@@ -3,7 +3,12 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+ import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
+ 
+ import { type DraftId, useComposerDraftStore } from "../composerDraftStore";
+-import { resolveProjectDefaultProviderModelSelection } from "../providerInstances";
++import { resolveVisibleProviderStatuses } from "../desktopFeatureVisibility";
++import { readDeveloperFeatures } from "../hooks/useDeveloperFeatures";
++import {
++  resolveAutoSeededDraftModelSelection,
++  resolveProjectDefaultProviderModelSelection,
++} from "../providerInstances";
+ import { readProject } from "../state/entities";
+ import { readEnvironment, readEnvironmentProviders } from "../state/environments";
+ import { hasExplicitComposerModelSelection } from "./chatThreadActions";
+@@ -15,7 +20,12 @@ export function seedDraftModelSelection(draftId: DraftId, projectRef: ScopedProj
+   store.applyStickyState(draftId);
+   const project = readProject(projectRef);
+   const settings = readEnvironment(projectRef.environmentId)?.serverConfig?.settings;
+-  const providers = readEnvironmentProviders(projectRef.environmentId) ?? [];
++  const allProviders = readEnvironmentProviders(projectRef.environmentId) ?? [];
++  const providers = resolveVisibleProviderStatuses({
++    allProviders,
++    developerFeatures: readDeveloperFeatures(),
++    boundInstanceId: null,
++  });
+   const defaultSelection = settings
+     ? resolveProjectSettings(settings, projectRef.projectId, project ?? undefined).settings
+         .defaultModelSelection
+@@ -32,6 +42,17 @@ export function seedDraftModelSelection(draftId: DraftId, projectRef: ScopedProj
+     projectId: projectRef.projectId,
+     now: Date.now(),
+   });
+-  const selection = resolution.fallback ? resolution.selection : defaultSelection;
++  const preferredSelection = resolution.fallback ? resolution.selection : defaultSelection;
++  const draftStoreState = useComposerDraftStore.getState();
++  const selection = settings
++    ? resolveAutoSeededDraftModelSelection({
++        providers,
++        settings,
++        projectId: projectRef.projectId,
++        preferredSelection,
++        stickyActiveProvider: draftStoreState.stickyActiveProvider ?? null,
++        stickyModelSelectionByProvider: draftStoreState.stickyModelSelectionByProvider ?? {},
++      })
++    : preferredSelection;
+   if (selection) store.setModelSelection(draftId, selection, { replaceOptions: true });
+ }
 diff --git a/apps/web/src/providerInstances.test.ts b/apps/web/src/providerInstances.test.ts
-index 891f3312..389795f6 100644
+index 891f3312..bf8d382b 100644
 --- a/apps/web/src/providerInstances.test.ts
 +++ b/apps/web/src/providerInstances.test.ts
 @@ -1,11 +1,16 @@
@@ -1472,17 +1688,18 @@ index 891f3312..389795f6 100644
  import {
    applyProviderInstanceSettings,
    brandProviderInstanceEntries,
-@@ -13,7 +18,9 @@ import {
+@@ -13,7 +18,10 @@ import {
    deriveProviderInstanceEntries,
    getDefaultProviderInstanceModel,
    isProviderInstancePickerReady,
 +  providerInstanceEntriesFor,
++  resolveAutoSeededDraftModelSelection,
    resolveDefaultProviderModelSelection,
 +  resolveProjectDefaultProviderModelSelection,
    resolveSelectableProviderInstance,
    shouldShowInstanceBadge,
  } from "./providerInstances";
-@@ -21,28 +28,34 @@ import {
+@@ -21,28 +29,34 @@ import {
  function provider(input: {
    provider: ProviderDriverKind;
    instanceId: string;
@@ -1519,7 +1736,7 @@ index 891f3312..389795f6 100644
      checkedAt: "2026-01-01T00:00:00.000Z",
      models: input.models ?? [],
      slashCommands: [],
-@@ -361,6 +374,220 @@ describe("resolveSelectableProviderInstance", () => {
+@@ -361,6 +375,307 @@ describe("resolveSelectableProviderInstance", () => {
      expect(resolveSelectableProviderInstance(providers, unavailable)).toBeUndefined();
      expect(resolveSelectableProviderInstance(providers, unknown)).toBeUndefined();
    });
@@ -1736,12 +1953,99 @@ index 891f3312..389795f6 100644
 +      boundInstanceId: ProviderInstanceId.make("claudeAgent"),
 +    });
 +    expect(boundThreadTarget.explicitInstanceId).toBe("claudeAgent");
++
++    const disabledClaudeProviders = [
++      provider({
++        provider: ProviderDriverKind.make("claudeAgent"),
++        instanceId: "claudeAgent",
++        enabled: false,
++        installed: true,
++        status: "disabled",
++        models: [model("claude-sonnet-4-6")],
++      }),
++      provider({
++        provider: ProviderDriverKind.make("pi"),
++        instanceId: "xtworkPi",
++        isBuiltInAssistant: true,
++        enabled: true,
++        installed: true,
++        status: "ready",
++        models: [model("deepseek/deepseek-chat", true)],
++      }),
++    ];
++    const disabledClaudeSettings = {
++      ...settings,
++      providerInstances: {
++        ...settings.providerInstances,
++        [ProviderInstanceId.make("claudeAgent")]: {
++          driver: ProviderDriverKind.make("claudeAgent"),
++          enabled: false,
++        },
++      },
++    };
++    expect(
++      resolveAutoSeededDraftModelSelection({
++        providers: disabledClaudeProviders,
++        settings: disabledClaudeSettings,
++        projectId: null,
++        preferredSelection: {
++          instanceId: ProviderInstanceId.make("claudeAgent"),
++          model: "claude-sonnet-4-6",
++        },
++        stickyActiveProvider: ProviderInstanceId.make("claudeAgent"),
++        stickyModelSelectionByProvider: {
++          claudeAgent: {
++            instanceId: ProviderInstanceId.make("claudeAgent"),
++            model: "claude-sonnet-4-6",
++          },
++        },
++      }),
++    ).toEqual({
++      instanceId: ProviderInstanceId.make("xtworkPi"),
++      model: "deepseek/deepseek-chat",
++    });
++
++    expect(
++      resolveAutoSeededDraftModelSelection({
++        providers: disabledClaudeProviders,
++        settings: disabledClaudeSettings,
++        projectId: null,
++        preferredSelection: null,
++        stickyActiveProvider: ProviderInstanceId.make("claudeAgent"),
++        stickyModelSelectionByProvider: {
++          claudeAgent: {
++            instanceId: ProviderInstanceId.make("claudeAgent"),
++            model: "claude-sonnet-4-6",
++          },
++        },
++      }),
++    ).toEqual({
++      instanceId: ProviderInstanceId.make("xtworkPi"),
++      model: "deepseek/deepseek-chat",
++    });
++
++    expect(
++      resolveAutoSeededDraftModelSelection({
++        providers: withReadyThirdParty,
++        settings,
++        projectId: null,
++        preferredSelection: {
++          instanceId: ProviderInstanceId.make("claudeAgent"),
++          model: "claude-sonnet-4-6",
++        },
++        stickyActiveProvider: ProviderInstanceId.make("claudeAgent"),
++        stickyModelSelectionByProvider: {},
++      }),
++    ).toEqual({
++      instanceId: ProviderInstanceId.make("claudeAgent"),
++      model: "claude-sonnet-4-6",
++    });
 +  });
  });
  
  describe("getDefaultProviderInstanceModel", () => {
 diff --git a/apps/web/src/providerInstances.ts b/apps/web/src/providerInstances.ts
-index fa4cd69a..3e90eaaf 100644
+index fa4cd69a..d5741120 100644
 --- a/apps/web/src/providerInstances.ts
 +++ b/apps/web/src/providerInstances.ts
 @@ -2,6 +2,7 @@ import { pipe } from "effect/Function";
@@ -1811,7 +2115,7 @@ index fa4cd69a..3e90eaaf 100644
    );
  }
  
-@@ -257,12 +285,16 @@ export function resolveProjectDefaultProviderModelSelection(
+@@ -257,12 +285,60 @@ export function resolveProjectDefaultProviderModelSelection(
    projectId: ProjectId | null,
  ): ModelSelection | null {
    const entries = providerInstanceEntriesFor(providers, settings, projectId);
@@ -1830,6 +2134,50 @@ index fa4cd69a..3e90eaaf 100644
    const model = entry ? getDefaultProviderInstanceModel(providers, entry.instanceId) : undefined;
    return entry && model ? { instanceId: entry.instanceId, model } : null;
  }
++
++export function resolveAutoSeededDraftModelSelection(input: {
++  readonly providers: ReadonlyArray<ServerProvider>;
++  readonly settings: Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides">;
++  readonly projectId: ProjectId | null;
++  readonly preferredSelection: ModelSelection | null;
++  readonly stickyActiveProvider: ProviderInstanceId | null;
++  readonly stickyModelSelectionByProvider: Readonly<Record<string, ModelSelection | undefined>>;
++}): ModelSelection | null {
++  if (input.providers.length === 0) {
++    return input.preferredSelection;
++  }
++  if (input.preferredSelection === null && input.stickyActiveProvider === null) {
++    return null;
++  }
++  const entries = providerInstanceEntriesFor(input.providers, input.settings, input.projectId);
++  const isSelectable = (instanceId: ProviderInstanceId | null | undefined): boolean =>
++    instanceId != null &&
++    entries.some(
++      (entry) => entry.instanceId === instanceId && isSelectableProviderInstanceEntry(entry),
++    );
++  if (input.preferredSelection !== null) {
++    if (isSelectable(input.preferredSelection.instanceId)) {
++      return input.preferredSelection;
++    }
++  } else if (isSelectable(input.stickyActiveProvider)) {
++    return null;
++  }
++  const fallbackEntry = resolveSelectableProviderInstanceEntry(entries, undefined);
++  if (!fallbackEntry) {
++    return input.preferredSelection;
++  }
++  const stickyFallback = input.stickyModelSelectionByProvider[fallbackEntry.instanceId];
++  if (
++    stickyFallback &&
++    stickyFallback.instanceId === fallbackEntry.instanceId &&
++    (fallbackEntry.models.length === 0 ||
++      fallbackEntry.models.some((candidate) => candidate.slug === stickyFallback.model))
++  ) {
++    return stickyFallback;
++  }
++  const model = getDefaultProviderInstanceModel(input.providers, fallbackEntry.instanceId);
++  return model ? { instanceId: fallbackEntry.instanceId, model } : null;
++}
 diff --git a/apps/web/src/routes/_chat.settings.providers.tsx b/apps/web/src/routes/_chat.settings.providers.tsx
 index 8b730584..e442866b 100644
 --- a/apps/web/src/routes/_chat.settings.providers.tsx
