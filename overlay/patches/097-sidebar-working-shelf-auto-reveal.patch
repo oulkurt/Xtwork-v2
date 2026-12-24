@@ -1,0 +1,395 @@
+diff --git a/apps/web/src/components/Sidebar.browser.test.tsx b/apps/web/src/components/Sidebar.browser.test.tsx
+index b99591c9..157b104c 100644
+--- a/apps/web/src/components/Sidebar.browser.test.tsx
++++ b/apps/web/src/components/Sidebar.browser.test.tsx
+@@ -1,5 +1,6 @@
+ import appCss from "../index.css?inline";
+ import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
++import { threadKey } from "@t3tools/client-runtime/state/entities";
+ import * as shelfHooks from "../state/olderSettledShelf";
+ import { createWorkspaceFocusController, workspaceAreaProps } from "../lib/workspaceFocus";
+ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+@@ -8,6 +9,8 @@ import {
+   EnvironmentId,
+   type LocalApi,
+   ProjectId,
++  ProviderInstanceId,
++  RunId,
+   ThreadId,
+   type ScopedThreadRef,
+ } from "@t3tools/contracts";
+@@ -22,7 +25,13 @@ import { useHandleNewThread } from "../hooks/useHandleNewThread";
+ import { useNowMinute } from "../hooks/useNowMinute";
+ import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSettings";
+ import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
+-import { useProjects, useServerConfigs, useQuietThreadShells } from "../state/entities";
++import {
++  useDelegatedUnderParent,
++  useProjects,
++  useServerConfigs,
++  useQuietThreadShells,
++} from "../state/entities";
++import { useUiStateStore } from "../uiStateStore";
+ import { readEnvironmentScope, useEnvironmentScope } from "../state/session";
+ import { useOrchestrationCommand } from "../state/use-orchestration-command";
+ import { useTerminalUiStateStore } from "../terminalUiStateStore";
+@@ -397,3 +406,256 @@ describe("sidebar settled pagination", () => {
+     expect(screen.container.querySelectorAll("[data-thread-item]")).toHaveLength(loadedRows);
+   });
+ });
++
++function runningThreadShell(input: {
++  readonly projectId: ProjectId;
++  readonly id: string;
++  readonly title: string;
++  readonly status?: "preparing" | "starting" | "running" | "waiting";
++  readonly updatedAt: string;
++  readonly settledOverride?: "active" | "settled" | null;
++  readonly snoozedAt?: string | null;
++  readonly snoozedUntil?: string | null;
++  readonly active?: boolean;
++}): EnvironmentThreadShell {
++  const active = input.active ?? true;
++  const runId = RunId.make(`run-${input.id}`);
++  return {
++    ...makeThreadFixture({
++      environmentId: EnvironmentId.make("local"),
++      id: ThreadId.make(input.id),
++      projectId: input.projectId,
++      title: input.title,
++      latestUserMessageAt: input.updatedAt,
++    }),
++    createdAt: input.updatedAt,
++    updatedAt: input.updatedAt,
++    settledOverride: input.settledOverride ?? null,
++    snoozedAt: input.snoozedAt ?? null,
++    snoozedUntil: input.snoozedUntil ?? null,
++    runtime: active
++      ? {
++          status: input.status ?? "running",
++          activeRunId: runId,
++          providerInstanceId: ProviderInstanceId.make("codex"),
++          providerName: null,
++          lastError: null,
++          updatedAt: input.updatedAt,
++        }
++      : null,
++    latestRun: active
++      ? {
++          runId,
++          status: input.status ?? "running",
++          requestedAt: input.updatedAt,
++          startedAt: input.updatedAt,
++          completedAt: null,
++          assistantMessageId: null,
++        }
++      : null,
++  };
++}
++
++describe("sidebar working shelf reveal", () => {
++  it("defaults Working open on fresh profile, keeps manual collapse through updates and reflow/filter toggles, reveals a newly spawned top-level running thread once without stealing focus, and moves cleanly to Settled", async () => {
++    using stack = new DisposableStack();
++    const previousSettings = getClientSettings();
++    stack.defer(() => {
++      __setClientSettingsForTests(previousSettings);
++      window.localStorage.removeItem("t3code:sidebar:working-expanded");
++      window.localStorage.removeItem("t3code:sidebar:settled-expanded");
++      useUiStateStore.getState().setSidebarProjectScopeKeys([]);
++      vi.mocked(useDelegatedUnderParent).mockReturnValue(new Set());
++    });
++    window.localStorage.removeItem("t3code:sidebar:working-expanded");
++    window.localStorage.removeItem("t3code:sidebar:settled-expanded");
++    __setClientSettingsForTests({
++      ...DEFAULT_CLIENT_SETTINGS,
++      boringSidebarEnabled: false,
++      sidebarWorkingShelfEnabled: true,
++    });
++
++    const alpha = project("alpha");
++    const beta = project("beta");
++    const routeThreadRef: ScopedThreadRef = {
++      environmentId: alpha.environmentId,
++      threadId: ThreadId.make("xtwork-leader-chief-1"),
++    };
++    const oldIdle = {
++      ...makeThreadFixture({
++        environmentId: alpha.environmentId,
++        projectId: alpha.id,
++        id: ThreadId.make("thr-old-idle"),
++        title: "Old idle thread",
++        latestUserMessageAt: "2026-01-01T00:01:00.000Z",
++      }),
++      latestRun: {
++        runId: RunId.make("run-old-done"),
++        status: "completed" as const,
++        requestedAt: "2026-01-01T00:01:00.000Z",
++        startedAt: "2026-01-01T00:01:00.000Z",
++        completedAt: "2026-01-01T00:01:30.000Z",
++        assistantMessageId: null,
++      },
++    };
++    const firstRunning = runningThreadShell({
++      projectId: alpha.id,
++      id: "thr-spawn-1",
++      title: "First spawned task",
++      updatedAt: "2026-01-01T00:05:00.000Z",
++    });
++
++    vi.mocked(useNowMinute).mockReturnValue("2026-01-01T00:05");
++    vi.mocked(useProjects).mockReturnValue([alpha, beta]);
++    vi.mocked(useQuietThreadShells).mockReturnValue([oldIdle, firstRunning]);
++    vi.mocked(useDelegatedUnderParent).mockReturnValue(new Set());
++    vi.mocked(useServerConfigs).mockReturnValue(
++      new Map([
++        [
++          alpha.environmentId,
++          {
++            scratchWorkspaceRoot: null,
++            shellThreadFamilies: false,
++          } as unknown as EnvironmentServerConfig,
++        ],
++      ]),
++    );
++    vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef: routeThreadRef });
++    vi.mocked(useHandleNewThread).mockReturnValue({
++      activeDraftThread: null,
++      activeThread: null,
++      defaultProjectRef: { environmentId: alpha.environmentId, projectId: alpha.id },
++      defaultProjectFallbackReady: true,
++      handleNewThread: vi.fn().mockResolvedValue(null),
++      routeDraftId: null,
++      routeThreadRef,
++    });
++
++    const tree = () => (
++      <div>
++        <input data-testid="chief-composer" aria-label="Chief composer" />
++        <SidebarProvider>
++          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
++        </SidebarProvider>
++      </div>
++    );
++
++    await using screen = await render(tree());
++    const composer = screen.getByTestId("chief-composer").element() as HTMLInputElement;
++    composer.focus();
++    const workingToggle = screen.getByTestId("sidebar-working-shelf-toggle");
++
++    await expect.element(workingToggle).toHaveAttribute("aria-expanded", "true");
++    await expect.element(screen.getByText("First spawned task").first()).toBeVisible();
++
++    await userEvent.click(workingToggle);
++    await expect.element(workingToggle).toHaveAttribute("aria-expanded", "false");
++    expect(screen.getByText("First spawned task").query()).toBeNull();
++
++    composer.focus();
++    const firstUpdated = runningThreadShell({
++      projectId: alpha.id,
++      id: "thr-spawn-1",
++      title: "First spawned task updated",
++      status: "waiting",
++      updatedAt: "2026-01-01T00:05:30.000Z",
++    });
++    vi.mocked(useQuietThreadShells).mockReturnValue([oldIdle, firstUpdated]);
++    await screen.rerender(tree());
++    await expect.element(workingToggle).toHaveAttribute("aria-expanded", "false");
++    expect(screen.getByText("First spawned task updated").query()).toBeNull();
++
++    const oldReflow = runningThreadShell({
++      projectId: alpha.id,
++      id: "thr-old-idle",
++      title: "Old idle thread",
++      updatedAt: "2026-01-01T00:05:45.000Z",
++    });
++    vi.mocked(useQuietThreadShells).mockReturnValue([oldReflow, firstUpdated]);
++    await screen.rerender(tree());
++    await expect.element(workingToggle).toHaveAttribute("aria-expanded", "false");
++
++    await act(() => {
++      useUiStateStore.getState().setSidebarProjectScopeKeys([`project:${beta.environmentId}:${beta.id}`]);
++    });
++    await act(() => {
++      useUiStateStore.getState().setSidebarProjectScopeKeys([]);
++    });
++    await expect.element(workingToggle).toHaveAttribute("aria-expanded", "false");
++
++    const secondUnstarted = makeThreadFixture({
++      environmentId: alpha.environmentId,
++      projectId: alpha.id,
++      id: ThreadId.make("thr-spawn-2"),
++      title: "Second spawned task",
++      latestUserMessageAt: "2026-01-01T00:06:00.000Z",
++    });
++    vi.mocked(useQuietThreadShells).mockReturnValue([oldReflow, firstUpdated, secondUnstarted]);
++    await screen.rerender(tree());
++
++    const secondRunning = runningThreadShell({
++      projectId: alpha.id,
++      id: "thr-spawn-2",
++      title: "Second spawned task",
++      updatedAt: "2026-01-01T00:06:01.000Z",
++    });
++    vi.mocked(useQuietThreadShells).mockReturnValue([oldReflow, firstUpdated, secondRunning]);
++    await screen.rerender(tree());
++
++    await expect.element(workingToggle).toHaveAttribute("aria-expanded", "true");
++    await expect.element(screen.getByText("Second spawned task").first()).toBeVisible();
++    expect(document.activeElement).toBe(composer);
++
++    await userEvent.click(workingToggle);
++    await expect.element(workingToggle).toHaveAttribute("aria-expanded", "false");
++
++    const delegatedRunning = runningThreadShell({
++      projectId: alpha.id,
++      id: "thr-delegated-hidden",
++      title: "Delegated hidden task",
++      updatedAt: "2026-01-01T00:06:30.000Z",
++    });
++    vi.mocked(useDelegatedUnderParent).mockReturnValue(
++      new Set([threadKey({ environmentId: alpha.environmentId, threadId: delegatedRunning.id })]),
++    );
++    vi.mocked(useQuietThreadShells).mockReturnValue([
++      oldReflow,
++      firstUpdated,
++      secondRunning,
++      delegatedRunning,
++    ]);
++    await screen.rerender(tree());
++    await expect.element(workingToggle).toHaveAttribute("aria-expanded", "false");
++    expect(screen.getByText("Delegated hidden task").query()).toBeNull();
++
++    const secondSettled = runningThreadShell({
++      projectId: alpha.id,
++      id: "thr-spawn-2",
++      title: "Second spawned task",
++      updatedAt: "2026-01-01T00:07:00.000Z",
++      settledOverride: "settled",
++      active: false,
++    });
++    vi.mocked(useQuietThreadShells).mockReturnValue([oldReflow, firstUpdated, secondSettled]);
++    await screen.rerender(tree());
++
++    await expect.element(workingToggle).toHaveAttribute("aria-expanded", "false");
++    const settledToggle = screen.getByTestId("sidebar-settled-shelf-toggle");
++    await expect.element(settledToggle).toHaveAttribute("aria-expanded", "false");
++    expect(settledToggle.element().textContent ?? "").toContain("1");
++    expect(screen.getByText("Second spawned task").query()).toBeNull();
++    await userEvent.click(settledToggle);
++    await expect.element(screen.getByText("Second spawned task").first()).toBeVisible();
++
++    __setClientSettingsForTests({
++      ...DEFAULT_CLIENT_SETTINGS,
++      boringSidebarEnabled: false,
++      sidebarWorkingShelfEnabled: false,
++    });
++    await screen.rerender(tree());
++    await expect
++      .element(screen.getByTestId("sidebar-working-shelf-toggle"))
++      .not.toBeInTheDocument();
++    await expect.element(screen.getByText("First spawned task updated").first()).toBeVisible();
++  });
++});
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 6f7bbf63..bf7b43b8 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -301,6 +301,13 @@ import {
+   SidebarSectionHeader,
+   SidebarSectionPlaceholder,
+ } from "./sidebar/SidebarListMarkers";
++import {
++  advanceWorkingShelfRevealState,
++  applyManualWorkingShelfToggle,
++  createInitialWorkingShelfRevealState,
++  useWorkingShelfShellSyncTokens,
++  type WorkingShelfRevealState,
++} from "./sidebar/workingShelfAutoReveal";
+ 
+ function sameSidebarProviderEntries(
+   left: ReadonlyMap<string, SidebarProviderEntry>,
+@@ -457,6 +464,7 @@ function useSidebarThreads(input: {
+   readonly expandedDispatchedProjects: ReadonlySet<string>;
+   readonly activeRouteThreadId: string | null;
+   readonly primaryDesktopEnvironmentId: EnvironmentId | null;
++  readonly isSearchingThreads: boolean;
+ }) {
+   const {
+     projectScopeKey,
+@@ -473,6 +481,7 @@ function useSidebarThreads(input: {
+     expandedDispatchedProjects,
+     activeRouteThreadId,
+     primaryDesktopEnvironmentId,
++    isSearchingThreads,
+   } = input;
+   // Folders already separate the work, so boring mode has no Working shelf.
+   const workingShelfEnabled =
+@@ -494,11 +503,12 @@ function useSidebarThreads(input: {
+     false,
+     Schema.Boolean,
+   );
+-  const [workingShelfExpanded, setWorkingShelfExpanded] = useLocalStorage(
++  const [storedWorkingShelfExpanded, setStoredWorkingShelfExpanded] = useLocalStorage(
+     WORKING_SHELF_EXPANDED_KEY,
+-    false,
++    true,
+     Schema.Boolean,
+   );
++  const workingShelfShellSyncTokens = useWorkingShelfShellSyncTokens();
+   // Shared with the old per-project sidebar, so folders keep their open state.
+   const projectExpandedById = useUiStateStore((store) => store.projectExpandedById);
+   const setProjectExpanded = useUiStateStore((store) => store.setProjectExpanded);
+@@ -526,6 +536,30 @@ function useSidebarThreads(input: {
+ 
+   const { pinnedThreads, activeThreads, workingThreads, snoozedThreads, settledThreads } =
+     partition;
++  const [workingShelfRevealState, setWorkingShelfRevealState] = useState<WorkingShelfRevealState>(
++    () =>
++      createInitialWorkingShelfRevealState({
++        threads,
++        storedExpanded: storedWorkingShelfExpanded,
++        connectedEnvironmentIds,
++        shellSyncTokens: workingShelfShellSyncTokens,
++      }),
++  );
++  const nextWorkingShelfRevealState = advanceWorkingShelfRevealState(workingShelfRevealState, {
++    threads,
++    workingThreads,
++    workingShelfEnabled,
++    storedExpanded: storedWorkingShelfExpanded,
++    isSearching: isSearchingThreads,
++    routeRowThreadKey,
++    connectedEnvironmentIds,
++    shellSyncTokens: workingShelfShellSyncTokens,
++  });
++  if (nextWorkingShelfRevealState !== workingShelfRevealState) {
++    setWorkingShelfRevealState(nextWorkingShelfRevealState);
++  }
++  const workingShelfExpanded =
++    storedWorkingShelfExpanded || nextWorkingShelfRevealState.autoExpanded;
+   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
+   const olderSettledShelf = useOlderSettledShelf({
+     scopes: olderSettledScopes([...serverConfigs.keys()], scopedProjectKeys),
+@@ -662,7 +696,13 @@ function useSidebarThreads(input: {
+     snoozedShelfExpanded,
+     toggleSnoozedShelf: () => setSnoozedShelfExpanded((value) => !value),
+     workingShelfExpanded,
+-    toggleWorkingShelf: () => setWorkingShelfExpanded((value) => !value),
++    toggleWorkingShelf: () => {
++      const nextExpanded = !workingShelfExpanded;
++      setStoredWorkingShelfExpanded(nextExpanded);
++      setWorkingShelfRevealState((current) =>
++        applyManualWorkingShelfToggle(current, nextExpanded, threads),
++      );
++    },
+     projectFolders,
+     visibleActiveThreads,
+     flatDispatchedPlan,
+@@ -1474,6 +1514,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+         : null,
+     primaryDesktopEnvironmentId:
+       typeof window !== "undefined" && Boolean(window.desktopBridge) ? primaryEnvironmentId : null,
++    isSearchingThreads,
+   });
+ 
+   const hiddenDispatchedKeySignature = hiddenDispatchedThreadKeys.join("\0");

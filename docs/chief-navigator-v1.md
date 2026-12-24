@@ -173,6 +173,7 @@
   - 侧栏行渲染柔和的派发来源图标及悬停提示（展示派发总主管与执行领航员名称、只读标识）。
   - 单项目下超过 3 条派发工作线程时按实际隐藏条数（`totalDispatched - visibleDispatched`）折叠，在平铺模式与文件夹模式下将同一份折叠后可见列表同时用于渲染与 Shift 范围选择/批量删除（并自动清理被折叠线程的幽灵选中），且仅在 `hiddenCount > 0` 或折叠后确实可隐藏线程时显示切换按钮（绝不出现 `+0 更多派发对话`）。
   - 侧栏右键菜单与对话顶部菜单（`useThreadActionMenu.ts`）统一通过 `canPromoteThreadToNavigator` 门控：工作线程目录尚未加载完成前（`!workTasksLoaded`）、已识别派发工作线程或非本机主环境线程均隐藏“转为领航员”。
+  - 运行中分组可见性（`overlay/files/apps/web/src/components/sidebar/workingShelfAutoReveal.ts` + `overlay/patches/097-sidebar-working-shelf-auto-reveal.patch`）：新配置下 `t3code:sidebar:working-expanded` 默认展开（`true`），总主管通过 `navigator__dispatch_work`、`mcp__t3-code__create_threads` 或 `t3_thread_launch` 新开顶层运行中对话时标题立即可见，且留在当前对话不抢焦点；手动折叠后仅保留路由当前行，并在同一任务流式更新、旧任务状态回流、重排、搜索/项目范围切换与断线重连时保持折叠；仅当工作区活跃且出现真正不同的新顶层运行中对话（含先建线程再启动的两步路径）时临时一次露出，转入已收尾或关闭运行中分组/委派隐藏均严格遵守现有分区与权限。
 
 ### 7.3 内联工作卡片（Spatial Tile）、引用回复与远端隔离
 - `LeaderWorkCardsContext.tsx`（挂载于 `ChatView.tsx`）：仅在桌面端本机主环境的领航员/总主管服务端对话激活 SSE 订阅，并在切换对话或卸载时通过 `clearReplyQuoteForRouteExit` 释放流并标记自动路由清理（与用户主动 `×`/Esc 取消及切换新引用严格区分）。
