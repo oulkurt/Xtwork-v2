@@ -223,6 +223,10 @@ export function XtworkOnboardingScreen({
   const [connectInitialStep, setConnectInitialStep] = useState<"choose" | "company" | "personal">(
     "choose",
   );
+  const [connectPlushVisible, setConnectPlushVisible] = useState(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return true;
+    return window.matchMedia("(min-width: 960px), (min-height: 760px)").matches;
+  });
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [selectionPrompted, setSelectionPrompted] = useState(false);
   const [windowFullscreen, setWindowFullscreen] = useState(() => {
@@ -255,6 +259,15 @@ export function XtworkOnboardingScreen({
     return () => {
       mountedRef.current = false;
     };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia("(min-width: 960px), (min-height: 760px)");
+    const sync = () => setConnectPlushVisible(media.matches);
+    sync();
+    media.addEventListener?.("change", sync);
+    return () => media.removeEventListener?.("change", sync);
   }, []);
 
   useEffect(() => {
@@ -775,6 +788,7 @@ export function XtworkOnboardingScreen({
   const showSelectionRequiredHint =
     resolvedModels.modelSelectionRequired && selectionPrompted;
   const hasClaimError = invitationClaim.state.phase === "error";
+  const connectShowsPlush = mode === "initial" && connectPlushVisible;
   const hasFeedback =
     Boolean(submitting && submittingLabel) ||
     Boolean(statusNotice) ||
@@ -1317,7 +1331,13 @@ export function XtworkOnboardingScreen({
           >
             <XtworkBluePlush
               quiet={plushQuiet}
-              gazePaused={connectOpen || modelMenuOpen || submitting || claimingInvitation}
+              gazePaused={
+                (connectOpen && !connectShowsPlush) ||
+                modelMenuOpen ||
+                submitting ||
+                claimingInvitation
+              }
+              gazeLayoutKey={connectOpen && connectShowsPlush ? "connect" : "stage"}
             />
           </div>
         </section>
@@ -1381,6 +1401,7 @@ export function XtworkOnboardingScreen({
         channelsLoading={modelStore.loading}
         channelsLoadError={modelStore.loadError}
         stageMode={mode}
+        allowPlushGaze={connectShowsPlush}
         preferComposerFocusOnCancel={prompt.trim().length > 0}
         providerEntries={providerEntries}
         selectedModelKey={resolvedModels.selectedOption?.key ?? null}

@@ -2780,8 +2780,18 @@ it("configures personal API channels in place on the welcome screen, preserves d
         }
         return jsonResponse(channelsState);
       }
+      if (url.endsWith("/api/xtwork/channels/test") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        if (typeof body.baseUrl === "string" && body.baseUrl.startsWith("http://")) {
+          return jsonResponse({ error: "仅允许使用 HTTPS 接口地址。" }, 400);
+        }
+        return jsonResponse({ success: true, message: "连接测试成功" });
+      }
       if (url.endsWith("/api/xtwork/channels/create") && init?.method === "POST") {
         const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        if (typeof body.baseUrl === "string" && body.baseUrl.startsWith("http://")) {
+          return jsonResponse({ error: "仅允许使用 HTTPS 接口地址。" }, 400);
+        }
         createChannelBodies.push(body);
         if (failCreateOnce) {
           failCreateOnce = false;
@@ -2909,6 +2919,20 @@ it("configures personal API channels in place on the welcome screen, preserves d
   await page.getByTestId("onboarding-choose-api-btn").click();
   await page.getByLabelText("渠道名称").fill("我的 DeepSeek");
   await page.getByLabelText("API Key").fill("sk-ds-real-123");
+  await page.getByTestId("onboarding-channel-advanced-btn").click();
+  await page.getByLabelText("接口地址").fill("http://insecure.example.com/v1");
+  await page.getByRole("button", { name: "测试连接" }).click();
+  await expect.element(page.getByText("仅允许使用 HTTPS 接口地址。")).toBeVisible();
+  await page.getByTestId("onboarding-save-channel-btn").click();
+  await expect
+    .poll(
+      () =>
+        Array.from(document.querySelectorAll('[role="alert"]')).filter((node) =>
+          (node.textContent ?? "").includes("仅允许使用 HTTPS 接口地址。"),
+        ).length,
+    )
+    .toBe(1);
+  await page.getByLabelText("接口地址").fill("https://api.deepseek.com/v1");
   await page.getByTestId("onboarding-save-channel-btn").click();
   await expect.element(page.getByText("API Key 无效，请检查后重试。")).toBeVisible();
   await expect.element(page.getByLabelText("渠道名称")).toHaveValue("我的 DeepSeek");
@@ -3438,6 +3462,27 @@ it("tracks pointer gaze on shared plush eyes layer, settles to idle, and recente
   moveMouse(1200, 120);
   await expect.poll(() => eyesLayer!.style.transform).toContain("translate3d(");
   await page.getByTestId("chief-onboarding-connect-btn").click();
-  await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+  const connectDialog = page.getByTestId("onboarding-connect-dialog");
+  await expect.element(connectDialog).toBeVisible();
+  const backdrop = document.querySelector(
+    '[data-slot="dialog-backdrop"][data-stage-mode="initial"]',
+  ) as HTMLElement | null;
+  expect(backdrop).not.toBeNull();
+  const backdropStyle = window.getComputedStyle(backdrop!);
+  expect(backdropStyle.backdropFilter).toBe("none");
+  expect(backdropStyle.backgroundColor).toBe("rgba(0, 0, 0, 0)");
+
+  connectDialog.element().dispatchEvent(
+    new PointerEvent("pointermove", {
+      pointerType: "mouse",
+      clientX: 1180,
+      clientY: 360,
+      bubbles: true,
+    }),
+  );
+  await expect.poll(() => eyesLayer!.style.transform).toContain("translate3d(");
+
+  await page.viewport(800, 640);
   await expect.poll(() => eyesLayer!.style.transform).toBe("");
+  await page.viewport(1280, 900);
 });

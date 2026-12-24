@@ -119,6 +119,7 @@ export interface XtworkOnboardingConnectDialogProps {
   readonly channelsLoading: boolean;
   readonly channelsLoadError: string | null;
   readonly stageMode?: "initial" | "reopened" | undefined;
+  readonly allowPlushGaze?: boolean | undefined;
   readonly preferComposerFocusOnCancel?: boolean | undefined;
   readonly providerEntries?: ReadonlyArray<ProviderInstanceEntry> | undefined;
   readonly selectedModelKey?: string | null | undefined;
@@ -146,6 +147,7 @@ export function XtworkOnboardingConnectDialog({
   channelsLoading,
   channelsLoadError,
   stageMode = "initial",
+  allowPlushGaze = false,
   preferComposerFocusOnCancel = false,
   providerEntries = EMPTY_PROVIDER_ENTRIES,
   selectedModelKey = null,
@@ -518,6 +520,7 @@ export function XtworkOnboardingConnectDialog({
         data-testid="onboarding-connect-dialog"
         data-slot="dialog-popup"
         data-stage-mode={stageMode}
+        data-allow-plush-gaze={allowPlushGaze ? "true" : undefined}
         className={cn(
           DIALOG_POPUP_CLASS,
           "row-start-2 flex flex-col overflow-hidden text-popover-foreground xt-onb-connect-popup",
@@ -992,10 +995,19 @@ export function XtworkOnboardingConnectDialog({
   return (
     <Dialog open={open} onOpenChange={handleDialogOpenChange}>
       <DialogPortal>
-        <DialogBackdrop
-          data-stage-mode={stageMode}
-          className="xt-onb-connect-backdrop"
-        />
+        {stageMode === "initial" ? (
+          <DialogPrimitive.Backdrop
+            forceRender
+            data-slot="dialog-backdrop"
+            data-stage-mode={stageMode}
+            className="xt-onb-connect-backdrop fixed inset-0 z-50 bg-transparent backdrop-blur-none"
+          />
+        ) : (
+          <DialogBackdrop
+            data-stage-mode={stageMode}
+            className="xt-onb-connect-backdrop"
+          />
+        )}
         <DialogViewport
           data-stage-mode={stageMode}
           className="xt-onb-connect-viewport"

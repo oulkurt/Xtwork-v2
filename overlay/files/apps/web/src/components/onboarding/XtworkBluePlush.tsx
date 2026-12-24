@@ -66,15 +66,18 @@ function isPointerInsideExternalOverlay(target: EventTarget | null, root: HTMLEl
   const overlay = target.closest(
     '[role="dialog"]:not([data-ending-style]), [role="alertdialog"]:not([data-ending-style]), [role="menu"]:not([data-ending-style]), [role="listbox"]:not([data-ending-style])',
   );
-  return overlay !== null && !overlay.contains(root);
+  if (overlay === null || overlay.contains(root)) return false;
+  return overlay.getAttribute("data-allow-plush-gaze") !== "true";
 }
 
 export function XtworkBluePlush({
   quiet,
   gazePaused = false,
+  gazeLayoutKey,
 }: {
   readonly quiet: boolean;
   readonly gazePaused?: boolean | undefined;
+  readonly gazeLayoutKey?: string | undefined;
 }) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const characterRef = useRef<HTMLDivElement | null>(null);
@@ -83,6 +86,7 @@ export function XtworkBluePlush({
   const quietRef = useRef(quiet);
   const gazePausedRef = useRef(gazePaused);
   const recenterGazeRef = useRef<((instant?: boolean) => void) | null>(null);
+  const invalidateRectRef = useRef<(() => void) | null>(null);
   const startedRef = useRef(false);
   const settledRef = useRef(false);
   const [assetsReady, setAssetsReady] = useState(false);
@@ -96,6 +100,10 @@ export function XtworkBluePlush({
       recenterGazeRef.current?.(false);
     }
   }, [gazePaused]);
+
+  useEffect(() => {
+    invalidateRectRef.current?.();
+  }, [gazeLayoutKey]);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof document === "undefined") return;
@@ -228,6 +236,7 @@ export function XtworkBluePlush({
     const invalidateRect = () => {
       cachedRect = null;
     };
+    invalidateRectRef.current = invalidateRect;
 
     const onPointerMove = (event: PointerEvent) => {
       if (reducedMotion || document.hidden) return;
@@ -294,6 +303,7 @@ export function XtworkBluePlush({
 
     return () => {
       recenterGazeRef.current = null;
+      invalidateRectRef.current = null;
       stopLoop();
       resizeObserver?.disconnect();
       window.removeEventListener("pointermove", onPointerMove);

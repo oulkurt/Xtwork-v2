@@ -287,6 +287,7 @@ export function useChannelFormController(options: {
     if (!draft || fetching) return;
     const epoch = requestEpochRef.current;
     setFetching(true);
+    setTestResult(null);
     setError(null);
     try {
       const res = await channelsApi<{
@@ -354,6 +355,7 @@ export function useChannelFormController(options: {
     const epoch = requestEpochRef.current;
     savingRef.current = true;
     setSaving(true);
+    setTestResult(null);
     setError(null);
     try {
       const payload = {
@@ -661,7 +663,8 @@ export function XtworkChannelFormFields({
         </div>
       )}
 
-      {testResult ? (
+      {testResult &&
+      !(error && !testResult.success && testResult.message.trim() === error.trim()) ? (
         <div
           role={testResult.success ? "status" : "alert"}
           className={`xtwork-panel-enter-fade rounded-lg px-3 py-2 text-xs wrap-anywhere ${
