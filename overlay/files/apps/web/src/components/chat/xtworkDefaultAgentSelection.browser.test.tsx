@@ -932,4 +932,86 @@ it("records implicit ready provider for an unbound null-provider draft on text o
   );
   await expect.element(readinessBar, { timeout: 2500 }).toBeVisible();
   expect(page.getByRole("button", { name: /Full access|完全访问/ }).query()).toBeNull();
+
+  const codexId = ProviderInstanceId.make("codex");
+  const codexReady: ServerProvider = {
+    instanceId: codexId,
+    driver: ProviderDriverKind.make("codex"),
+    displayName: "Codex",
+    enabled: true,
+    installed: true,
+    version: "1.0.0",
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-03-17T19:12:28.000Z",
+    availability: "available",
+    supportedRuntimeModes: ["approval-required", "auto", "full-access"],
+    models: [{ slug: "gpt-5.4", name: "GPT-5.4", isCustom: false, capabilities: null }],
+    slashCommands: [],
+    skills: [],
+  };
+  const codexDisabled: ServerProvider = {
+    ...codexReady,
+    enabled: false,
+    status: "disabled",
+  };
+  const transientBlankDraftId = DraftId.make("draft-transient-warning-no-stick");
+  useComposerDraftStore
+    .getState()
+    .setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), transientBlankDraftId, {
+      threadId: ThreadId.make("thread-transient-warning-no-stick"),
+    });
+  useComposerDraftStore.getState().setModelSelection(
+    transientBlankDraftId,
+    { instanceId: codexId, model: "gpt-5.4" },
+    { replaceOptions: true },
+  );
+  await act(async () => {
+    await emitLiveServerConfig(
+      [codexDisabled, claudeUnauthWarning, builtInReady],
+      {
+        [codexId]: {
+          driver: ProviderDriverKind.make("codex"),
+          displayName: "Codex",
+          enabled: false,
+        },
+        [claudeId]: {
+          driver: ProviderDriverKind.make("claudeAgent"),
+          displayName: "Claude Code",
+          enabled: true,
+        },
+      },
+      projectOverrides,
+    );
+    await router.navigate({
+      to: "/draft/$draftId",
+      params: { draftId: transientBlankDraftId },
+    });
+  });
+  expect(
+    useComposerDraftStore.getState().getComposerDraft(transientBlankDraftId)?.activeProvider,
+  ).toBe(codexId);
+
+  await act(async () => {
+    await emitLiveServerConfig(
+      [codexReady, claudeUnauthWarning, builtInReady],
+      {
+        [codexId]: {
+          driver: ProviderDriverKind.make("codex"),
+          displayName: "Codex",
+          enabled: true,
+        },
+        [claudeId]: {
+          driver: ProviderDriverKind.make("claudeAgent"),
+          displayName: "Claude Code",
+          enabled: true,
+        },
+      },
+      projectOverrides,
+    );
+  });
+  expect(
+    useComposerDraftStore.getState().getComposerDraft(transientBlankDraftId)?.activeProvider,
+  ).toBe(codexId);
+  await expect.element(readinessBar, { timeout: 2500 }).not.toBeInTheDocument();
 });

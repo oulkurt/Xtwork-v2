@@ -304,7 +304,7 @@ index aed55e23..f011b9f9 100644
      selectedProviderEntry,
      requestedInstanceId,
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
-index cfb24ef8..99b5b949 100644
+index cfb24ef8..06036453 100644
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx
 @@ -243,6 +243,8 @@ import {
@@ -406,7 +406,7 @@ index cfb24ef8..99b5b949 100644
    const threadProvider =
      activeThread?.modelSelection.instanceId ??
      activeProjectDefaultModelSelection?.instanceId ??
-@@ -1445,20 +1453,76 @@ export default function ChatView(props: ChatViewProps) {
+@@ -1445,20 +1453,75 @@ export default function ChatView(props: ChatViewProps) {
      activeProject?.id ?? null,
    );
    const activeThreadModelInstanceId = activeThread?.modelSelection.instanceId;
@@ -446,10 +446,9 @@ index cfb24ef8..99b5b949 100644
 +      composerDraftModelState.recoveredTargetInstanceId === null &&
 +      selectedProviderEntry !== undefined &&
 +      composerDraftModelState.activeProvider !== selectedProviderEntry.instanceId &&
-+      (composerDraftModelState.activeProvider === null
-+        ? composerDraftModelState.hasUserContent ||
-+          isProviderInstancePickerReady(selectedProviderEntry)
-+        : !composerDraftModelState.hasUserContent);
++      (composerDraftModelState.hasUserContent
++        ? composerDraftModelState.activeProvider === null
++        : isProviderInstancePickerReady(selectedProviderEntry));
 +    if (!shouldSyncImplicitProvider) {
 +      return;
 +    }
@@ -494,7 +493,7 @@ index cfb24ef8..99b5b949 100644
    const configuredDefaultRuntimeMode = resolveProjectSettings(
      settings,
      activeThread?.projectId ?? null,
-@@ -1526,11 +1590,12 @@ export default function ChatView(props: ChatViewProps) {
+@@ -1526,11 +1589,12 @@ export default function ChatView(props: ChatViewProps) {
      resolveDefaultRuntimeModeForAgent({
        configuredDefault: configuredDefaultRuntimeMode,
        instanceId:
@@ -1745,7 +1744,7 @@ index 2e781a93..ee12ea86 100644
    if (selection) store.setModelSelection(draftId, selection, { replaceOptions: true });
  }
 diff --git a/apps/web/src/providerInstances.test.ts b/apps/web/src/providerInstances.test.ts
-index 891f3312..bf8d382b 100644
+index 891f3312..000fb1cd 100644
 --- a/apps/web/src/providerInstances.test.ts
 +++ b/apps/web/src/providerInstances.test.ts
 @@ -1,11 +1,16 @@
@@ -1813,7 +1812,7 @@ index 891f3312..bf8d382b 100644
      checkedAt: "2026-01-01T00:00:00.000Z",
      models: input.models ?? [],
      slashCommands: [],
-@@ -361,6 +375,307 @@ describe("resolveSelectableProviderInstance", () => {
+@@ -361,6 +375,352 @@ describe("resolveSelectableProviderInstance", () => {
      expect(resolveSelectableProviderInstance(providers, unavailable)).toBeUndefined();
      expect(resolveSelectableProviderInstance(providers, unknown)).toBeUndefined();
    });
@@ -2117,12 +2116,57 @@ index 891f3312..bf8d382b 100644
 +      instanceId: ProviderInstanceId.make("claudeAgent"),
 +      model: "claude-sonnet-4-6",
 +    });
++
++    const onlyWarningFallbackProviders = [
++      provider({
++        provider: ProviderDriverKind.make("codex"),
++        instanceId: "codex",
++        enabled: false,
++        installed: true,
++        status: "disabled",
++        models: [model("gpt-5.4")],
++      }),
++      provider({
++        provider: ProviderDriverKind.make("claudeAgent"),
++        instanceId: "claudeAgent",
++        enabled: true,
++        installed: true,
++        status: "warning",
++        models: [model("claude-sonnet-4-6")],
++      }),
++    ];
++    expect(
++      resolveAutoSeededDraftModelSelection({
++        providers: onlyWarningFallbackProviders,
++        settings: {
++          ...settings,
++          providerInstances: {
++            ...settings.providerInstances,
++            [ProviderInstanceId.make("codex")]: {
++              driver: ProviderDriverKind.make("codex"),
++              enabled: false,
++            },
++            [ProviderInstanceId.make("claudeAgent")]: {
++              driver: ProviderDriverKind.make("claudeAgent"),
++              enabled: true,
++            },
++          },
++        },
++        projectId: null,
++        preferredSelection: {
++          instanceId: ProviderInstanceId.make("codex"),
++          model: "gpt-5.4",
++        },
++        stickyActiveProvider: ProviderInstanceId.make("codex"),
++        stickyModelSelectionByProvider: {},
++      }),
++    ).toBeNull();
 +  });
  });
  
  describe("getDefaultProviderInstanceModel", () => {
 diff --git a/apps/web/src/providerInstances.ts b/apps/web/src/providerInstances.ts
-index fa4cd69a..d5741120 100644
+index fa4cd69a..6025c7c4 100644
 --- a/apps/web/src/providerInstances.ts
 +++ b/apps/web/src/providerInstances.ts
 @@ -2,6 +2,7 @@ import { pipe } from "effect/Function";
@@ -2192,7 +2236,7 @@ index fa4cd69a..d5741120 100644
    );
  }
  
-@@ -257,12 +285,60 @@ export function resolveProjectDefaultProviderModelSelection(
+@@ -257,12 +285,66 @@ export function resolveProjectDefaultProviderModelSelection(
    projectId: ProjectId | null,
  ): ModelSelection | null {
    const entries = providerInstanceEntriesFor(providers, settings, projectId);
@@ -2239,9 +2283,15 @@ index fa4cd69a..d5741120 100644
 +  } else if (isSelectable(input.stickyActiveProvider)) {
 +    return null;
 +  }
-+  const fallbackEntry = resolveSelectableProviderInstanceEntry(entries, undefined);
++  const fallbackEntry =
++    entries.find(
++      (entry) =>
++        isBuiltInAssistantEntry(entry) &&
++        isSelectableProviderInstanceEntry(entry) &&
++        entry.status !== "error",
++    ) ?? entries.find(isProviderInstancePickerReady);
 +  if (!fallbackEntry) {
-+    return input.preferredSelection;
++    return null;
 +  }
 +  const stickyFallback = input.stickyModelSelectionByProvider[fallbackEntry.instanceId];
 +  if (
