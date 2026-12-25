@@ -18,13 +18,14 @@ import {
 import { brand, build, lock, overlay, readJson, root, run, t3 } from "./project.mjs";
 import {
   WINDOWS_BUILD_EVIDENCE_FILENAME,
+  buildSingleTargetR2UploadPlan,
+  executeR2UploadPlan,
   inspectMacosAppBundle,
   inspectWindowsReleaseArtifacts,
   parseReleaseBuildOptions,
   renderWindowsInstallerEntryNsh,
   stageReleaseBundle,
   validateReleasePreflight,
-  verifyEd25519UpdateManifest,
 } from "./release-verification.mjs";
 
 const target = parseDesktopTargetArg(process.argv.slice(2), process.platform, process.arch);
@@ -57,7 +58,9 @@ const upload = buildOptions.upload;
 const skipDmg = buildOptions.skipDmg;
 const skipInstaller = buildOptions.skipInstaller;
 const publicKey = buildOptions.updatePublicKey;
+const updaterPrivateKey = buildOptions.updatePrivateKey;
 const preflight = validateReleasePreflight({ target, brand, options: buildOptions, env: process.env });
+delete process.env.MYGO_UPDATER_PRIVATE_KEY;
 for (const warning of preflight.warnings) {
   console.warn(`[desktop-build] ${warning}`);
 }
@@ -322,7 +325,7 @@ if (isWindows) {
     ...(buildOptions.winTimestampUrl ? { timestampUrl: buildOptions.winTimestampUrl } : {}),
   };
 }
-if (publicKey) config.updates = { url: brand.updateUrl, publicKey, deltas: 0 };
+if (publicKey) config.updates = { url: brand.updateUrl, publicKey, deltas: buildOptions.updateDeltas };
 writeFileSync(join(desktop, "mygo.json"), `${JSON.stringify(config, null, 2)}\n`);
 
 const dist = join(build, "desktop-dist");
@@ -331,7 +334,11 @@ const flags = ["build", "-platform", `${target.goos}/${target.goarch}`, "-o", di
 if (isMac && skipDmg) flags.push("-skip-dmg");
 if (isWindows && (skipInstaller || skipDmg)) flags.push("-skip-installer");
 if (isMac && buildOptions.macSignIdentity) flags.push("-sign", buildOptions.macSignIdentity);
-run("go", ["run", `github.com/egoist/mygo/cmd/mygo@${lock.mygo}`, ...flags], { cwd: desktop });
+const mygoBuildEnv = { ...process.env };
+if (publicKey && updaterPrivateKey) {
+  mygoBuildEnv.MYGO_UPDATER_PRIVATE_KEY = updaterPrivateKey;
+}
+run("go", ["run", `github.com/egoist/mygo/cmd/mygo@${lock.mygo}`, ...flags], { cwd: desktop, env: mygoBuildEnv });
 let appResources = release;
 let desktopExe = join(release, isWindows ? `${brand.displayName}.exe` : brand.slug);
 if (isMac) {
@@ -600,37 +607,30 @@ if (buildOptions.stageDir) {
 }
 
 if (upload) {
-  const manifestName = `update-${target.mygoReleaseDir}.json`;
-  const archiveName = `${brand.slug}-${brand.version}-${target.mygoReleaseDir}.tar.gz`;
-  const updateVerification = verifyEd25519UpdateManifest({
-    manifestPath: join(release, manifestName),
-    archivePath: join(release, archiveName),
+  if (isWindows && process.platform !== "win32") {
+    if (!buildOptions.allowUnsignedWindowsCrossUpload) {
+      throw new Error(
+        "Refusing to upload Windows update artifacts from a non-Windows host without live Authenticode verification (pass --allow-unsigned-windows-cross-upload to override)",
+      );
+    }
+    console.warn(
+      "[desktop-build] WARNING: Uploading Windows update artifacts from a non-Windows host without live Authenticode verification (--allow-unsigned-windows-cross-upload)",
+    );
+  }
+  const uploadPlan = buildSingleTargetR2UploadPlan({
+    releaseDir: release,
+    target,
+    brand,
     publicKeyBase64: publicKey,
-    expectedVersion: brand.version,
-    expectedUpdateUrl: brand.updateUrl,
-    expectedTarget: target.mygoReleaseDir,
-    expectedSlug: brand.slug,
   });
-  if (!updateVerification.ok) {
-    throw new Error(`Signed update verification failed:\n- ${updateVerification.errors.join("\n- ")}`);
+  if (!uploadPlan.ok) {
+    throw new Error(`Signed update verification failed:\n- ${uploadPlan.errors.join("\n- ")}`);
   }
-  const endpoint = `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`;
-  const prefix = new URL(brand.updateUrl).pathname.slice(1);
-  const env = {
-    ...process.env,
-    AWS_ACCESS_KEY_ID: process.env.R2_ACCESS_KEY_ID,
-    AWS_SECRET_ACCESS_KEY: process.env.R2_SECRET_ACCESS_KEY,
-    AWS_REQUEST_CHECKSUM_CALCULATION: "when_required",
-  };
-  function put(file, cacheControl) {
-    run("aws", ["s3", "cp", join(release, file), `s3://${process.env.R2_BUCKET}/${prefix}/${file}`,
-      "--region", "auto", "--endpoint-url", endpoint, "--cache-control", cacheControl, "--only-show-errors"], { env });
-  }
-  put(archiveName, "public, max-age=31536000, immutable");
-  if (isMac && !skipDmg) put(`${brand.slug}-${brand.version}-${target.arch}.dmg`, "public, max-age=31536000, immutable");
-  if (isWindows && !skipInstaller && !skipDmg) {
-    put(`${brand.slug}-setup-${brand.version}-${target.goarch}.exe`, "public, max-age=31536000, immutable");
-  }
-  // The update becomes visible after the verified versioned artifacts are present.
-  put(manifestName, "no-store");
+  await executeR2UploadPlan(uploadPlan, {
+    bucket: process.env.R2_BUCKET,
+    accountId: process.env.R2_ACCOUNT_ID,
+    accessKeyId: process.env.R2_ACCESS_KEY_ID,
+    secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
+    allowRepublish: buildOptions.allowRepublish,
+  });
 }

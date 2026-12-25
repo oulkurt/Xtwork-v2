@@ -7,9 +7,12 @@ import { join } from "node:path";
 import test from "node:test";
 import { resolveDesktopTarget } from "./desktop-packaging.mjs";
 import {
+  DEFAULT_UPDATE_DELTAS,
   WINDOWS_BUILD_EVIDENCE_FILENAME,
   assertSafeEmptyStageDir,
+  buildSanitizedAwsEnv,
   compareOsVersions,
+  compareSemver,
   expectedPublicReleaseAssets,
   inspectWindowsReleaseArtifacts,
   isForbiddenPublicReleaseFile,
@@ -18,6 +21,7 @@ import {
   parseOtoolMachOInfo,
   parseReleaseBuildOptions,
   parseSecurityIdentities,
+  parseUpdateDeltasCount,
   parseWindowsAuthenticodeResult,
   renderWindowsInstallerEntryNsh,
   stageReleaseBundle,
@@ -849,4 +853,521 @@ test("Windows release preflight, Authenticode verification, and cross-host attes
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function createEd25519Keypair() {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pubDer = publicKey.export({ format: "der", type: "spki" });
+  return {
+    publicKeyBase64: pubDer.subarray(pubDer.length - 32).toString("base64"),
+    privateKey,
+  };
+}
+
+function signPayloadSha256(payload, privateKey) {
+  const digest = createHash("sha256").update(payload).digest();
+  return cryptoSign(null, digest, privateKey).toString("base64");
+}
+
+test("parseUpdateDeltasCount defaults to 3, supports 0..10 overrides, and rejects invalid XTWORK_UPDATE_DELTAS without fallback", () => {
+  assert.equal(DEFAULT_UPDATE_DELTAS, 3);
+  assert.equal(parseUpdateDeltasCount(undefined), 3);
+  assert.equal(parseUpdateDeltasCount(""), 3);
+  assert.equal(parseUpdateDeltasCount("   "), 3);
+  assert.equal(parseUpdateDeltasCount("0"), 0);
+  assert.equal(parseUpdateDeltasCount("3"), 3);
+  assert.equal(parseUpdateDeltasCount("10"), 10);
+
+  for (const invalid of ["-1", "11", "1.5", "abc", "3px", "NaN", "0x3", "1 2"]) {
+    assert.throws(() => parseUpdateDeltasCount(invalid), /Invalid XTWORK_UPDATE_DELTAS/);
+    assert.throws(
+      () => parseReleaseBuildOptions([], { XTWORK_UPDATE_DELTAS: invalid }),
+      /Invalid XTWORK_UPDATE_DELTAS/,
+    );
+  }
+
+  const defaultOpts = parseReleaseBuildOptions([], {});
+  assert.equal(defaultOpts.updateDeltas, 3);
+  const overrideOpts = parseReleaseBuildOptions(["--manual-update-only"], { XTWORK_UPDATE_DELTAS: "5" });
+  assert.equal(overrideOpts.updateDeltas, 5);
+  assert.equal(overrideOpts.updatePublicKey, "");
+});
+
+test("verifyEd25519UpdateManifest and stageReleaseBundle support v0.2.1 baseline and v0.2.2 incremental deltas with previous metadata", () => {
+  const dir = mkdtempSync(join(tmpdir(), "xtwork-delta-verify-"));
+  try {
+    const { publicKeyBase64, privateKey } = createEd25519Keypair();
+    const target = "linux-arm64";
+
+    const v021Brand = { ...SAMPLE_BRAND, version: "0.2.1" };
+    const dist021 = join(dir, "dist-021");
+    const target021Dir = join(dist021, target);
+    mkdirSync(target021Dir, { recursive: true });
+    writeFileSync(join(target021Dir, "xtwork-v2_0.2.1_arm64.deb"), fakeValidDebBytes());
+    writeFileSync(join(target021Dir, "xtwork-v2-0.2.1-1.aarch64.rpm"), fakeValidRpmBytes());
+
+    const archive021Name = "xtwork-v2-0.2.1-linux-arm64.tar.gz";
+    const archive021Bytes = Buffer.concat([fakeValidGzipBytes(), Buffer.alloc(1024, 0x21)]);
+    const archive021Path = join(target021Dir, archive021Name);
+    writeFileSync(archive021Path, archive021Bytes);
+    const sig021 = signPayloadSha256(archive021Bytes, privateKey);
+    const manifest021Path = join(target021Dir, `update-${target}.json`);
+    writeFileSync(
+      manifest021Path,
+      JSON.stringify({
+        version: "0.2.1",
+        url: `${v021Brand.updateUrl}/${archive021Name}`,
+        size: archive021Bytes.byteLength,
+        signature: sig021,
+        deltas: [],
+      }),
+    );
+
+    const check021 = verifyEd25519UpdateManifest({
+      manifestPath: manifest021Path,
+      archivePath: archive021Path,
+      publicKeyBase64,
+      expectedVersion: "0.2.1",
+      expectedUpdateUrl: v021Brand.updateUrl,
+      expectedTarget: target,
+      expectedSlug: v021Brand.slug,
+    });
+    assert.equal(check021.ok, true, check021.errors.join("; "));
+    assert.deepEqual(check021.deltas, []);
+    assert.equal(check021.archive.filename, archive021Name);
+
+    const stage021 = join(dir, "stage-021");
+    const staged021 = stageReleaseBundle({
+      distDir: dist021,
+      stageDir: stage021,
+      brand: v021Brand,
+      targets: [target],
+      mode: "release",
+      publicKeyBase64,
+      requireAllPublicInstallers: true,
+    });
+    assert.equal(staged021.ok, true, staged021.errors.join("; "));
+    assert.equal(existsSync(join(stage021, "r2-updates", "xtwork-v2", "updates", archive021Name)), true);
+    assert.equal(existsSync(join(stage021, "r2-updates", "xtwork-v2", "updates", `update-${target}.json`)), true);
+    assert.deepEqual(staged021.manifest.signedUpdateAssets[0].deltas, []);
+
+    const v022Brand = { ...SAMPLE_BRAND, version: "0.2.2" };
+    const dist022 = join(dir, "dist-022");
+    const target022Dir = join(dist022, target);
+    mkdirSync(target022Dir, { recursive: true });
+    writeFileSync(join(target022Dir, "xtwork-v2_0.2.2_arm64.deb"), fakeValidDebBytes());
+    writeFileSync(join(target022Dir, "xtwork-v2-0.2.2-1.aarch64.rpm"), fakeValidRpmBytes());
+
+    const archive022Name = "xtwork-v2-0.2.2-linux-arm64.tar.gz";
+    const archive022Bytes = Buffer.concat([fakeValidGzipBytes(), Buffer.alloc(2048, 0x22)]);
+    const archive022Path = join(target022Dir, archive022Name);
+    writeFileSync(archive022Path, archive022Bytes);
+
+    const deltaName = "xtwork-v2-0.2.1-to-0.2.2-linux-arm64.delta";
+    const deltaBytes = Buffer.from("mygo delta 1\nfake-bsdiff-payload-0.2.1-to-0.2.2");
+    const deltaPath = join(target022Dir, deltaName);
+    writeFileSync(deltaPath, deltaBytes);
+
+    const sig022 = signPayloadSha256(archive022Bytes, privateKey);
+    const deltaSig = signPayloadSha256(deltaBytes, privateKey);
+    const deltaSha256 = createHash("sha256").update(deltaBytes).digest("hex");
+    const manifest022Path = join(target022Dir, `update-${target}.json`);
+    writeFileSync(
+      manifest022Path,
+      JSON.stringify({
+        version: "0.2.2",
+        url: `${v022Brand.updateUrl}/${archive022Name}`,
+        size: archive022Bytes.byteLength,
+        signature: sig022,
+        deltas: [
+          {
+            from: "0.2.1",
+            url: `${v022Brand.updateUrl}/${deltaName}`,
+            size: deltaBytes.byteLength,
+            signature: deltaSig,
+          },
+        ],
+        previous: [
+          {
+            version: "0.2.1",
+            url: `${v022Brand.updateUrl}/${archive021Name}`,
+            size: archive021Bytes.byteLength,
+            signature: sig021,
+          },
+        ],
+      }),
+    );
+
+    const check022 = verifyEd25519UpdateManifest({
+      manifestPath: manifest022Path,
+      archivePath: archive022Path,
+      publicKeyBase64,
+      expectedVersion: "0.2.2",
+      expectedUpdateUrl: v022Brand.updateUrl,
+      expectedTarget: target,
+      expectedSlug: v022Brand.slug,
+    });
+    assert.equal(check022.ok, true, check022.errors.join("; "));
+    assert.deepEqual(check022.deltas, [
+      {
+        filename: deltaName,
+        from: "0.2.1",
+        url: `${v022Brand.updateUrl}/${deltaName}`,
+        size: deltaBytes.byteLength,
+        sha256: deltaSha256,
+      },
+    ]);
+
+    const stage022 = join(dir, "stage-022");
+    const staged022 = stageReleaseBundle({
+      distDir: dist022,
+      stageDir: stage022,
+      brand: v022Brand,
+      targets: [target],
+      mode: "release",
+      publicKeyBase64,
+      requireAllPublicInstallers: true,
+    });
+    assert.equal(staged022.ok, true, staged022.errors.join("; "));
+    assert.equal(existsSync(join(stage022, "r2-updates", "xtwork-v2", "updates", archive022Name)), true);
+    assert.equal(existsSync(join(stage022, "r2-updates", "xtwork-v2", "updates", deltaName)), true);
+    assert.equal(existsSync(join(stage022, "r2-updates", "xtwork-v2", "updates", `update-${target}.json`)), true);
+    assert.equal(existsSync(join(stage022, "github-release", deltaName)), false);
+
+    const releaseManifest = JSON.parse(readFileSync(join(stage022, "release-manifest.json"), "utf8"));
+    assert.deepEqual(releaseManifest.signedUpdateAssets[0].deltas, [
+      {
+        filename: deltaName,
+        from: "0.2.1",
+        url: `${v022Brand.updateUrl}/${deltaName}`,
+        size: deltaBytes.byteLength,
+        sha256: deltaSha256,
+      },
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("verifyEd25519UpdateManifest rejects tampered delta bytes, bad delta signature, missing delta, oversized delta, bad URL prefix, duplicate from, and invalid previous", () => {
+  const dir = mkdtempSync(join(tmpdir(), "xtwork-delta-negative-"));
+  try {
+    const { publicKeyBase64, privateKey } = createEd25519Keypair();
+    const otherKey = createEd25519Keypair();
+    const target = "darwin-arm64";
+    const archiveName = `xtwork-v2-0.2.2-${target}.tar.gz`;
+    const archivePath = join(dir, archiveName);
+    const archiveBytes = Buffer.alloc(512, 0x41);
+    writeFileSync(archivePath, archiveBytes);
+    const archiveSig = signPayloadSha256(archiveBytes, privateKey);
+
+    const deltaName = `xtwork-v2-0.2.1-to-0.2.2-${target}.delta`;
+    const deltaPath = join(dir, deltaName);
+    const deltaBytes = Buffer.from("mygo delta 1\nsmall-delta-bytes");
+    writeFileSync(deltaPath, deltaBytes);
+    const deltaSig = signPayloadSha256(deltaBytes, privateKey);
+    const prevSig = signPayloadSha256(Buffer.from("prev-archive-0.2.1"), privateKey);
+
+    const manifestPath = join(dir, `update-${target}.json`);
+    const writeManifest = (override) => {
+      writeFileSync(
+        manifestPath,
+        JSON.stringify({
+          version: "0.2.2",
+          url: `${SAMPLE_BRAND.updateUrl}/${archiveName}`,
+          size: archiveBytes.byteLength,
+          signature: archiveSig,
+          deltas: [
+            {
+              from: "0.2.1",
+              url: `${SAMPLE_BRAND.updateUrl}/${deltaName}`,
+              size: deltaBytes.byteLength,
+              signature: deltaSig,
+            },
+          ],
+          previous: [
+            {
+              version: "0.2.1",
+              url: `${SAMPLE_BRAND.updateUrl}/xtwork-v2-0.2.1-${target}.tar.gz`,
+              size: 400,
+              signature: prevSig,
+            },
+          ],
+          ...override,
+        }),
+      );
+    };
+
+    const runVerify = () =>
+      verifyEd25519UpdateManifest({
+        manifestPath,
+        archivePath,
+        publicKeyBase64,
+        expectedVersion: "0.2.2",
+        expectedUpdateUrl: SAMPLE_BRAND.updateUrl,
+        expectedTarget: target,
+        expectedSlug: SAMPLE_BRAND.slug,
+      });
+
+    writeManifest({});
+    assert.equal(runVerify().ok, true);
+
+    const tamperedBytes = Buffer.from(deltaBytes);
+    tamperedBytes[tamperedBytes.length - 1] ^= 0xff;
+    writeFileSync(deltaPath, tamperedBytes);
+    const tamperedRes = runVerify();
+    assert.equal(tamperedRes.ok, false);
+    assert.equal(tamperedRes.errors.some((e) => e.includes("Ed25519 signature verification failed")), true);
+    writeFileSync(deltaPath, deltaBytes);
+
+    writeManifest({
+      deltas: [
+        {
+          from: "0.2.1",
+          url: `${SAMPLE_BRAND.updateUrl}/${deltaName}`,
+          size: deltaBytes.byteLength,
+          signature: signPayloadSha256(deltaBytes, otherKey.privateKey),
+        },
+      ],
+    });
+    const wrongSigRes = runVerify();
+    assert.equal(wrongSigRes.ok, false);
+    assert.equal(wrongSigRes.errors.some((e) => e.includes("Ed25519 signature verification failed")), true);
+
+    rmSync(deltaPath);
+    writeManifest({});
+    const missingRes = runVerify();
+    assert.equal(missingRes.ok, false);
+    assert.equal(missingRes.errors.some((e) => e.includes("Missing delta file")), true);
+
+    const oversizedBytes = Buffer.alloc(archiveBytes.byteLength + 16, 0x55);
+    writeFileSync(deltaPath, oversizedBytes);
+    writeManifest({
+      deltas: [
+        {
+          from: "0.2.1",
+          url: `${SAMPLE_BRAND.updateUrl}/${deltaName}`,
+          size: oversizedBytes.byteLength,
+          signature: signPayloadSha256(oversizedBytes, privateKey),
+        },
+      ],
+    });
+    const oversizedRes = runVerify();
+    assert.equal(oversizedRes.ok, false);
+    assert.equal(oversizedRes.errors.some((e) => e.includes("must be smaller than archive size")), true);
+    writeFileSync(deltaPath, deltaBytes);
+
+    writeManifest({
+      deltas: [
+        {
+          from: "0.2.1",
+          url: `https://xiaotongwork.skykale.cn/${deltaName}`,
+          size: deltaBytes.byteLength,
+          signature: deltaSig,
+        },
+      ],
+    });
+    const badUrlRes = runVerify();
+    assert.equal(badUrlRes.ok, false);
+    assert.equal(badUrlRes.errors.some((e) => e.includes("/xtwork-v2/")), true);
+
+    writeManifest({
+      deltas: [
+        {
+          from: "0.2.1",
+          url: `${SAMPLE_BRAND.updateUrl}/${deltaName}`,
+          size: deltaBytes.byteLength,
+          signature: deltaSig,
+        },
+        {
+          from: "0.2.1",
+          url: `${SAMPLE_BRAND.updateUrl}/${deltaName}`,
+          size: deltaBytes.byteLength,
+          signature: deltaSig,
+        },
+      ],
+    });
+    const dupFromRes = runVerify();
+    assert.equal(dupFromRes.ok, false);
+    assert.equal(dupFromRes.errors.some((e) => e.includes("duplicate source version")), true);
+
+    writeManifest({
+      deltas: [
+        {
+          from: "0.2.2",
+          url: `${SAMPLE_BRAND.updateUrl}/xtwork-v2-0.2.2-to-0.2.2-${target}.delta`,
+          size: deltaBytes.byteLength,
+          signature: deltaSig,
+        },
+      ],
+    });
+    const sameFromRes = runVerify();
+    assert.equal(sameFromRes.ok, false);
+    assert.equal(sameFromRes.errors.some((e) => e.includes("must differ from target version")), true);
+
+    writeManifest({
+      previous: [
+        {
+          version: "0.2.1",
+          url: `https://xiaotongwork.skykale.cn/xtwork-v2-0.2.1-${target}.tar.gz`,
+          size: 0,
+          signature: "not-valid-base64",
+        },
+      ],
+    });
+    const badPrevRes = runVerify();
+    assert.equal(badPrevRes.ok, false);
+    assert.equal(badPrevRes.errors.some((e) => e.includes("previous[0] URL")), true);
+    assert.equal(badPrevRes.errors.some((e) => e.includes("previous[0] size")), true);
+    assert.equal(badPrevRes.errors.some((e) => e.includes("previous[0] signature")), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("verifyEd25519UpdateManifest handles real mygo omitempty manifests, trailing-slash updateUrl, and prerelease versions", () => {
+  const dir = mkdtempSync(join(tmpdir(), "xtwork-manifest-edge-"));
+  try {
+    const { publicKeyBase64, privateKey } = createEd25519Keypair();
+    const target = "darwin-arm64";
+    const archiveName = `xtwork-v2-0.2.1-${target}.tar.gz`;
+    const archivePath = join(dir, archiveName);
+    const archiveBytes = Buffer.alloc(512, 0x11);
+    writeFileSync(archivePath, archiveBytes);
+    const manifestPath = join(dir, `update-${target}.json`);
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        version: "0.2.1",
+        date: "2026-12-25T00:00:00Z",
+        url: `${SAMPLE_BRAND.updateUrl}/${archiveName}`,
+        size: archiveBytes.byteLength,
+        signature: signPayloadSha256(archiveBytes, privateKey),
+      }),
+    );
+
+    const omittedRes = verifyEd25519UpdateManifest({
+      manifestPath,
+      archivePath,
+      publicKeyBase64,
+      expectedVersion: "0.2.1",
+      expectedUpdateUrl: `${SAMPLE_BRAND.updateUrl}/`,
+      expectedTarget: target,
+      expectedSlug: SAMPLE_BRAND.slug,
+    });
+    assert.equal(omittedRes.ok, true, omittedRes.errors.join("; "));
+    assert.deepEqual(omittedRes.deltas, []);
+
+    const preArchiveName = `xtwork-v2-0.2.2-beta.1-${target}.tar.gz`;
+    const preArchivePath = join(dir, preArchiveName);
+    const preArchiveBytes = Buffer.alloc(600, 0x12);
+    writeFileSync(preArchivePath, preArchiveBytes);
+    const preDeltaName = `xtwork-v2-0.2.1-to-0.2.2-beta.1-${target}.delta`;
+    const preDeltaPath = join(dir, preDeltaName);
+    const preDeltaBytes = Buffer.from("mygo delta 1\nbeta-delta");
+    writeFileSync(preDeltaPath, preDeltaBytes);
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        version: "0.2.2-beta.1",
+        url: `${SAMPLE_BRAND.updateUrl}/${preArchiveName}`,
+        size: preArchiveBytes.byteLength,
+        signature: signPayloadSha256(preArchiveBytes, privateKey),
+        deltas: [
+          {
+            from: "0.2.1",
+            url: `${SAMPLE_BRAND.updateUrl}/${preDeltaName}`,
+            size: preDeltaBytes.byteLength,
+            signature: signPayloadSha256(preDeltaBytes, privateKey),
+          },
+        ],
+      }),
+    );
+
+    const preRes = verifyEd25519UpdateManifest({
+      manifestPath,
+      archivePath: preArchivePath,
+      publicKeyBase64,
+      expectedVersion: "0.2.2-beta.1",
+      expectedUpdateUrl: `${SAMPLE_BRAND.updateUrl}/`,
+      expectedTarget: target,
+      expectedSlug: SAMPLE_BRAND.slug,
+    });
+    assert.equal(preRes.ok, true, preRes.errors.join("; "));
+    assert.equal(preRes.deltas.length, 1);
+    assert.equal(preRes.deltas[0].from, "0.2.1");
+
+    assert.equal(compareSemver("0.2.2", "0.2.1") > 0, true);
+    assert.equal(compareSemver("0.2.2-beta.2", "0.2.2-beta.10") < 0, true);
+    assert.equal(compareSemver("0.2.2-beta.10", "0.2.2") < 0, true);
+    assert.equal(compareSemver("v0.2.2+build.1", "0.2.2") === 0, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("validateReleasePreflight blocks cross-host Windows --upload unless opted in, and updater private key is scrubbed from non-mygo subprocesses", () => {
+  const winTarget = resolveDesktopTarget("win32", "x64");
+  const fullEnv = {
+    XTWORK_UPDATE_PUBLIC_KEY: "pub",
+    MYGO_UPDATER_PRIVATE_KEY: "super-secret-updater-priv",
+    MYGO_WINDOWS_CERTIFICATE_PASSWORD: "super-secret-pfx-pass",
+    XTWORK_WINDOWS_SIGN_COMMAND: "signtool-wrapper",
+    R2_ACCOUNT_ID: "acc",
+    R2_BUCKET: "bucket",
+    R2_ACCESS_KEY_ID: "ak",
+    R2_SECRET_ACCESS_KEY: "sk",
+  };
+
+  const blocked = validateReleasePreflight({
+    target: winTarget,
+    brand: SAMPLE_BRAND,
+    options: parseReleaseBuildOptions(["--upload"], fullEnv),
+    env: fullEnv,
+    hostPlatform: "darwin",
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(
+    blocked.errors.some((e) => e.includes("non-Windows host without live Authenticode")),
+    true,
+  );
+
+  const optedIn = validateReleasePreflight({
+    target: winTarget,
+    brand: SAMPLE_BRAND,
+    options: parseReleaseBuildOptions(["--upload", "--allow-unsigned-windows-cross-upload"], fullEnv),
+    env: fullEnv,
+    hostPlatform: "darwin",
+  });
+  assert.equal(optedIn.ok, true, optedIn.errors.join("; "));
+  assert.equal(
+    optedIn.warnings.some((w) => w.includes("--allow-unsigned-windows-cross-upload")),
+    true,
+  );
+
+  const nativeWin = validateReleasePreflight({
+    target: winTarget,
+    brand: SAMPLE_BRAND,
+    options: parseReleaseBuildOptions(["--upload"], fullEnv),
+    env: fullEnv,
+    hostPlatform: "win32",
+  });
+  assert.equal(nativeWin.ok, true, nativeWin.errors.join("; "));
+
+  const sanitizedAwsEnv = buildSanitizedAwsEnv(
+    { accessKeyId: "ak", secretAccessKey: "sk" },
+    fullEnv,
+  );
+  assert.equal("MYGO_UPDATER_PRIVATE_KEY" in sanitizedAwsEnv, false);
+  assert.equal("MYGO_WINDOWS_CERTIFICATE_PASSWORD" in sanitizedAwsEnv, false);
+  assert.equal(sanitizedAwsEnv.AWS_ACCESS_KEY_ID, "ak");
+  assert.equal(sanitizedAwsEnv.AWS_SECRET_ACCESS_KEY, "sk");
+
+  const buildDesktopSrc = readFileSync(join(process.cwd(), "scripts", "build-desktop.mjs"), "utf8");
+  const deleteIdx = buildDesktopSrc.indexOf("delete process.env.MYGO_UPDATER_PRIVATE_KEY;");
+  const pnpmIdx = buildDesktopSrc.indexOf('run("pnpm"');
+  const mygoEnvIdx = buildDesktopSrc.indexOf("mygoBuildEnv.MYGO_UPDATER_PRIVATE_KEY = updaterPrivateKey;");
+  assert.equal(deleteIdx > 0, true);
+  assert.equal(deleteIdx < pnpmIdx, true);
+  assert.equal(mygoEnvIdx > pnpmIdx, true);
 });

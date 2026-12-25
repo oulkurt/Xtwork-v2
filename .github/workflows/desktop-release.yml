@@ -390,6 +390,7 @@ jobs:
           XTWORK_UPDATE_PUBLIC_KEY: ${{ inputs.updates_mode == 'signed' && secrets.XTWORK_UPDATE_PUBLIC_KEY || '' }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
           mkdir -p .build/desktop-dist/darwin-arm64 .build/desktop-dist/windows-amd64 .build/desktop-dist/linux-arm64 .build/attestations
           for target in darwin-arm64 windows-amd64 linux-arm64; do
             SRC=".build/downloaded-stage/xtwork-v2-release-${target}"
@@ -397,7 +398,10 @@ jobs:
             mkdir -p ".build/attestations/${target}"
             cp "$SRC/release-manifest.json" ".build/attestations/${target}/release-manifest.json"
             if [ -d "$SRC/r2-updates/xtwork-v2/updates" ]; then
-              cp "$SRC/r2-updates/xtwork-v2/updates/"* ".build/desktop-dist/${target}/"
+              UPDATE_FILES=("$SRC/r2-updates/xtwork-v2/updates/"*)
+              if [ "${#UPDATE_FILES[@]}" -gt 0 ]; then
+                cp "${UPDATE_FILES[@]}" ".build/desktop-dist/${target}/"
+              fi
             fi
           done
           ARGS=(--verify-bundle --mode release --attestation-dir ".build/attestations" --stage-dir ".build/release-stage/v${RELEASE_VERSION}")
@@ -405,6 +409,9 @@ jobs:
             ARGS+=(--manual-update-only)
           fi
           node scripts/verify-release-artifacts.mjs "${ARGS[@]}"
+          if [ "$INPUT_UPDATES_MODE" = "signed" ]; then
+            node scripts/upload-r2-updates.mjs --stage-dir ".build/release-stage/v${RELEASE_VERSION}" --dry-run
+          fi
 
       - name: Upload assembled release bundle for manual sign-off
         uses: actions/upload-artifact@v4

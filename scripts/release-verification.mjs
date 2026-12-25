@@ -30,6 +30,46 @@ const REQUIRED_MACOS_USAGE_KEYS = [
 ];
 
 export const WINDOWS_BUILD_EVIDENCE_FILENAME = ".xtwork-windows-build-evidence.json";
+export const DEFAULT_UPDATE_DELTAS = 3;
+export const MAX_UPDATE_DELTAS = 10;
+export const CANONICAL_R2_UPDATE_PREFIX = "xtwork-v2/updates";
+export const R2_IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable";
+export const R2_MANIFEST_CACHE_CONTROL = "no-store";
+
+const FORBIDDEN_R2_UPLOAD_FILENAMES = [
+  /^latest(?:-[a-z0-9-]+)?\.yml$/i,
+  /^latest(?:-[a-z0-9-]+)?\.json$/i,
+  /\.blockmap$/i,
+  /^xiaotong-work[-_]/i,
+  /\.map$/i,
+  /\.pdb$/i,
+  /\.dsym$/i,
+  /\.log$/i,
+  /\.appimage$/i,
+  /-mac\.zip$/i,
+];
+
+export function parseUpdateDeltasCount(rawValue) {
+  if (rawValue === undefined || rawValue === null) {
+    return DEFAULT_UPDATE_DELTAS;
+  }
+  const trimmed = String(rawValue).trim();
+  if (trimmed === "") {
+    return DEFAULT_UPDATE_DELTAS;
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(
+      `Invalid XTWORK_UPDATE_DELTAS "${rawValue}": expected an integer between 0 and ${MAX_UPDATE_DELTAS}`,
+    );
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_UPDATE_DELTAS) {
+    throw new Error(
+      `Invalid XTWORK_UPDATE_DELTAS "${rawValue}": expected an integer between 0 and ${MAX_UPDATE_DELTAS}`,
+    );
+  }
+  return parsed;
+}
 
 const FORBIDDEN_PUBLIC_ASSET_PATTERNS = [
   /^latest(?:-[a-z0-9-]+)?\.yml$/i,
@@ -89,6 +129,8 @@ const BUILD_DESKTOP_BOOL_FLAGS = new Set([
   "--manual-update-only",
   "--require-windows-sign",
   "--allow-prerelease",
+  "--allow-unsigned-windows-cross-upload",
+  "--allow-republish",
 ]);
 
 export function assertKnownFlags(argv, valueFlags, boolFlags) {
@@ -147,6 +189,8 @@ export function parseReleaseBuildOptions(argv, env = process.env, { allowVerifyF
   const manualUpdateOnly = argv.includes("--manual-update-only");
   const requireWindowsSign = argv.includes("--require-windows-sign");
   const allowPrerelease = argv.includes("--allow-prerelease");
+  const allowUnsignedWindowsCrossUpload = argv.includes("--allow-unsigned-windows-cross-upload");
+  const allowRepublish = argv.includes("--allow-republish");
   const stageDir = parseFlagValue(argv, "--stage-dir");
   const macSignIdentity = (env.XTWORK_MACOS_SIGN_IDENTITY ?? "").trim();
   const macNotaryProfile = (env.XTWORK_MACOS_NOTARY_KEYCHAIN_PROFILE ?? "").trim();
@@ -156,6 +200,7 @@ export function parseReleaseBuildOptions(argv, env = process.env, { allowVerifyF
   const winTimestampUrl = (env.XTWORK_WINDOWS_TIMESTAMP_URL ?? "").trim();
   const updatePublicKey = (env.XTWORK_UPDATE_PUBLIC_KEY ?? "").trim();
   const updatePrivateKey = (env.MYGO_UPDATER_PRIVATE_KEY ?? "").trim();
+  const updateDeltas = parseUpdateDeltasCount(env.XTWORK_UPDATE_DELTAS);
   return {
     mode: release ? "release" : "candidate",
     release,
@@ -165,6 +210,8 @@ export function parseReleaseBuildOptions(argv, env = process.env, { allowVerifyF
     manualUpdateOnly,
     requireWindowsSign,
     allowPrerelease,
+    allowUnsignedWindowsCrossUpload,
+    allowRepublish,
     stageDir,
     macSignIdentity,
     macNotaryProfile,
@@ -174,6 +221,7 @@ export function parseReleaseBuildOptions(argv, env = process.env, { allowVerifyF
     winTimestampUrl,
     updatePublicKey,
     updatePrivateKey,
+    updateDeltas,
   };
 }
 
@@ -216,6 +264,7 @@ export function validateReleasePreflight({
   env = process.env,
   availableIdentities,
   checkCertFiles = true,
+  hostPlatform = process.platform,
 }) {
   const errors = [];
   const warnings = [];
@@ -229,6 +278,16 @@ export function validateReleasePreflight({
 
   const hasPubKey = Boolean(options.updatePublicKey);
   const hasPrivKey = Boolean(options.updatePrivateKey);
+  if (
+    options.updateDeltas !== undefined &&
+    (!Number.isInteger(options.updateDeltas) ||
+      options.updateDeltas < 0 ||
+      options.updateDeltas > MAX_UPDATE_DELTAS)
+  ) {
+    errors.push(
+      `Invalid XTWORK_UPDATE_DELTAS "${options.updateDeltas}": expected an integer between 0 and ${MAX_UPDATE_DELTAS}`,
+    );
+  }
   if (hasPubKey && !hasPrivKey) {
     errors.push("Signed update artifacts need MYGO_UPDATER_PRIVATE_KEY when XTWORK_UPDATE_PUBLIC_KEY is set");
   }
@@ -254,6 +313,17 @@ export function validateReleasePreflight({
     ].filter((key) => !(env[key] ?? "").trim());
     if (missingUploadEnv.length > 0) {
       errors.push(`R2 upload needs ${missingUploadEnv.join(", ")}`);
+    }
+    if (target.goos === "windows" && hostPlatform !== "win32") {
+      if (options.allowUnsignedWindowsCrossUpload) {
+        warnings.push(
+          "Cross-host Windows --upload enabled without live Authenticode verification (--allow-unsigned-windows-cross-upload)",
+        );
+      } else {
+        errors.push(
+          "Refusing Windows --upload from non-Windows host without live Authenticode verification (pass --allow-unsigned-windows-cross-upload to override)",
+        );
+      }
     }
   }
 
@@ -1493,6 +1563,22 @@ export function sha256File(filePath) {
   return createHash("sha256").update(readFileSync(filePath)).digest();
 }
 
+function decodeStrictBase64(value, expectedByteLength) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed)) {
+    return null;
+  }
+  const decoded = Buffer.from(trimmed, "base64");
+  if (decoded.toString("base64") !== trimmed) {
+    return null;
+  }
+  if (expectedByteLength !== undefined && decoded.byteLength !== expectedByteLength) {
+    return null;
+  }
+  return decoded;
+}
+
 export function verifyEd25519UpdateManifest({
   manifestPath,
   archivePath,
@@ -1505,12 +1591,48 @@ export function verifyEd25519UpdateManifest({
 }) {
   const errors = [];
   if (!existsSync(manifestPath)) {
-    return { ok: false, errors: [`Missing update manifest at ${manifestPath}`], manifest: null };
+    return {
+      ok: false,
+      errors: [`Missing update manifest at ${manifestPath}`],
+      manifest: null,
+      archive: null,
+      deltas: [],
+    };
   }
   if (!existsSync(archivePath)) {
-    return { ok: false, errors: [`Missing update archive at ${archivePath}`], manifest: null };
+    return {
+      ok: false,
+      errors: [`Missing update archive at ${archivePath}`],
+      manifest: null,
+      archive: null,
+      deltas: [],
+    };
   }
-  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+
+  let manifest;
+  try {
+    manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  } catch (error) {
+    return {
+      ok: false,
+      errors: [
+        `Invalid JSON in update manifest ${manifestPath}: ${error instanceof Error ? error.message : String(error)}`,
+      ],
+      manifest: null,
+      archive: null,
+      deltas: [],
+    };
+  }
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    return {
+      ok: false,
+      errors: [`Update manifest must be a JSON object: ${manifestPath}`],
+      manifest: null,
+      archive: null,
+      deltas: [],
+    };
+  }
+
   const archiveName = `${expectedSlug}-${expectedVersion}-${expectedTarget}.tar.gz`;
   const normalizedBase = expectedUpdateUrl.replace(/\/+$/, "");
   const expectedUrl = `${normalizedBase}/${archiveName}`;
@@ -1525,35 +1647,1034 @@ export function verifyEd25519UpdateManifest({
     errors.push(`Update manifest URL "${manifest.url}" does not match expected "${expectedUrl}"`);
   }
   const actualSize = statSync(archivePath).size;
-  if (manifest.size !== actualSize) {
+  if (!Number.isInteger(manifest.size) || manifest.size <= 0) {
+    errors.push(`Update manifest size must be a positive integer, got "${manifest.size}"`);
+  } else if (manifest.size !== actualSize) {
     errors.push(`Update manifest size ${manifest.size} does not match archive size ${actualSize}`);
   }
-  if (typeof manifest.signature !== "string" || manifest.signature.trim() === "") {
-    errors.push("Update manifest is missing Ed25519 signature");
-  } else if (!publicKeyBase64 || !publicKeyBase64.trim()) {
+
+  let pubKey = null;
+  const trimmedPublicKey = typeof publicKeyBase64 === "string" ? publicKeyBase64.trim() : "";
+  if (!trimmedPublicKey) {
     if (requireSignatureVerification) {
       errors.push("Ed25519 signature verification requires XTWORK_UPDATE_PUBLIC_KEY");
     }
   } else {
-    const rawPub = Buffer.from(publicKeyBase64.trim(), "base64");
-    const sig = Buffer.from(manifest.signature.trim(), "base64");
-    if (rawPub.byteLength !== 32) {
-      errors.push(`Invalid Ed25519 public key length ${rawPub.byteLength}, expected 32 bytes`);
+    const rawPub = decodeStrictBase64(trimmedPublicKey, 32);
+    if (!rawPub) {
+      const rawLen = Buffer.from(trimmedPublicKey, "base64").byteLength;
+      errors.push(`Invalid Ed25519 public key length ${rawLen}, expected 32 bytes`);
     } else {
-      const pubKey = createPublicKey({
+      pubKey = createPublicKey({
         key: Buffer.concat([ED25519_SPKI_PREFIX, rawPub]),
         format: "der",
         type: "spki",
       });
-      const digest = sha256File(archivePath);
-      const valid = cryptoVerify(null, digest, pubKey, sig);
+    }
+  }
+
+  const archiveDigest = sha256File(archivePath);
+  const archiveSha256 = archiveDigest.toString("hex");
+  if (typeof manifest.signature !== "string" || manifest.signature.trim() === "") {
+    errors.push("Update manifest is missing Ed25519 signature");
+  } else {
+    const sig = decodeStrictBase64(manifest.signature, 64);
+    if (!sig) {
+      errors.push(`Update manifest signature for ${archiveName} must be valid 64-byte base64`);
+    } else if (pubKey) {
+      const valid = cryptoVerify(null, archiveDigest, pubKey, sig);
       if (!valid) {
         errors.push(`Ed25519 signature verification failed for ${archiveName}`);
       }
     }
   }
 
-  return { ok: errors.length === 0, errors, manifest };
+  const verifiedDeltas = [];
+  if (manifest.deltas !== undefined) {
+    if (!Array.isArray(manifest.deltas)) {
+      errors.push("Update manifest deltas must be an array when present");
+    } else {
+      const manifestDir = dirname(manifestPath);
+      const seenFrom = new Set();
+      for (let i = 0; i < manifest.deltas.length; i += 1) {
+        const delta = manifest.deltas[i];
+        const label = `deltas[${i}]`;
+        if (!delta || typeof delta !== "object" || Array.isArray(delta)) {
+          errors.push(`Update manifest ${label} must be an object`);
+          continue;
+        }
+        const deltaErrorsStart = errors.length;
+        const from = typeof delta.from === "string" ? delta.from : "";
+        if (!from || from !== from.trim() || !SEMVER_PATTERN.test(from)) {
+          errors.push(`Update manifest ${label} has invalid source version "${delta.from}"`);
+          continue;
+        }
+        if (from === manifest.version || from === expectedVersion) {
+          errors.push(
+            `Update manifest ${label} source version "${from}" must differ from target version "${expectedVersion}"`,
+          );
+        }
+        if (seenFrom.has(from)) {
+          errors.push(`Update manifest ${label} has duplicate source version "${from}"`);
+        } else {
+          seenFrom.add(from);
+        }
+
+        const deltaFilename = `${expectedSlug}-${from}-to-${expectedVersion}-${expectedTarget}.delta`;
+        const expectedDeltaUrl = `${normalizedBase}/${deltaFilename}`;
+        if (!/^https:\/\/.+\/xtwork-v2\//.test(String(delta.url ?? ""))) {
+          errors.push(
+            `Update manifest ${label} URL "${delta.url}" must stay under isolated https://.../xtwork-v2/ prefix`,
+          );
+        }
+        if (delta.url !== expectedDeltaUrl) {
+          errors.push(`Update manifest ${label} URL "${delta.url}" does not match expected "${expectedDeltaUrl}"`);
+        }
+
+        if (!Number.isInteger(delta.size) || delta.size <= 0) {
+          errors.push(`Update manifest ${label} size must be a positive integer, got "${delta.size}"`);
+        } else if (Number.isInteger(manifest.size) && manifest.size > 0 && delta.size >= manifest.size) {
+          errors.push(`Update manifest ${label} size ${delta.size} must be smaller than archive size ${manifest.size}`);
+        }
+
+        const deltaPath = join(manifestDir, deltaFilename);
+        let deltaDigest = null;
+        let deltaSha256 = null;
+        if (!existsSync(deltaPath) || !lstatSync(deltaPath).isFile()) {
+          errors.push(`Missing delta file for ${label}: ${deltaFilename}`);
+        } else {
+          const deltaActualSize = statSync(deltaPath).size;
+          if (deltaActualSize <= 0) {
+            errors.push(`Delta file ${deltaFilename} is empty`);
+          }
+          if (Number.isInteger(delta.size) && deltaActualSize !== delta.size) {
+            errors.push(
+              `Update manifest ${label} size ${delta.size} does not match delta file size ${deltaActualSize}`,
+            );
+          }
+          if (deltaActualSize >= actualSize) {
+            errors.push(
+              `Delta file ${deltaFilename} size ${deltaActualSize} must be smaller than archive size ${actualSize}`,
+            );
+          }
+          deltaDigest = sha256File(deltaPath);
+          deltaSha256 = deltaDigest.toString("hex");
+        }
+
+        if (typeof delta.signature !== "string" || delta.signature.trim() === "") {
+          errors.push(`Update manifest ${label} is missing Ed25519 signature`);
+        } else {
+          const deltaSig = decodeStrictBase64(delta.signature, 64);
+          if (!deltaSig) {
+            errors.push(`Update manifest ${label} signature for ${deltaFilename} must be valid 64-byte base64`);
+          } else if (pubKey && deltaDigest) {
+            const validDelta = cryptoVerify(null, deltaDigest, pubKey, deltaSig);
+            if (!validDelta) {
+              errors.push(`Ed25519 signature verification failed for ${deltaFilename}`);
+            }
+          }
+        }
+
+        if (errors.length === deltaErrorsStart && deltaSha256) {
+          verifiedDeltas.push({
+            filename: deltaFilename,
+            from,
+            url: delta.url,
+            size: delta.size,
+            sha256: deltaSha256,
+          });
+        }
+      }
+    }
+  }
+
+  if (manifest.previous !== undefined) {
+    if (!Array.isArray(manifest.previous)) {
+      errors.push("Update manifest previous must be an array when present");
+    } else {
+      const seenPrevious = new Set();
+      const prevPrefix = `${normalizedBase}/`;
+      for (let i = 0; i < manifest.previous.length; i += 1) {
+        const prev = manifest.previous[i];
+        const label = `previous[${i}]`;
+        if (!prev || typeof prev !== "object" || Array.isArray(prev)) {
+          errors.push(`Update manifest ${label} must be an object`);
+          continue;
+        }
+        const prevVer = typeof prev.version === "string" ? prev.version : "";
+        if (!prevVer || prevVer !== prevVer.trim() || !SEMVER_PATTERN.test(prevVer)) {
+          errors.push(`Update manifest ${label} has invalid version "${prev.version}"`);
+        } else if (prevVer === manifest.version || prevVer === expectedVersion) {
+          errors.push(
+            `Update manifest ${label} version "${prevVer}" must differ from target version "${expectedVersion}"`,
+          );
+        } else if (seenPrevious.has(prevVer)) {
+          errors.push(`Update manifest ${label} has duplicate version "${prevVer}"`);
+        } else {
+          seenPrevious.add(prevVer);
+        }
+
+        const prevUrl = typeof prev.url === "string" ? prev.url : "";
+        const prevSuffix = prevUrl.startsWith(prevPrefix) ? prevUrl.slice(prevPrefix.length) : "";
+        if (
+          !/^https:\/\/.+\/xtwork-v2\//.test(prevUrl) ||
+          !prevUrl.startsWith(prevPrefix) ||
+          !prevSuffix ||
+          prevSuffix.includes("/") ||
+          prevSuffix.includes("..")
+        ) {
+          errors.push(`Update manifest ${label} URL "${prev.url}" must be a direct file under "${prevPrefix}"`);
+        }
+
+        if (!Number.isInteger(prev.size) || prev.size <= 0) {
+          errors.push(`Update manifest ${label} size must be a positive integer, got "${prev.size}"`);
+        }
+
+        if (!decodeStrictBase64(prev.signature, 64)) {
+          errors.push(`Update manifest ${label} signature must be valid 64-byte base64`);
+        }
+      }
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    manifest,
+    archive: {
+      filename: archiveName,
+      url: manifest.url,
+      size: actualSize,
+      sha256: archiveSha256,
+    },
+    deltas: verifiedDeltas,
+  };
+}
+
+export function validateR2UpdatePrefix(prefixOrUrl) {
+  if (typeof prefixOrUrl !== "string" || prefixOrUrl.trim() === "") {
+    throw new Error(`Invalid R2 update prefix: must be "${CANONICAL_R2_UPDATE_PREFIX}"`);
+  }
+  const raw = prefixOrUrl.trim();
+  let normalized = raw;
+  if (/^https?:\/\//i.test(raw)) {
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      throw new Error(`Invalid R2 update URL "${prefixOrUrl}"`);
+    }
+    if (parsed.protocol !== "https:") {
+      throw new Error(`R2 update URL must use https://, got "${prefixOrUrl}"`);
+    }
+    if (parsed.search || parsed.hash) {
+      throw new Error(`R2 update URL must not contain query or fragment: "${prefixOrUrl}"`);
+    }
+    normalized = parsed.pathname.replace(/^\/+|\/+$/g, "");
+  } else {
+    if (raw.includes("\\") || raw.includes("..") || raw.startsWith("/")) {
+      throw new Error(`Invalid R2 update prefix "${prefixOrUrl}": must be "${CANONICAL_R2_UPDATE_PREFIX}"`);
+    }
+    normalized = raw.replace(/\/+$/, "");
+  }
+  if (normalized !== CANONICAL_R2_UPDATE_PREFIX) {
+    throw new Error(
+      `Refusing R2 upload to unauthorized prefix "${prefixOrUrl}": only "${CANONICAL_R2_UPDATE_PREFIX}" is allowed`,
+    );
+  }
+  return CANONICAL_R2_UPDATE_PREFIX;
+}
+
+const UPDATE_MANIFEST_FILENAME_PATTERN = /^update-([a-z0-9]+-[a-z0-9]+)\.json$/;
+const UPDATE_IMMUTABLE_FILENAME_PATTERN = /^[a-z0-9][a-z0-9._-]*\.(?:tar\.gz|delta)$/;
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+
+function compareSemverFields(a, b) {
+  const af = a.split(".");
+  const bf = b.split(".");
+  const length = Math.max(af.length, bf.length);
+  for (let i = 0; i < length; i += 1) {
+    const x = af[i] ?? "";
+    const y = bf[i] ?? "";
+    if (x === y) continue;
+    if (x === "") return -1;
+    if (y === "") return 1;
+    const xNum = /^\d+$/.test(x) ? Number.parseInt(x, 10) : null;
+    const yNum = /^\d+$/.test(y) ? Number.parseInt(y, 10) : null;
+    if (xNum !== null && yNum !== null) {
+      if (xNum !== yNum) return xNum < yNum ? -1 : 1;
+      continue;
+    }
+    if (xNum !== null) return -1;
+    if (yNum !== null) return 1;
+    return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+export function compareSemver(a, b) {
+  const cleanA = String(a ?? "").trim().replace(/^v/, "").split("+")[0];
+  const cleanB = String(b ?? "").trim().replace(/^v/, "").split("+")[0];
+  const dashA = cleanA.indexOf("-");
+  const dashB = cleanB.indexOf("-");
+  const coreA = dashA === -1 ? cleanA : cleanA.slice(0, dashA);
+  const preA = dashA === -1 ? "" : cleanA.slice(dashA + 1);
+  const coreB = dashB === -1 ? cleanB : cleanB.slice(0, dashB);
+  const preB = dashB === -1 ? "" : cleanB.slice(dashB + 1);
+  const coreCmp = compareSemverFields(coreA, coreB);
+  if (coreCmp !== 0) return coreCmp;
+  if (preA === preB) return 0;
+  if (preA === "") return 1;
+  if (preB === "") return -1;
+  return compareSemverFields(preA, preB);
+}
+
+export function buildSanitizedAwsEnv(ctx, baseEnv = process.env) {
+  const env = { ...baseEnv };
+  delete env.MYGO_UPDATER_PRIVATE_KEY;
+  delete env.MYGO_WINDOWS_CERTIFICATE_PASSWORD;
+  env.AWS_ACCESS_KEY_ID = ctx.accessKeyId;
+  env.AWS_SECRET_ACCESS_KEY = ctx.secretAccessKey;
+  env.AWS_REQUEST_CHECKSUM_CALCULATION = "when_required";
+  return env;
+}
+
+export function assertSafeR2ObjectKey(prefix, filename) {
+  const safePrefix = validateR2UpdatePrefix(prefix);
+  if (typeof filename !== "string" || filename.trim() === "" || filename !== filename.trim()) {
+    throw new Error(`Invalid R2 object filename "${filename}"`);
+  }
+  if (
+    filename.includes("/") ||
+    filename.includes("\\") ||
+    filename.includes("..") ||
+    filename.startsWith(".") ||
+    FORBIDDEN_R2_UPLOAD_FILENAMES.some((pattern) => pattern.test(filename)) ||
+    (!UPDATE_MANIFEST_FILENAME_PATTERN.test(filename) && !UPDATE_IMMUTABLE_FILENAME_PATTERN.test(filename))
+  ) {
+    throw new Error(`Refusing forbidden or unsafe R2 object filename "${filename}"`);
+  }
+  return `${safePrefix}/${filename}`;
+}
+
+export function buildSingleTargetR2UploadPlan({
+  releaseDir,
+  target,
+  brand,
+  publicKeyBase64,
+}) {
+  const prefix = validateR2UpdatePrefix(brand.updateUrl);
+  const normalizedUpdateUrl = brand.updateUrl.replace(/\/+$/, "");
+  const targetDirName = target.mygoReleaseDir;
+  const manifestName = `update-${targetDirName}.json`;
+  const archiveName = `${brand.slug}-${brand.version}-${targetDirName}.tar.gz`;
+  const verification = verifyEd25519UpdateManifest({
+    manifestPath: join(releaseDir, manifestName),
+    archivePath: join(releaseDir, archiveName),
+    publicKeyBase64,
+    expectedVersion: brand.version,
+    expectedUpdateUrl: normalizedUpdateUrl,
+    expectedTarget: targetDirName,
+    expectedSlug: brand.slug,
+    requireSignatureVerification: true,
+  });
+  if (!verification.ok) {
+    return {
+      ok: false,
+      errors: verification.errors,
+      prefix,
+      version: brand.version,
+      updateUrl: normalizedUpdateUrl,
+      verification,
+      immutableFiles: [],
+      manifestFiles: [],
+      operations: [],
+    };
+  }
+
+  const immutableFiles = [];
+  const addImmutable = (filename, expectedSize, expectedSha256) => {
+    const localPath = join(releaseDir, filename);
+    if (!existsSync(localPath) || !lstatSync(localPath).isFile()) {
+      throw new Error(`Missing immutable release file for R2 upload: ${localPath}`);
+    }
+    const size = expectedSize ?? statSync(localPath).size;
+    const sha256 = expectedSha256 ?? sha256File(localPath).toString("hex");
+    immutableFiles.push({
+      phase: "immutable",
+      target: targetDirName,
+      filename,
+      localPath,
+      key: assertSafeR2ObjectKey(prefix, filename),
+      cacheControl: R2_IMMUTABLE_CACHE_CONTROL,
+      size,
+      sha256,
+    });
+  };
+
+  addImmutable(archiveName, verification.archive.size, verification.archive.sha256);
+  for (const delta of verification.deltas) {
+    addImmutable(delta.filename, delta.size, delta.sha256);
+  }
+
+  const manifestPath = join(releaseDir, manifestName);
+  const manifestFiles = [
+    {
+      phase: "manifest",
+      target: targetDirName,
+      filename: manifestName,
+      localPath: manifestPath,
+      key: assertSafeR2ObjectKey(prefix, manifestName),
+      cacheControl: R2_MANIFEST_CACHE_CONTROL,
+      size: statSync(manifestPath).size,
+      sha256: sha256File(manifestPath).toString("hex"),
+    },
+  ];
+
+  return {
+    ok: true,
+    errors: [],
+    prefix,
+    version: brand.version,
+    updateUrl: normalizedUpdateUrl,
+    verification,
+    immutableFiles,
+    manifestFiles,
+    operations: [...immutableFiles, ...manifestFiles],
+  };
+}
+
+export function planStagedR2Uploads({
+  stageDir,
+  brand,
+  publicKeyBase64,
+  expectedUpdateUrl = brand.updateUrl,
+  prefixOverride = null,
+  allowCandidateSignedUpdates = false,
+}) {
+  const errors = [];
+  let prefix;
+  try {
+    prefix = validateR2UpdatePrefix(prefixOverride ?? expectedUpdateUrl);
+    validateR2UpdatePrefix(expectedUpdateUrl);
+  } catch (error) {
+    return {
+      ok: false,
+      errors: [error instanceof Error ? error.message : String(error)],
+      prefix: null,
+      version: null,
+      updateUrl: null,
+      mode: null,
+      targets: [],
+      immutableFiles: [],
+      manifestFiles: [],
+      operations: [],
+    };
+  }
+
+  const normalizedUpdateUrl = expectedUpdateUrl.replace(/\/+$/, "");
+  if (!stageDir || !existsSync(stageDir)) {
+    return {
+      ok: false,
+      errors: [`Stage directory not found: ${stageDir}`],
+      prefix,
+      version: null,
+      updateUrl: normalizedUpdateUrl,
+      mode: null,
+      targets: [],
+      immutableFiles: [],
+      manifestFiles: [],
+      operations: [],
+    };
+  }
+
+  const releaseManifestPath = join(stageDir, "release-manifest.json");
+  if (!existsSync(releaseManifestPath) || !lstatSync(releaseManifestPath).isFile()) {
+    return {
+      ok: false,
+      errors: [`Missing required release-manifest.json in stageDir: ${releaseManifestPath}`],
+      prefix,
+      version: null,
+      updateUrl: normalizedUpdateUrl,
+      mode: null,
+      targets: [],
+      immutableFiles: [],
+      manifestFiles: [],
+      operations: [],
+    };
+  }
+
+  let releaseManifest;
+  try {
+    releaseManifest = JSON.parse(readFileSync(releaseManifestPath, "utf8"));
+  } catch (error) {
+    return {
+      ok: false,
+      errors: [
+        `Failed to parse staged release-manifest.json: ${error instanceof Error ? error.message : String(error)}`,
+      ],
+      prefix,
+      version: null,
+      updateUrl: normalizedUpdateUrl,
+      mode: null,
+      targets: [],
+      immutableFiles: [],
+      manifestFiles: [],
+      operations: [],
+    };
+  }
+
+  if (!releaseManifest || typeof releaseManifest !== "object" || Array.isArray(releaseManifest)) {
+    return {
+      ok: false,
+      errors: ["Staged release-manifest.json must be a JSON object"],
+      prefix,
+      version: null,
+      updateUrl: normalizedUpdateUrl,
+      mode: null,
+      targets: [],
+      immutableFiles: [],
+      manifestFiles: [],
+      operations: [],
+    };
+  }
+
+  if (releaseManifest.verified !== true) {
+    errors.push("Refusing R2 upload: staged release-manifest.json is not verified (verified !== true)");
+  }
+  if (!Array.isArray(releaseManifest.errors) || releaseManifest.errors.length > 0) {
+    errors.push("Refusing R2 upload: staged release-manifest.json has non-empty or invalid errors");
+  }
+  if (releaseManifest.manualUpdateOnly !== false) {
+    errors.push("Refusing R2 upload: staged release-manifest.json must have manualUpdateOnly === false");
+  }
+  const allowedModes = allowCandidateSignedUpdates ? new Set(["release", "candidate"]) : new Set(["release"]);
+  if (!allowedModes.has(releaseManifest.mode)) {
+    errors.push(
+      `Refusing R2 upload: staged release-manifest.json mode "${releaseManifest.mode ?? ""}" is not allowed (expected "release"${allowCandidateSignedUpdates ? ' or "candidate"' : ""})`,
+    );
+  }
+  if (releaseManifest.r2UpdatePrefix !== CANONICAL_R2_UPDATE_PREFIX) {
+    errors.push(
+      `Staged release-manifest.json declares unauthorized r2UpdatePrefix "${releaseManifest.r2UpdatePrefix ?? ""}"`,
+    );
+  }
+  const manifestVersion =
+    typeof releaseManifest.version === "string" ? releaseManifest.version.trim() : "";
+  if (!manifestVersion || !SEMVER_PATTERN.test(manifestVersion)) {
+    errors.push(`Staged release-manifest.json has invalid version "${releaseManifest.version ?? ""}"`);
+  }
+
+  const recordedAssetsByTarget = new Map();
+  if (!Array.isArray(releaseManifest.signedUpdateAssets) || releaseManifest.signedUpdateAssets.length === 0) {
+    errors.push("Staged release-manifest.json must contain a non-empty signedUpdateAssets list");
+  } else {
+    for (const asset of releaseManifest.signedUpdateAssets) {
+      if (!asset || typeof asset !== "object" || typeof asset.target !== "string" || !asset.target.trim()) {
+        errors.push("Staged release-manifest.json contains malformed signedUpdateAssets entry");
+        continue;
+      }
+      if (recordedAssetsByTarget.has(asset.target)) {
+        errors.push(`Staged release-manifest.json contains duplicate signedUpdateAssets target "${asset.target}"`);
+        continue;
+      }
+      recordedAssetsByTarget.set(asset.target, asset);
+    }
+  }
+
+  const r2Root = join(stageDir, "r2-updates");
+  if (!existsSync(r2Root) || !lstatSync(r2Root).isDirectory()) {
+    return {
+      ok: false,
+      errors: [...new Set([...errors, `Missing r2-updates directory under stageDir: ${r2Root}`])],
+      prefix,
+      version: manifestVersion || null,
+      updateUrl: normalizedUpdateUrl,
+      mode: releaseManifest.mode ?? null,
+      targets: [],
+      immutableFiles: [],
+      manifestFiles: [],
+      operations: [],
+    };
+  }
+
+  const canonicalDir = join(r2Root, ...prefix.split("/"));
+  const stack = [r2Root];
+  const discoveredFiles = [];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const fullPath = join(current, entry.name);
+      const relFromR2 = relative(r2Root, fullPath).replaceAll("\\", "/");
+      if (entry.isSymbolicLink()) {
+        errors.push(`Refusing symlink inside r2-updates: ${relFromR2}`);
+        continue;
+      }
+      if (entry.isDirectory()) {
+        if (relFromR2 !== "xtwork-v2" && relFromR2 !== CANONICAL_R2_UPDATE_PREFIX) {
+          errors.push(`Refusing unauthorized directory inside r2-updates: ${relFromR2}`);
+          continue;
+        }
+        stack.push(fullPath);
+      } else if (entry.isFile()) {
+        if (dirname(fullPath) !== canonicalDir) {
+          errors.push(`Refusing file outside ${CANONICAL_R2_UPDATE_PREFIX}/: ${relFromR2}`);
+          continue;
+        }
+        discoveredFiles.push(entry.name);
+      } else {
+        errors.push(`Refusing non-regular entry inside r2-updates: ${relFromR2}`);
+      }
+    }
+  }
+
+  if (!existsSync(canonicalDir) || !lstatSync(canonicalDir).isDirectory()) {
+    errors.push(`Missing canonical R2 updates directory: ${canonicalDir}`);
+  }
+
+  discoveredFiles.sort();
+  const manifestNames = [];
+  for (const filename of discoveredFiles) {
+    if (FORBIDDEN_R2_UPLOAD_FILENAMES.some((pattern) => pattern.test(filename))) {
+      errors.push(`Refusing forbidden file in ${CANONICAL_R2_UPDATE_PREFIX}/: ${filename}`);
+      continue;
+    }
+    if (/^update-.+\.json$/i.test(filename)) {
+      manifestNames.push(filename);
+    }
+  }
+
+  if (manifestNames.length === 0) {
+    errors.push(`No update-<target>.json manifests found under ${canonicalDir}`);
+  }
+
+  const referencedFiles = new Set();
+  const discoveredTargets = new Set();
+  const immutableFiles = [];
+  const manifestFiles = [];
+  const targets = [];
+
+  for (const manifestName of manifestNames) {
+    const match = manifestName.match(UPDATE_MANIFEST_FILENAME_PATTERN);
+    if (!match) {
+      errors.push(`Malformed update manifest filename: ${manifestName}`);
+      continue;
+    }
+    const target = match[1];
+    discoveredTargets.add(target);
+    const archiveName = `${brand.slug}-${manifestVersion}-${target}.tar.gz`;
+    const manifestPath = join(canonicalDir, manifestName);
+    const archivePath = join(canonicalDir, archiveName);
+    const check = verifyEd25519UpdateManifest({
+      manifestPath,
+      archivePath,
+      publicKeyBase64,
+      expectedVersion: manifestVersion,
+      expectedUpdateUrl: normalizedUpdateUrl,
+      expectedTarget: target,
+      expectedSlug: brand.slug,
+      requireSignatureVerification: true,
+    });
+    if (!check.ok) {
+      errors.push(...check.errors);
+      continue;
+    }
+
+    const recorded = recordedAssetsByTarget.get(target);
+    if (!recorded) {
+      errors.push(`Update target "${target}" is not listed in release-manifest.json signedUpdateAssets`);
+    } else {
+      if (recorded.manifest !== manifestName) {
+        errors.push(
+          `release-manifest.json manifest for "${target}" ("${recorded.manifest}") does not match "${manifestName}"`,
+        );
+      }
+      if (recorded.archive !== archiveName) {
+        errors.push(
+          `release-manifest.json archive for "${target}" ("${recorded.archive}") does not match "${archiveName}"`,
+        );
+      }
+      if (recorded.size !== check.archive.size) {
+        errors.push(
+          `release-manifest.json archive size for "${target}" (${recorded.size}) does not match staged archive (${check.archive.size})`,
+        );
+      }
+      if (String(recorded.sha256 ?? "").toLowerCase() !== check.archive.sha256) {
+        errors.push(`release-manifest.json archive sha256 for "${target}" does not match staged archive`);
+      }
+      const recordedDeltas = Array.isArray(recorded.deltas) ? recorded.deltas : null;
+      if (!recordedDeltas) {
+        errors.push(`release-manifest.json deltas for "${target}" must be an array`);
+      } else {
+        const recordedDeltaMap = new Map();
+        for (const rd of recordedDeltas) {
+          if (!rd || typeof rd !== "object" || typeof rd.filename !== "string") {
+            errors.push(`release-manifest.json contains malformed delta entry for "${target}"`);
+            continue;
+          }
+          recordedDeltaMap.set(rd.filename, rd);
+        }
+        if (recordedDeltaMap.size !== check.deltas.length) {
+          errors.push(
+            `release-manifest.json delta count for "${target}" (${recordedDeltaMap.size}) does not match verified deltas (${check.deltas.length})`,
+          );
+        }
+        for (const delta of check.deltas) {
+          const rd = recordedDeltaMap.get(delta.filename);
+          if (!rd) {
+            errors.push(`Delta "${delta.filename}" for "${target}" is missing from release-manifest.json`);
+          } else if (
+            rd.from !== delta.from ||
+            rd.size !== delta.size ||
+            String(rd.sha256 ?? "").toLowerCase() !== delta.sha256
+          ) {
+            errors.push(`release-manifest.json delta metadata for "${delta.filename}" does not match staged file`);
+          }
+        }
+      }
+    }
+
+    referencedFiles.add(manifestName);
+    referencedFiles.add(archiveName);
+    immutableFiles.push({
+      phase: "immutable",
+      target,
+      filename: archiveName,
+      localPath: archivePath,
+      key: assertSafeR2ObjectKey(prefix, archiveName),
+      cacheControl: R2_IMMUTABLE_CACHE_CONTROL,
+      size: check.archive.size,
+      sha256: check.archive.sha256,
+    });
+
+    for (const delta of check.deltas) {
+      referencedFiles.add(delta.filename);
+      immutableFiles.push({
+        phase: "immutable",
+        target,
+        filename: delta.filename,
+        localPath: join(canonicalDir, delta.filename),
+        key: assertSafeR2ObjectKey(prefix, delta.filename),
+        cacheControl: R2_IMMUTABLE_CACHE_CONTROL,
+        size: delta.size,
+        sha256: delta.sha256,
+      });
+    }
+
+    manifestFiles.push({
+      phase: "manifest",
+      target,
+      filename: manifestName,
+      localPath: manifestPath,
+      key: assertSafeR2ObjectKey(prefix, manifestName),
+      cacheControl: R2_MANIFEST_CACHE_CONTROL,
+      size: statSync(manifestPath).size,
+      sha256: sha256File(manifestPath).toString("hex"),
+    });
+
+    targets.push({
+      target,
+      manifest: manifestName,
+      archive: check.archive,
+      deltas: check.deltas,
+    });
+  }
+
+  for (const recordedTarget of recordedAssetsByTarget.keys()) {
+    if (!discoveredTargets.has(recordedTarget)) {
+      errors.push(
+        `Target "${recordedTarget}" listed in release-manifest.json signedUpdateAssets is missing from ${CANONICAL_R2_UPDATE_PREFIX}/`,
+      );
+    }
+  }
+
+  for (const filename of discoveredFiles) {
+    if (!referencedFiles.has(filename) && !FORBIDDEN_R2_UPLOAD_FILENAMES.some((pattern) => pattern.test(filename))) {
+      errors.push(`Unreferenced file in ${CANONICAL_R2_UPDATE_PREFIX}/: ${filename}`);
+    }
+  }
+
+  const ok = errors.length === 0;
+  return {
+    ok,
+    errors: [...new Set(errors)],
+    prefix,
+    version: manifestVersion,
+    updateUrl: normalizedUpdateUrl,
+    mode: releaseManifest.mode,
+    targets,
+    immutableFiles: ok ? immutableFiles : [],
+    manifestFiles: ok ? manifestFiles : [],
+    operations: ok ? [...immutableFiles, ...manifestFiles] : [],
+  };
+}
+
+function extractRemoteSha256(metadata) {
+  if (!metadata || typeof metadata !== "object") return null;
+  for (const [key, value] of Object.entries(metadata)) {
+    if (key.toLowerCase() === "sha256" && typeof value === "string" && value.trim() !== "") {
+      return value.trim().toLowerCase();
+    }
+  }
+  return null;
+}
+
+function defaultAwsHeadObject(op, ctx) {
+  const res = spawnSync(
+    "aws",
+    [
+      "s3api",
+      "head-object",
+      "--bucket",
+      ctx.bucket,
+      "--key",
+      op.key,
+      "--region",
+      "auto",
+      "--endpoint-url",
+      ctx.endpoint,
+    ],
+    {
+      encoding: "utf8",
+      env: buildSanitizedAwsEnv(ctx),
+    },
+  );
+  if (res.error) throw res.error;
+  if (res.status === 0) {
+    const parsed = JSON.parse(res.stdout || "{}");
+    return {
+      exists: true,
+      contentLength: Number(parsed.ContentLength),
+      metadata: parsed.Metadata ?? {},
+    };
+  }
+  const stderr = String(res.stderr ?? "");
+  const isAuthFailure = /\(403\)|Forbidden|AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|ExpiredToken/i.test(
+    stderr,
+  );
+  const isNotFound = /\(404\)|Not Found|NotFound|NoSuchKey/i.test(stderr);
+  if (isNotFound && !isAuthFailure) {
+    return { exists: false };
+  }
+  throw new Error(`aws s3api head-object failed for ${op.key} (exit ${res.status ?? res.signal}): ${stderr.trim()}`);
+}
+
+function defaultAwsUploadFile(op, ctx) {
+  const args = [
+    "s3",
+    "cp",
+    op.localPath,
+    `s3://${ctx.bucket}/${op.key}`,
+    "--region",
+    "auto",
+    "--endpoint-url",
+    ctx.endpoint,
+    "--cache-control",
+    op.cacheControl,
+  ];
+  if (op.phase === "immutable") {
+    args.push("--metadata", `sha256=${op.sha256}`);
+  }
+  args.push("--only-show-errors");
+  const res = spawnSync("aws", args, {
+    stdio: "inherit",
+    env: buildSanitizedAwsEnv(ctx),
+  });
+  if (res.error) throw res.error;
+  if (res.status !== 0) {
+    throw new Error(`aws s3 cp failed for ${op.key} (exit ${res.status ?? res.signal})`);
+  }
+}
+
+async function checkPublishedManifestVersionGuard({ manifestFiles, updateUrl, version, allowRepublish, fetchImpl }) {
+  if (!updateUrl || !version) {
+    throw new Error("Live R2 upload requires plan.updateUrl and plan.version for anti-downgrade check");
+  }
+  const normalizedBase = updateUrl.replace(/\/+$/, "");
+  const fetcher = fetchImpl ?? globalThis.fetch;
+  if (typeof fetcher !== "function") {
+    throw new Error("Global fetch is unavailable for published manifest anti-downgrade check");
+  }
+  for (const op of manifestFiles) {
+    const manifestUrl = `${normalizedBase}/${op.filename}`;
+    let response;
+    try {
+      const init = {
+        method: "GET",
+        cache: "no-store",
+        signal: typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(15_000) : undefined,
+      };
+      response = await fetcher(manifestUrl, init);
+    } catch (error) {
+      throw new Error(
+        `Failed to fetch published manifest ${manifestUrl}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (response.status === 404) {
+      continue;
+    }
+    if (response.status !== 200) {
+      throw new Error(`Unexpected HTTP ${response.status} while checking published manifest ${manifestUrl}`);
+    }
+    let published;
+    try {
+      published = await response.json();
+    } catch (error) {
+      throw new Error(
+        `Invalid JSON in published manifest ${manifestUrl}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    const publishedVersion = typeof published?.version === "string" ? published.version.trim() : "";
+    if (!publishedVersion || !SEMVER_PATTERN.test(publishedVersion)) {
+      throw new Error(`Published manifest ${manifestUrl} has invalid version "${published?.version ?? ""}"`);
+    }
+    const cmp = compareSemver(publishedVersion, version);
+    if (cmp > 0) {
+      throw new Error(
+        `Refusing downgrade for ${op.target}: published version ${publishedVersion} is newer than staged version ${version}`,
+      );
+    }
+    if (cmp === 0 && !allowRepublish) {
+      throw new Error(
+        `Refusing to republish existing version ${version} for ${op.target} (pass --allow-republish to allow same-version republish)`,
+      );
+    }
+  }
+}
+
+export async function executeR2UploadPlan(plan, options = {}) {
+  if (!plan || plan.ok !== true) {
+    const detail = Array.isArray(plan?.errors) && plan.errors.length > 0 ? `: ${plan.errors.join("; ")}` : "";
+    throw new Error(`Refusing to execute unverified R2 upload plan${detail}`);
+  }
+  const dryRun = options.dryRun === true;
+  const allowRepublish = options.allowRepublish === true;
+  const immutableFiles = Array.isArray(plan.immutableFiles) ? plan.immutableFiles : [];
+  const manifestFiles = Array.isArray(plan.manifestFiles) ? plan.manifestFiles : [];
+  if (immutableFiles.length === 0 || manifestFiles.length === 0) {
+    throw new Error("R2 upload plan must contain both immutableFiles and manifestFiles");
+  }
+
+  for (const op of immutableFiles) {
+    if (op.phase !== "immutable") {
+      throw new Error(`Expected immutable phase for ${op.filename}, got "${op.phase}"`);
+    }
+    if (!UPDATE_IMMUTABLE_FILENAME_PATTERN.test(String(op.filename ?? ""))) {
+      throw new Error(`Invalid immutable update filename "${op.filename}"`);
+    }
+    if (op.cacheControl !== R2_IMMUTABLE_CACHE_CONTROL) {
+      throw new Error(`Immutable upload ${op.filename} must use Cache-Control "${R2_IMMUTABLE_CACHE_CONTROL}"`);
+    }
+    const expectedKey = assertSafeR2ObjectKey(plan.prefix, op.filename);
+    if (op.key !== expectedKey) {
+      throw new Error(`R2 upload operation key mismatch: "${op.key}" !== "${expectedKey}"`);
+    }
+    if (!Number.isInteger(op.size) || op.size <= 0 || !SHA256_HEX_PATTERN.test(String(op.sha256 ?? ""))) {
+      throw new Error(`Immutable upload ${op.filename} is missing valid size or sha256 metadata`);
+    }
+    if (!existsSync(op.localPath) || !lstatSync(op.localPath).isFile()) {
+      throw new Error(`Missing local file for immutable upload: ${op.localPath}`);
+    }
+    const actualSize = statSync(op.localPath).size;
+    const actualSha256 = sha256File(op.localPath).toString("hex");
+    if (actualSize !== op.size || actualSha256 !== op.sha256) {
+      throw new Error(`Local immutable file ${op.filename} changed after verification`);
+    }
+  }
+
+  for (const op of manifestFiles) {
+    if (op.phase !== "manifest") {
+      throw new Error(`Expected manifest phase for ${op.filename}, got "${op.phase}"`);
+    }
+    if (!UPDATE_MANIFEST_FILENAME_PATTERN.test(String(op.filename ?? ""))) {
+      throw new Error(`Invalid update manifest filename "${op.filename}"`);
+    }
+    if (op.cacheControl !== R2_MANIFEST_CACHE_CONTROL) {
+      throw new Error(`Manifest upload ${op.filename} must use Cache-Control "${R2_MANIFEST_CACHE_CONTROL}"`);
+    }
+    const expectedKey = assertSafeR2ObjectKey(plan.prefix, op.filename);
+    if (op.key !== expectedKey) {
+      throw new Error(`R2 upload operation key mismatch: "${op.key}" !== "${expectedKey}"`);
+    }
+    if (!Number.isInteger(op.size) || op.size <= 0 || !SHA256_HEX_PATTERN.test(String(op.sha256 ?? ""))) {
+      throw new Error(`Manifest upload ${op.filename} is missing valid size or sha256 metadata`);
+    }
+    if (!existsSync(op.localPath) || !lstatSync(op.localPath).isFile()) {
+      throw new Error(`Missing local file for manifest upload: ${op.localPath}`);
+    }
+    const actualSize = statSync(op.localPath).size;
+    const actualSha256 = sha256File(op.localPath).toString("hex");
+    if (actualSize !== op.size || actualSha256 !== op.sha256) {
+      throw new Error(`Local manifest file ${op.filename} changed after verification`);
+    }
+  }
+
+  const ordered = [...immutableFiles, ...manifestFiles];
+  const bucket = String(options.bucket ?? "").trim();
+  const accountId = String(options.accountId ?? "").trim();
+  const accessKeyId = String(options.accessKeyId ?? "").trim();
+  const secretAccessKey = String(options.secretAccessKey ?? "").trim();
+
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      uploaded: [],
+      skippedImmutable: [],
+      planned: ordered.map((op) => ({
+        ...op,
+        destination: `s3://${bucket || "<R2_BUCKET>"}/${op.key}`,
+      })),
+    };
+  }
+
+  const missing = [];
+  if (!accountId) missing.push("R2_ACCOUNT_ID");
+  if (!bucket) missing.push("R2_BUCKET");
+  if (!accessKeyId) missing.push("R2_ACCESS_KEY_ID");
+  if (!secretAccessKey) missing.push("R2_SECRET_ACCESS_KEY");
+  if (missing.length > 0) {
+    throw new Error(`R2 upload needs ${missing.join(", ")}`);
+  }
+
+  await checkPublishedManifestVersionGuard({
+    manifestFiles,
+    updateUrl: plan.updateUrl,
+    version: plan.version,
+    allowRepublish,
+    fetchImpl: options.fetchImpl,
+  });
+
+  const endpoint = `https://${accountId}.r2.cloudflarestorage.com`;
+  const headObject = options.headObject ?? defaultAwsHeadObject;
+  const uploadFile = options.uploadFile ?? defaultAwsUploadFile;
+
+  const uploaded = [];
+  const skippedImmutable = [];
+  const ctx = { bucket, accountId, endpoint, accessKeyId, secretAccessKey };
+
+  for (const op of immutableFiles) {
+    const head = await headObject(op, ctx);
+    if (head && head.exists === true) {
+      const remoteSha256 = extractRemoteSha256(head.metadata);
+      if (Number(head.contentLength) === op.size && remoteSha256 === op.sha256) {
+        skippedImmutable.push({ ...op, destination: `s3://${bucket}/${op.key}` });
+        continue;
+      }
+      throw new Error(
+        `Refusing to overwrite existing immutable R2 object ${op.key}: remote size/sha256 (${head.contentLength}/${remoteSha256 ?? "missing"}) does not match local (${op.size}/${op.sha256})`,
+      );
+    }
+    await uploadFile(op, ctx);
+    uploaded.push({ ...op, destination: `s3://${bucket}/${op.key}` });
+  }
+
+  for (const op of manifestFiles) {
+    await uploadFile(op, ctx);
+    uploaded.push({ ...op, destination: `s3://${bucket}/${op.key}` });
+  }
+
+  return { ok: true, dryRun: false, uploaded, skippedImmutable, planned: ordered };
 }
 
 function isSameOrAncestor(ancestor, descendant) {
@@ -1821,6 +2942,12 @@ export function stageReleaseBundle({
     }
     mkdirSync(updatesDir, { recursive: true });
     cpSync(archivePath, join(updatesDir, archiveName), { force: false, errorOnExist: true });
+    for (const delta of check.deltas) {
+      cpSync(join(distDir, target, delta.filename), join(updatesDir, delta.filename), {
+        force: false,
+        errorOnExist: true,
+      });
+    }
     cpSync(manifestPath, join(updatesDir, manifestName), { force: false, errorOnExist: true });
     stagedUpdates.push({
       target,
@@ -1828,7 +2955,8 @@ export function stageReleaseBundle({
       archive: archiveName,
       url: check.manifest.url,
       size: check.manifest.size,
-      sha256: sha256File(archivePath).toString("hex"),
+      sha256: check.archive.sha256,
+      deltas: check.deltas,
     });
   }
 
