@@ -37,7 +37,7 @@ All server logic lives in standalone overlay files under `overlay/files/apps/ser
 
 ### 4. Desktop Team UI and Surgical Patch
 
-- `overlay/files/apps/web/src/components/team/` provides `teamApiClient.ts`, `teamViewHelpers.ts`, `teamViewHelpers.test.ts`, `XtworkTeamView.tsx`, `TeamSidebarSlot.tsx`, and `teamStyles.css`.
+- `overlay/files/apps/web/src/components/team/` provides `teamApiClient.ts`, `teamViewHelpers.ts`, `teamViewHelpers.test.ts`, `XtworkTeamView.tsx`, `TeamSidebarSlot.tsx`, and `teamStyles.css`. The Team workspace header builds on `WorkspacePageHeader` (which consumes the shared `--workspace-native-controls-inset` safe area to clear Windows MyGo native window controls without affecting macOS right gutters) with container-responsive status pills (`@[640px]` / `@[820px]` / `@[940px]`) and non-shrinking right-aligned Refresh and Team Info/Manage actions.
 - `overlay/files/apps/web/src/routes/_chat.team.tsx` registers `/team`.
 - `overlay/patches/058-team-channels.patch` wires only the minimal upstream hooks:
   - `packages/shared/package.json` export for `./xtworkTeam`
