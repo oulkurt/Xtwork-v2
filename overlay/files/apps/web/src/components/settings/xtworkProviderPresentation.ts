@@ -77,6 +77,15 @@ export function isProviderProbePending(
       provider.auth.status === "unknown"
     );
   }
+  if (
+    provider.driver === "acpRegistry" &&
+    provider.installed &&
+    provider.status === "ready" &&
+    provider.auth.status === "unknown" &&
+    provider.nativeSessions === undefined
+  ) {
+    return true;
+  }
   return (
     provider.driver !== "acpRegistry" &&
     !provider.installed &&

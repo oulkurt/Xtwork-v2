@@ -21,6 +21,15 @@ import { isXtworkZeroChannelStatus } from "./XtworkZeroChannelBanner";
 
 const COMPANY_CHANNEL_ID = "xiaotong-work-team";
 const COMPANY_CHANNEL_PREFIX = `${COMPANY_CHANNEL_ID}/`;
+const DRIVERS_REQUIRING_CONFIRMED_AUTH: ReadonlySet<string> = new Set([
+  "claudeAgent",
+  "cursor",
+  "kiro",
+  "fx",
+  "antigravity",
+  "opencode",
+  "pi",
+]);
 
 export type ModelReadinessKind =
   | "ready"
@@ -329,6 +338,55 @@ export function evaluateModelReadiness(
         activeSourceLabel,
       );
     }
+    if (snapshot.auth.status === "unauthenticated") {
+      const presentation = formatProviderStatusPresentation(snapshot, {
+        locale: en ? "en" : "zh",
+      });
+      return blocked(
+        "provider-unavailable",
+        "provider-setup",
+        presentation.detail ??
+          presentation.headline ??
+          (en
+            ? "This agent is installed but not signed in. Sign in or switch models."
+            : "当前所选智能体已安装但尚未登录，请完成登录或切换其他模型。"),
+        activeSourceLabel,
+      );
+    }
+    if (
+      snapshot.auth.status === "unknown" &&
+      DRIVERS_REQUIRING_CONFIRMED_AUTH.has(selectedProviderEntry.driverKind)
+    ) {
+      const presentation = formatProviderStatusPresentation(snapshot, {
+        locale: en ? "en" : "zh",
+      });
+      return blocked(
+        "provider-unavailable",
+        "provider-setup",
+        presentation.detail ??
+          presentation.headline ??
+          (en
+            ? "Could not confirm authentication for this agent. Refresh or switch models."
+            : "暂未确认当前智能体的认证状态，请刷新重试或切换其他模型。"),
+        activeSourceLabel,
+      );
+    }
+    const compatibilityStatus = snapshot.compatibilityAdvisory?.status;
+    if (compatibilityStatus === "broken" || compatibilityStatus === "unsupported") {
+      const presentation = formatProviderStatusPresentation(snapshot, {
+        locale: en ? "en" : "zh",
+      });
+      return blocked(
+        "provider-unavailable",
+        "provider-setup",
+        presentation.detail ??
+          presentation.headline ??
+          (en
+            ? "This agent version is incompatible and must be updated before use."
+            : "当前智能体版本不兼容，请更新后再使用。"),
+        activeSourceLabel,
+      );
+    }
     const antigravityReason = getAntigravitySendBlockReason(snapshot, selectedModel);
     if (
       !selectedProviderEntry.enabled ||
@@ -352,18 +410,16 @@ export function evaluateModelReadiness(
         activeSourceLabel,
       );
     }
-    if (selectedProviderEntry.driverKind === "pi") {
-      const slug = selectedModel.trim();
-      if (!slug || slug === "default") {
-        return blocked(
-          "model-unselected",
-          "pick-model",
-          en
-            ? "Choose an available model below before sending."
-            : "请先在下方模型列表中选择可用模型后再发送。",
-          activeSourceLabel,
-        );
-      }
+    const slug = selectedModel.trim();
+    if (!slug || (selectedProviderEntry.driverKind === "pi" && slug === "default")) {
+      return blocked(
+        "model-unselected",
+        "pick-model",
+        en
+          ? "Choose an available model below before sending."
+          : "请先在下方模型列表中选择可用模型后再发送。",
+        activeSourceLabel,
+      );
     }
     return { ready: true, kind: "ready", action: "none", shortReason: null, activeSourceLabel };
   }

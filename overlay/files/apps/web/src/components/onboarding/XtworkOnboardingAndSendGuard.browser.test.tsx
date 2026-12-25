@@ -6069,3 +6069,279 @@ it("prioritizes invitation extraction over plain-text thread links and restores 
   ).toBe(false);
   expect(deferredClaims.length).toBe(2);
 });
+
+it("excludes 12 unready static catalog models in initial and reopened onboarding and keeps connect/model controls anchored in the bottom-right tool group without overlapping Send across states and narrow viewports", async () => {
+  stubDesktopBridge();
+  await page.viewport(1280, 860);
+
+  const envId = EnvironmentId.make("local");
+  const chiefThreadId = ThreadId.make("xtwork-leader-anchor-test");
+  const twelveStaticClaudeModels: ServerProvider["models"] = [
+    { slug: "claude-opus-5-5", name: "Claude Opus 5.5", isCustom: false, capabilities: null },
+    { slug: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", isCustom: false, capabilities: null },
+    { slug: "claude-fable-5-2", name: "Claude Fable 5.2", isCustom: false, capabilities: null },
+    { slug: "claude-fable-5-1", name: "Claude Fable 5.1", isCustom: false, capabilities: null },
+    { slug: "claude-fable-5", name: "Claude Fable 5", isCustom: false, capabilities: null },
+    { slug: "claude-opus-5", name: "Claude Opus 5", isCustom: false, capabilities: null },
+    { slug: "claude-opus-4-8", name: "Claude Opus 4.8", isCustom: false, capabilities: null },
+    { slug: "claude-opus-4-7", name: "Claude Opus 4.7", isCustom: false, capabilities: null },
+    { slug: "claude-opus-4-6", name: "Claude Opus 4.6", isCustom: false, capabilities: null },
+    { slug: "claude-opus-4-5", name: "Claude Opus 4.5", isCustom: false, capabilities: null },
+    { slug: "claude-sonnet-5", name: "Claude Sonnet 5", isCustom: false, capabilities: null },
+    { slug: "claude-haiku-4-5", name: "Claude Haiku 4.5", isCustom: false, capabilities: null },
+  ];
+
+  const zeroPi: ServerProvider = {
+    instanceId: ProviderInstanceId.make("xtworkPi"),
+    driver: ProviderDriverKind.make("pi"),
+    isBuiltInAssistant: true,
+    displayName: "小瞳",
+    enabled: true,
+    installed: true,
+    version: "1.10.0",
+    status: "warning",
+    auth: { status: "unknown", type: "builtIn" },
+    checkedAt: "2026-04-08T00:00:00.000Z",
+    models: [],
+    slashCommands: [],
+    skills: [],
+  };
+  const pendingCachedClaude: ServerProvider = {
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+    driver: ProviderDriverKind.make("claudeAgent"),
+    displayName: "Claude Code",
+    enabled: true,
+    installed: true,
+    version: "2.1.300",
+    status: "ready",
+    probePending: true,
+    auth: { status: "authenticated" },
+    checkedAt: "2026-04-08T00:00:00.000Z",
+    models: twelveStaticClaudeModels,
+    slashCommands: [],
+    skills: [],
+  };
+  const unauthenticatedClaude: ServerProvider = {
+    ...pendingCachedClaude,
+    probePending: undefined,
+    status: "error",
+    auth: { status: "unauthenticated" },
+  };
+  const unreadyCodex: ServerProvider = {
+    instanceId: ProviderInstanceId.make("codex"),
+    driver: ProviderDriverKind.make("codex"),
+    displayName: "Codex",
+    enabled: true,
+    installed: true,
+    version: "0.159.0",
+    status: "warning",
+    auth: { status: "unauthenticated" },
+    checkedAt: "2026-04-08T00:00:00.000Z",
+    models: [{ slug: "default", name: "Agent Default", isCustom: false, isDefault: true, capabilities: null }],
+    slashCommands: [],
+    skills: [],
+  };
+
+  const assertBottomRightAnchor = (expectedControlTestId: string, expectSend: boolean) => {
+    const bubble = page.getByTestId("onboarding-bubble").element() as HTMLElement;
+    const attach = page.getByTestId("onboarding-attach-btn").element() as HTMLElement;
+    const rightGroup = page.getByTestId("onboarding-tools-right").element() as HTMLElement;
+    const control = page.getByTestId(expectedControlTestId).element() as HTMLElement;
+    expect(attach.closest(".xt-onb-tools-left")).not.toBeNull();
+    expect(rightGroup.contains(control)).toBe(true);
+    expect(attach.closest(".xt-onb-tools-left")?.contains(control)).toBe(false);
+
+    const bubbleRect = bubble.getBoundingClientRect();
+    const attachRect = attach.getBoundingClientRect();
+    const controlRect = control.getBoundingClientRect();
+    expect(attachRect.left).toBeGreaterThanOrEqual(bubbleRect.left);
+    expect(controlRect.left).toBeGreaterThan(attachRect.right - 0.5);
+    expect(controlRect.right).toBeLessThanOrEqual(bubbleRect.right + 0.5);
+    expect(controlRect.right).toBeLessThanOrEqual(window.innerWidth + 0.5);
+
+    if (expectSend) {
+      const send = page.getByTestId("onboarding-send-btn").element() as HTMLElement;
+      expect(rightGroup.contains(send)).toBe(true);
+      const sendRect = send.getBoundingClientRect();
+      expect(controlRect.right).toBeLessThanOrEqual(sendRect.left + 0.5);
+      expect(sendRect.right).toBeLessThanOrEqual(bubbleRect.right + 0.5);
+      expect(sendRect.right).toBeLessThanOrEqual(window.innerWidth + 0.5);
+    } else {
+      expect(document.querySelector('[data-testid="onboarding-send-btn"]')).toBeNull();
+    }
+  };
+
+  let channelsResponse: () => Response = () => jsonResponse(makeEmptyChannelsState(false));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/channels/state")) {
+        return channelsResponse();
+      }
+      if (url.endsWith("/api/xtwork/im/leaders/primary") && (!init?.method || init.method === "GET")) {
+        return jsonResponse({ primaryLeaderId: null, leader: null, onboardingRequired: true });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  testEnv.primaryEnvironmentId = envId;
+  testEnv.setProviders([zeroPi, pendingCachedClaude, unreadyCodex], envId);
+  setModelChannelsStoreForTests({ state: null, loaded: false, loading: true, loadError: null });
+
+  {
+    await using _screen = await render(
+      <ToastProvider>
+        <ChiefNavigatorOnboardingGate enabled>
+          <div data-testid="workspace-anchor-check">WORKSPACE</div>
+        </ChiefNavigatorOnboardingGate>
+      </ToastProvider>,
+      { router: "/" },
+    );
+
+    await expect.element(page.getByTestId("chief-onboarding-connect-btn")).toBeVisible();
+    expect(document.querySelector('[data-testid="onboarding-model-picker-btn"]')).toBeNull();
+    assertBottomRightAnchor("chief-onboarding-connect-btn", false);
+
+    testEnv.setProviders([zeroPi, unauthenticatedClaude, unreadyCodex], envId);
+    setModelChannelsStoreForTests({ state: makeEmptyChannelsState(false), loaded: true, loading: false, loadError: null });
+    await expect.element(page.getByTestId("chief-onboarding-connect-btn")).toBeVisible();
+    expect(document.querySelector('[data-testid="onboarding-model-picker-btn"]')).toBeNull();
+    assertBottomRightAnchor("chief-onboarding-connect-btn", false);
+
+    const input = page.getByTestId("onboarding-composer-input");
+    await userEvent.fill(input, "连接前先写一条草稿");
+    assertBottomRightAnchor("chief-onboarding-connect-btn", false);
+
+    await page.getByTestId("chief-onboarding-connect-btn").click();
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).toBeVisible();
+    await expect.element(page.getByTestId("chief-navigator-onboarding")).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByTestId("onboarding-connect-dialog")).not.toBeInTheDocument();
+    expect((input.element() as HTMLTextAreaElement).value).toBe("连接前先写一条草稿");
+
+    setModelChannelsStoreForTests({ state: null, loaded: true, loading: false, loadError: "network error" });
+    await expect.element(page.getByTestId("onboarding-model-retry-btn")).toBeVisible();
+    assertBottomRightAnchor("chief-onboarding-connect-btn", false);
+
+    const singleReadyState: ModelChannelsStateView = {
+      catalogVersion: "test",
+      catalog: [],
+      channels: [
+        {
+          id: "personal-long",
+          name: "超长自定义个人模型渠道名称测试",
+          provider: "openai-compatible",
+          baseUrl: "https://api.example.invalid/v1",
+          enabled: true,
+          hasCredentials: true,
+          isTeamChannel: false,
+          mixEnabled: false,
+          immutableFields: [],
+          models: [{ id: "gpt-4o-mini", name: "GPT-4o Mini Long Display", enabled: true }],
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      companyAuth: { phase: "signed-out", revision: 1 },
+      companyAccess: { eligible: false, revision: 1 },
+      oauthSessions: [],
+      defaultModelSlug: "personal-long/gpt-4o-mini",
+      enabledModelCount: 1,
+      zeroChannelState: false,
+    };
+    const readyPi: ServerProvider = {
+      ...zeroPi,
+      status: "ready",
+      auth: { status: "authenticated", type: "builtIn" },
+      models: [
+        {
+          slug: "personal-long/gpt-4o-mini",
+          name: "GPT-4o Mini Long Display",
+          subProvider: "personal-long",
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+    };
+    const readyReportedClaude: ServerProvider = {
+      ...unauthenticatedClaude,
+      status: "ready",
+      auth: { status: "authenticated", type: "apiKey" },
+      models: [
+        { slug: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", isCustom: false, capabilities: null },
+      ],
+    };
+    const readyCodexDefault: ServerProvider = {
+      ...unreadyCodex,
+      status: "ready",
+      auth: { status: "authenticated" },
+    };
+
+    channelsResponse = () => jsonResponse(singleReadyState);
+    testEnv.setProviders([readyPi, readyReportedClaude, readyCodexDefault], envId);
+    setModelChannelsStoreForTests({ state: singleReadyState, loaded: true, loading: false, loadError: null });
+
+    await expect.element(page.getByTestId("onboarding-model-picker-btn")).toBeVisible();
+    await expect.element(page.getByTestId("onboarding-send-btn")).toBeVisible();
+    assertBottomRightAnchor("onboarding-model-picker-btn", true);
+
+    await page.getByTestId("onboarding-model-picker-btn").click();
+    const visibleOptions = Array.from(
+      document.querySelectorAll<HTMLElement>('[data-testid^="onboarding-model-option-"]'),
+    ).map((node) => node.getAttribute("data-testid"));
+    expect(visibleOptions).toEqual([
+      "onboarding-model-option-personal-long/gpt-4o-mini",
+      "onboarding-model-option-claude-sonnet-5-5",
+      "onboarding-model-option-default",
+    ]);
+    await userEvent.keyboard("{Escape}");
+
+    const sampleFile = new File(["attachment body"], "notes.txt", { type: "text/plain" });
+    const dt = new DataTransfer();
+    dt.items.add(sampleFile);
+    const fileInput = page.getByTestId("onboarding-file-input").element() as HTMLInputElement;
+    fileInput.files = dt.files;
+    fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+    await expect.element(page.getByTestId("onboarding-attachments-list")).toBeVisible();
+    assertBottomRightAnchor("onboarding-model-picker-btn", true);
+
+    await page.viewport(360, 780);
+    await new Promise((resolve) => window.requestAnimationFrame(() => resolve(undefined)));
+    assertBottomRightAnchor("onboarding-model-picker-btn", true);
+
+    setModelChannelsStoreForTests({
+      state: { ...singleReadyState, defaultModelSlug: null },
+      loaded: true,
+      loading: false,
+      loadError: null,
+    });
+    await expect.element(page.getByTestId("onboarding-model-picker-btn")).toHaveAttribute(
+      "data-unavailable",
+      "true",
+    );
+    assertBottomRightAnchor("onboarding-model-picker-btn", false);
+  }
+
+  await page.viewport(1280, 860);
+  useComposerDraftStore.setState({ draftsByThreadKey: {}, draftThreadsByThreadKey: {} });
+  testEnv.setProviders([zeroPi, unauthenticatedClaude, unreadyCodex], envId);
+  setModelChannelsStoreForTests({ state: makeEmptyChannelsState(false), loaded: true, loading: false, loadError: null });
+  setLeaderDirectorySnapshot([makeLeader("leader-1", "小瞳", chiefThreadId)]);
+  setPrimaryLeaderState({ primaryLeaderId: "leader-1", onboardingRequired: false });
+  openReopenedOnboarding();
+
+  {
+    await using _host = await render(
+      <ToastProvider>
+        <XtworkOnboardingHosts />
+      </ToastProvider>,
+      { router: "/" },
+    );
+    await expect.element(page.getByTestId("reopened-onboarding-view")).toBeVisible();
+    await expect.element(page.getByTestId("chief-onboarding-connect-btn")).toBeVisible();
+    expect(document.querySelector('[data-testid="onboarding-model-picker-btn"]')).toBeNull();
+    assertBottomRightAnchor("chief-onboarding-connect-btn", false);
+  }
+});
