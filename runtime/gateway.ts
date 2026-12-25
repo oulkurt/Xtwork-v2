@@ -2082,6 +2082,7 @@ export async function startBundledPi(
       shellPath,
       // Deterministic HTTP/SSE transport ensures Codex & all channels route reliably via the local loopback proxy.
       transport: "sse",
+      defaultTools: ["+ls", "+find", "+grep"],
       ...(parsedDefault
         ? {
             defaultProvider: parsedDefault.channelId,

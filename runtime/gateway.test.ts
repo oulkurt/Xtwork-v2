@@ -112,6 +112,7 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
         assert.equal(settingsJson.transport, "sse");
         assert.equal(settingsJson.defaultProvider, undefined);
         assert.equal(settingsJson.defaultModel, undefined);
+        assert.deepEqual(settingsJson.defaultTools, ["+ls", "+find", "+grep"]);
         assert.equal(runtime.agentDir, join(dir, "runtime", "pi"));
         assert.equal(
           runtime.environment.find((entry) => entry.name === "PI_CODING_AGENT_DIR")?.value,
@@ -2134,6 +2135,7 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
         // 2) settings.json on disk MUST ALREADY be rev 3 (`grok-1`)
         const settingsBeforeCommit = JSON.parse(readFileSync(join(runtime.agentDir, "settings.json"), "utf8"));
         assert.equal(settingsBeforeCommit.defaultModel, "grok-1");
+        assert.deepEqual(settingsBeforeCommit.defaultTools, ["+ls", "+find", "+grep"]);
         // 3) Gateway routes MUST ALREADY accept rev 3 (`grok-1`) with acct-1!
         const liveRev3 = await fetch(
           `http://127.0.0.1:${runtime.port}/c/xai-swap-req/openai-responses/responses`,
