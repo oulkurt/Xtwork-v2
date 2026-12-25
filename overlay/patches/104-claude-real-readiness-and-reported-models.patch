@@ -66,7 +66,7 @@ index e3d4ea43..6ff8dc4d 100644
      models.push({
        slug,
 diff --git a/apps/server/src/provider/ClaudeProvider.ts b/apps/server/src/provider/ClaudeProvider.ts
-index 9441d876..4bc5b7d7 100644
+index 6c6246b6..f0f2d20c 100644
 --- a/apps/server/src/provider/ClaudeProvider.ts
 +++ b/apps/server/src/provider/ClaudeProvider.ts
 @@ -74,7 +74,6 @@ import {
@@ -283,7 +283,7 @@ index 8311fc0b..eedca4c4 100644
            ),
            Effect.map(stampIdentity),
 diff --git a/apps/server/src/provider/ProviderRegistry.test.ts b/apps/server/src/provider/ProviderRegistry.test.ts
-index e4e5443e..604c5f06 100644
+index e4e5443e..5bf4886b 100644
 --- a/apps/server/src/provider/ProviderRegistry.test.ts
 +++ b/apps/server/src/provider/ProviderRegistry.test.ts
 @@ -53,7 +53,7 @@ import {
@@ -295,7 +295,7 @@ index e4e5443e..604c5f06 100644
  import { checkClaudeProviderStatus } from "./ClaudeProvider.ts";
  import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
  import * as AntigravityInstallation from "./AntigravityInstallation.ts";
-@@ -1444,6 +1444,45 @@ it.layer(
+@@ -1444,6 +1444,68 @@ it.layer(
            models: [previousProvider.models[0]],
          } satisfies ServerProvider;
  
@@ -335,13 +335,36 @@ index e4e5443e..604c5f06 100644
 +            [previousProvider.models[0]],
 +            "a probe-pending disk cache must never leak stale static catalog models into a live custom endpoint",
 +          );
++          const unauthenticatedProvider = {
++            ...previousProvider,
++            status: "error" as const,
++            auth: { status: "unauthenticated" as const },
++            models: [],
++          } satisfies ServerProvider;
++          assert.deepStrictEqual(
++            ProviderRegistry.mergeProviderSnapshot(previousProvider, unauthenticatedProvider).models,
++            [],
++            "an unauthenticated Claude probe must clear stale models instead of retaining previous ones",
++          );
++          const unauthenticatedGatewayProvider = {
++            ...previousProvider,
++            status: "error" as const,
++            auth: { status: "unauthenticated" as const, type: "customEndpoint" as const },
++            models: [],
++          } satisfies ServerProvider;
++          assert.deepStrictEqual(
++            ProviderRegistry.mergeProviderSnapshot(previousProvider, unauthenticatedGatewayProvider)
++              .models,
++            [],
++            "an unauthenticated custom-endpoint Claude probe must also clear stale models",
++          );
 +          return;
 +        }
 +
          assert.deepStrictEqual(
            ProviderRegistry.mergeProviderSnapshot(previousProvider, partialProvider).models,
            [...previousProvider.models],
-@@ -4276,7 +4315,7 @@ it.layer(
+@@ -4276,7 +4338,7 @@ it.layer(
    });
  
    describe("checkClaudeProviderStatus", () => {
@@ -350,7 +373,7 @@ index e4e5443e..604c5f06 100644
        Effect.gen(function* () {
          const status = yield* checkClaudeProviderStatus(
            {
-@@ -4284,6 +4323,7 @@ it.layer(
+@@ -4284,6 +4346,7 @@ it.layer(
              customModels: [{ slug: "gateway/kimi-3[1m]", name: "Kimi (mine)" }],
            },
            claudeCapabilities({
@@ -358,7 +381,7 @@ index e4e5443e..604c5f06 100644
              models: [
                { value: "default", displayName: "Default", description: "" },
                { value: "sonnet", displayName: "Sonnet", description: "" },
-@@ -4307,19 +4347,31 @@ it.layer(
+@@ -4307,19 +4370,31 @@ it.layer(
              ],
            }),
          );
@@ -395,7 +418,7 @@ index e4e5443e..604c5f06 100644
            {
              id: "effort",
              label: "Reasoning",
-@@ -4342,6 +4394,94 @@ it.layer(
+@@ -4342,6 +4417,94 @@ it.layer(
        ),
      );
  
@@ -490,7 +513,7 @@ index e4e5443e..604c5f06 100644
      it.effect("does not let a lazy mise shim install Claude during a status check (#33415)", () =>
        Effect.gen(function* () {
          if ((yield* HostProcess.Platform) === "win32") return;
-@@ -4663,14 +4803,17 @@ it.layer(
+@@ -4663,14 +4826,17 @@ it.layer(
        ),
      );
  
@@ -513,10 +536,14 @@ index e4e5443e..604c5f06 100644
          Effect.provide(
            layerMockSpawner((args) => {
 diff --git a/apps/server/src/provider/ProviderRegistry.ts b/apps/server/src/provider/ProviderRegistry.ts
-index 0871c031..7873bee0 100644
+index 0871c031..4cfa69c5 100644
 --- a/apps/server/src/provider/ProviderRegistry.ts
 +++ b/apps/server/src/provider/ProviderRegistry.ts
-@@ -223,7 +223,10 @@ const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean =>
+@@ -220,10 +220,14 @@ const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean =>
+   }
+ 
+   if (provider.driver === ProviderDriverKind.make("claudeAgent")) {
++    if (!provider.enabled || provider.auth.status === "unauthenticated") return false;
      // Claude Code keeps one gateway model cache per Claude home, for one base URL at a time, so a
      // ready probe can omit this instance's gateway models after another instance or a terminal
      // `claude` on a different gateway rewrote that cache.
@@ -528,7 +555,7 @@ index 0871c031..7873bee0 100644
    }
  
    const isAntigravity = provider.driver === ProviderDriverKind.make("antigravity");
-@@ -259,11 +262,18 @@ const shouldRetainMissingOpenCodeMetadata = (provider: ServerProvider): boolean
+@@ -259,11 +263,18 @@ const shouldRetainMissingOpenCodeMetadata = (provider: ServerProvider): boolean
    shouldRetainMissingProviderModels(provider);
  
  const mergeProviderModels = (
@@ -548,7 +575,7 @@ index 0871c031..7873bee0 100644
    const updateRequiredSlugs = new Set(provider.updateRequiredModels?.map((model) => model.slug));
    const retainablePreviousModels = previousModels.filter(
      (model) =>
-@@ -325,7 +335,12 @@ export const mergeProviderSnapshot = (
+@@ -325,7 +336,12 @@ export const mergeProviderSnapshot = (
    }
    const savedAccount = carrySavedAntigravityAccount(previousProvider, nextProvider);
    const { message: _uncheckedMessage, ...nextWithoutMessage } = nextProvider;

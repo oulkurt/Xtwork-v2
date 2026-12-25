@@ -997,6 +997,7 @@ export interface LeaderSubordinateThreadSignal {
   readonly completionKey: string | null;
   readonly completedAtMs: number | null;
   readonly lastVisitedAtMs: number | null;
+  readonly baselineOnly?: boolean | undefined;
 }
 
 export interface LeaderCompletionSignals {
@@ -1020,6 +1021,8 @@ export interface PendingLeaderCompletion {
   readonly completedAtMs: number | null;
 }
 
+export type SubordinateCompletionFormat = "thread" | "work-done";
+
 export interface LeaderCompletionState {
   readonly hydrated: boolean;
   readonly seenPinnedThreadId: string | null;
@@ -1027,6 +1030,7 @@ export interface LeaderCompletionState {
   readonly lastPinnedCompletedAtMs: number | null;
   readonly seenWorkThreadIds: readonly string[];
   readonly knownCompletionKeys: readonly string[];
+  readonly subordinateCompletionFormatByThreadId: Readonly<Record<string, SubordinateCompletionFormat>>;
   readonly lastServerCompletedKey: string | null;
   readonly lastServerCompletedAtMs: number | null;
   readonly lastAwarenessScopeKey: string | null;
@@ -1055,6 +1059,7 @@ export const INITIAL_LEADER_COMPLETION_STATE: LeaderCompletionState = {
   lastPinnedCompletedAtMs: null,
   seenWorkThreadIds: [],
   knownCompletionKeys: [],
+  subordinateCompletionFormatByThreadId: {},
   lastServerCompletedKey: null,
   lastServerCompletedAtMs: null,
   lastAwarenessScopeKey: null,
@@ -1166,23 +1171,68 @@ function isPinnedThreadSuccessfullyCompleted(pinned: NavigatorThreadSignal | nul
   return !awaitsBg;
 }
 
-function appendBoundedUnique(
+function resolveCompletionKeyFormat(key: string): SubordinateCompletionFormat | null {
+  if (key.startsWith("thread:")) return "thread";
+  if (key.startsWith("work-done:")) return "work-done";
+  return null;
+}
+
+function retainBoundedUnique(
   existing: readonly string[],
   additions: readonly string[],
-  limit: number,
+  retainSet: ReadonlySet<string>,
+  minLimit: number,
 ): readonly string[] {
-  if (additions.length === 0) return existing;
-  const next = [...existing];
-  const seen = new Set(existing);
-  let changed = false;
+  const limit = Math.max(minLimit, retainSet.size * 2 + 8);
+  if (additions.length === 0 && existing.length <= limit) return existing;
+  const merged: string[] = [];
+  const seen = new Set<string>();
+  for (const item of existing) {
+    if (seen.has(item)) continue;
+    seen.add(item);
+    merged.push(item);
+  }
   for (const item of additions) {
     if (seen.has(item)) continue;
     seen.add(item);
-    next.push(item);
-    changed = true;
+    merged.push(item);
   }
-  if (!changed) return existing;
-  return next.length > limit ? next.slice(next.length - limit) : next;
+  if (merged.length <= limit) {
+    return merged.length === existing.length ? existing : merged;
+  }
+  const overflow = merged.length - limit;
+  const next: string[] = [];
+  let dropped = 0;
+  for (const item of merged) {
+    if (dropped < overflow && !retainSet.has(item)) {
+      dropped += 1;
+      continue;
+    }
+    next.push(item);
+  }
+  if (next.length === existing.length && next.every((item, idx) => item === existing[idx])) {
+    return existing;
+  }
+  return next;
+}
+
+function pruneFormatRecord(
+  prev: Readonly<Record<string, SubordinateCompletionFormat>>,
+  draft: Record<string, SubordinateCompletionFormat>,
+  retainedWorkIds: ReadonlySet<string>,
+): Readonly<Record<string, SubordinateCompletionFormat>> {
+  const next: Record<string, SubordinateCompletionFormat> = {};
+  for (const [threadId, format] of Object.entries(draft)) {
+    if (retainedWorkIds.has(threadId)) {
+      next[threadId] = format;
+    }
+  }
+  const prevKeys = Object.keys(prev);
+  const nextKeys = Object.keys(next);
+  if (prevKeys.length === nextKeys.length && nextKeys.every((key) => prev[key] === next[key])) {
+    return prev;
+  }
+  return next;
 }
 
 function isViewingCompletionInForeground(
@@ -1272,21 +1322,40 @@ export function stepLeaderCompletionState(
     const initialKnown: string[] = [];
     if (pinnedCanonicalKey) initialKnown.push(pinnedCanonicalKey);
     const initialWorkIds: string[] = [];
+    const initialFormats: Record<string, SubordinateCompletionFormat> = {};
     for (const sub of input.subordinateThreads) {
       initialWorkIds.push(sub.threadId);
       if (sub.status === "completed" && sub.completionKey) {
         initialKnown.push(sub.completionKey);
+        const fmt = resolveCompletionKeyFormat(sub.completionKey);
+        if (fmt) initialFormats[sub.threadId] = fmt;
       }
     }
     if (parsedServer) initialKnown.push(parsedServer.canonicalKey);
+
+    const workRetain = new Set(initialWorkIds);
+    const knownRetain = new Set(initialKnown);
+    const seenWorkThreadIds = retainBoundedUnique(
+      [],
+      initialWorkIds,
+      workRetain,
+      MAX_KNOWN_COMPLETION_KEYS,
+    );
+    const knownCompletionKeys = retainBoundedUnique(
+      [],
+      initialKnown,
+      knownRetain,
+      MAX_KNOWN_COMPLETION_KEYS,
+    );
 
     return {
       hydrated: true,
       seenPinnedThreadId: input.pinnedThread ? pinnedThreadId : null,
       lastPinnedCompletedRunId: pinnedValidCompleted ? pinnedRunId : null,
       lastPinnedCompletedAtMs: pinnedCompletedAtMs,
-      seenWorkThreadIds: appendBoundedUnique([], initialWorkIds, MAX_KNOWN_COMPLETION_KEYS),
-      knownCompletionKeys: appendBoundedUnique([], initialKnown, MAX_KNOWN_COMPLETION_KEYS),
+      seenWorkThreadIds,
+      knownCompletionKeys,
+      subordinateCompletionFormatByThreadId: initialFormats,
       lastServerCompletedKey: serverKey,
       lastServerCompletedAtMs: serverAtMs,
       lastAwarenessScopeKey: scopeKey,
@@ -1302,6 +1371,9 @@ export function stepLeaderCompletionState(
   const addedKnown: string[] = [];
   const seenWorkSet = new Set(prev.seenWorkThreadIds);
   const addedWorkIds: string[] = [];
+  const nextFormats: Record<string, SubordinateCompletionFormat> = {
+    ...prev.subordinateCompletionFormatByThreadId,
+  };
   const newEvents: PendingLeaderCompletion[] = [];
 
   let nextSeenPinnedThreadId = prev.seenPinnedThreadId;
@@ -1363,30 +1435,54 @@ export function stepLeaderCompletionState(
   const subordinateByThreadId = new Map<string, LeaderSubordinateThreadSignal>();
   for (const sub of input.subordinateThreads) {
     subordinateByThreadId.set(sub.threadId, sub);
+    const prevFormat = nextFormats[sub.threadId] ?? null;
+    const currentFormat =
+      sub.status === "completed" && sub.completionKey
+        ? resolveCompletionKeyFormat(sub.completionKey)
+        : null;
     const firstSight = !seenWorkSet.has(sub.threadId);
     if (firstSight) {
       seenWorkSet.add(sub.threadId);
       addedWorkIds.push(sub.threadId);
-      if (sub.status === "completed" && sub.completionKey && !knownSet.has(sub.completionKey)) {
-        knownSet.add(sub.completionKey);
-        addedKnown.push(sub.completionKey);
+      if (sub.status === "completed" && sub.completionKey) {
+        if (!knownSet.has(sub.completionKey)) {
+          knownSet.add(sub.completionKey);
+          addedKnown.push(sub.completionKey);
+        }
+        if (currentFormat) {
+          nextFormats[sub.threadId] = currentFormat;
+        }
       }
       continue;
     }
-    if (sub.status === "completed" && sub.completionKey && !knownSet.has(sub.completionKey)) {
-      knownSet.add(sub.completionKey);
-      addedKnown.push(sub.completionKey);
-      const candidate: PendingLeaderCompletion = {
-        key: sub.completionKey,
-        threadId: sub.threadId,
-        originThreadId: sub.originThreadId ?? null,
-        completedAtMs: sub.completedAtMs,
-      };
-      const alreadyVisitedOffscreen =
-        !isViewingCompletionInForeground(candidate, input) &&
-        isCompletionVisited(candidate, input, parsedServer?.threadId ?? null);
-      if (!alreadyVisitedOffscreen) {
-        newEvents.push(candidate);
+    if (sub.status !== "completed") {
+      delete nextFormats[sub.threadId];
+      continue;
+    }
+    if (sub.completionKey) {
+      const formatSwitched =
+        prevFormat !== null && currentFormat !== null && prevFormat !== currentFormat;
+      const baselineOnly = sub.baselineOnly === true || currentFormat === "work-done";
+      if (currentFormat) {
+        nextFormats[sub.threadId] = currentFormat;
+      }
+      if (!knownSet.has(sub.completionKey)) {
+        knownSet.add(sub.completionKey);
+        addedKnown.push(sub.completionKey);
+        if (!baselineOnly && !formatSwitched) {
+          const candidate: PendingLeaderCompletion = {
+            key: sub.completionKey,
+            threadId: sub.threadId,
+            originThreadId: sub.originThreadId ?? null,
+            completedAtMs: sub.completedAtMs,
+          };
+          const alreadyVisitedOffscreen =
+            !isViewingCompletionInForeground(candidate, input) &&
+            isCompletionVisited(candidate, input, parsedServer?.threadId ?? null);
+          if (!alreadyVisitedOffscreen) {
+            newEvents.push(candidate);
+          }
+        }
       }
     }
   }
@@ -1424,19 +1520,27 @@ export function stepLeaderCompletionState(
     if (!knownSet.has(parsedServer.canonicalKey)) {
       knownSet.add(parsedServer.canonicalKey);
       addedKnown.push(parsedServer.canonicalKey);
-      const matchedSub =
-        parsedServer.threadId !== null ? subordinateByThreadId.get(parsedServer.threadId) : undefined;
-      const candidate: PendingLeaderCompletion = {
-        key: parsedServer.canonicalKey,
-        threadId: parsedServer.threadId,
-        originThreadId: matchedSub?.originThreadId ?? null,
-        completedAtMs: parsedServer.completedAtMs,
-      };
-      const alreadyVisitedOffscreen =
-        !isViewingCompletionInForeground(candidate, input) &&
-        isCompletionVisited(candidate, input, parsedServer.threadId);
-      if (!alreadyVisitedOffscreen) {
-        newEvents.push(candidate);
+      const serverFormatSwitched =
+        parsedServer.threadId !== null &&
+        prev.subordinateCompletionFormatByThreadId[parsedServer.threadId] === "work-done" &&
+        subordinateByThreadId.get(parsedServer.threadId)?.status !== "active";
+      if (serverFormatSwitched && parsedServer.threadId !== null) {
+        nextFormats[parsedServer.threadId] = "thread";
+      } else {
+        const matchedSub =
+          parsedServer.threadId !== null ? subordinateByThreadId.get(parsedServer.threadId) : undefined;
+        const candidate: PendingLeaderCompletion = {
+          key: parsedServer.canonicalKey,
+          threadId: parsedServer.threadId,
+          originThreadId: matchedSub?.originThreadId ?? null,
+          completedAtMs: parsedServer.completedAtMs,
+        };
+        const alreadyVisitedOffscreen =
+          !isViewingCompletionInForeground(candidate, input) &&
+          isCompletionVisited(candidate, input, parsedServer.threadId);
+        if (!alreadyVisitedOffscreen) {
+          newEvents.push(candidate);
+        }
       }
     }
   }
@@ -1509,15 +1613,36 @@ export function stepLeaderCompletionState(
     nextSweepUntilMs = null;
   }
 
-  const nextSeenWorkIds = appendBoundedUnique(
+  const workRetainSet = new Set<string>();
+  const knownRetainSet = new Set<string>();
+  if (pinnedCanonicalKey) knownRetainSet.add(pinnedCanonicalKey);
+  for (const sub of input.subordinateThreads) {
+    workRetainSet.add(sub.threadId);
+    if (sub.status === "completed" && sub.completionKey) {
+      knownRetainSet.add(sub.completionKey);
+    }
+  }
+  if (parsedServer) knownRetainSet.add(parsedServer.canonicalKey);
+  for (const item of nextPending) {
+    knownRetainSet.add(item.key);
+  }
+
+  const nextSeenWorkIds = retainBoundedUnique(
     prev.seenWorkThreadIds,
     addedWorkIds,
+    workRetainSet,
     MAX_KNOWN_COMPLETION_KEYS,
   );
-  const nextKnownKeys = appendBoundedUnique(
+  const nextKnownKeys = retainBoundedUnique(
     prev.knownCompletionKeys,
     addedKnown,
+    knownRetainSet,
     MAX_KNOWN_COMPLETION_KEYS,
+  );
+  const nextSubordinateFormats = pruneFormatRecord(
+    prev.subordinateCompletionFormatByThreadId,
+    nextFormats,
+    new Set(nextSeenWorkIds),
   );
 
   if (
@@ -1527,6 +1652,7 @@ export function stepLeaderCompletionState(
     prev.lastPinnedCompletedAtMs === nextLastPinnedAtMs &&
     prev.seenWorkThreadIds === nextSeenWorkIds &&
     prev.knownCompletionKeys === nextKnownKeys &&
+    prev.subordinateCompletionFormatByThreadId === nextSubordinateFormats &&
     prev.lastServerCompletedKey === nextServerKey &&
     prev.lastServerCompletedAtMs === nextServerAtMs &&
     prev.lastAwarenessScopeKey === scopeKey &&
@@ -1546,6 +1672,7 @@ export function stepLeaderCompletionState(
     lastPinnedCompletedAtMs: nextLastPinnedAtMs,
     seenWorkThreadIds: nextSeenWorkIds,
     knownCompletionKeys: nextKnownKeys,
+    subordinateCompletionFormatByThreadId: nextSubordinateFormats,
     lastServerCompletedKey: nextServerKey,
     lastServerCompletedAtMs: nextServerAtMs,
     lastAwarenessScopeKey: scopeKey,

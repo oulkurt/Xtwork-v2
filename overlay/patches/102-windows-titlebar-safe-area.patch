@@ -365,7 +365,7 @@ index 4bf43a7b..a3c9c381 100644
     content) rather than a fixed overlay on top: a full-viewport overlay
     forces the compositor to re-blend every frame any animation produces,
 diff --git a/apps/web/src/lib/windowControlsOverlay.ts b/apps/web/src/lib/windowControlsOverlay.ts
-index 9b2e90e6..60f89bdf 100644
+index 9b2e90e6..ae52cdcb 100644
 --- a/apps/web/src/lib/windowControlsOverlay.ts
 +++ b/apps/web/src/lib/windowControlsOverlay.ts
 @@ -7,8 +7,7 @@ import { isMacPlatform, isWindowsPlatform } from "./utils";
@@ -396,7 +396,7 @@ index 9b2e90e6..60f89bdf 100644
  function getWindowControlsOverlay(): WindowControlsOverlayLike | null {
    if (typeof navigator === "undefined") {
      return null;
-@@ -29,21 +39,134 @@ function getWindowControlsOverlay(): WindowControlsOverlayLike | null {
+@@ -29,21 +39,138 @@ function getWindowControlsOverlay(): WindowControlsOverlayLike | null {
    return (navigator as NavigatorWithWindowControlsOverlay).windowControlsOverlay ?? null;
  }
  
@@ -448,12 +448,16 @@ index 9b2e90e6..60f89bdf 100644
 +export function getNativeTitlebarHeight(): number {
 +  const overlay = getWindowControlsOverlay();
 +  const overlayBottom = overlay?.visible ? overlay.getTitlebarAreaRect().bottom : 0;
++  const macMinHeight =
++    isElectron && isMacDesktopPlatform() && !isDesktopWindowFullscreen()
++      ? DESKTOP_DEFAULT_TITLEBAR_HEIGHT
++      : 0;
 +  const mygoHeight = getMyGoTitlebarHeight();
 +  if (mygoHeight !== null) {
-+    return Math.max(overlayBottom, mygoHeight);
++    return Math.max(overlayBottom, mygoHeight, macMinHeight);
 +  }
 +  if (overlayBottom > 0) {
-+    return overlayBottom;
++    return Math.max(overlayBottom, macMinHeight);
 +  }
 +  if (
 +    isElectron &&
@@ -538,7 +542,7 @@ index 9b2e90e6..60f89bdf 100644
    };
  }
  
-@@ -58,23 +181,21 @@ export function syncDocumentWindowControlsOverlayClass(): () => void {
+@@ -58,23 +185,21 @@ export function syncDocumentWindowControlsOverlayClass(): () => void {
    };
  
    update();
@@ -574,7 +578,7 @@ index 9b2e90e6..60f89bdf 100644
  }
  
  function getElectronPlatformClassNames(
-@@ -82,12 +203,12 @@ function getElectronPlatformClassNames(
+@@ -82,12 +207,12 @@ function getElectronPlatformClassNames(
  ):
    | readonly [typeof ELECTRON_CLASS_NAME]
    | readonly [typeof ELECTRON_CLASS_NAME, typeof ELECTRON_WINDOWS_CLASS_NAME] {

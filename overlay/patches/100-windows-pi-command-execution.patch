@@ -1,5 +1,5 @@
 diff --git a/packages/provider-pi/src/server/mcpExtensionSource.test.ts b/packages/provider-pi/src/server/mcpExtensionSource.test.ts
-index 3dc830ca..bfd835f4 100644
+index 3dc830ca..c14a087b 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.test.ts
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.test.ts
 @@ -695,3 +695,230 @@ describe("Pi no-project workspace system prompt injection", () => {
@@ -395,7 +395,7 @@ index 77f9905d..a0f4b7ca 100644
      const workspaceInstructions = await resolveNoProjectWorkspaceInstructions(ctx?.cwd);
      const sections = event.systemPromptOptions?.sections;
 diff --git a/packages/shared/src/shell.test.ts b/packages/shared/src/shell.test.ts
-index ac587dd1..184af6a5 100644
+index ac587dd1..56600869 100644
 --- a/packages/shared/src/shell.test.ts
 +++ b/packages/shared/src/shell.test.ts
 @@ -27,6 +27,7 @@ import {
@@ -406,7 +406,7 @@ index ac587dd1..184af6a5 100644
    npmShimExecutable,
    preferGitForWindowsBinary,
    readEnvironmentFromLoginShell,
-@@ -850,6 +851,47 @@ describe("npmShimExecutable", () => {
+@@ -850,6 +851,53 @@ describe("npmShimExecutable", () => {
    });
  });
  
@@ -433,6 +433,12 @@ index ac587dd1..184af6a5 100644
 +      command: nodeExe,
 +      script: launchScript,
 +    });
++    expect(
++      nodeScriptCmdShim(shimPath, () => PI_NODE_SCRIPT_SHIM.replaceAll("\r\n", "\r"), exists),
++    ).toEqual({
++      command: nodeExe,
++      script: launchScript,
++    });
 +  });
 +
 +  it("rejects shims with extra statements, non-exe targets, missing files, or non-cmd extensions", () => {
@@ -454,7 +460,7 @@ index ac587dd1..184af6a5 100644
  effectIt.layer(NodeServices.layer)("resolveSpawnCommand", (it) => {
    it.effect("runs Windows executables directly without a shell", () =>
      Effect.gen(function* () {
-@@ -899,6 +941,41 @@ effectIt.layer(NodeServices.layer)("resolveSpawnCommand", (it) => {
+@@ -899,6 +947,41 @@ effectIt.layer(NodeServices.layer)("resolveSpawnCommand", (it) => {
        }),
    );
  
@@ -497,7 +503,7 @@ index ac587dd1..184af6a5 100644
      Effect.gen(function* () {
        const command = yield* resolveSpawnCommand(
 diff --git a/packages/shared/src/shell.ts b/packages/shared/src/shell.ts
-index d9343fce..0f5ffbf8 100644
+index d9343fce..7b7b77df 100644
 --- a/packages/shared/src/shell.ts
 +++ b/packages/shared/src/shell.ts
 @@ -856,6 +856,28 @@ export function npmShimExecutable(
@@ -514,7 +520,7 @@ index d9343fce..0f5ffbf8 100644
 +  const path = NodePath.win32;
 +  if (path.extname(shimPath).toLowerCase() !== ".cmd") return undefined;
 +  const lines = readFile(shimPath)
-+    ?.split(/\r?\n/)
++    ?.split(/\r\n|\r|\n/)
 +    .filter((line) => line.length > 0);
 +  if (lines?.length !== 2 || lines[0]!.toLowerCase() !== "@echo off") return undefined;
 +  const match = NODE_SCRIPT_CMD_SHIM_RUN.exec(lines[1]!);

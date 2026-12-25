@@ -2122,13 +2122,24 @@ const fetchLeaderOverview = Effect.fnUntraced(function* (service: ImService, lea
 
   const allTasksForIsolation = service.taskQueue
     ? yield* service.taskQueue
-        .listTasks({ limit: 500 })
+        .listTasks({ unbounded: true })
         .pipe(Effect.orElseSucceed(() => []))
     : [];
   const excludeThreadIds = new Set<string>();
+  const otherLeaderThreadPrefixes: string[] = [];
   for (const item of allLeaders) {
     if (item.pinnedThreadId) {
       excludeThreadIds.add(item.pinnedThreadId);
+    }
+    if (item.id !== latestLeader.id) {
+      otherLeaderThreadPrefixes.push(`xtwork-leader-${item.id}-`);
+    }
+  }
+  if (otherLeaderThreadPrefixes.length > 0) {
+    for (const thread of snapshot.threads) {
+      if (otherLeaderThreadPrefixes.some((prefix) => thread.id.startsWith(prefix))) {
+        excludeThreadIds.add(thread.id);
+      }
     }
   }
   for (const task of allTasksForIsolation) {

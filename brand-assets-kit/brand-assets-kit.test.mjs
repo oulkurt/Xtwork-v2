@@ -20,6 +20,11 @@ test("CURATED_TRAZO_STICKERS has 41 unique entries with valid groups and labels"
     assert.ok(allowedGroups.has(entry.group), `unexpected group ${entry.group}`);
   }
   assert.ok(ids.has("exclamation-mark"), "exclamation-mark must be included in curated stickers");
+  assert.equal(
+    CURATED_TRAZO_STICKERS.at(-1)?.id,
+    "exclamation-mark",
+    "exclamation-mark must be appended at the end to preserve existing sticker indices",
+  );
 });
 
 test("built brand-assets-kit dist bundles the complete Winkfold catalog, 41 non-IP Trazo stickers, and Allo font", async () => {

@@ -2329,6 +2329,13 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
             latestRunCompletedAt: pinnedAt,
             updatedAt: pinnedAt,
           }),
+          makeAwarenessThread(`xtwork-leader-${leaderA.id}-reset-old`, "proj-a", "A Reset Old", {
+            status: "completed",
+            activityRunStatus: null,
+            latestRunId: RunId.make("run-reset-a"),
+            latestRunCompletedAt: workAt,
+            updatedAt: workAt,
+          }),
           makeAwarenessThread("xtwork-work-a-1", "proj-a", "A Work", {
             status: "completed",
             activityRunStatus: null,
@@ -2338,16 +2345,19 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
           }),
         ];
 
+        const observedFilters: Array<Record<string, unknown> | undefined> = [];
         const fakeTaskQueue = {
-          listTasks: () =>
-            Effect.succeed([
+          listTasks: (filter?: Record<string, unknown>) => {
+            observedFilters.push(filter);
+            return Effect.succeed([
               {
                 id: "task-a-1",
                 leaderId: leaderA.id,
                 threadId: "xtwork-work-a-1",
                 status: "done",
               },
-            ]),
+            ]);
+          },
         };
 
         const fakeProjection = {
@@ -2391,6 +2401,7 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
           );
           expect(byId.get(leaderA.id)?.latestCompletedKey).toBe(`xtwork-work-a-1:run-work-a:${workMs}`);
           expect(byId.get(leaderB.id)?.latestCompletedKey).toBeNull();
+          expect(observedFilters.every((filter) => filter?.unbounded === true)).toBe(true);
         } finally {
           yield* Effect.promise(() => dispose());
         }

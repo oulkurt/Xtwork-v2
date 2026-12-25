@@ -9,7 +9,6 @@ export const CURATED_TRAZO_STICKERS = [
   { id: "asterisk", labelZh: "星花", labelEn: "Asterisk", group: "sparks" },
   { id: "paper-plane", labelZh: "纸飞机", labelEn: "Paper Plane", group: "sparks" },
   { id: "speech-bubble", labelZh: "气泡", labelEn: "Speech Bubble", group: "sparks" },
-  { id: "exclamation-mark", labelZh: "感叹号", labelEn: "Exclamation", group: "sparks" },
   { id: "sun-burst", labelZh: "暖阳", labelEn: "Sunburst", group: "nature" },
   { id: "puffy-cloud", labelZh: "云朵", labelEn: "Cloud", group: "nature" },
   { id: "crescent-moon", labelZh: "弯月", labelEn: "Moon", group: "nature" },
@@ -40,4 +39,5 @@ export const CURATED_TRAZO_STICKERS = [
   { id: "game-coral-key", labelZh: "珊瑚钥匙", labelEn: "Coral Key", group: "treats" },
   { id: "music-notes", labelZh: "音符", labelEn: "Music Notes", group: "treats" },
   { id: "floppy-disk", labelZh: "软盘", labelEn: "Floppy Disk", group: "treats" },
+  { id: "exclamation-mark", labelZh: "感叹号", labelEn: "Exclamation", group: "sparks" },
 ];

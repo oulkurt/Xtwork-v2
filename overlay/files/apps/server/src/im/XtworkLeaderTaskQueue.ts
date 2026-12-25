@@ -634,31 +634,55 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     readonly originThreadId?: string;
     readonly dispatchGroupId?: string;
     readonly limit?: number;
+    readonly unbounded?: boolean;
   }) {
-    const limit = Math.max(1, Math.min(filter?.limit ?? 100, 200));
-    const rows = yield* sql<TaskRow>`
-      SELECT ${selectCols}
-      FROM xtwork_leader_tasks
-      WHERE (${filter?.taskId ?? null} IS NULL OR id = ${filter?.taskId ?? null})
-        AND (${filter?.leaderId ?? null} IS NULL OR leader_id = ${filter?.leaderId ?? null})
-        AND (${filter?.status ?? null} IS NULL OR status = ${filter?.status ?? null})
-        AND (${filter?.todoItemId ?? null} IS NULL OR todo_item_id = ${filter?.todoItemId ?? null})
-        AND (${filter?.originLeaderId ?? null} IS NULL OR origin_leader_id = ${filter?.originLeaderId ?? null})
-        AND (${filter?.originThreadId ?? null} IS NULL OR origin_thread_id = ${filter?.originThreadId ?? null})
-        AND (${filter?.dispatchGroupId ?? null} IS NULL OR dispatch_group_id = ${filter?.dispatchGroupId ?? null})
-      ORDER BY
-        CASE status
-          WHEN 'blocked' THEN 0
-          WHEN 'in_progress' THEN 1
-          WHEN 'queued' THEN 2
-          WHEN 'done' THEN 3
-          ELSE 4
-        END ASC,
-        updated_at DESC,
-        created_at DESC,
-        id ASC
-      LIMIT ${limit}
-    `;
+    const rows =
+      filter?.unbounded === true
+        ? yield* sql<TaskRow>`
+            SELECT ${selectCols}
+            FROM xtwork_leader_tasks
+            WHERE (${filter?.taskId ?? null} IS NULL OR id = ${filter?.taskId ?? null})
+              AND (${filter?.leaderId ?? null} IS NULL OR leader_id = ${filter?.leaderId ?? null})
+              AND (${filter?.status ?? null} IS NULL OR status = ${filter?.status ?? null})
+              AND (${filter?.todoItemId ?? null} IS NULL OR todo_item_id = ${filter?.todoItemId ?? null})
+              AND (${filter?.originLeaderId ?? null} IS NULL OR origin_leader_id = ${filter?.originLeaderId ?? null})
+              AND (${filter?.originThreadId ?? null} IS NULL OR origin_thread_id = ${filter?.originThreadId ?? null})
+              AND (${filter?.dispatchGroupId ?? null} IS NULL OR dispatch_group_id = ${filter?.dispatchGroupId ?? null})
+            ORDER BY
+              CASE status
+                WHEN 'blocked' THEN 0
+                WHEN 'in_progress' THEN 1
+                WHEN 'queued' THEN 2
+                WHEN 'done' THEN 3
+                ELSE 4
+              END ASC,
+              updated_at DESC,
+              created_at DESC,
+              id ASC
+          `
+        : yield* sql<TaskRow>`
+            SELECT ${selectCols}
+            FROM xtwork_leader_tasks
+            WHERE (${filter?.taskId ?? null} IS NULL OR id = ${filter?.taskId ?? null})
+              AND (${filter?.leaderId ?? null} IS NULL OR leader_id = ${filter?.leaderId ?? null})
+              AND (${filter?.status ?? null} IS NULL OR status = ${filter?.status ?? null})
+              AND (${filter?.todoItemId ?? null} IS NULL OR todo_item_id = ${filter?.todoItemId ?? null})
+              AND (${filter?.originLeaderId ?? null} IS NULL OR origin_leader_id = ${filter?.originLeaderId ?? null})
+              AND (${filter?.originThreadId ?? null} IS NULL OR origin_thread_id = ${filter?.originThreadId ?? null})
+              AND (${filter?.dispatchGroupId ?? null} IS NULL OR dispatch_group_id = ${filter?.dispatchGroupId ?? null})
+            ORDER BY
+              CASE status
+                WHEN 'blocked' THEN 0
+                WHEN 'in_progress' THEN 1
+                WHEN 'queued' THEN 2
+                WHEN 'done' THEN 3
+                ELSE 4
+              END ASC,
+              updated_at DESC,
+              created_at DESC,
+              id ASC
+            LIMIT ${Math.max(1, Math.min(filter?.limit ?? 100, 200))}
+          `;
     return rows.map(hydrateRow);
   });
 

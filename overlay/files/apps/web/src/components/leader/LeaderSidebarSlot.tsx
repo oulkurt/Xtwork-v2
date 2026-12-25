@@ -205,6 +205,7 @@ function buildSubordinateThreadSignal(
       completionKey: `work-done:${meta.threadId}:${meta.taskId}`,
       completedAtMs: null,
       lastVisitedAtMs,
+      baselineOnly: true,
     };
   }
   return {

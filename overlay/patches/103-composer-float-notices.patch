@@ -1,7 +1,66 @@
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index e653bcd8..f397a212 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -5,6 +5,10 @@ import { isXtworkDesktop, resolveVisibleProviderStatuses } from "../desktopFeatu
+ import { isXtworkZeroChannelStatus } from "./chat/XtworkZeroChannelBanner";
+ import { isXtworkLegacyThreadId } from "./settings/legacyImportClient";
+ import { XtworkSkillSuggestionCard } from "./chat/XtworkSkillSuggestionCard";
++import {
++  COMPOSER_FLOAT_NOTICE_RESIZE_EVENT,
++  measureComposerFloatNoticeClearance,
++} from "./chat/ComposerFloatNotice";
+ import { m } from "../i18n/messages";
+ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+ import { useGT, useMessages } from "gt-react";
+@@ -2597,9 +2601,13 @@ export default function ChatView(props: ChatViewProps) {
+   const publishComposerOverlayHeight = (height: number) => {
+     const nextHeight = Math.ceil(height);
+     if (nextHeight <= 0) return;
+-    if (composerTimelineInsetRef.current !== nextHeight) {
+-      composerTimelineInsetRef.current = nextHeight;
+-      setComposerTimelineInset(nextHeight);
++    const floatingNoticeHeight = isDraftHeroState
++      ? 0
++      : measureComposerFloatNoticeClearance(composerOverlayElement);
++    const timelineInset = nextHeight + floatingNoticeHeight;
++    if (composerTimelineInsetRef.current !== timelineInset) {
++      composerTimelineInsetRef.current = timelineInset;
++      setComposerTimelineInset(timelineInset);
+     }
+     // Reserve the expanded composer height for the terminal drawer and empty placeholder.
+     // Keep it while the mobile strip collapses, but allow growth from approvals or tasks.
+@@ -2637,7 +2645,7 @@ export default function ChatView(props: ChatViewProps) {
+             ),
+           })
+         : nextHeight;
+-    setScrollToEndClearance(clearance);
++    setScrollToEndClearance(clearance + floatingNoticeHeight);
+   };
+   const publishComposerOverlayHeightStable = useStableCallback(publishComposerOverlayHeight);
+   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- measures the composer overlay element before paint for a new thread or composer mount
+@@ -2668,10 +2676,15 @@ export default function ChatView(props: ChatViewProps) {
+     const stack = isDraftHeroState
+       ? composerOverlayElement.querySelector<HTMLElement>('[data-chat-composer-stack="true"]')
+       : null;
+-    return observeResize(
++    const stopObserving = observeResize(
+       stack ? [composerOverlayElement, stack] : composerOverlayElement,
+       updateHeight,
+     );
++    composerOverlayElement.addEventListener(COMPOSER_FLOAT_NOTICE_RESIZE_EVENT, updateHeight);
++    return () => {
++      composerOverlayElement.removeEventListener(COMPOSER_FLOAT_NOTICE_RESIZE_EVENT, updateHeight);
++      stopObserving();
++    };
+   }, [
+     composerOverlayElement,
+     isDraftHeroState,
 diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+index 31399311..803c5331 100644
 --- a/apps/web/src/components/chat/ChatComposer.tsx
 +++ b/apps/web/src/components/chat/ChatComposer.tsx
-@@ -4,6 +4,7 @@
+@@ -4,6 +4,7 @@ import { isPrimaryDesktopEnvironment, useLeaderDirectory } from "../leader/leade
  import { useNavigatorLang } from "../leader/leaderTypes";
  import { useModelChannelsState } from "../xtwork/modelChannelsStore";
  import { CompanyBadgeControl, XtworkCompanyBadge } from "./XtworkCompanyBadge";
@@ -9,7 +68,7 @@ diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/compon
  import {
    hasAssignedModel,
    hasCompanyAccess,
-@@ -4050,7 +4051,7 @@
+@@ -4050,7 +4051,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
          if (isInsideRestingComposerControlScope(event.target)) return;
          composerMentionDragHandlers.onDrop(event);
        }}
@@ -18,7 +77,7 @@ diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/compon
        data-chat-composer-form="true"
        {...threadContextDropTargetProps()}
      >
-@@ -4089,6 +4090,7 @@
+@@ -4089,6 +4090,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
            onToggleMenu={toggleStashMenuStable}
          />
        </ComposerBanner.Dock>
@@ -26,7 +85,7 @@ diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/compon
        {badge ? (
          <XtworkCompanyBadge
            key={composerDraftTargetKey}
-@@ -4171,6 +4173,7 @@
+@@ -4171,6 +4173,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
            onDismiss={() => invitationClaim.dismissError({ restoreFocus: true })}
          />
        ) : null}

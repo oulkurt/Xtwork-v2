@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { AlertCircleIcon, ArrowUpRightIcon, CornerDownRightIcon, XIcon } from "lucide-react";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { usePrimaryEnvironmentId } from "../../state/environments";
@@ -18,11 +18,29 @@ export interface LeaderReplyQuoteBarProps {
   readonly onOpenThread?: (threadId: string) => void;
 }
 
+const REPLY_QUOTE_BLOCKING_SELECTORS = [
+  '[role="dialog"]',
+  '[role="alertdialog"]',
+  '[role="menu"]',
+  '[role="listbox"]',
+  "[data-app-modal]",
+  ".xt-badge-dock",
+  ".xt-badge-tray",
+  '[data-slot="dialog-popup"]:is([data-open],[data-ending-style])',
+  '[data-slot="alert-dialog-popup"]:is([data-open],[data-ending-style])',
+  '[data-slot="command-dialog-popup"]:is([data-open],[data-ending-style])',
+  '[data-slot="menu-popup"]:is([data-open],[data-ending-style])',
+  '[data-slot="select-popup"]:is([data-open],[data-ending-style])',
+  '[data-slot="popover-popup"]:is([data-open],[data-ending-style])',
+  '[data-slot="combobox-popup"]:is([data-open],[data-ending-style])',
+].join(",");
+
 export function LeaderReplyQuoteBar({
   environmentId: environmentIdProp,
   activeThreadId,
   onOpenThread,
 }: LeaderReplyQuoteBarProps) {
+  const barRef = useRef<HTMLDivElement>(null);
   const workCardsCtx = useLeaderWorkCardsContext();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const resolvedEnvironmentId = environmentIdProp ?? workCardsCtx?.environmentId ?? null;
@@ -43,17 +61,29 @@ export function LeaderReplyQuoteBar({
 
   useEffect(() => {
     if (!quote) return;
-    const onKeyDown = (event: KeyboardEvent) => {
+    const form = barRef.current?.closest<HTMLElement>('form[data-chat-composer-form="true"]') ?? null;
+    const target: EventTarget = form ?? window;
+    const onKeyDown = (rawEvent: Event) => {
+      const event = rawEvent as KeyboardEvent;
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) {
+        return;
+      }
+      if (form) {
+        const active = document.activeElement;
+        if (!(active instanceof Node) || !form.contains(active)) {
+          return;
+        }
+      }
+      if (document.querySelector(REPLY_QUOTE_BLOCKING_SELECTORS)) {
         return;
       }
       event.preventDefault();
       event.stopPropagation();
       clearReplyQuote(quote.environmentId, quote.originThreadId);
     };
-    window.addEventListener("keydown", onKeyDown, true);
+    target.addEventListener("keydown", onKeyDown, false);
     return () => {
-      window.removeEventListener("keydown", onKeyDown, true);
+      target.removeEventListener("keydown", onKeyDown, false);
     };
   }, [quote]);
 
@@ -73,6 +103,7 @@ export function LeaderReplyQuoteBar({
 
   return (
     <ComposerFloatNotice
+      ref={barRef}
       role="status"
       tone="primary"
       data-testid="leader-reply-quote-bar"

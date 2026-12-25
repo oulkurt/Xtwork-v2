@@ -39,7 +39,12 @@ import { ToastProvider } from "../ui/toast";
 import { resetModelChannelsStoreForTests } from "../xtwork/modelChannelsStore";
 import { XtworkOnboardingScreen } from "../onboarding/XtworkOnboardingScreen";
 import { CompanyBadgeControl, XtworkCompanyBadge } from "./XtworkCompanyBadge";
-import { ComposerFloatLane } from "./ComposerFloatNotice";
+import {
+  COMPOSER_FLOAT_NOTICE_RESIZE_EVENT,
+  ComposerFloatLane,
+  ComposerFloatNotice,
+  measureComposerFloatNoticeClearance,
+} from "./ComposerFloatNotice";
 import { XtworkLegacyContinuationBar } from "./XtworkLegacyContinuationBar";
 import {
   companyChannel,
@@ -1033,4 +1038,98 @@ it("floats signed-in badge and legacy notice above composer without shifting mes
     "data-legacy-state",
     "fresh-topic",
   );
+});
+
+it("measures notice-only clearance excluding badge and keeps hero notices above bottom toolbar", async () => {
+  await page.viewport(1280, 820);
+  stubBadgeBridge();
+
+  const resizeEvents: number[] = [];
+
+  function ReviewHarness() {
+    const [showBadge, setShowBadge] = useState(false);
+    const [showNotice, setShowNotice] = useState(true);
+    return (
+      <ToastProvider>
+        <div
+          data-testid="review-overlay"
+          style={{ position: "relative", height: 760, display: "flex", alignItems: "center", justifyContent: "center" }}
+        >
+          <div
+            data-chat-composer-stack="true"
+            style={{ position: "relative", width: 640 }}
+          >
+            <div className="absolute inset-x-0 bottom-full" data-testid="hero-headline">
+              <div style={{ height: 48 }}>Hero Headline</div>
+            </div>
+            <form
+              data-chat-composer-form="true"
+              className="relative mx-auto w-full"
+            >
+              <ComposerFloatLane>
+                {showBadge ? (
+                  <div className="xt-badge-dock">
+                    <div className="xt-badge-tray" style={{ height: 140 }}>
+                      Badge Overlay
+                    </div>
+                  </div>
+                ) : null}
+                {showNotice ? (
+                  <ComposerFloatNotice data-testid="persistent-float-notice">
+                    Persistent readiness notice
+                  </ComposerFloatNotice>
+                ) : null}
+              </ComposerFloatLane>
+              <div
+                data-chat-composer-main-surface="true"
+                style={{ height: 88, border: "1px solid var(--border)", padding: 12 }}
+              >
+                <textarea data-testid="review-editor" defaultValue="hello" />
+                <button type="button" data-testid="toggle-badge" onClick={() => setShowBadge((v) => !v)}>
+                  Toggle Badge
+                </button>
+                <button type="button" data-testid="toggle-notice" onClick={() => setShowNotice((v) => !v)}>
+                  Toggle Notice
+                </button>
+              </div>
+            </form>
+            <div
+              data-testid="below-form-toolbar"
+              style={{ height: 36, display: "flex", alignItems: "center" }}
+            >
+              Context and Runtime Toolbar
+            </div>
+          </div>
+        </div>
+      </ToastProvider>
+    );
+  }
+
+  await using _screen = await render(<ReviewHarness />, { router: "/" });
+  const overlay = page.getByTestId("review-overlay").element() as HTMLElement;
+  const onResize = () => {
+    resizeEvents.push(measureComposerFloatNoticeClearance(overlay));
+  };
+  overlay.addEventListener(COMPOSER_FLOAT_NOTICE_RESIZE_EVENT, onResize);
+
+  const notice = page.getByTestId("persistent-float-notice").element() as HTMLElement;
+  const form = overlay.querySelector<HTMLElement>('form[data-chat-composer-form="true"]')!;
+  const toolbar = page.getByTestId("below-form-toolbar").element() as HTMLElement;
+
+  await expect.poll(() => measureComposerFloatNoticeClearance(overlay)).toBeGreaterThan(20);
+  const clearanceWithoutBadge = measureComposerFloatNoticeClearance(overlay);
+  expect(notice.getBoundingClientRect().bottom).toBeLessThanOrEqual(form.getBoundingClientRect().top);
+  expect(toolbar.getBoundingClientRect().top).toBeGreaterThanOrEqual(form.getBoundingClientRect().bottom - 1);
+
+  await userEvent.click(page.getByTestId("toggle-badge"));
+  await expect.poll(() => document.querySelector(".xt-badge-dock")).not.toBeNull();
+  expect(measureComposerFloatNoticeClearance(overlay)).toBe(clearanceWithoutBadge);
+
+  await userEvent.click(page.getByTestId("toggle-badge"));
+  await expect.poll(() => document.querySelector(".xt-badge-dock")).toBeNull();
+
+  await userEvent.click(page.getByTestId("toggle-notice"));
+  await expect.poll(() => measureComposerFloatNoticeClearance(overlay)).toBe(0);
+  expect(resizeEvents.length).toBeGreaterThan(0);
+  overlay.removeEventListener(COMPOSER_FLOAT_NOTICE_RESIZE_EVENT, onResize);
 });

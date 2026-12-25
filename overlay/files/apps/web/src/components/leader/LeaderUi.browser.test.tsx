@@ -1,6 +1,7 @@
 import "~/index.css";
+import { useState } from "react";
 import { afterEach, expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 import { presentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import {
@@ -15,7 +16,9 @@ import * as DateTime from "effect/DateTime";
 import { render } from "../../../test/render";
 import { ToastProvider } from "../ui/toast";
 import { AppRouteModal, AppRouteModalClose } from "../AppRouteModal";
+import { LeaderReplyQuoteBar } from "./LeaderReplyQuoteBar";
 import { LeaderSidebarSlot } from "./LeaderSidebarSlot";
+import { clearReplyQuote, setReplyQuote } from "./leaderWorkCardsStore";
 import {
   readLeaderDirectorySnapshot,
   resetLeaderDirectorySnapshotForTests,
@@ -2043,4 +2046,85 @@ it("plays a brief foreground marquee sweep without leaving outline or sticker wh
     },
     { timeout: 2500 },
   );
+});
+
+it("scopes LeaderReplyQuoteBar Escape handling to composer form focus when no overlay or menu is open", async () => {
+  const prevBridge = window.desktopBridge;
+  window.desktopBridge = {} as NonNullable<Window["desktopBridge"]>;
+  const envId = EnvironmentId.make("local");
+  const threadId = ThreadId.make("thread-reply-esc-scope");
+  setReplyQuote({
+    environmentId: envId,
+    originThreadId: threadId,
+    taskId: "task-esc-1",
+    threadId: "work-esc-1",
+    title: "Esc Scoping",
+    assigneeName: "小瞳",
+  });
+
+  function ReplyQuoteEscHarness() {
+    const [showBadge, setShowBadge] = useState(true);
+    const [showMenu, setShowMenu] = useState(false);
+    return (
+      <div>
+        <button type="button" data-testid="outside-btn">
+          Outside
+        </button>
+        <form
+          data-chat-composer-form="true"
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && showMenu) {
+              event.preventDefault();
+              setShowMenu(false);
+            }
+          }}
+        >
+          {showBadge ? <div className="xt-badge-dock">Badge</div> : null}
+          <LeaderReplyQuoteBar environmentId={envId} activeThreadId={threadId} />
+          <textarea data-testid="quote-editor" defaultValue="reply" />
+          <button type="button" data-testid="hide-badge" onClick={() => setShowBadge(false)}>
+            Hide Badge
+          </button>
+          <button type="button" data-testid="open-menu" onClick={() => setShowMenu(true)}>
+            Open Menu
+          </button>
+          {showMenu ? <div role="menu" data-testid="mock-menu">Menu</div> : null}
+        </form>
+      </div>
+    );
+  }
+
+  try {
+    await using _screen = await render(<ReplyQuoteEscHarness />, { router: "/" });
+    await expect.element(page.getByTestId("leader-reply-quote-bar")).toBeVisible();
+
+    const editor = page.getByTestId("quote-editor").element() as HTMLTextAreaElement;
+    editor.focus();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByTestId("leader-reply-quote-bar")).toBeVisible();
+
+    await userEvent.click(page.getByTestId("hide-badge"));
+    await userEvent.click(page.getByTestId("open-menu"));
+    await expect.element(page.getByTestId("mock-menu")).toBeVisible();
+    editor.focus();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByTestId("leader-reply-quote-bar")).toBeVisible();
+    await expect.poll(() => document.querySelector('[data-testid="mock-menu"]')).toBeNull();
+
+    const outside = page.getByTestId("outside-btn").element() as HTMLButtonElement;
+    outside.focus();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByTestId("leader-reply-quote-bar")).toBeVisible();
+
+    editor.focus();
+    await userEvent.keyboard("{Escape}");
+    await expect.poll(() => document.querySelector('[data-testid="leader-reply-quote-bar"]')).toBeNull();
+  } finally {
+    clearReplyQuote(envId, threadId);
+    if (prevBridge === undefined) {
+      delete window.desktopBridge;
+    } else {
+      window.desktopBridge = prevBridge;
+    }
+  }
 });

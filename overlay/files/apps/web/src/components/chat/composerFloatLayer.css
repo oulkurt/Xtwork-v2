@@ -33,11 +33,8 @@
 }
 
 @media (min-height: 34.01rem) {
-  [data-chat-composer-stack]:has(> .bottom-full) .xt-composer-float-lane:not(:has(.xt-badge-dock)) {
-    top: 100%;
-    bottom: auto;
-    padding-top: 10px;
-    padding-bottom: 0;
+  [data-chat-composer-stack]:has(.xt-composer-float) > .bottom-full {
+    transform: translateY(calc(-1 * var(--xt-float-notice-height, 0px)));
   }
 }
 
