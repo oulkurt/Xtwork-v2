@@ -133,66 +133,146 @@ func environmentPath(key string, fallback ...string) string {
 
 func (cfg config) bundledNodeBinDir() string {
 	if cfg.node != "" {
-		return filepath.Dir(cfg.node)
+		return filepath.Clean(filepath.Dir(cfg.node))
 	}
 	if cfg.resources != "" {
 		candidate := filepath.Join(cfg.resources, "node", "bin")
 		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
-			return candidate
+			return filepath.Clean(candidate)
 		}
 	}
 	return ""
 }
 
-func appendFallbackPath(currentPath, fallbackDir string) string {
+func pathListSeparatorForOS(goos string) string {
+	if goos == "windows" {
+		return ";"
+	}
+	return ":"
+}
+
+func cleanPathEntryForOS(entry, goos string) string {
+	trimmed := strings.TrimSpace(entry)
+	if goos == "windows" {
+		trimmed = strings.Trim(trimmed, `"`)
+		trimmed = strings.TrimSpace(trimmed)
+	}
+	if trimmed == "" {
+		return ""
+	}
+	if goos == "windows" {
+		replaced := strings.ReplaceAll(trimmed, "/", `\`)
+		for len(replaced) > 3 && strings.HasSuffix(replaced, `\`) {
+			replaced = strings.TrimSuffix(replaced, `\`)
+		}
+		return replaced
+	}
+	return filepath.Clean(trimmed)
+}
+
+func normalizePathKeyForOS(entry, goos string) string {
+	cleaned := cleanPathEntryForOS(entry, goos)
+	if goos == "windows" {
+		return strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+func appendFallbackPathForOS(currentPath, fallbackDir, goos string) string {
 	fallbackDir = strings.TrimSpace(fallbackDir)
 	if fallbackDir == "" {
 		return currentPath
 	}
-	cleanedFallback := filepath.Clean(fallbackDir)
+	cleanedFallback := cleanPathEntryForOS(fallbackDir, goos)
+	fallbackKey := normalizePathKeyForOS(cleanedFallback, goos)
+	sep := pathListSeparatorForOS(goos)
 	if strings.TrimSpace(currentPath) == "" {
 		return cleanedFallback
 	}
-	entries := filepath.SplitList(currentPath)
-	for _, entry := range entries {
-		if entry != "" && filepath.Clean(entry) == cleanedFallback {
-			return currentPath
+	rawEntries := strings.Split(currentPath, sep)
+	kept := make([]string, 0, len(rawEntries)+1)
+	seen := make(map[string]struct{}, len(rawEntries)+1)
+	for _, entry := range rawEntries {
+		cleaned := cleanPathEntryForOS(entry, goos)
+		if cleaned == "" {
+			continue
 		}
+		key := normalizePathKeyForOS(cleaned, goos)
+		if key == "" || key == fallbackKey {
+			continue
+		}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		kept = append(kept, cleaned)
 	}
-	return currentPath + string(os.PathListSeparator) + cleanedFallback
+	kept = append(kept, cleanedFallback)
+	return strings.Join(kept, sep)
 }
 
-func (cfg config) backendEnvironment() []string {
+func appendFallbackPath(currentPath, fallbackDir string) string {
+	return appendFallbackPathForOS(currentPath, fallbackDir, runtime.GOOS)
+}
+
+func isManagedBackendEnvKey(key, goos string) bool {
+	match := func(target string) bool {
+		if goos == "windows" {
+			return strings.EqualFold(key, target)
+		}
+		return key == target
+	}
+	return match("XTWORK_IM_BRIDGE_ENTRY") ||
+		match("XTWORK_IM_DATA_DIR") ||
+		match("XTWORK_COMPANION_DIR") ||
+		match("XTWORK_BUNDLED_NODE_BIN") ||
+		match("T3CODE_TELEMETRY_ENABLED") ||
+		match("XTWORK_DATA_DIR") ||
+		match("XTWORK_BRAND_CONFIG") ||
+		match("XTWORK_SHELL_EVENTKIT_URL") ||
+		match("XTWORK_SHELL_EVENTKIT_TOKEN") ||
+		match("XTWORK_SHELL_EVENTKIT_FD") ||
+		match("XTWORK_DOCUMENTS_DIR")
+}
+
+func buildBackendEnvironment(cfg config, environ []string, goos string) []string {
 	nodeBinDir := cfg.bundledNodeBinDir()
-	env := make([]string, 0, len(os.Environ())+12)
+	env := make([]string, 0, len(environ)+12)
 	var currentPath string
 	pathKey := "PATH"
 	hasPath := false
-	for _, pair := range os.Environ() {
+	pathSep := pathListSeparatorForOS(goos)
+	for _, pair := range environ {
 		key, value, _ := strings.Cut(pair, "=")
 		switch {
 		case strings.EqualFold(key, "PATH"):
-			pathKey = key
-			currentPath = value
-			hasPath = true
-		case key == "XTWORK_IM_BRIDGE_ENTRY" ||
-			key == "XTWORK_IM_DATA_DIR" ||
-			key == "XTWORK_COMPANION_DIR" ||
-			key == "XTWORK_BUNDLED_NODE_BIN" ||
-			key == "T3CODE_TELEMETRY_ENABLED" ||
-			key == "XTWORK_DATA_DIR" ||
-			key == "XTWORK_BRAND_CONFIG" ||
-			key == "XTWORK_SHELL_EVENTKIT_URL" ||
-			key == "XTWORK_SHELL_EVENTKIT_TOKEN" ||
-			key == "XTWORK_SHELL_EVENTKIT_FD" ||
-			key == "XTWORK_DOCUMENTS_DIR":
+			if hasPath {
+				if value != "" {
+					if currentPath == "" {
+						currentPath = value
+					} else {
+						currentPath = currentPath + pathSep + value
+					}
+				}
+				if goos == "windows" {
+					pathKey = "PATH"
+				}
+			} else {
+				pathKey = key
+				currentPath = value
+				hasPath = true
+			}
+		case isManagedBackendEnvKey(key, goos):
 		default:
 			env = append(env, pair)
 		}
 	}
 	if nodeBinDir != "" {
+		if goos == "windows" {
+			pathKey = "PATH"
+		}
 		env = append(env,
-			pathKey+"="+appendFallbackPath(currentPath, nodeBinDir),
+			pathKey+"="+appendFallbackPathForOS(currentPath, nodeBinDir, goos),
 			"XTWORK_BUNDLED_NODE_BIN="+nodeBinDir,
 		)
 	} else if hasPath {
@@ -208,7 +288,7 @@ func (cfg config) backendEnvironment() []string {
 	} else if docsDir := userDocumentsDir(); docsDir != "" {
 		env = append(env, "XTWORK_DOCUMENTS_DIR="+docsDir)
 	}
-	bins := platformResourceBinNames(runtime.GOOS)
+	bins := platformResourceBinNames(goos)
 	for key, path := range map[string]string{
 		"XTWORK_PI_BINARY":       filepath.Join(cfg.resources, "runtime", "pi", bins.pi),
 		"XTWORK_PLUGIN_HOST_BIN": filepath.Join(cfg.resources, "plugin-host", bins.pluginHost),
@@ -231,4 +311,8 @@ func (cfg config) backendEnvironment() []string {
 		}
 	}
 	return env
+}
+
+func (cfg config) backendEnvironment() []string {
+	return buildBackendEnvironment(cfg, os.Environ(), runtime.GOOS)
 }

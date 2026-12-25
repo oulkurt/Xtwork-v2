@@ -48,6 +48,7 @@ import {
   type SecretStore,
   SecretStoreUnavailableError,
 } from "./secretStore.ts";
+import { filterLaunchEnvironment } from "./pi/launch.mjs";
 
 const allowLoopbackOAuthForTests: OAuthDestinationValidator = (provider, url, purpose, context) => {
   if (url.protocol === "http:" && url.hostname === "127.0.0.1") return;
@@ -3107,5 +3108,52 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("preserves XTWORK_BUNDLED_NODE_BIN while scrubbing sensitive variables in launch.mjs", () => {
+    const posixEnv: Record<string, string | undefined> = {
+      PATH: "/usr/bin:/app/Resources/node/bin",
+      HOME: "/Users/tester",
+      LC_ALL: "zh_CN.UTF-8",
+      XTWORK_BUNDLED_NODE_BIN: "/Applications/小瞳 Work.app/Contents/Resources/node/bin",
+      XTWORK_MODEL_GATEWAY_TOKEN: "gw-token",
+      T3_MCP_URL: "http://127.0.0.1:4321/mcp",
+      T3_MCP_BEARER_TOKEN: "mcp-token",
+      OPENAI_API_KEY: "sk-leaked",
+      ANTHROPIC_API_KEY: "sk-ant-leaked",
+      AWS_SECRET_ACCESS_KEY: "aws-secret",
+      XTWORK_MODEL_UPSTREAM_KEY_FILE: "/tmp/upstream.key",
+    };
+    filterLaunchEnvironment(posixEnv, "darwin");
+    assert.equal(
+      posixEnv.XTWORK_BUNDLED_NODE_BIN,
+      "/Applications/小瞳 Work.app/Contents/Resources/node/bin",
+    );
+    assert.equal(posixEnv.PATH, "/usr/bin:/app/Resources/node/bin");
+    assert.equal(posixEnv.LC_ALL, "zh_CN.UTF-8");
+    assert.equal(posixEnv.XTWORK_MODEL_GATEWAY_TOKEN, "gw-token");
+    assert.equal("OPENAI_API_KEY" in posixEnv, false);
+    assert.equal("ANTHROPIC_API_KEY" in posixEnv, false);
+    assert.equal("AWS_SECRET_ACCESS_KEY" in posixEnv, false);
+    assert.equal("XTWORK_MODEL_UPSTREAM_KEY_FILE" in posixEnv, false);
+
+    const winEnv: Record<string, string | undefined> = {
+      Path: "C:\\Windows\\System32;C:\\Program Files\\小瞳 Work\\resources\\node\\bin",
+      SystemRoot: "C:\\Windows",
+      Xtwork_Bundled_Node_Bin: "C:\\Program Files\\小瞳 Work\\resources\\node\\bin",
+      PSModulePath: "C:\\Program Files\\WindowsPowerShell\\Modules",
+      GH_TOKEN: "ghp-leaked",
+      OPENAI_API_KEY: "sk-win-leaked",
+    };
+    filterLaunchEnvironment(winEnv, "win32");
+    assert.equal(
+      winEnv.Xtwork_Bundled_Node_Bin,
+      "C:\\Program Files\\小瞳 Work\\resources\\node\\bin",
+    );
+    assert.equal(winEnv.Path, "C:\\Windows\\System32;C:\\Program Files\\小瞳 Work\\resources\\node\\bin");
+    assert.equal(winEnv.SystemRoot, "C:\\Windows");
+    assert.equal(winEnv.PSModulePath, "C:\\Program Files\\WindowsPowerShell\\Modules");
+    assert.equal("GH_TOKEN" in winEnv, false);
+    assert.equal("OPENAI_API_KEY" in winEnv, false);
   });
 });

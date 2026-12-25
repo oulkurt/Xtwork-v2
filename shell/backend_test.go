@@ -69,6 +69,90 @@ func TestBackendEnvironmentAppendsBundledNodeBinAsFallbackPath(t *testing.T) {
 	}
 }
 
+func TestBundledNodeLayoutAndWindowsPathFallback(t *testing.T) {
+	winBins := platformResourceBinNames("windows")
+	if winBins.node != "node.exe" || winBins.pi != "pi.cmd" || winBins.pluginHost != "xtwork-plugin-host.exe" {
+		t.Fatalf("unexpected Windows resource bin names: %+v", winBins)
+	}
+	for _, goos := range []string{"darwin", "linux"} {
+		bins := platformResourceBinNames(goos)
+		if bins.node != "node" || bins.pi != "pi" || bins.pluginHost != "xtwork-plugin-host" {
+			t.Fatalf("unexpected %s resource bin names: %+v", goos, bins)
+		}
+	}
+
+	tempDir := t.TempDir()
+	resourcesDir := filepath.Join(tempDir, "resources")
+	nodeBinDir := filepath.Join(resourcesDir, "node", "bin")
+	if err := os.MkdirAll(nodeBinDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nodeBinDir, "node.exe"), []byte("MZ"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfgFallback := config{resources: resourcesDir, dataDir: filepath.Join(tempDir, "data")}
+	if got := cfgFallback.bundledNodeBinDir(); got != nodeBinDir {
+		t.Fatalf("expected resources fallback bundledNodeBinDir=%q, got %q", nodeBinDir, got)
+	}
+
+	winBundled := `C:\Program Files\小瞳 Work\resources\node\bin`
+	merged := appendFallbackPathForOS(
+		`C:\Windows\System32;c:\program files\小瞳 Work\resources\node\bin\;C:\Program Files\nodejs`,
+		winBundled,
+		"windows",
+	)
+	expectedMerged := `C:\Windows\System32;C:\Program Files\nodejs;` + winBundled
+	if merged != expectedMerged {
+		t.Fatalf("expected Windows S3 fallback PATH %q, got %q", expectedMerged, merged)
+	}
+
+	env := buildBackendEnvironment(
+		config{
+			resources: resourcesDir,
+			dataDir:   filepath.Join(tempDir, "data"),
+			node:      filepath.Join(nodeBinDir, "node.exe"),
+		},
+		[]string{
+			`Path=C:\Tools;C:\Windows\System32`,
+			`PATH=C:\Program Files\nodejs;` + strings.ToUpper(nodeBinDir),
+			`Xtwork_Bundled_Node_Bin=C:\stale\node\bin`,
+			`KEEP_ME=1`,
+		},
+		"windows",
+	)
+	pathCount := 0
+	bundledCount := 0
+	var gotPath string
+	var gotBundled string
+	for _, pair := range env {
+		key, val, _ := strings.Cut(pair, "=")
+		if strings.EqualFold(key, "PATH") {
+			pathCount++
+			gotPath = val
+			if key != "PATH" {
+				t.Fatalf("expected canonical PATH key on Windows, got %q", key)
+			}
+		}
+		if strings.EqualFold(key, "XTWORK_BUNDLED_NODE_BIN") {
+			bundledCount++
+			gotBundled = val
+		}
+	}
+	if pathCount != 1 {
+		t.Fatalf("expected single PATH key on Windows, got %d (%v)", pathCount, env)
+	}
+	if bundledCount != 1 || gotBundled != nodeBinDir {
+		t.Fatalf("expected single XTWORK_BUNDLED_NODE_BIN=%q, got count=%d val=%q", nodeBinDir, bundledCount, gotBundled)
+	}
+	parts := strings.Split(gotPath, ";")
+	if len(parts) < 4 || parts[0] != `C:\Tools` || parts[len(parts)-1] != strings.ReplaceAll(nodeBinDir, "/", `\`) {
+		t.Fatalf("expected user dirs first and bundled node last, got %q", gotPath)
+	}
+	if envValue(env, "KEEP_ME") != "1" {
+		t.Fatalf("expected unrelated env var KEEP_ME preserved")
+	}
+}
+
 func TestDesktopBackendQuitBeforeReady(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {

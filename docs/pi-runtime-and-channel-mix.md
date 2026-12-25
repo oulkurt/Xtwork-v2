@@ -50,6 +50,16 @@ Windows 打包版通过两条调用链规避新版 Node 直接 `spawn` `.cmd`/`.
 - **Pi CLI → 命令执行**：[runtime/gateway.ts](../runtime/gateway.ts) 在 Windows 上不再写入 `shellPath: pi-shell.cmd`（已移除 `runtime/pi/pi-shell.cmd`），而是为 `settings.json` 编译 `defaultTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"]`，直接复用 Pi 内置 PowerShell 与只读目录工具（优先 `pwsh.exe`，默认回退系统 `powershell.exe`，不依赖用户预装 Git Bash）；POSIX（macOS/Linux）保持 `shellPath: pi-shell` 并通过 `defaultTools: ["+ls", "+find", "+grep"]` 启用只读目录工具。
 - **凭据脱敏、防 WSL 误派与旧会话兼容**：`packages/provider-pi/src/server/mcpExtensionSource.ts` 在 Windows 下以 `defaultActive: false` 包装 `powershell` 与 `bash` 工具的 `spawnHook`，大小写不敏感地剥离 `XTWORK_MODEL_GATEWAY_TOKEN`、`XTWORK_MODEL_UPSTREAM_KEY_FILE`、`T3_MCP_BEARER_TOKEN`、`T3_MCP_URL` 且保留审批拦截；当探测结果落到 `System32/Sysnative/SysWOW64/WindowsApps` 下的 WSL `bash.exe` 时拒绝误派到 WSL，无原生 Git Bash 环境下恢复仅含 `bash` 的历史会话时自动切换为 `powershell`，已安装 Git Bash 时保留 `bash`。
 
+## 运行环境感知与随包工具链保障
+
+通过 [runtime/pi/launch.mjs](../runtime/pi/launch.mjs)、[shell/config.go](../shell/config.go)、[runtime/pi/system-prompt.md](../runtime/pi/system-prompt.md) 与 [105-agent-harness-runtime-environment.patch](../overlay/patches/105-agent-harness-runtime-environment.patch)，内置小瞳 Agent 与服务端管理的外部编码 Agent 共享显式运行环境感知和随包工具链兜底能力：
+
+- **随包 Node 透传与 `S3` 兜底顺序**：三端打包统一将随包 `node` / `node.exe` 置于 `resources/node/bin`。`shell/config.go` 在 Windows 下大小写不敏感合并并去重 `Path`/`PATH` 键，始终将 `XTWORK_BUNDLED_NODE_BIN` 置于 `PATH` 最末尾（用户自装 Node 优先）；`runtime/pi/launch.mjs` 将 `XTWORK_BUNDLED_NODE_BIN` 加入环境变量白名单（同时继续过滤无关敏感变量）；`os-jank.ts`、`packages/provider-core/src/server/instanceEnvironment.ts`、`packages/provider-acp-registry/src/server/AcpRegistrySupport.ts` 及 Pi Windows `spawnHook`（覆盖 `powershell` 与 `bash`）均保证 Windows `Path`/`PATH` 单键合并去重且维持 `XTWORK_BUNDLED_NODE_BIN` 在末尾兜底；Windows 子 Shell 未显式设置 `PYTHONUTF8` 时默认注入 `PYTHONUTF8=1`。
+- **单源动态 `<runtime_environment>` 注入（零陈旧、不污染持久化历史）**：`packages/provider-core/src/server/runtimeEnvironment.ts` 提供唯一格式函数 `formatRuntimeEnvironmentBlock`：
+  - 内置小瞳 Agent 在 `mcpExtensionSource.ts` 的 `before_agent_start` 中按独立 `sections.runtime_environment`（兼容 `forceSystemPrompt` 与无 `sections` 回退）每轮动态注入操作系统、Node `platform`/`arch`、当前 `cwd`、路径分隔符、当前激活 Shell 工具与解析出的真实可执行文件（屏蔽 WSL `bash.exe`、不暴露凭据）、随包 `node` 路径与版本、已启用的免 Shell 原生文件工具，并诚实标注其余宿主工具取决于本机环境。
+  - Windows 激活 `powershell` 时明确禁止 PowerShell 5.1 不兼容的 Bash 惯用法（`&&`、`rm -rf`、`ls -la`、`cat << 'EOF'`、`export K=V`、`head`/`tail`/`grep`/`sed`/`awk`、`/dev/null`），给出 PowerShell 原生写法（`Get-ChildItem`、`Get-Content -Encoding utf8`、`Select-String`、`Remove-Item -Recurse -Force`、`$env:K = 'V'`、`$null`、`;` + `$LASTEXITCODE` / `if ($?)`）、含空格/中文路径引用（`& "C:\path with spaces\tool.exe"`）与 UTF-8 编码约束，并禁止主动调用 WSL `bash.exe`。
+  - 外部编码 Agent 复用同一单源函数：Codex 通过每回合 `additionalContext.workspace_environment`、Claude 通过 `systemPrompt.append`（均不写入用户消息历史），其余外部 harness（ACP、OpenCode 等）通过 `ProviderTurnStartService` 仅在新建原生线程首轮注入，且绝不与 Pi 的 `before_agent_start` 重复叠加。
+
 ## 验证命令
 
 ```sh
