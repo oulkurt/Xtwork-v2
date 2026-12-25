@@ -165,15 +165,6 @@ const USER_VISIBLE_BRAND_LEAKS = [
   'displayName:"Pi"',
   "M165.29 165.29H517.36V400H400V517.36",
   "running inside pi, a coding agent harness",
-  "Enjoying 小瞳 Work?",
-  "Enjoying T3 Code?",
-  "Give us a star on GitHub",
-  "Star on GitHub",
-  "喜欢 小瞳 Work 吗？",
-  "喜欢 T3 Code 吗？",
-  "在 GitHub 上给我们一颗星",
-  "在 GitHub 上加星",
-  "t3code:github-star-prompt:",
 ];
 
 const CLIENT_STATIC_BRAND_LEAKS = [
@@ -367,9 +358,6 @@ export function brandTranslationCatalog(catalog, brandName, brandedMessageKeys) 
   return nextCatalog;
 }
 
-/**
- * Verifies no user-visible upstream brand error or UI strings remain in built dist artifacts.
- */
 function scanBundleDirForLeaks(rootDir, phrases) {
   const leaks = [];
   for (const entry of readdirSync(rootDir, { recursive: true, withFileTypes: true })) {
@@ -396,9 +384,10 @@ function scanBundleDirForLeaks(rootDir, phrases) {
         : compression === "br"
           ? brotliDecompressSync(readFileSync(filePath)).toString("utf8")
           : readFileSync(filePath, "utf8");
+    const relPath = relative(rootDir, filePath).replaceAll("\\", "/");
     for (const phrase of phrases) {
       if (content.includes(phrase)) {
-        leaks.push(`${relative(rootDir, filePath)}: ${phrase}`);
+        leaks.push(`${relPath}: ${phrase}`);
       }
     }
   }

@@ -47,7 +47,39 @@ test("buildBrandedMessageKeys remaps all upstream T3 Code, T3 thread, and bare T
     }),
   );
   const overlayZh = readJson(join(root, ".build/t3code/apps/web/src/i18n/translations/zh.json"));
+  const overlayEn = readJson(join(root, ".build/t3code/apps/web/src/i18n/translations/en.json"));
   assert.ok(overlayZh);
+  assert.ok(overlayEn);
+
+  const multipleAccountsKey = gtHashSource({
+    source: [
+      "We do not recommend managing multiple ",
+      { i: 1, k: "_gt_value_1", v: "v" },
+      " accounts in 小瞳 Work.",
+    ],
+    dataFormat: "JSX",
+  });
+  assert.deepEqual(overlayZh[multipleAccountsKey], [
+    "我们不建议在 小瞳 Work 中管理多个 ",
+    { i: 1, k: "_gt_value_1", v: "v" },
+    " 账户。",
+  ]);
+  assert.equal(Object.hasOwn(overlayZh, "73da41e93823fd71"), false);
+  assert.equal(Object.hasOwn(overlayEn, "73da41e93823fd71"), false);
+  for (const removedStarKey of [
+    "88b4d905ceab8dd2",
+    "a3b65ac8567c151f",
+    "eaaab38a83bf32cf",
+    "a76da92cec318964",
+    "7ffe3705e7b0ed0b",
+    "4c58cf06d9a4496c",
+    "c9adc3a2074f12ce",
+    "48df7d91212b39a2",
+  ]) {
+    assert.equal(Object.hasOwn(overlayZh, removedStarKey), false, `Unexpected star key ${removedStarKey} in zh.json`);
+    assert.equal(Object.hasOwn(overlayEn, removedStarKey), false, `Unexpected star key ${removedStarKey} in en.json`);
+  }
+  assert.equal(overlayZh["627b9319f42ac2d5"], "打开 GitHub");
 
   const pairs = buildBrandedMessageKeys(enCatalog, "小瞳 Work");
   assert.equal(pairs.length, 284);
@@ -149,14 +181,24 @@ test("assertNoLeakedUserVisibleBrand rejects leaked server, prompt, SVG, and UI 
       'export const piDefault = "Pi default";\n',
       'export const piLabel = { label: "Pi" };\n',
       'export const piSvg = "M165.29 165.29H517.36V400H400V517.36";\n',
-      'export const starEn = "Enjoying 小瞳 Work?";\n',
-      'export const starDesc = "Give us a star on GitHub to let us know!";\n',
-      'export const starZh = "喜欢 小瞳 Work 吗？";\n',
-      'export const starKey = "t3code:github-star-prompt:sent";\n',
     ]) {
       writeFileSync(cleanFile, leaked);
       assert.throws(() => assertNoLeakedUserVisibleBrand(dir));
     }
+    writeFileSync(cleanFile, 'export const serverRepo = "pingdotgg/t3code";\n');
+    assert.doesNotThrow(() => assertNoLeakedUserVisibleBrand(dir));
+    mkdirSync(join(dir, "client", "assets"), { recursive: true });
+    for (const clientLeak of [
+      'export const starEn = "Enjoying 小瞳 Work?";\n',
+      'export const starDesc = "Give us a star on GitHub to let us know!";\n',
+      'export const starZh = "喜欢 小瞳 Work 吗？";\n',
+      'export const starKey = "t3code:github-star-prompt:sent";\n',
+      'export const repo = "https://github.com/pingdotgg/t3code";\n',
+    ]) {
+      writeFileSync(join(dir, "client", "assets", "app.js"), clientLeak);
+      assert.throws(() => assertNoLeakedUserVisibleBrand(dir));
+    }
+    rmSync(join(dir, "client"), { recursive: true, force: true });
     writeFileSync(cleanFile, 'export const clean = "小瞳 Work";\n');
     const cleanGz = join(dir, "clean.js.gz");
     writeFileSync(cleanGz, gzipSync(Buffer.from('export const ok = "小瞳 Work";\n', "utf8")));

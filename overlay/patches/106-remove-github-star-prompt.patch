@@ -529,50 +529,686 @@ index aad09156..e66920d4 100644
            </T>
          </p>
        </AlertDescription>
+diff --git a/apps/web/src/i18n/translations/de.json b/apps/web/src/i18n/translations/de.json
+index 4840e49e..8681330a 100644
+--- a/apps/web/src/i18n/translations/de.json
++++ b/apps/web/src/i18n/translations/de.json
+@@ -2065,13 +2065,7 @@
+   "0bafdf01b3799538": "Committen",
+   "2d786f6466f42ba1": "Abbrechen",
+   "809d74fd98dd8b0f": "Feature-Branch auschecken & fortfahren",
+-  "88b4d905ceab8dd2": "Stern wird vergeben…",
+-  "a3b65ac8567c151f": "Danke für den Stern!",
+-  "eaaab38a83bf32cf": "Das hilft T3 Code wirklich beim Wachsen.",
+   "627b9319f42ac2d5": "GitHub öffnen",
+-  "a76da92cec318964": "Gefällt dir T3 Code?",
+-  "7ffe3705e7b0ed0b": "Gib uns einen Stern auf GitHub und lass es uns wissen!",
+-  "4c58cf06d9a4496c": "Stern auf GitHub",
+   "5bbf199afe39d5e1": "Verwerfen",
+   "6df5a5badc04a75a": "Dieser Computer ist aus",
+   "ae659281075cedc6": "Kein Computer verbunden",
+@@ -3031,7 +3025,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "auf dem Computer, der diese Seite geöffnet hat"]
++      "c": [
++        " ",
++        "auf dem Computer, der diese Seite geöffnet hat"
++      ]
+     }
+   ],
+   "b2d53b4d1d48fbef": [
+@@ -3043,7 +3040,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "· wer es ausführt, erhält diesen Zugriff"]
++      "c": [
++        " ",
++        "· wer es ausführt, erhält diesen Zugriff"
++      ]
+     }
+   ],
+   "c54cc9c75db9dc58": "Genehmige nur eine Anmeldung, die du gerade selbst gestartet hast.",
+@@ -8651,20 +8651,14 @@
+   "d797c9687a256a50": "Verbinde dich von deinem Smartphone oder Tablet mit deinem Server.",
+   "c21858dee1b62639": "{store}-Link",
+   "cdcdc54a444a3636": "Mit der Kamera deines Smartphones scannen.",
+-  "73da41e93823fd71": [
++  "c8e31a8541a1cb9c": [
+     "Wir raten davon ab, mehrere ",
+     {
+       "i": 1,
+       "k": "_gt_value_1",
+       "v": "v"
+     },
+-    "-Konten in T3 Code zu verwalten.",
+-    " ",
+-    {
+-      "t": "a",
+-      "i": 2,
+-      "c": "Mehr Infos"
+-    }
++    "-Konten in T3 Code zu verwalten."
+   ],
+   "78196d04f05923d0": "Systembenachrichtigungen, wenn ein Thread fertig ist, fehlschlägt oder auf Eingabe oder Genehmigung wartet. Gilt für dieses Gerät, solange T3 Code geöffnet ist.",
+   "24a0ac9e7e55975c": "Benachrichtigungen erfordern einen unterstützten Browser über HTTPS oder die Desktop-App. Nur Ton ist weiterhin verfügbar.",
+diff --git a/apps/web/src/i18n/translations/en.json b/apps/web/src/i18n/translations/en.json
+index 41b819a6..ab29a64f 100644
+--- a/apps/web/src/i18n/translations/en.json
++++ b/apps/web/src/i18n/translations/en.json
+@@ -2065,13 +2065,7 @@
+   "0bafdf01b3799538": "Commit",
+   "2d786f6466f42ba1": "Abort",
+   "809d74fd98dd8b0f": "Check out feature branch & continue",
+-  "88b4d905ceab8dd2": "Starring…",
+-  "a3b65ac8567c151f": "Thanks for the star!",
+-  "eaaab38a83bf32cf": "It really helps T3 Code grow.",
+   "627b9319f42ac2d5": "Open GitHub",
+-  "a76da92cec318964": "Enjoying T3 Code?",
+-  "7ffe3705e7b0ed0b": "Give us a star on GitHub to let us know!",
+-  "4c58cf06d9a4496c": "Star on GitHub",
+   "5bbf199afe39d5e1": "Dismiss",
+   "6df5a5badc04a75a": "This computer is off",
+   "ae659281075cedc6": "No computer connected",
+@@ -3030,7 +3024,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "on the computer that opened this page"]
++      "c": [
++        " ",
++        "on the computer that opened this page"
++      ]
+     }
+   ],
+   "b2d53b4d1d48fbef": [
+@@ -3042,7 +3039,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "· whoever runs it gets this access"]
++      "c": [
++        " ",
++        "· whoever runs it gets this access"
++      ]
+     }
+   ],
+   "c54cc9c75db9dc58": "Only approve a sign-in you just started.",
+@@ -8659,20 +8659,14 @@
+   "d797c9687a256a50": "Connect to your server from your phone or tablet.",
+   "c21858dee1b62639": "{store} link",
+   "cdcdc54a444a3636": "Scan with your phone camera.",
+-  "73da41e93823fd71": [
++  "c8e31a8541a1cb9c": [
+     "We do not recommend managing multiple ",
+     {
+       "i": 1,
+       "k": "_gt_value_1",
+       "v": "v"
+     },
+-    " accounts in T3 Code.",
+-    " ",
+-    {
+-      "t": "a",
+-      "i": 2,
+-      "c": "More info"
+-    }
++    " accounts in T3 Code."
+   ],
+   "78196d04f05923d0": "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while T3 Code is open.",
+   "24a0ac9e7e55975c": "Notifications need a supported browser over HTTPS, or the desktop app. Sound only is still available.",
+diff --git a/apps/web/src/i18n/translations/es.json b/apps/web/src/i18n/translations/es.json
+index db932ae7..3dfeb92f 100644
+--- a/apps/web/src/i18n/translations/es.json
++++ b/apps/web/src/i18n/translations/es.json
+@@ -2065,13 +2065,7 @@
+   "0bafdf01b3799538": "Hacer commit",
+   "2d786f6466f42ba1": "Abortar",
+   "809d74fd98dd8b0f": "Hacer checkout de la rama de funcionalidad y continuar",
+-  "88b4d905ceab8dd2": "Dando estrella…",
+-  "a3b65ac8567c151f": "¡Gracias por la estrella!",
+-  "eaaab38a83bf32cf": "Ayuda mucho a que T3 Code crezca.",
+   "627b9319f42ac2d5": "Abrir GitHub",
+-  "a76da92cec318964": "¿Te gusta T3 Code?",
+-  "7ffe3705e7b0ed0b": "¡Danos una estrella en GitHub para que lo sepamos!",
+-  "4c58cf06d9a4496c": "Dar estrella en GitHub",
+   "5bbf199afe39d5e1": "Descartar",
+   "6df5a5badc04a75a": "Este equipo está apagado",
+   "ae659281075cedc6": "No hay ningún equipo conectado",
+@@ -3030,7 +3024,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "en el ordenador que abrió esta página"]
++      "c": [
++        " ",
++        "en el ordenador que abrió esta página"
++      ]
+     }
+   ],
+   "b2d53b4d1d48fbef": [
+@@ -3042,7 +3039,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "· quien lo ejecute obtiene este acceso"]
++      "c": [
++        " ",
++        "· quien lo ejecute obtiene este acceso"
++      ]
+     }
+   ],
+   "c54cc9c75db9dc58": "Aprueba solo un inicio de sesión que acabes de iniciar.",
+@@ -8649,20 +8649,14 @@
+   "d797c9687a256a50": "Conéctate a tu servidor desde el teléfono o la tableta.",
+   "c21858dee1b62639": "Enlace de {store}",
+   "cdcdc54a444a3636": "Escanéalo con la cámara del teléfono.",
+-  "73da41e93823fd71": [
++  "c8e31a8541a1cb9c": [
+     "No recomendamos gestionar varias cuentas de ",
+     {
+       "i": 1,
+       "k": "_gt_value_1",
+       "v": "v"
+     },
+-    " en T3 Code.",
+-    " ",
+-    {
+-      "t": "a",
+-      "i": 2,
+-      "c": "Más información"
+-    }
++    " en T3 Code."
+   ],
+   "78196d04f05923d0": "Alertas del sistema cuando un hilo termina, falla o necesita una respuesta o aprobación. Se aplica a este dispositivo mientras T3 Code está abierto.",
+   "24a0ac9e7e55975c": "Las notificaciones requieren un navegador compatible con HTTPS, o la app de escritorio. Solo sonido sigue disponible.",
+diff --git a/apps/web/src/i18n/translations/fr.json b/apps/web/src/i18n/translations/fr.json
+index 6aceccea..def8a8af 100644
+--- a/apps/web/src/i18n/translations/fr.json
++++ b/apps/web/src/i18n/translations/fr.json
+@@ -2065,13 +2065,7 @@
+   "0bafdf01b3799538": "Commiter",
+   "2d786f6466f42ba1": "Abandonner",
+   "809d74fd98dd8b0f": "Basculer sur une branche de fonctionnalité et continuer",
+-  "88b4d905ceab8dd2": "Ajout de l’étoile…",
+-  "a3b65ac8567c151f": "Merci pour l’étoile !",
+-  "eaaab38a83bf32cf": "Ça aide vraiment T3 Code à grandir.",
+   "627b9319f42ac2d5": "Ouvrir GitHub",
+-  "a76da92cec318964": "Vous aimez T3 Code ?",
+-  "7ffe3705e7b0ed0b": "Donnez-nous une étoile sur GitHub pour nous le faire savoir !",
+-  "4c58cf06d9a4496c": "Mettre une étoile sur GitHub",
+   "5bbf199afe39d5e1": "Ignorer",
+   "6df5a5badc04a75a": "Cet ordinateur est éteint",
+   "ae659281075cedc6": "Aucun ordinateur connecté",
+@@ -3030,7 +3024,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "sur l’ordinateur qui a ouvert cette page"]
++      "c": [
++        " ",
++        "sur l’ordinateur qui a ouvert cette page"
++      ]
+     }
+   ],
+   "b2d53b4d1d48fbef": [
+@@ -3042,7 +3039,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "· quiconque l’exécute obtient cet accès"]
++      "c": [
++        " ",
++        "· quiconque l’exécute obtient cet accès"
++      ]
+     }
+   ],
+   "c54cc9c75db9dc58": "N’approuvez qu’une connexion que vous venez de lancer.",
+@@ -8651,20 +8651,14 @@
+   "d797c9687a256a50": "Connectez-vous à votre serveur depuis votre téléphone ou votre tablette.",
+   "c21858dee1b62639": "Lien {store}",
+   "cdcdc54a444a3636": "Scannez avec l’appareil photo de votre téléphone.",
+-  "73da41e93823fd71": [
++  "c8e31a8541a1cb9c": [
+     "Nous déconseillons de gérer plusieurs comptes ",
+     {
+       "i": 1,
+       "k": "_gt_value_1",
+       "v": "v"
+     },
+-    " dans T3 Code.",
+-    " ",
+-    {
+-      "t": "a",
+-      "i": 2,
+-      "c": "En savoir plus"
+-    }
++    " dans T3 Code."
+   ],
+   "78196d04f05923d0": "Alertes système quand un fil se termine, échoue ou attend une réponse ou une approbation. S’applique à cet appareil tant que T3 Code est ouvert.",
+   "24a0ac9e7e55975c": "Les notifications nécessitent un navigateur compatible via HTTPS, ou l’app de bureau. Le son seul reste disponible.",
+diff --git a/apps/web/src/i18n/translations/ja.json b/apps/web/src/i18n/translations/ja.json
+index 0298d45d..ea97d962 100644
+--- a/apps/web/src/i18n/translations/ja.json
++++ b/apps/web/src/i18n/translations/ja.json
+@@ -2063,13 +2063,7 @@
+   "0bafdf01b3799538": "コミット",
+   "2d786f6466f42ba1": "中止",
+   "809d74fd98dd8b0f": "機能ブランチをチェックアウトして続行",
+-  "88b4d905ceab8dd2": "スターを付けています…",
+-  "a3b65ac8567c151f": "スターをありがとうございます!",
+-  "eaaab38a83bf32cf": "T3 Code の成長の大きな助けになります。",
+   "627b9319f42ac2d5": "GitHub を開く",
+-  "a76da92cec318964": "T3 Code を気に入っていただけましたか？",
+-  "7ffe3705e7b0ed0b": "GitHub でスターを付けてお知らせください!",
+-  "4c58cf06d9a4496c": "GitHub でスターを付ける",
+   "5bbf199afe39d5e1": "閉じる",
+   "6df5a5badc04a75a": "このコンピューターは電源がオフです",
+   "ae659281075cedc6": "コンピューターが接続されていません",
+@@ -3028,7 +3022,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "(このページを開いたコンピューター上)"]
++      "c": [
++        " ",
++        "(このページを開いたコンピューター上)"
++      ]
+     }
+   ],
+   "b2d53b4d1d48fbef": [
+@@ -3040,7 +3037,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "· 実行した人にこのアクセス権が付与されます"]
++      "c": [
++        " ",
++        "· 実行した人にこのアクセス権が付与されます"
++      ]
+     }
+   ],
+   "c54cc9c75db9dc58": "自分で開始したばかりのサインインだけを承認してください。",
+@@ -8607,20 +8607,14 @@
+   "d797c9687a256a50": "スマートフォンやタブレットからサーバーに接続します。",
+   "c21858dee1b62639": "{store} のリンク",
+   "cdcdc54a444a3636": "スマートフォンのカメラでスキャンしてください。",
+-  "73da41e93823fd71": [
++  "c8e31a8541a1cb9c": [
+     "T3 Code で複数の ",
+     {
+       "i": 1,
+       "k": "_gt_value_1",
+       "v": "v"
+     },
+-    " アカウントを管理することはお勧めしません。",
+-    " ",
+-    {
+-      "t": "a",
+-      "i": 2,
+-      "c": "詳細"
+-    }
++    " アカウントを管理することはお勧めしません。"
+   ],
+   "78196d04f05923d0": "スレッドが完了、失敗したとき、または入力や承認が必要なときにシステム通知を表示します。T3 Code を開いている間、このデバイスに適用されます。",
+   "24a0ac9e7e55975c": "通知には、HTTPS で接続した対応ブラウザーかデスクトップアプリが必要です。「サウンドのみ」は引き続き使用できます。",
+diff --git a/apps/web/src/i18n/translations/ko.json b/apps/web/src/i18n/translations/ko.json
+index f916581a..a63eb598 100644
+--- a/apps/web/src/i18n/translations/ko.json
++++ b/apps/web/src/i18n/translations/ko.json
+@@ -2064,13 +2064,7 @@
+   "0bafdf01b3799538": "커밋",
+   "2d786f6466f42ba1": "중단",
+   "809d74fd98dd8b0f": "기능 브랜치 체크아웃 후 계속",
+-  "88b4d905ceab8dd2": "별표 추가하는 중…",
+-  "a3b65ac8567c151f": "별표를 주셔서 감사합니다!",
+-  "eaaab38a83bf32cf": "T3 Code가 성장하는 데 큰 도움이 됩니다.",
+   "627b9319f42ac2d5": "GitHub 열기",
+-  "a76da92cec318964": "T3 Code가 마음에 드시나요?",
+-  "7ffe3705e7b0ed0b": "GitHub에서 별표로 알려 주세요!",
+-  "4c58cf06d9a4496c": "GitHub에서 별표 주기",
+   "5bbf199afe39d5e1": "닫기",
+   "6df5a5badc04a75a": "이 컴퓨터가 꺼져 있습니다",
+   "ae659281075cedc6": "연결된 컴퓨터 없음",
+@@ -3029,7 +3023,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "(이 페이지를 연 컴퓨터)"]
++      "c": [
++        " ",
++        "(이 페이지를 연 컴퓨터)"
++      ]
+     }
+   ],
+   "b2d53b4d1d48fbef": [
+@@ -3041,7 +3038,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "· 실행하는 사람이 이 액세스 권한을 얻습니다"]
++      "c": [
++        " ",
++        "· 실행하는 사람이 이 액세스 권한을 얻습니다"
++      ]
+     }
+   ],
+   "c54cc9c75db9dc58": "방금 시작한 로그인만 승인하세요.",
+@@ -8610,20 +8610,14 @@
+   "d797c9687a256a50": "휴대폰이나 태블릿에서 서버에 연결하세요.",
+   "c21858dee1b62639": "{store} 링크",
+   "cdcdc54a444a3636": "휴대폰 카메라로 스캔하세요.",
+-  "73da41e93823fd71": [
++  "c8e31a8541a1cb9c": [
+     "T3 Code에서 여러 ",
+     {
+       "i": 1,
+       "k": "_gt_value_1",
+       "v": "v"
+     },
+-    " 계정을 관리하는 것은 권장하지 않습니다.",
+-    " ",
+-    {
+-      "t": "a",
+-      "i": 2,
+-      "c": "자세히 알아보기"
+-    }
++    " 계정을 관리하는 것은 권장하지 않습니다."
+   ],
+   "78196d04f05923d0": "스레드가 완료되거나 실패하거나, 입력 또는 승인이 필요할 때 시스템 알림을 표시합니다. T3 Code가 열려 있는 동안 이 기기에 적용됩니다.",
+   "24a0ac9e7e55975c": "알림을 사용하려면 HTTPS로 접속한 지원 브라우저나 데스크톱 앱이 필요합니다. 소리만 사용하는 옵션은 계속 사용할 수 있습니다.",
+diff --git a/apps/web/src/i18n/translations/pt-BR.json b/apps/web/src/i18n/translations/pt-BR.json
+index 6309ed74..53e2badf 100644
+--- a/apps/web/src/i18n/translations/pt-BR.json
++++ b/apps/web/src/i18n/translations/pt-BR.json
+@@ -2065,13 +2065,7 @@
+   "0bafdf01b3799538": "Fazer commit",
+   "2d786f6466f42ba1": "Abortar",
+   "809d74fd98dd8b0f": "Fazer checkout do branch de feature e continuar",
+-  "88b4d905ceab8dd2": "Dando estrela…",
+-  "a3b65ac8567c151f": "Obrigado pela estrela!",
+-  "eaaab38a83bf32cf": "Isso ajuda muito o T3 Code a crescer.",
+   "627b9319f42ac2d5": "Abrir o GitHub",
+-  "a76da92cec318964": "Está gostando do T3 Code?",
+-  "7ffe3705e7b0ed0b": "Dê uma estrela no GitHub para nos contar!",
+-  "4c58cf06d9a4496c": "Dar estrela no GitHub",
+   "5bbf199afe39d5e1": "Dispensar",
+   "6df5a5badc04a75a": "Este computador está desligado",
+   "ae659281075cedc6": "Nenhum computador conectado",
+@@ -3030,7 +3024,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "no computador que abriu esta página"]
++      "c": [
++        " ",
++        "no computador que abriu esta página"
++      ]
+     }
+   ],
+   "b2d53b4d1d48fbef": [
+@@ -3042,7 +3039,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "· quem executar recebe este acesso"]
++      "c": [
++        " ",
++        "· quem executar recebe este acesso"
++      ]
+     }
+   ],
+   "c54cc9c75db9dc58": "Aprove apenas um login que você acabou de iniciar.",
+@@ -8650,20 +8650,14 @@
+   "d797c9687a256a50": "Conecte-se ao seu servidor pelo celular ou tablet.",
+   "c21858dee1b62639": "Link da {store}",
+   "cdcdc54a444a3636": "Escaneie com a câmera do celular.",
+-  "73da41e93823fd71": [
++  "c8e31a8541a1cb9c": [
+     "Não recomendamos gerenciar várias contas ",
+     {
+       "i": 1,
+       "k": "_gt_value_1",
+       "v": "v"
+     },
+-    " no T3 Code.",
+-    " ",
+-    {
+-      "t": "a",
+-      "i": 2,
+-      "c": "Mais informações"
+-    }
++    " no T3 Code."
+   ],
+   "78196d04f05923d0": "Alertas do sistema quando uma thread termina, falha ou precisa de uma resposta ou aprovação. Vale para este dispositivo enquanto o T3 Code está aberto.",
+   "24a0ac9e7e55975c": "As notificações exigem um navegador compatível via HTTPS ou o app desktop. A opção só som continua disponível.",
+diff --git a/apps/web/src/i18n/translations/ru.json b/apps/web/src/i18n/translations/ru.json
+index 6670ab86..d7f1710c 100644
+--- a/apps/web/src/i18n/translations/ru.json
++++ b/apps/web/src/i18n/translations/ru.json
+@@ -2065,13 +2065,7 @@
+   "0bafdf01b3799538": "Закоммитить",
+   "2d786f6466f42ba1": "Прервать",
+   "809d74fd98dd8b0f": "Переключиться на feature-ветку и продолжить",
+-  "88b4d905ceab8dd2": "Ставим звезду…",
+-  "a3b65ac8567c151f": "Спасибо за звезду!",
+-  "eaaab38a83bf32cf": "Это правда помогает T3 Code расти.",
+   "627b9319f42ac2d5": "Открыть GitHub",
+-  "a76da92cec318964": "Нравится T3 Code?",
+-  "7ffe3705e7b0ed0b": "Поставьте нам звезду на GitHub!",
+-  "4c58cf06d9a4496c": "Звезда на GitHub",
+   "5bbf199afe39d5e1": "Закрыть",
+   "6df5a5badc04a75a": "Этот компьютер выключен",
+   "ae659281075cedc6": "Компьютер не подключён",
+@@ -3030,7 +3024,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "на компьютере, который открыл эту страницу"]
++      "c": [
++        " ",
++        "на компьютере, который открыл эту страницу"
++      ]
+     }
+   ],
+   "b2d53b4d1d48fbef": [
+@@ -3042,7 +3039,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "· этот доступ получит любой, кто это запустит"]
++      "c": [
++        " ",
++        "· этот доступ получит любой, кто это запустит"
++      ]
+     }
+   ],
+   "c54cc9c75db9dc58": "Подтверждайте только тот вход, который вы только что начали.",
+@@ -8651,20 +8651,14 @@
+   "d797c9687a256a50": "Подключайтесь к серверу с телефона или планшета.",
+   "c21858dee1b62639": "Ссылка на {store}",
+   "cdcdc54a444a3636": "Отсканируйте камерой телефона.",
+-  "73da41e93823fd71": [
++  "c8e31a8541a1cb9c": [
+     "Мы не рекомендуем управлять несколькими аккаунтами ",
+     {
+       "i": 1,
+       "k": "_gt_value_1",
+       "v": "v"
+     },
+-    " в T3 Code.",
+-    " ",
+-    {
+-      "t": "a",
+-      "i": 2,
+-      "c": "Подробнее"
+-    }
++    " в T3 Code."
+   ],
+   "78196d04f05923d0": "Системные оповещения, когда тред завершается, сталкивается с ошибкой или ждёт ввода либо подтверждения. Действует на этом устройстве, пока T3 Code открыт.",
+   "24a0ac9e7e55975c": "Для уведомлений нужен поддерживаемый браузер с HTTPS или десктопное приложение. Режим «Только звук» по-прежнему доступен.",
+diff --git a/apps/web/src/i18n/translations/sv.json b/apps/web/src/i18n/translations/sv.json
+index a63996eb..92c7386a 100644
+--- a/apps/web/src/i18n/translations/sv.json
++++ b/apps/web/src/i18n/translations/sv.json
+@@ -2065,13 +2065,7 @@
+   "0bafdf01b3799538": "Committa",
+   "2d786f6466f42ba1": "Avbryt",
+   "809d74fd98dd8b0f": "Checka ut funktionsgren och fortsätt",
+-  "88b4d905ceab8dd2": "Stjärnmärker…",
+-  "a3b65ac8567c151f": "Tack för stjärnan!",
+-  "eaaab38a83bf32cf": "Det hjälper verkligen T3 Code att växa.",
+   "627b9319f42ac2d5": "Öppna GitHub",
+-  "a76da92cec318964": "Gillar du T3 Code?",
+-  "7ffe3705e7b0ed0b": "Ge oss en stjärna på GitHub och berätta det!",
+-  "4c58cf06d9a4496c": "Stjärnmärk på GitHub",
+   "5bbf199afe39d5e1": "Stäng",
+   "6df5a5badc04a75a": "Den här datorn är avstängd",
+   "ae659281075cedc6": "Ingen dator ansluten",
+@@ -3030,7 +3024,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "på datorn som öppnade den här sidan"]
++      "c": [
++        " ",
++        "på datorn som öppnade den här sidan"
++      ]
+     }
+   ],
+   "b2d53b4d1d48fbef": [
+@@ -3042,7 +3039,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "· den som kör den får den här åtkomsten"]
++      "c": [
++        " ",
++        "· den som kör den får den här åtkomsten"
++      ]
+     }
+   ],
+   "c54cc9c75db9dc58": "Godkänn bara en inloggning som du själv precis har startat.",
+@@ -8657,20 +8657,14 @@
+   "d797c9687a256a50": "Anslut till din server från din telefon eller surfplatta.",
+   "c21858dee1b62639": "Länk till {store}",
+   "cdcdc54a444a3636": "Skanna med telefonens kamera.",
+-  "73da41e93823fd71": [
++  "c8e31a8541a1cb9c": [
+     "Vi rekommenderar inte att du hanterar flera ",
+     {
+       "i": 1,
+       "k": "_gt_value_1",
+       "v": "v"
+     },
+-    "-konton i T3 Code.",
+-    " ",
+-    {
+-      "t": "a",
+-      "i": 2,
+-      "c": "Mer info"
+-    }
++    "-konton i T3 Code."
+   ],
+   "78196d04f05923d0": "Systemaviseringar när en tråd blir klar, misslyckas eller behöver indata eller godkännande. Gäller den här enheten medan T3 Code är öppen.",
+   "24a0ac9e7e55975c": "Aviseringar kräver en webbläsare som stöds via HTTPS, eller skrivbordsappen. Endast ljud är fortfarande tillgängligt.",
 diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
-index 5e453df7..21993a46 100644
+index 5e453df7..b64ee7b7 100644
 --- a/apps/web/src/i18n/translations/zh.json
 +++ b/apps/web/src/i18n/translations/zh.json
-@@ -2093,13 +2093,6 @@
+@@ -2093,13 +2093,7 @@
    "0bafdf01b3799538": "提交",
    "2d786f6466f42ba1": "中止",
    "809d74fd98dd8b0f": "检出功能分支并继续",
 -  "88b4d905ceab8dd2": "正在加星…",
 -  "a3b65ac8567c151f": "感谢你的加星！",
 -  "eaaab38a83bf32cf": "这对 T3 Code 的发展很有帮助。",
--  "627b9319f42ac2d5": "打开 GitHub",
+   "627b9319f42ac2d5": "打开 GitHub",
 -  "a76da92cec318964": "喜欢 T3 Code 吗？",
 -  "7ffe3705e7b0ed0b": "在 GitHub 上给我们一颗星，让我们知道！",
 -  "4c58cf06d9a4496c": "在 GitHub 上加星",
    "5bbf199afe39d5e1": "忽略",
    "6df5a5badc04a75a": "此电脑已停用",
    "ae659281075cedc6": "尚未连接电脑",
-@@ -8706,6 +8699,15 @@
-       "c": "了解详情"
+@@ -3058,7 +3052,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "位于打开此页面的计算机上"]
++      "c": [
++        " ",
++        "位于打开此页面的计算机上"
++      ]
      }
    ],
-+  "a78edd733629b7b6": [
-+    "我们不建议在 小瞳 Work 中管理多个 ",
-+    {
-+      "i": 1,
-+      "k": "_gt_value_1",
-+      "v": "v"
-+    },
+   "b2d53b4d1d48fbef": [
+@@ -3070,7 +3067,10 @@
+     {
+       "t": "span",
+       "i": 2,
+-      "c": [" ", "· 运行它的任何人都会获得此访问权限"]
++      "c": [
++        " ",
++        "· 运行它的任何人都会获得此访问权限"
++      ]
+     }
+   ],
+   "c54cc9c75db9dc58": "请只批准你刚刚发起的登录。",
+@@ -8691,20 +8691,14 @@
+   "d797c9687a256a50": "从手机或平板电脑连接你的服务器。",
+   "c21858dee1b62639": "{store} 链接",
+   "cdcdc54a444a3636": "用手机相机扫描。",
+-  "73da41e93823fd71": [
++  "c8e31a8541a1cb9c": [
+     "我们不建议在 T3 Code 中管理多个 ",
+     {
+       "i": 1,
+       "k": "_gt_value_1",
+       "v": "v"
+     },
+-    " 账户。",
+-    " ",
+-    {
+-      "t": "a",
+-      "i": 2,
+-      "c": "了解详情"
+-    }
 +    " 账户。"
-+  ],
+   ],
    "78196d04f05923d0": "对话完成、失败或需要输入或批准时发送系统提醒。仅在此设备上打开 T3 Code 时生效。",
    "24a0ac9e7e55975c": "通知功能需要通过 HTTPS 访问的受支持浏览器，或使用桌面应用。仍可选择“仅声音”。",
-   "6b0b1dd4d399d3c6": "此浏览器不支持通知。仍可选择“仅声音”。",
+diff --git a/packages/client-runtime/src/connection/diagnosis.test.ts b/packages/client-runtime/src/connection/diagnosis.test.ts
+index b12b5012..b28812f9 100644
+--- a/packages/client-runtime/src/connection/diagnosis.test.ts
++++ b/packages/client-runtime/src/connection/diagnosis.test.ts
+@@ -140,10 +140,9 @@ describe("presentConnectionDiagnosis", () => {
+     expect(diagnosis?.headline).not.toContain("did not answer");
+     expect(diagnosis?.hops.find((hop) => hop.result === "failed")?.hop).toBe("device");
+     expect(diagnosis?.steps.join(" ")).not.toContain("Mac mini");
+-    expect(diagnosis?.moreInfoUrl).toContain("sign-in-account-or-link-problems");
+-    // A host with a LAN route as well uses the direct route, still authorized through T3 Connect.
+-    expect(diagnose(backoff(failure), "direct")?.moreInfoUrl).toContain(
+-      "sign-in-account-or-link-problems",
++    expect(diagnosis?.moreInfoUrl).toBe("https://github.com/oulkurt/Xtwork-v2-feedback/issues");
++    expect(diagnose(backoff(failure), "direct")?.moreInfoUrl).toBe(
++      "https://github.com/oulkurt/Xtwork-v2-feedback/issues",
+     );
+   });
+ 
 diff --git a/packages/contracts/src/environmentHttp.ts b/packages/contracts/src/environmentHttp.ts
-index 8b8cc6b9..20f68f9e 100644
+index 8b8cc6b9..50ca024f 100644
 --- a/packages/contracts/src/environmentHttp.ts
 +++ b/packages/contracts/src/environmentHttp.ts
-@@ -523,7 +523,7 @@ export type T3ConnectTroubleshootingSection = (typeof T3_CONNECT_TROUBLESHOOTING
+@@ -522,8 +522,8 @@ export const T3_CONNECT_TROUBLESHOOTING_SECTIONS = [
+ export type T3ConnectTroubleshootingSection = (typeof T3_CONNECT_TROUBLESHOOTING_SECTIONS)[number];
  
  /** Clients, the CLI, and server logs link here as "More info". */
- export function t3ConnectTroubleshootingUrl(section: T3ConnectTroubleshootingSection): string {
+-export function t3ConnectTroubleshootingUrl(section: T3ConnectTroubleshootingSection): string {
 -  return `https://github.com/pingdotgg/t3code/blob/main/docs/user/t3-connect-troubleshooting.md#${section}`;
-+  return `https://github.com/oulkurt/Xtwork-v2-feedback/issues#${section}`;
++export function t3ConnectTroubleshootingUrl(_section: T3ConnectTroubleshootingSection): string {
++  return "https://github.com/oulkurt/Xtwork-v2-feedback/issues";
  }
  
  const REACHABILITY_SECTION = {
