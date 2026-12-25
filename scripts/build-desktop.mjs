@@ -18,13 +18,14 @@ import {
 import { brand, build, lock, overlay, readJson, root, run, t3 } from "./project.mjs";
 import {
   WINDOWS_BUILD_EVIDENCE_FILENAME,
+  buildSingleTargetR2UploadPlan,
+  executeR2UploadPlan,
   inspectMacosAppBundle,
   inspectWindowsReleaseArtifacts,
   parseReleaseBuildOptions,
   renderWindowsInstallerEntryNsh,
   stageReleaseBundle,
   validateReleasePreflight,
-  verifyEd25519UpdateManifest,
 } from "./release-verification.mjs";
 
 const target = parseDesktopTargetArg(process.argv.slice(2), process.platform, process.arch);
@@ -322,7 +323,7 @@ if (isWindows) {
     ...(buildOptions.winTimestampUrl ? { timestampUrl: buildOptions.winTimestampUrl } : {}),
   };
 }
-if (publicKey) config.updates = { url: brand.updateUrl, publicKey, deltas: 0 };
+if (publicKey) config.updates = { url: brand.updateUrl, publicKey, deltas: buildOptions.updateDeltas };
 writeFileSync(join(desktop, "mygo.json"), `${JSON.stringify(config, null, 2)}\n`);
 
 const dist = join(build, "desktop-dist");
@@ -600,37 +601,21 @@ if (buildOptions.stageDir) {
 }
 
 if (upload) {
-  const manifestName = `update-${target.mygoReleaseDir}.json`;
-  const archiveName = `${brand.slug}-${brand.version}-${target.mygoReleaseDir}.tar.gz`;
-  const updateVerification = verifyEd25519UpdateManifest({
-    manifestPath: join(release, manifestName),
-    archivePath: join(release, archiveName),
+  const uploadPlan = buildSingleTargetR2UploadPlan({
+    releaseDir: release,
+    target,
+    brand,
     publicKeyBase64: publicKey,
-    expectedVersion: brand.version,
-    expectedUpdateUrl: brand.updateUrl,
-    expectedTarget: target.mygoReleaseDir,
-    expectedSlug: brand.slug,
+    skipDmg,
+    skipInstaller,
   });
-  if (!updateVerification.ok) {
-    throw new Error(`Signed update verification failed:\n- ${updateVerification.errors.join("\n- ")}`);
+  if (!uploadPlan.ok) {
+    throw new Error(`Signed update verification failed:\n- ${uploadPlan.errors.join("\n- ")}`);
   }
-  const endpoint = `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`;
-  const prefix = new URL(brand.updateUrl).pathname.slice(1);
-  const env = {
-    ...process.env,
-    AWS_ACCESS_KEY_ID: process.env.R2_ACCESS_KEY_ID,
-    AWS_SECRET_ACCESS_KEY: process.env.R2_SECRET_ACCESS_KEY,
-    AWS_REQUEST_CHECKSUM_CALCULATION: "when_required",
-  };
-  function put(file, cacheControl) {
-    run("aws", ["s3", "cp", join(release, file), `s3://${process.env.R2_BUCKET}/${prefix}/${file}`,
-      "--region", "auto", "--endpoint-url", endpoint, "--cache-control", cacheControl, "--only-show-errors"], { env });
-  }
-  put(archiveName, "public, max-age=31536000, immutable");
-  if (isMac && !skipDmg) put(`${brand.slug}-${brand.version}-${target.arch}.dmg`, "public, max-age=31536000, immutable");
-  if (isWindows && !skipInstaller && !skipDmg) {
-    put(`${brand.slug}-setup-${brand.version}-${target.goarch}.exe`, "public, max-age=31536000, immutable");
-  }
-  // The update becomes visible after the verified versioned artifacts are present.
-  put(manifestName, "no-store");
+  executeR2UploadPlan(uploadPlan, {
+    bucket: process.env.R2_BUCKET,
+    accountId: process.env.R2_ACCOUNT_ID,
+    accessKeyId: process.env.R2_ACCESS_KEY_ID,
+    secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
+  });
 }

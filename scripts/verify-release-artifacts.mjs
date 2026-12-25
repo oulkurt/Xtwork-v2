@@ -227,6 +227,13 @@ if (jsonOutput) {
       `  Windows installer: host=${win.hostPlatform}, authenticode=${auth?.status ?? "unverified"}, timestamp=${auth?.hasTimestamp === true}, guard=${win.distribution?.installerGuardVerified === true}`,
     );
   }
+  if (report.checks.updateManifest?.archive) {
+    const upd = report.checks.updateManifest;
+    const deltaList = Array.isArray(upd.deltas) ? upd.deltas : [];
+    console.log(
+      `  Signed updates: archive=${upd.archive.filename} (${upd.archive.size} bytes), deltas=${deltaList.length}`,
+    );
+  }
   for (const warning of report.warnings) {
     console.warn(`  [warn] ${warning}`);
   }
