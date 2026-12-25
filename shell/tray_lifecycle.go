@@ -62,8 +62,8 @@ func (l *trayLifecycle) isQuitting() bool {
 	return l.quitting
 }
 
-func (l *trayLifecycle) closeDecision(starting, opening bool) closeAction {
-	if starting || opening {
+func (l *trayLifecycle) closeDecision(starting, opening, quitApproved bool) closeAction {
+	if starting || opening || quitApproved {
 		return closeAllow
 	}
 	l.mu.Lock()

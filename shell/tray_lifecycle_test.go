@@ -45,7 +45,7 @@ func TestTrayLifecycleCloseDecisionsByPlatformAndState(t *testing.T) {
 	t.Run("windows with active tray hides window on normal close", func(t *testing.T) {
 		lc := newTrayLifecycle("windows")
 		lc.setTrayActive(true)
-		if got := lc.closeDecision(false, false); got != closeHideToTray {
+		if got := lc.closeDecision(false, false, false); got != closeHideToTray {
 			t.Fatalf("expected closeHideToTray, got %v", got)
 		}
 	})
@@ -53,7 +53,7 @@ func TestTrayLifecycleCloseDecisionsByPlatformAndState(t *testing.T) {
 	t.Run("windows with inactive tray falls back to exit guard", func(t *testing.T) {
 		lc := newTrayLifecycle("windows")
 		lc.setTrayActive(false)
-		if got := lc.closeDecision(false, false); got != closeRunExitGuard {
+		if got := lc.closeDecision(false, false, false); got != closeRunExitGuard {
 			t.Fatalf("expected closeRunExitGuard fallback when tray init failed, got %v", got)
 		}
 	})
@@ -61,11 +61,22 @@ func TestTrayLifecycleCloseDecisionsByPlatformAndState(t *testing.T) {
 	t.Run("windows starting or opening allows close immediately", func(t *testing.T) {
 		lc := newTrayLifecycle("windows")
 		lc.setTrayActive(true)
-		if got := lc.closeDecision(true, false); got != closeAllow {
+		if got := lc.closeDecision(true, false, false); got != closeAllow {
 			t.Fatalf("expected closeAllow while starting, got %v", got)
 		}
-		if got := lc.closeDecision(false, true); got != closeAllow {
+		if got := lc.closeDecision(false, true, false); got != closeAllow {
 			t.Fatalf("expected closeAllow while opening, got %v", got)
+		}
+	})
+
+	t.Run("windows quitApproved allows close even when quitting flag is false", func(t *testing.T) {
+		lc := newTrayLifecycle("windows")
+		lc.setTrayActive(true)
+		if lc.isQuitting() {
+			t.Fatal("expected initial quitting to be false")
+		}
+		if got := lc.closeDecision(false, false, true); got != closeAllow {
+			t.Fatalf("expected closeAllow when quitApproved is true, got %v", got)
 		}
 	})
 
@@ -76,14 +87,14 @@ func TestTrayLifecycleCloseDecisionsByPlatformAndState(t *testing.T) {
 		if !lc.isQuitting() {
 			t.Fatal("expected quitting to be true after beginQuit")
 		}
-		if got := lc.closeDecision(false, false); got != closeAllow {
+		if got := lc.closeDecision(false, false, false); got != closeAllow {
 			t.Fatalf("expected closeAllow while quitting, got %v", got)
 		}
 		lc.cancelQuit()
 		if lc.isQuitting() {
 			t.Fatal("expected quitting to be false after cancelQuit")
 		}
-		if got := lc.closeDecision(false, false); got != closeHideToTray {
+		if got := lc.closeDecision(false, false, false); got != closeHideToTray {
 			t.Fatalf("expected closeHideToTray after cancelQuit, got %v", got)
 		}
 	})
@@ -91,18 +102,18 @@ func TestTrayLifecycleCloseDecisionsByPlatformAndState(t *testing.T) {
 	t.Run("darwin and linux preserve non-tray close behavior", func(t *testing.T) {
 		for _, goos := range []string{"darwin", "linux"} {
 			lc := newTrayLifecycle(goos)
-			if got := lc.closeDecision(false, false); got != closeRunExitGuard {
+			if got := lc.closeDecision(false, false, false); got != closeRunExitGuard {
 				t.Fatalf("%s: expected closeRunExitGuard, got %v", goos, got)
 			}
 			lc.setTrayActive(true)
-			if got := lc.closeDecision(false, false); got != closeRunExitGuard {
+			if got := lc.closeDecision(false, false, false); got != closeRunExitGuard {
 				t.Fatalf("%s: must not hide to tray even if trayActive is toggled, got %v", goos, got)
 			}
-			if got := lc.closeDecision(true, false); got != closeAllow {
+			if got := lc.closeDecision(true, false, false); got != closeAllow {
 				t.Fatalf("%s: expected closeAllow while starting, got %v", goos, got)
 			}
 			lc.beginQuit()
-			if got := lc.closeDecision(false, false); got != closeAllow {
+			if got := lc.closeDecision(false, false, false); got != closeAllow {
 				t.Fatalf("%s: expected closeAllow while quitting, got %v", goos, got)
 			}
 		}
@@ -156,7 +167,10 @@ func TestTrayLifecycleIntegratedQuitCancelRelaunchAndSessionEnding(t *testing.T)
 		if quitCalls.Load() != 0 {
 			t.Fatalf("canceled quit must not invoke proceed, got %d", quitCalls.Load())
 		}
-		if got := lc.closeDecision(false, false); got != closeHideToTray {
+		if coord.isQuitApproved() {
+			t.Fatal("canceled quit must leave quitApproved false")
+		}
+		if got := lc.closeDecision(false, false, coord.isQuitApproved()); got != closeHideToTray {
 			t.Fatalf("subsequent window close after canceled quit must hide to tray, got %v", got)
 		}
 	})
@@ -187,11 +201,18 @@ func TestTrayLifecycleIntegratedQuitCancelRelaunchAndSessionEnding(t *testing.T)
 			t.Fatal("timed out waiting for quit proceed")
 		}
 
+		if !coord.isQuitApproved() {
+			t.Fatal("approved flush must set quitApproved true")
+		}
+		if got := lc.closeDecision(false, false, coord.isQuitApproved()); got != closeAllow {
+			t.Fatalf("quitApproved alone must allow OnClose regardless of OnQuitCanceled timing, got %v", got)
+		}
+
 		lc.beginQuit()
 		if !coord.handle(win, true, 100*time.Millisecond, nil, nil, nil) {
 			t.Fatal("second OnBeforeQuit pass must pass through after approval")
 		}
-		if got := lc.closeDecision(false, false); got != closeAllow {
+		if got := lc.closeDecision(false, false, coord.isQuitApproved()); got != closeAllow {
 			t.Fatalf("OnClose during approved tray quit must allow close, got %v", got)
 		}
 	})
@@ -223,7 +244,7 @@ func TestTrayLifecycleIntegratedQuitCancelRelaunchAndSessionEnding(t *testing.T)
 		if !coord.handle(win, true, 100*time.Millisecond, nil, nil, nil) {
 			t.Fatal("OnBeforeQuit triggered by Relaunch must pass through")
 		}
-		if got := lc.closeDecision(false, false); got != closeAllow {
+		if got := lc.closeDecision(false, false, coord.isQuitApproved()); got != closeAllow {
 			t.Fatalf("OnClose during update Relaunch must allow close, got %v", got)
 		}
 	})
@@ -236,7 +257,7 @@ func TestTrayLifecycleIntegratedQuitCancelRelaunchAndSessionEnding(t *testing.T)
 
 		lc.beginQuit()
 		coord.markQuitApproved()
-		if got := lc.closeDecision(false, false); got != closeAllow {
+		if got := lc.closeDecision(false, false, coord.isQuitApproved()); got != closeAllow {
 			t.Fatalf("OnClose during SessionEnding must allow close, got %v", got)
 		}
 		if !coord.handle(win, false, 100*time.Millisecond, nil, nil, nil) {
@@ -338,7 +359,7 @@ func TestTrayLifecycleConcurrentSafety(t *testing.T) {
 					lc.beginQuit()
 					lc.cancelQuit()
 				}
-				_ = lc.closeDecision(false, false)
+				_ = lc.closeDecision(false, false, j%3 == 0)
 				_ = lc.isTrayActive()
 				_ = lc.isQuitting()
 			}

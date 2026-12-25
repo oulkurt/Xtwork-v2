@@ -24,26 +24,27 @@
 | 场景 | 判定结果 | 实际行为 |
 | --- | --- | --- |
 | 启动中或窗口打开中（`starting \|\| opening`） | `closeAllow` | 直接放行关闭，不隐藏未就绪启动页 |
-| 已进入退出流程（`quitting == true`） | `closeAllow` | 直接放行关闭窗口，完成退出或重启 |
+| 已进入退出流程或已获退出审批（`quitting \|\| quitApproved`） | `closeAllow` | 直接放行关闭窗口，完成退出或重启 |
 | Windows 且托盘已就绪（`trayActive == true`）且非退出中 | `closeHideToTray` | `e.PreventDefault()` 并调用 `win.Hide()`，保留窗口、草稿与后台进程 |
 | Windows 但 `mygo.NewTray` 创建失败（`trayActive == false`） | `closeRunExitGuard` | 安全回退为原有 `exitGuard` 关闭流程，避免隐藏窗口后无托盘入口导致锁死 |
 | macOS / Linux | `closeRunExitGuard` | 完全保持原有 `exitGuard` 关闭流程 |
 
 ### 关键竞态与异常路径处理
 
-1. **`OnBeforeQuit` 与 `OnQuitCanceled` 配对复位**：
-   - `OnBeforeQuit` 进入退出流程时标记 `trayLifecycle.beginQuit()`。
-   - 若因未保存草稿异步刷盘暂缓退出，或用户在未保存草稿确认框中点击“取消”，`mygo` 触发 `OnQuitCanceled`，回调立即调用 `trayLifecycle.cancelQuit()` 将 `quitting` 复位为 `false`，确保后续再次点击 `×` 仍正确隐藏到托盘而非误退进程。
+1. **`OnBeforeQuit`、`OnQuitCanceled` 与 `quitApproved` 双重保障**：
+   - 第一轮 `OnBeforeQuit` 调用 `trayLifecycle.beginQuit()` 后，若需要异步等待草稿刷盘会调用 `e.PreventDefault()`；此时 `mygo` 立即触发 `OnQuitCanceled`，回调立刻调用 `trayLifecycle.cancelQuit()` 将 `quitting` 复位为 `false`。因此，即使用户随后在未保存草稿确认框中点击“取消”，`quitting` 也保持为 `false`，再次点击 `×` 仍会正确隐藏到托盘。
+   - 待草稿刷盘成功或用户确认放弃后，`exitGuard` 将 `quitApproved` 置为 `true` 并再次触发 `mygo.App.Quit()`（或 `Relaunch()`）。第二轮 `OnBeforeQuit` 再次调用 `beginQuit()` 且直接放行，`win.OnClose` 同时检查 `quitting || d.exitGuard.isQuitApproved()` 双重放行，不隐式依赖 `OnQuitCanceled` 的同步派发顺序。
 2. **隐藏窗口下的未保存草稿确认框**：
-   - 在 [bridge.go](../shell/bridge.go) 的 `confirmDiscardUnsavedDrafts` 弹出 `mygo.Dialog.Message` 前，若主窗口存在且未销毁，先经 `prepareWindowForDialog` 检测窗口是否处于隐藏或最小化态；若是，则先执行 `Show()` / `Restore()` / `Focus()` 唤起窗口，避免 Windows 模态任务对话框依附在隐藏窗口上不可见或难以操作。
-3. **主窗口恢复（`RevealWindow`）**：
+   - 在 [bridge.go](../shell/bridge.go) 的 `confirmDiscardUnsavedDrafts` 弹出 `mygo.Dialog.Message` 前，若主窗口存在且未销毁，通过 `mygo.RunOnMain` 在主线程同步调用 `prepareWindowForDialog` 检测窗口是否处于隐藏或最小化态；若是，则在主线程先执行 `Show()` / `Restore()` / `Focus()` 唤起窗口，再弹模态任务对话框，避免跨线程操作窗口句柄或让对话框附着在隐藏窗口上不可见。
+3. **主窗口恢复（`RevealWindow`）与 Explorer 重启兜底**：
    - [bridge.go](../shell/bridge.go) 的 `RevealWindow` 统一通过 `revealWindow` 执行 `win.Show()`、在 `win.IsMinimized()` 时同步调用 `win.Restore()`，最后 `win.Focus()`。无论是左键点击托盘图标、重复启动快捷方式触发 `OnSecondInstance`，还是点击系统通知触发 `OnNotificationClick`，均可稳定将隐藏或最小化的主窗口拉回前台且不破坏最大化状态。
+   - 若 Windows Explorer 异常重启后托盘图标短暂消失或未能恢复，用户仍可直接重新点击桌面或开始菜单中的应用图标，经单一实例锁触发 `OnSecondInstance` 将隐藏窗口唤回前台。
 
 ## 应用内更新重启与 NSIS 兼容性
 
-- **应用内更新重启（[updates.go](../shell/updates.go)）**：`InstallUpdate` 经 `requestRelaunch` 完成草稿刷盘并审批通过后调用 `mygo.App.Relaunch()`；`Relaunch()` 触发 `OnBeforeQuit` 置 `quitting = true` 并放行 `win.OnClose`，随后在 `OnQuit` 销毁托盘图标并拉起新版本，不会被关窗隐藏逻辑拦截。
+- **应用内更新重启（[updates.go](../shell/updates.go)）**：`InstallUpdate` 经 `requestRelaunch` 完成草稿刷盘并审批通过后调用 `mygo.App.Relaunch()`；`Relaunch()` 触发 `OnBeforeQuit` 置 `quitting = true`（且 `quitApproved == true`）并放行 `win.OnClose`，随后在 `OnQuit` 销毁托盘图标并拉起新版本，不会被关窗隐藏逻辑拦截。
 - **系统关机与注销（`e.SessionEnding`）**：`OnBeforeQuit` 收到 `e.SessionEnding == true` 时立即置 `quitting = true` 并 `markQuitApproved()`，在至多 200ms 同步等待写入后放行关窗并在 `OnQuit` 销毁托盘，不弹模态框、不阻塞系统会话结束。
-- **NSIS 覆盖安装与卸载（[installer.windows.nsh](../shell/installer.windows.nsh)）**：`installer.windows.nsh` 仅负责安装/卸载目录安全校验、标记写入与受控清理，进程关闭由 `mygo` 生成的 `CloseApp` / `un.CloseApp`（`closeAppPS1`）统一处理——其会扫描 `$INSTDIR\` 下所有运行中进程，先调用 `CloseMainWindow()` 等待最多 10 秒，超时后自动执行 `Stop-Process -Force` 清理仍在托盘常驻或子进程未退出的实例，因此隐藏在托盘时执行覆盖升级或卸载均不会卡死。
+- **NSIS 覆盖安装与卸载（[installer.windows.nsh](../shell/installer.windows.nsh)）**：`installer.windows.nsh` 仅负责安装/卸载目录安全校验、安装标记写入与受控清理（保持原脚本哈希与安装器守卫校验不变），进程关闭由 `mygo` 生成的 `CloseApp` / `un.CloseApp`（`closeAppPS1`）统一处理。若窗口正隐藏在托盘，或收到 `CloseMainWindow()`（`WM_CLOSE`）后触发隐藏到托盘，`CloseApp` / `un.CloseApp` 会在等待 10 秒后自动回退执行 `Stop-Process -Force` 清理 `$INSTDIR\` 下全部残留进程；因此覆盖升级与卸载绝不会卡死安装器，但该强制终止路径会跳过 `OnBeforeQuit` 回调（未保存草稿建议在手动升级前或通过托盘菜单正常退出完成刷盘）。
 
 ## 验证
 

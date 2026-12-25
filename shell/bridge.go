@@ -32,16 +32,16 @@ type Desktop struct {
 	clientStateWrites writeTracker
 	exitGuard         exitFlushCoordinator
 	updateMu          sync.Mutex
-	updates         updateState
-	candidate       *mygo.Update
-	notifyShow      func(mygo.NotificationOptions) error
-	notifySupported func() bool
-	notifyWg        sync.WaitGroup
-	voiceMuteSet    func(bool)
-	voiceEarconPlay func(string) error
-	micPermCheck    func() string
-	micPermRequest  func(context.Context) string
-	openSysSettings func(string) bool
+	updates           updateState
+	candidate         *mygo.Update
+	notifyShow        func(mygo.NotificationOptions) error
+	notifySupported   func() bool
+	notifyWg          sync.WaitGroup
+	voiceMuteSet      func(bool)
+	voiceEarconPlay   func(string) error
+	micPermCheck      func() string
+	micPermRequest    func(context.Context) string
+	openSysSettings   func(string) bool
 }
 
 func (d *Desktop) currentWindow() *mygo.Window {
@@ -318,6 +318,12 @@ func (c *exitFlushCoordinator) isRunning() bool {
 	return c.running
 }
 
+func (c *exitFlushCoordinator) isQuitApproved() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.quitApproved
+}
+
 func (c *exitFlushCoordinator) handle(
 	win *mygo.Window,
 	appExit bool,
@@ -436,7 +442,11 @@ func (d *Desktop) confirmDiscardUnsavedDrafts(win *mygo.Window, action, confirmB
 		return false
 	}
 	if win != nil && !win.IsDestroyed() {
-		prepareWindowForDialog(win)
+		mygo.RunOnMain(func() {
+			if !win.IsDestroyed() {
+				prepareWindowForDialog(win)
+			}
+		})
 	}
 	res, err := mygo.Dialog.Message(mygo.MessageOptions{
 		Parent:             win,

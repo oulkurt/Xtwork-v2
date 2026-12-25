@@ -182,7 +182,7 @@ func (d *Desktop) openWindow(brand branding) {
 		}
 	})
 	win.OnClose(func(e *mygo.CloseEvent) {
-		switch d.trayLifecycle.closeDecision(d.starting, d.opening) {
+		switch d.trayLifecycle.closeDecision(d.starting, d.opening, d.exitGuard.isQuitApproved()) {
 		case closeAllow:
 			return
 		case closeHideToTray:
