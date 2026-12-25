@@ -7,8 +7,8 @@ import { CURATED_TRAZO_STICKERS } from "./src/curatedStickers.mjs";
 
 const kitDir = dirname(fileURLToPath(import.meta.url));
 
-test("CURATED_TRAZO_STICKERS has 40 unique entries with valid groups and labels", () => {
-  assert.equal(CURATED_TRAZO_STICKERS.length, 40);
+test("CURATED_TRAZO_STICKERS has 41 unique entries with valid groups and labels", () => {
+  assert.equal(CURATED_TRAZO_STICKERS.length, 41);
   const ids = new Set();
   const allowedGroups = new Set(["sparks", "nature", "critters", "treats"]);
   for (const entry of CURATED_TRAZO_STICKERS) {
@@ -19,9 +19,10 @@ test("CURATED_TRAZO_STICKERS has 40 unique entries with valid groups and labels"
     assert.ok(entry.labelEn.trim().length > 0);
     assert.ok(allowedGroups.has(entry.group), `unexpected group ${entry.group}`);
   }
+  assert.ok(ids.has("exclamation-mark"), "exclamation-mark must be included in curated stickers");
 });
 
-test("built brand-assets-kit dist bundles the complete Winkfold catalog, 40 non-IP Trazo stickers, and Allo font", async () => {
+test("built brand-assets-kit dist bundles the complete Winkfold catalog, 41 non-IP Trazo stickers, and Allo font", async () => {
   const winkfoldBundle = join(kitDir, "dist", "winkfold.mjs");
   const trazoBundle = join(kitDir, "dist", "trazo.mjs");
   const alloFont = join(kitDir, "dist", "fonts", "AlloVariable.woff2");

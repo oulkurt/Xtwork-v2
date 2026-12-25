@@ -175,6 +175,7 @@ export interface NavigatorThreadSignal {
   readonly blockedOnThreadWait?: boolean | undefined;
   readonly pendingRuntimeRequest?: unknown | null | undefined;
   readonly latestRunId?: string | null | undefined;
+  readonly latestRunStatus?: string | null | undefined;
   readonly latestRunCompletedAt?: unknown | null | undefined;
   readonly latestRunStopRequested?: boolean | undefined;
   readonly hasAwaitedBackgroundWork?: boolean | undefined;
@@ -182,6 +183,10 @@ export interface NavigatorThreadSignal {
 
 export function extractPinnedThreadSignal(shell: {
   readonly runtime?: { readonly status?: string | null | undefined } | null | undefined;
+  readonly latestRun?: {
+    readonly status?: string | null | undefined;
+    readonly completedAt?: string | null | undefined;
+  } | null | undefined;
   readonly blockedOnThreadWait?: boolean | undefined;
   readonly pendingBackgroundTasks?: Parameters<typeof backgroundWorkHoldsCompletion>[0] | undefined;
   readonly source: {
@@ -204,7 +209,8 @@ export function extractPinnedThreadSignal(shell: {
     blockedOnThreadWait: shell.blockedOnThreadWait ?? shell.source.blockedOnThreadWait,
     pendingRuntimeRequest: shell.source.pendingRuntimeRequest,
     latestRunId: shell.source.latestRunId,
-    latestRunCompletedAt: shell.source.latestRunCompletedAt,
+    latestRunStatus: shell.latestRun?.status ?? null,
+    latestRunCompletedAt: shell.source.latestRunCompletedAt ?? shell.latestRun?.completedAt ?? null,
     latestRunStopRequested: shell.source.latestRunStopRequested,
     hasAwaitedBackgroundWork,
   };
@@ -974,5 +980,653 @@ export function resolveAvatarPresentation(
     state: controllerState.displayedState,
     mood: "neutral",
     nextWakeMs,
+  };
+}
+
+export const LEADER_COMPLETION_SWEEP_MS = 2200;
+export const LEADER_COMPLETION_FOREGROUND_SWEEP_MS = 1150;
+const MAX_KNOWN_COMPLETION_KEYS = 64;
+
+export type LeaderCompletionPhase = "none" | "sweeping" | "resting";
+export type LeaderCompletionMode = "none" | "unseen" | "foreground";
+
+export interface LeaderSubordinateThreadSignal {
+  readonly threadId: string;
+  readonly originThreadId?: string | null | undefined;
+  readonly status: "active" | "completed" | "failed" | "stopped";
+  readonly completionKey: string | null;
+  readonly completedAtMs: number | null;
+  readonly lastVisitedAtMs: number | null;
+}
+
+export interface LeaderCompletionSignals {
+  readonly leaderId: string;
+  readonly pinnedThreadId: string | null;
+  readonly pinnedThread: NavigatorThreadSignal | null;
+  readonly pinnedLastVisitedAtMs: number | null;
+  readonly subordinateThreads: readonly LeaderSubordinateThreadSignal[];
+  readonly latestCompletedKey: string | null;
+  readonly latestCompletedAtMs: number | null;
+  readonly latestCompletedLastVisitedAtMs: number | null;
+  readonly awarenessScopeKey: string | null;
+  readonly activeRouteThreadId: string | null;
+  readonly isPageVisible: boolean;
+}
+
+export interface PendingLeaderCompletion {
+  readonly key: string;
+  readonly threadId: string | null;
+  readonly originThreadId: string | null;
+  readonly completedAtMs: number | null;
+}
+
+export interface LeaderCompletionState {
+  readonly hydrated: boolean;
+  readonly seenPinnedThreadId: string | null;
+  readonly lastPinnedCompletedRunId: string | null;
+  readonly lastPinnedCompletedAtMs: number | null;
+  readonly seenWorkThreadIds: readonly string[];
+  readonly knownCompletionKeys: readonly string[];
+  readonly lastServerCompletedKey: string | null;
+  readonly lastServerCompletedAtMs: number | null;
+  readonly lastAwarenessScopeKey: string | null;
+  readonly pending: readonly PendingLeaderCompletion[];
+  readonly deferredSweepOnVisible: boolean;
+  readonly sweepMode: LeaderCompletionMode;
+  readonly sweepUntilMs: number | null;
+  readonly sweepNonce: number;
+}
+
+export interface LeaderCompletionPresentation {
+  readonly phase: LeaderCompletionPhase;
+  readonly mode: LeaderCompletionMode;
+  readonly showMarquee: boolean;
+  readonly showOutline: boolean;
+  readonly showSticker: boolean;
+  readonly sweepNonce: number;
+  readonly unseenCount: number;
+  readonly nextWakeMs: number | null;
+}
+
+export const INITIAL_LEADER_COMPLETION_STATE: LeaderCompletionState = {
+  hydrated: false,
+  seenPinnedThreadId: null,
+  lastPinnedCompletedRunId: null,
+  lastPinnedCompletedAtMs: null,
+  seenWorkThreadIds: [],
+  knownCompletionKeys: [],
+  lastServerCompletedKey: null,
+  lastServerCompletedAtMs: null,
+  lastAwarenessScopeKey: null,
+  pending: [],
+  deferredSweepOnVisible: false,
+  sweepMode: "none",
+  sweepUntilMs: null,
+  sweepNonce: 0,
+};
+
+export function createLeaderCompletionState(): LeaderCompletionState {
+  return { ...INITIAL_LEADER_COMPLETION_STATE };
+}
+
+export function parseTimestampMs(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof value === "object" && value !== null && "epochMillis" in value) {
+    const raw = (value as { readonly epochMillis: unknown }).epochMillis;
+    return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+  }
+  return null;
+}
+
+export interface ParsedServerCompletedKey {
+  readonly canonicalKey: string;
+  readonly threadId: string | null;
+  readonly runId: string | null;
+  readonly completedAtMs: number | null;
+}
+
+export function parseServerCompletedKey(
+  rawKey: string | null | undefined,
+  fallbackAtMs?: number | null | undefined,
+): ParsedServerCompletedKey | null {
+  const key = normalizeNonEmptyString(rawKey);
+  if (!key) return null;
+  const fallbackMs = normalizeFiniteTimestamp(fallbackAtMs);
+  const match = /^(.+):([^:]+):(\d+)$/.exec(key);
+  if (match?.[1] && match[2] && match[3]) {
+    const parsedMs = Number(match[3]);
+    return {
+      canonicalKey: `thread:${match[1]}:${match[2]}`,
+      threadId: match[1],
+      runId: match[2],
+      completedAtMs: Number.isFinite(parsedMs) ? parsedMs : fallbackMs,
+    };
+  }
+  return {
+    canonicalKey: `server:${key}`,
+    threadId: null,
+    runId: null,
+    completedAtMs: fallbackMs,
+  };
+}
+
+export function extractActiveRouteThreadId(
+  pathname: string,
+  primaryEnvironmentId?: string | null | undefined,
+): string | null {
+  const cleanPath = pathname.split(/[?#]/, 1)[0] ?? "";
+  const segments = cleanPath.split("/").filter((seg) => seg.length > 0);
+  if (segments.length < 2) return null;
+  const envSegment = segments[0]!;
+  if (envSegment === "settings" || envSegment === "welcome" || envSegment === "plugins") {
+    return null;
+  }
+  let decodedEnv: string;
+  let decodedThread: string;
+  try {
+    decodedEnv = decodeURIComponent(envSegment);
+    decodedThread = decodeURIComponent(segments[1]!);
+  } catch {
+    return null;
+  }
+  if (primaryEnvironmentId && decodedEnv !== primaryEnvironmentId) {
+    return null;
+  }
+  return decodedThread.length > 0 ? decodedThread : null;
+}
+
+function isPinnedThreadSuccessfullyCompleted(pinned: NavigatorThreadSignal | null | undefined): boolean {
+  if (!pinned) return false;
+  const effectiveStatus = resolveEffectivePinnedStatus(pinned);
+  if (effectiveStatus !== "completed") return false;
+  if (normalizeNonEmptyString(pinned.latestRunId) === null) return false;
+  if (pinned.latestRunStopRequested === true) return false;
+  if (
+    pinned.latestRunStatus === "interrupted" ||
+    pinned.latestRunStatus === "cancelled" ||
+    pinned.latestRunStatus === "failed"
+  ) {
+    return false;
+  }
+  const awaitsBg =
+    pinned.hasAwaitedBackgroundWork === true ||
+    (pinned.status === "completed" && pinned.runtimeStatus === "idle");
+  return !awaitsBg;
+}
+
+function appendBoundedUnique(
+  existing: readonly string[],
+  additions: readonly string[],
+  limit: number,
+): readonly string[] {
+  if (additions.length === 0) return existing;
+  const next = [...existing];
+  const seen = new Set(existing);
+  let changed = false;
+  for (const item of additions) {
+    if (seen.has(item)) continue;
+    seen.add(item);
+    next.push(item);
+    changed = true;
+  }
+  if (!changed) return existing;
+  return next.length > limit ? next.slice(next.length - limit) : next;
+}
+
+function isViewingCompletionInForeground(
+  event: Pick<PendingLeaderCompletion, "threadId" | "originThreadId">,
+  input: Pick<LeaderCompletionSignals, "isPageVisible" | "activeRouteThreadId" | "pinnedThreadId">,
+): boolean {
+  if (!input.isPageVisible || !input.activeRouteThreadId) return false;
+  if (event.threadId !== null && input.activeRouteThreadId === event.threadId) return true;
+  if (event.originThreadId !== null && input.activeRouteThreadId === event.originThreadId) return true;
+  if (input.pinnedThreadId !== null && input.activeRouteThreadId === input.pinnedThreadId) return true;
+  return false;
+}
+
+function resolveLastVisitedForThread(
+  threadId: string | null,
+  input: LeaderCompletionSignals,
+  serverThreadId: string | null,
+): number | null {
+  if (!threadId) return null;
+  if (input.pinnedThreadId !== null && threadId === input.pinnedThreadId) {
+    return input.pinnedLastVisitedAtMs;
+  }
+  for (const sub of input.subordinateThreads) {
+    if (sub.threadId === threadId) {
+      return sub.lastVisitedAtMs;
+    }
+  }
+  if (serverThreadId !== null && threadId === serverThreadId) {
+    return input.latestCompletedLastVisitedAtMs;
+  }
+  return null;
+}
+
+function isCompletionVisited(
+  event: Pick<PendingLeaderCompletion, "threadId" | "completedAtMs">,
+  input: LeaderCompletionSignals,
+  serverThreadId: string | null,
+): boolean {
+  if (event.completedAtMs === null) return false;
+  const visitedAtMs = resolveLastVisitedForThread(event.threadId, input, serverThreadId);
+  return visitedAtMs !== null && visitedAtMs >= event.completedAtMs;
+}
+
+function pendingListsEqual(
+  a: readonly PendingLeaderCompletion[],
+  b: readonly PendingLeaderCompletion[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i]!;
+    const right = b[i]!;
+    if (
+      left.key !== right.key ||
+      left.threadId !== right.threadId ||
+      left.originThreadId !== right.originThreadId ||
+      left.completedAtMs !== right.completedAtMs
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function stepLeaderCompletionState(
+  prev: LeaderCompletionState,
+  input: LeaderCompletionSignals,
+  nowMs: number,
+): LeaderCompletionState {
+  const pinnedThreadId = normalizeNonEmptyString(input.pinnedThreadId);
+  const pinnedRunId = normalizeNonEmptyString(input.pinnedThread?.latestRunId);
+  const pinnedValidCompleted =
+    pinnedThreadId !== null && isPinnedThreadSuccessfullyCompleted(input.pinnedThread);
+  const pinnedCompletedAtMs = pinnedValidCompleted
+    ? parseTimestampMs(input.pinnedThread?.latestRunCompletedAt)
+    : null;
+  const pinnedCanonicalKey =
+    pinnedValidCompleted && pinnedThreadId !== null && pinnedRunId !== null
+      ? `thread:${pinnedThreadId}:${pinnedRunId}`
+      : null;
+
+  const serverKey = normalizeNonEmptyString(input.latestCompletedKey);
+  const serverAtMs = normalizeFiniteTimestamp(input.latestCompletedAtMs);
+  const parsedServer = parseServerCompletedKey(serverKey, serverAtMs);
+  const scopeKey = normalizeNonEmptyString(input.awarenessScopeKey);
+
+  if (!prev.hydrated) {
+    const initialKnown: string[] = [];
+    if (pinnedCanonicalKey) initialKnown.push(pinnedCanonicalKey);
+    const initialWorkIds: string[] = [];
+    for (const sub of input.subordinateThreads) {
+      initialWorkIds.push(sub.threadId);
+      if (sub.status === "completed" && sub.completionKey) {
+        initialKnown.push(sub.completionKey);
+      }
+    }
+    if (parsedServer) initialKnown.push(parsedServer.canonicalKey);
+
+    return {
+      hydrated: true,
+      seenPinnedThreadId: input.pinnedThread ? pinnedThreadId : null,
+      lastPinnedCompletedRunId: pinnedValidCompleted ? pinnedRunId : null,
+      lastPinnedCompletedAtMs: pinnedCompletedAtMs,
+      seenWorkThreadIds: appendBoundedUnique([], initialWorkIds, MAX_KNOWN_COMPLETION_KEYS),
+      knownCompletionKeys: appendBoundedUnique([], initialKnown, MAX_KNOWN_COMPLETION_KEYS),
+      lastServerCompletedKey: serverKey,
+      lastServerCompletedAtMs: serverAtMs,
+      lastAwarenessScopeKey: scopeKey,
+      pending: [],
+      deferredSweepOnVisible: false,
+      sweepMode: "none",
+      sweepUntilMs: null,
+      sweepNonce: 0,
+    };
+  }
+
+  const knownSet = new Set(prev.knownCompletionKeys);
+  const addedKnown: string[] = [];
+  const seenWorkSet = new Set(prev.seenWorkThreadIds);
+  const addedWorkIds: string[] = [];
+  const newEvents: PendingLeaderCompletion[] = [];
+
+  let nextSeenPinnedThreadId = prev.seenPinnedThreadId;
+  let nextLastPinnedRunId = prev.lastPinnedCompletedRunId;
+  let nextLastPinnedAtMs = prev.lastPinnedCompletedAtMs;
+
+  if (input.pinnedThread !== null && pinnedThreadId !== null) {
+    const firstSightForPinned = prev.seenPinnedThreadId !== pinnedThreadId;
+    if (firstSightForPinned) {
+      nextSeenPinnedThreadId = pinnedThreadId;
+      if (pinnedValidCompleted && pinnedRunId !== null && pinnedCanonicalKey !== null) {
+        nextLastPinnedRunId = pinnedRunId;
+        if (pinnedCompletedAtMs !== null) {
+          nextLastPinnedAtMs =
+            nextLastPinnedAtMs === null
+              ? pinnedCompletedAtMs
+              : Math.max(nextLastPinnedAtMs, pinnedCompletedAtMs);
+        }
+        knownSet.add(pinnedCanonicalKey);
+        addedKnown.push(pinnedCanonicalKey);
+      }
+    } else if (pinnedValidCompleted && pinnedRunId !== null && pinnedCanonicalKey !== null) {
+      const olderThanWatermark =
+        pinnedCompletedAtMs !== null &&
+        prev.lastPinnedCompletedAtMs !== null &&
+        pinnedCompletedAtMs < prev.lastPinnedCompletedAtMs;
+      const isNewPinned =
+        pinnedRunId !== prev.lastPinnedCompletedRunId &&
+        !knownSet.has(pinnedCanonicalKey) &&
+        !olderThanWatermark;
+      nextLastPinnedRunId = pinnedRunId;
+      if (pinnedCompletedAtMs !== null) {
+        nextLastPinnedAtMs =
+          nextLastPinnedAtMs === null
+            ? pinnedCompletedAtMs
+            : Math.max(nextLastPinnedAtMs, pinnedCompletedAtMs);
+      }
+      if (!knownSet.has(pinnedCanonicalKey)) {
+        knownSet.add(pinnedCanonicalKey);
+        addedKnown.push(pinnedCanonicalKey);
+      }
+      if (isNewPinned) {
+        const candidate: PendingLeaderCompletion = {
+          key: pinnedCanonicalKey,
+          threadId: pinnedThreadId,
+          originThreadId: null,
+          completedAtMs: pinnedCompletedAtMs,
+        };
+        const alreadyVisitedOffscreen =
+          !isViewingCompletionInForeground(candidate, input) &&
+          isCompletionVisited(candidate, input, parsedServer?.threadId ?? null);
+        if (!alreadyVisitedOffscreen) {
+          newEvents.push(candidate);
+        }
+      }
+    }
+  }
+
+  const subordinateByThreadId = new Map<string, LeaderSubordinateThreadSignal>();
+  for (const sub of input.subordinateThreads) {
+    subordinateByThreadId.set(sub.threadId, sub);
+    const firstSight = !seenWorkSet.has(sub.threadId);
+    if (firstSight) {
+      seenWorkSet.add(sub.threadId);
+      addedWorkIds.push(sub.threadId);
+      if (sub.status === "completed" && sub.completionKey && !knownSet.has(sub.completionKey)) {
+        knownSet.add(sub.completionKey);
+        addedKnown.push(sub.completionKey);
+      }
+      continue;
+    }
+    if (sub.status === "completed" && sub.completionKey && !knownSet.has(sub.completionKey)) {
+      knownSet.add(sub.completionKey);
+      addedKnown.push(sub.completionKey);
+      const candidate: PendingLeaderCompletion = {
+        key: sub.completionKey,
+        threadId: sub.threadId,
+        originThreadId: sub.originThreadId ?? null,
+        completedAtMs: sub.completedAtMs,
+      };
+      const alreadyVisitedOffscreen =
+        !isViewingCompletionInForeground(candidate, input) &&
+        isCompletionVisited(candidate, input, parsedServer?.threadId ?? null);
+      if (!alreadyVisitedOffscreen) {
+        newEvents.push(candidate);
+      }
+    }
+  }
+
+  const scopeChanged = scopeKey !== prev.lastAwarenessScopeKey;
+  let nextServerKey = prev.lastServerCompletedKey;
+  let nextServerAtMs = prev.lastServerCompletedAtMs;
+  let serverAdvanced = false;
+
+  if (scopeChanged) {
+    nextServerKey = serverKey;
+    nextServerAtMs = serverAtMs;
+    if (parsedServer && !knownSet.has(parsedServer.canonicalKey)) {
+      knownSet.add(parsedServer.canonicalKey);
+      addedKnown.push(parsedServer.canonicalKey);
+    }
+  } else if (serverKey !== null) {
+    if (serverAtMs !== null && prev.lastServerCompletedAtMs !== null) {
+      if (
+        serverAtMs > prev.lastServerCompletedAtMs ||
+        (serverAtMs === prev.lastServerCompletedAtMs && serverKey !== prev.lastServerCompletedKey)
+      ) {
+        serverAdvanced = true;
+        nextServerKey = serverKey;
+        nextServerAtMs = serverAtMs;
+      }
+    } else if (serverKey !== prev.lastServerCompletedKey) {
+      serverAdvanced = true;
+      nextServerKey = serverKey;
+      nextServerAtMs = serverAtMs ?? prev.lastServerCompletedAtMs;
+    }
+  }
+
+  if (serverAdvanced && parsedServer) {
+    if (!knownSet.has(parsedServer.canonicalKey)) {
+      knownSet.add(parsedServer.canonicalKey);
+      addedKnown.push(parsedServer.canonicalKey);
+      const matchedSub =
+        parsedServer.threadId !== null ? subordinateByThreadId.get(parsedServer.threadId) : undefined;
+      const candidate: PendingLeaderCompletion = {
+        key: parsedServer.canonicalKey,
+        threadId: parsedServer.threadId,
+        originThreadId: matchedSub?.originThreadId ?? null,
+        completedAtMs: parsedServer.completedAtMs,
+      };
+      const alreadyVisitedOffscreen =
+        !isViewingCompletionInForeground(candidate, input) &&
+        isCompletionVisited(candidate, input, parsedServer.threadId);
+      if (!alreadyVisitedOffscreen) {
+        newEvents.push(candidate);
+      }
+    }
+  }
+
+  const serverThreadId = parsedServer?.threadId ?? null;
+  const remainingExistingPending = prev.pending.filter(
+    (item) =>
+      !isViewingCompletionInForeground(item, input) &&
+      !isCompletionVisited(item, input, serverThreadId),
+  );
+  const existingKeys = new Set(remainingExistingPending.map((item) => item.key));
+
+  const unseenNew: PendingLeaderCompletion[] = [];
+  const foregroundNew: PendingLeaderCompletion[] = [];
+  for (const event of newEvents) {
+    if (isViewingCompletionInForeground(event, input)) {
+      foregroundNew.push(event);
+    } else if (!existingKeys.has(event.key)) {
+      existingKeys.add(event.key);
+      unseenNew.push(event);
+    }
+  }
+
+  const nextPending: readonly PendingLeaderCompletion[] =
+    unseenNew.length > 0
+      ? [...remainingExistingPending, ...unseenNew]
+      : remainingExistingPending.length === prev.pending.length
+        ? prev.pending
+        : remainingExistingPending;
+
+  let nextSweepMode = prev.sweepMode;
+  let nextSweepUntilMs = prev.sweepUntilMs;
+  let nextSweepNonce = prev.sweepNonce;
+  let nextDeferredSweep = prev.deferredSweepOnVisible;
+
+  if (nextSweepUntilMs !== null && nowMs >= nextSweepUntilMs) {
+    nextSweepMode = "none";
+    nextSweepUntilMs = null;
+  }
+
+  if (newEvents.length > 0) {
+    if (!input.isPageVisible) {
+      nextDeferredSweep = true;
+      nextSweepMode = "none";
+      nextSweepUntilMs = null;
+    } else if (unseenNew.length > 0 || (foregroundNew.length > 0 && nextPending.length > 0)) {
+      nextSweepMode = "unseen";
+      nextSweepUntilMs = nowMs + LEADER_COMPLETION_SWEEP_MS;
+      nextSweepNonce = prev.sweepNonce + 1;
+      nextDeferredSweep = false;
+    } else if (foregroundNew.length > 0) {
+      nextSweepMode = "foreground";
+      nextSweepUntilMs = nowMs + LEADER_COMPLETION_FOREGROUND_SWEEP_MS;
+      nextSweepNonce = prev.sweepNonce + 1;
+      nextDeferredSweep = false;
+    }
+  } else if (prev.deferredSweepOnVisible && input.isPageVisible) {
+    nextDeferredSweep = false;
+    if (nextPending.length > 0) {
+      nextSweepMode = "unseen";
+      nextSweepUntilMs = nowMs + LEADER_COMPLETION_SWEEP_MS;
+      nextSweepNonce = prev.sweepNonce + 1;
+    } else if (prev.pending.length > 0) {
+      nextSweepMode = "foreground";
+      nextSweepUntilMs = nowMs + LEADER_COMPLETION_FOREGROUND_SWEEP_MS;
+      nextSweepNonce = prev.sweepNonce + 1;
+    }
+  } else if (nextPending.length === 0 && prev.pending.length > 0 && nextSweepMode === "unseen") {
+    nextSweepMode = "none";
+    nextSweepUntilMs = null;
+  }
+
+  const nextSeenWorkIds = appendBoundedUnique(
+    prev.seenWorkThreadIds,
+    addedWorkIds,
+    MAX_KNOWN_COMPLETION_KEYS,
+  );
+  const nextKnownKeys = appendBoundedUnique(
+    prev.knownCompletionKeys,
+    addedKnown,
+    MAX_KNOWN_COMPLETION_KEYS,
+  );
+
+  if (
+    prev.hydrated &&
+    prev.seenPinnedThreadId === nextSeenPinnedThreadId &&
+    prev.lastPinnedCompletedRunId === nextLastPinnedRunId &&
+    prev.lastPinnedCompletedAtMs === nextLastPinnedAtMs &&
+    prev.seenWorkThreadIds === nextSeenWorkIds &&
+    prev.knownCompletionKeys === nextKnownKeys &&
+    prev.lastServerCompletedKey === nextServerKey &&
+    prev.lastServerCompletedAtMs === nextServerAtMs &&
+    prev.lastAwarenessScopeKey === scopeKey &&
+    pendingListsEqual(prev.pending, nextPending) &&
+    prev.deferredSweepOnVisible === nextDeferredSweep &&
+    prev.sweepMode === nextSweepMode &&
+    prev.sweepUntilMs === nextSweepUntilMs &&
+    prev.sweepNonce === nextSweepNonce
+  ) {
+    return prev;
+  }
+
+  return {
+    hydrated: true,
+    seenPinnedThreadId: nextSeenPinnedThreadId,
+    lastPinnedCompletedRunId: nextLastPinnedRunId,
+    lastPinnedCompletedAtMs: nextLastPinnedAtMs,
+    seenWorkThreadIds: nextSeenWorkIds,
+    knownCompletionKeys: nextKnownKeys,
+    lastServerCompletedKey: nextServerKey,
+    lastServerCompletedAtMs: nextServerAtMs,
+    lastAwarenessScopeKey: scopeKey,
+    pending: nextPending,
+    deferredSweepOnVisible: nextDeferredSweep,
+    sweepMode: nextSweepMode,
+    sweepUntilMs: nextSweepUntilMs,
+    sweepNonce: nextSweepNonce,
+  };
+}
+
+export function acknowledgeLeaderCompletionState(
+  prev: LeaderCompletionState,
+): LeaderCompletionState {
+  if (
+    prev.pending.length === 0 &&
+    !prev.deferredSweepOnVisible &&
+    prev.sweepMode !== "unseen"
+  ) {
+    return prev;
+  }
+  return {
+    ...prev,
+    pending: [],
+    deferredSweepOnVisible: false,
+    ...(prev.sweepMode === "unseen" ? { sweepMode: "none" as const, sweepUntilMs: null } : {}),
+  };
+}
+
+export function resolveLeaderCompletionPresentation(
+  state: LeaderCompletionState,
+  nowMs: number,
+): LeaderCompletionPresentation {
+  const isSweeping =
+    state.sweepUntilMs !== null && nowMs < state.sweepUntilMs && state.sweepMode !== "none";
+  const unseenCount = state.pending.length;
+
+  if (isSweeping && state.sweepMode === "unseen") {
+    return {
+      phase: "sweeping",
+      mode: "unseen",
+      showMarquee: true,
+      showOutline: true,
+      showSticker: true,
+      sweepNonce: state.sweepNonce,
+      unseenCount,
+      nextWakeMs: Math.max(0, state.sweepUntilMs - nowMs),
+    };
+  }
+  if (isSweeping && state.sweepMode === "foreground") {
+    return {
+      phase: "sweeping",
+      mode: "foreground",
+      showMarquee: true,
+      showOutline: false,
+      showSticker: false,
+      sweepNonce: state.sweepNonce,
+      unseenCount: 0,
+      nextWakeMs: Math.max(0, state.sweepUntilMs - nowMs),
+    };
+  }
+  if (unseenCount > 0) {
+    return {
+      phase: "resting",
+      mode: "unseen",
+      showMarquee: false,
+      showOutline: true,
+      showSticker: true,
+      sweepNonce: state.sweepNonce,
+      unseenCount,
+      nextWakeMs: null,
+    };
+  }
+  return {
+    phase: "none",
+    mode: "none",
+    showMarquee: false,
+    showOutline: false,
+    showSticker: false,
+    sweepNonce: state.sweepNonce,
+    unseenCount: 0,
+    nextWakeMs: null,
   };
 }

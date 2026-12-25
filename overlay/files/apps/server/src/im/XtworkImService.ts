@@ -2120,6 +2120,23 @@ const fetchLeaderOverview = Effect.fnUntraced(function* (service: ImService, lea
     },
   );
 
+  const allTasksForIsolation = service.taskQueue
+    ? yield* service.taskQueue
+        .listTasks({ limit: 500 })
+        .pipe(Effect.orElseSucceed(() => []))
+    : [];
+  const excludeThreadIds = new Set<string>();
+  for (const item of allLeaders) {
+    if (item.pinnedThreadId) {
+      excludeThreadIds.add(item.pinnedThreadId);
+    }
+  }
+  for (const task of allTasksForIsolation) {
+    if (task.threadId && task.leaderId !== latestLeader.id) {
+      excludeThreadIds.add(task.threadId);
+    }
+  }
+
   const ownerNeedsYou = buildOwnerNeedsYou({
     caller: { ...desktopContext, leaderId: latestLeader.id },
     leader: latestLeader,
@@ -2127,14 +2144,13 @@ const fetchLeaderOverview = Effect.fnUntraced(function* (service: ImService, lea
     snapshotThreads: snapshot.threads,
     leaderStore: service.leaders,
     approvals: service.approvals,
+    excludeThreadIds,
   });
 
   const boundPlatforms = yield* service.leaders.listBoundPlatforms(latestLeader.id);
-  const leaderTasks = service.taskQueue
-    ? yield* service.taskQueue
-        .listTasks({ leaderId: latestLeader.id, limit: 100 })
-        .pipe(Effect.orElseSucceed(() => []))
-    : [];
+  const leaderTasks = allTasksForIsolation
+    .filter((task) => task.leaderId === latestLeader.id)
+    .slice(0, 100);
   const taskCounts = summarizeTaskCounts(leaderTasks);
   const primaryLeaderId = yield* service.leaders
     .getPrimaryLeaderId()

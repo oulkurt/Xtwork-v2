@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import {
   CrownIcon,
   DicesIcon,
@@ -13,12 +15,19 @@ import {
   RotateCwIcon,
   XIcon,
 } from "lucide-react";
-import type { EnvironmentId } from "@t3tools/contracts";
+import { ThreadId, type EnvironmentId } from "@t3tools/contracts";
 import { useProjects, useQuietThreadShells } from "../../state/entities";
 import { usePrimaryEnvironmentId } from "../../state/environments";
+import { useUiStateStore } from "../../uiStateStore";
+import {
+  TrazoSticker,
+  findCuratedTrazoSticker,
+} from "../../vendor/brand-assets/trazo.mjs";
+import { resolveThreadLastVisitedAt } from "../Sidebar.logic";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { useDelayedBusy } from "../xtwork/useDelayedBusy";
 import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
+import "../xtwork/xtworkBrand.css";
 import "../xtwork/xtworkMotion.css";
 import {
   emitNavigatorsChanged,
@@ -27,18 +36,23 @@ import {
   matchNavigatorRoleTemplate,
   useNavigatorLang,
   type CreatePrimaryLeaderResponse,
+  type DispatchedWorkThreadSummary,
   type LeaderListItem,
   type LeaderProfile,
   type NavigatorLang,
   type NavigatorRoleTemplate,
 } from "./leaderTypes";
 import {
+  acknowledgeLeaderCompletion,
   beginLeaderThreadOpen,
   fetchDispatchedWorkThreads,
   fetchLeaderDirectory,
   fetchPrimaryLeaderState,
+  readLeaderCompletionState,
   readLeaderDirectorySnapshot,
   setPrimaryLeaderState,
+  subscribeLeaderCompletion,
+  syncLeaderCompletionSignals,
   upsertDirectoryLeader,
   useLeaderDirectory,
 } from "./leaderDirectoryStore";
@@ -50,16 +64,158 @@ import {
   applyNavigatorRoleTemplateSelection,
 } from "./NavigatorRoleTemplatePicker";
 import {
+  INITIAL_LEADER_COMPLETION_STATE,
+  extractActiveRouteThreadId,
   extractPinnedThreadSignal,
   isLightAvatarBodyColor,
   parseNavigatorAvatar,
+  parseServerCompletedKey,
+  parseTimestampMs,
   pickRandomNavigatorAvatar,
   pickRandomNavigatorName,
+  resolveLeaderCompletionPresentation,
   resolveNavigatorBoundChannels,
+  type LeaderCompletionSignals,
+  type LeaderSubordinateThreadSignal,
   type NavigatorThreadSignal,
   type NavigatorWorkSignals,
 } from "./navigatorAvatarModel";
 import { NavigatorBotAvatar, useNavigatorAvatarPresentation } from "./NavigatorBotAvatar";
+
+const EXCLAMATION_STICKER = findCuratedTrazoSticker("exclamation-mark");
+const EMPTY_SUBORDINATE_THREADS: readonly LeaderSubordinateThreadSignal[] = [];
+
+function resolveLastVisitedTimestampMs(
+  environmentId: EnvironmentId | null | undefined,
+  threadId: string | null | undefined,
+  shell: EnvironmentThreadShell | undefined,
+  localLastVisitedAtById: Readonly<Record<string, string>>,
+): number | null {
+  if (!threadId) return null;
+  const scopedKey = environmentId
+    ? scopedThreadKey(scopeThreadRef(environmentId, ThreadId.make(threadId)))
+    : null;
+  const localLastVisitedAt = scopedKey ? localLastVisitedAtById[scopedKey] : undefined;
+  const resolved = resolveThreadLastVisitedAt(shell?.lastVisitedAt, localLastVisitedAt);
+  return parseTimestampMs(resolved);
+}
+
+function buildSubordinateThreadSignal(
+  meta: DispatchedWorkThreadSummary,
+  shell: EnvironmentThreadShell | undefined,
+  lastVisitedAtMs: number | null,
+): LeaderSubordinateThreadSignal {
+  if (shell) {
+    const signal = extractPinnedThreadSignal(shell);
+    const effectiveStatus =
+      typeof signal.runtimeStatus === "string" && signal.runtimeStatus.length > 0
+        ? signal.runtimeStatus
+        : typeof signal.status === "string" && signal.status.length > 0
+          ? signal.status
+          : null;
+    const runId =
+      typeof signal.latestRunId === "string" && signal.latestRunId.trim().length > 0
+        ? signal.latestRunId.trim()
+        : null;
+    const awaitsBg =
+      signal.hasAwaitedBackgroundWork === true ||
+      (signal.status === "completed" && signal.runtimeStatus === "idle");
+    const isFailed =
+      effectiveStatus === "failed" ||
+      signal.status === "failed" ||
+      signal.latestRunStatus === "failed" ||
+      meta.status === "blocked" ||
+      meta.outcomeKind === "failed" ||
+      meta.outcomeKind === "needs_user";
+    const isStopped =
+      signal.latestRunStopRequested === true ||
+      signal.latestRunStatus === "interrupted" ||
+      signal.latestRunStatus === "cancelled" ||
+      meta.status === "cancelled" ||
+      meta.outcomeKind === "stopped";
+    if (isFailed) {
+      return {
+        threadId: meta.threadId,
+        originThreadId: meta.originThreadId,
+        status: "failed",
+        completionKey: null,
+        completedAtMs: null,
+        lastVisitedAtMs,
+      };
+    }
+    if (isStopped) {
+      return {
+        threadId: meta.threadId,
+        originThreadId: meta.originThreadId,
+        status: "stopped",
+        completionKey: null,
+        completedAtMs: null,
+        lastVisitedAtMs,
+      };
+    }
+    if (effectiveStatus === "completed" && runId !== null && !awaitsBg) {
+      return {
+        threadId: meta.threadId,
+        originThreadId: meta.originThreadId,
+        status: "completed",
+        completionKey: `thread:${meta.threadId}:${runId}`,
+        completedAtMs: parseTimestampMs(signal.latestRunCompletedAt ?? shell.latestRun?.completedAt),
+        lastVisitedAtMs,
+      };
+    }
+    return {
+      threadId: meta.threadId,
+      originThreadId: meta.originThreadId,
+      status: "active",
+      completionKey: null,
+      completedAtMs: null,
+      lastVisitedAtMs,
+    };
+  }
+
+  if (meta.status === "cancelled" || meta.outcomeKind === "stopped") {
+    return {
+      threadId: meta.threadId,
+      originThreadId: meta.originThreadId,
+      status: "stopped",
+      completionKey: null,
+      completedAtMs: null,
+      lastVisitedAtMs,
+    };
+  }
+  if (
+    meta.status === "blocked" ||
+    meta.outcomeKind === "failed" ||
+    meta.outcomeKind === "needs_user"
+  ) {
+    return {
+      threadId: meta.threadId,
+      originThreadId: meta.originThreadId,
+      status: "failed",
+      completionKey: null,
+      completedAtMs: null,
+      lastVisitedAtMs,
+    };
+  }
+  if (meta.status === "done" && (meta.outcomeKind === null || meta.outcomeKind === "completed")) {
+    return {
+      threadId: meta.threadId,
+      originThreadId: meta.originThreadId,
+      status: "completed",
+      completionKey: `work-done:${meta.threadId}:${meta.taskId}`,
+      completedAtMs: null,
+      lastVisitedAtMs,
+    };
+  }
+  return {
+    threadId: meta.threadId,
+    originThreadId: meta.originThreadId,
+    status: "active",
+    completionKey: null,
+    completedAtMs: null,
+    lastVisitedAtMs,
+  };
+}
 
 export interface LeaderSidebarSlotProps {
   readonly onOpenThread?: (environmentId: EnvironmentId, threadId: string) => void;
@@ -70,6 +226,13 @@ interface LeaderSidebarRowProps {
   readonly item: LeaderListItem;
   readonly isPrimary: boolean;
   readonly pinnedThread: NavigatorThreadSignal | null;
+  readonly pinnedLastVisitedAtMs: number | null;
+  readonly subordinateThreads: readonly LeaderSubordinateThreadSignal[];
+  readonly filteredCompletedKey: string | null;
+  readonly filteredCompletedAtMs: number | null;
+  readonly filteredCompletedLastVisitedAtMs: number | null;
+  readonly activeRouteThreadId: string | null;
+  readonly isPageVisible: boolean;
   readonly isActiveRoute: boolean;
   readonly isOpening?: boolean;
   readonly disabled: boolean;
@@ -84,6 +247,13 @@ function LeaderSidebarRow({
   item,
   isPrimary,
   pinnedThread,
+  pinnedLastVisitedAtMs,
+  subordinateThreads,
+  filteredCompletedKey,
+  filteredCompletedAtMs,
+  filteredCompletedLastVisitedAtMs,
+  activeRouteThreadId,
+  isPageVisible,
   isActiveRoute,
   isOpening = false,
   disabled,
@@ -98,6 +268,7 @@ function LeaderSidebarRow({
   const isEn = lang === "en";
   const [rowHovered, setRowHovered] = useState(false);
   const [rowMenuOpen, setRowMenuOpen] = useState(false);
+  const [completionNowMs, setCompletionNowMs] = useState(() => Date.now());
   const showOpeningSpinner = useDelayedBusy(isOpening, { delayMs: 120, minVisibleMs: 320 });
   const boundChannels = useMemo(
     () =>
@@ -124,13 +295,72 @@ function LeaderSidebarRow({
       pendingApprovalCount: item.pendingApprovalCount,
       pausedPendingCount: item.pausedPendingCount,
       needsYouCount: item.needsYouCount,
-      latestCompletedKey: item.latestCompletedKey,
-      latestCompletedAtMs: item.latestCompletedAtMs,
+      latestCompletedKey: filteredCompletedKey,
+      latestCompletedAtMs: filteredCompletedAtMs,
       awarenessScopeKey,
     }),
-    [item, pinnedThread, awarenessScopeKey],
+    [item, pinnedThread, filteredCompletedKey, filteredCompletedAtMs, awarenessScopeKey],
   );
   const presentation = useNavigatorAvatarPresentation(signals);
+
+  const completionSignals = useMemo<LeaderCompletionSignals>(
+    () => ({
+      leaderId: item.leader.id,
+      pinnedThreadId: item.leader.pinnedThreadId,
+      pinnedThread,
+      pinnedLastVisitedAtMs,
+      subordinateThreads,
+      latestCompletedKey: filteredCompletedKey,
+      latestCompletedAtMs: filteredCompletedAtMs,
+      latestCompletedLastVisitedAtMs: filteredCompletedLastVisitedAtMs,
+      awarenessScopeKey,
+      activeRouteThreadId,
+      isPageVisible,
+    }),
+    [
+      item.leader.id,
+      item.leader.pinnedThreadId,
+      pinnedThread,
+      pinnedLastVisitedAtMs,
+      subordinateThreads,
+      filteredCompletedKey,
+      filteredCompletedAtMs,
+      filteredCompletedLastVisitedAtMs,
+      awarenessScopeKey,
+      activeRouteThreadId,
+      isPageVisible,
+    ],
+  );
+  const latestCompletionSignalsRef = useRef(completionSignals);
+  latestCompletionSignalsRef.current = completionSignals;
+
+  const completionState = useSyncExternalStore(
+    subscribeLeaderCompletion,
+    () => readLeaderCompletionState(item.leader.id),
+    () => INITIAL_LEADER_COMPLETION_STATE,
+  );
+
+  useEffect(() => {
+    const now = Date.now();
+    setCompletionNowMs(now);
+    syncLeaderCompletionSignals(completionSignals, now);
+  }, [completionSignals]);
+
+  const completionPresentation = resolveLeaderCompletionPresentation(
+    completionState,
+    completionNowMs,
+  );
+
+  useEffect(() => {
+    if (completionPresentation.nextWakeMs === null) return;
+    const delay = Math.max(16, completionPresentation.nextWakeMs + 20);
+    const timer = setTimeout(() => {
+      const now = Date.now();
+      setCompletionNowMs(now);
+      syncLeaderCompletionSignals(latestCompletionSignalsRef.current, now);
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [completionPresentation.nextWakeMs, completionState]);
 
   return (
     <div
@@ -141,6 +371,9 @@ function LeaderSidebarRow({
       <button
         type="button"
         data-testid={`leader-slot-${item.leader.id}`}
+        data-completion-phase={completionPresentation.phase}
+        data-completion-mode={completionPresentation.mode}
+        data-completion-sweep-nonce={String(completionPresentation.sweepNonce)}
         disabled={disabled}
         onPointerEnter={(event) => {
           if (event.pointerType === "mouse") {
@@ -151,12 +384,28 @@ function LeaderSidebarRow({
           setRowHovered(false);
         }}
         onClick={() => onOpen(item.leader.id)}
-        className={`xtwork-press group flex min-w-0 flex-1 items-center gap-2.5 rounded-xl px-2 py-2 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60 ${
+        className={`xtwork-press group relative flex min-w-0 flex-1 items-center gap-2.5 rounded-xl px-2 py-2 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60 ${
           isActiveRoute
             ? "bg-sidebar-accent text-sidebar-accent-foreground"
             : "text-sidebar-foreground hover:bg-sidebar-row-hover"
         }`}
       >
+        {completionPresentation.showOutline ? (
+          <span
+            aria-hidden="true"
+            data-testid={`leader-completion-outline-${item.leader.id}`}
+            className="xtwork-leader-complete-outline"
+          />
+        ) : null}
+        {completionPresentation.showMarquee ? (
+          <span
+            key={completionPresentation.sweepNonce}
+            aria-hidden="true"
+            data-testid={`leader-completion-marquee-${item.leader.id}`}
+            data-completion-mode={completionPresentation.mode}
+            className="xtwork-leader-complete-marquee"
+          />
+        ) : null}
         <span className="relative flex size-8 shrink-0 items-center justify-center">
           <NavigatorBotAvatar
             avatar={item.leader.avatar}
@@ -167,6 +416,21 @@ function LeaderSidebarRow({
             size={30}
             testId={`leader-avatar-${item.leader.id}`}
           />
+          {completionPresentation.showSticker && EXCLAMATION_STICKER ? (
+            <span
+              aria-hidden="true"
+              data-testid={`leader-completion-sticker-${item.leader.id}`}
+              data-sticker-id={EXCLAMATION_STICKER.id}
+              className="xtwork-leader-complete-sticker pointer-events-none absolute -top-1 -right-1.5 z-10 inline-flex items-center justify-center"
+            >
+              <TrazoSticker
+                def={EXCLAMATION_STICKER.def}
+                size={16}
+                rotate={16}
+                className="xtwork-brand-sticker"
+              />
+            </span>
+          ) : null}
         </span>
 
         <span className="min-w-0 flex-1">
@@ -223,6 +487,12 @@ function LeaderSidebarRow({
             className="size-3.5 shrink-0 motion-safe:animate-spin text-sidebar-muted-foreground"
             aria-hidden="true"
           />
+        ) : null}
+
+        {completionPresentation.showSticker ? (
+          <span className="sr-only">
+            {isEn ? "Has newly completed result" : "有新完成的结果"}
+          </span>
         ) : null}
 
         {item.needsYouCount > 0 ? (
@@ -300,9 +570,19 @@ export function LeaderSidebarSlot({
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const storeProjects = useProjects();
   const threadShells = useQuietThreadShells();
+  const threadLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
-  const { primaryLeaderId, items: leaders, loaded: hasLoaded } = useLeaderDirectory();
+  const [isPageVisible, setIsPageVisible] = useState(
+    () => typeof document === "undefined" || document.visibilityState !== "hidden",
+  );
+  const {
+    primaryLeaderId,
+    items: leaders,
+    leaderByPinnedThreadId,
+    workTaskByThreadId,
+    loaded: hasLoaded,
+  } = useLeaderDirectory();
   const [loadError, setLoadError] = useState("");
   const [openError, setOpenError] = useState("");
   const [openingId, setOpeningId] = useState<string | null>(null);
@@ -347,14 +627,58 @@ export function LeaderSidebarSlot({
     return [primaryItem, ...leaders.slice(0, primaryIndex), ...leaders.slice(primaryIndex + 1)];
   }, [leaders, primaryLeaderId]);
 
-  const threadShellById = useMemo(() => {
-    const map = new Map<string, NavigatorThreadSignal>();
+  const rawThreadShellById = useMemo(() => {
+    const map = new Map<string, EnvironmentThreadShell>();
     for (const shell of threadShells) {
       if (primaryEnvironmentId && shell.environmentId !== primaryEnvironmentId) continue;
-      map.set(shell.id, extractPinnedThreadSignal(shell));
+      map.set(shell.id, shell);
     }
     return map;
   }, [threadShells, primaryEnvironmentId]);
+
+  const threadShellById = useMemo(() => {
+    const map = new Map<string, NavigatorThreadSignal>();
+    for (const [id, shell] of rawThreadShellById.entries()) {
+      map.set(id, extractPinnedThreadSignal(shell));
+    }
+    return map;
+  }, [rawThreadShellById]);
+
+  const subordinateThreadsByLeaderId = useMemo(() => {
+    const grouped = new Map<string, LeaderSubordinateThreadSignal[]>();
+    for (const meta of workTaskByThreadId.values()) {
+      const ownerId = meta.assigneeLeaderId || meta.originLeaderId;
+      if (!ownerId) continue;
+      const shell = rawThreadShellById.get(meta.threadId);
+      const lastVisitedAtMs = resolveLastVisitedTimestampMs(
+        primaryEnvironmentId,
+        meta.threadId,
+        shell,
+        threadLastVisitedAtById,
+      );
+      const signal = buildSubordinateThreadSignal(meta, shell, lastVisitedAtMs);
+      const list = grouped.get(ownerId);
+      if (list) list.push(signal);
+      else grouped.set(ownerId, [signal]);
+    }
+    return grouped;
+  }, [workTaskByThreadId, rawThreadShellById, primaryEnvironmentId, threadLastVisitedAtById]);
+
+  const activeRouteThreadId = useMemo(
+    () => extractActiveRouteThreadId(pathname, primaryEnvironmentId),
+    [pathname, primaryEnvironmentId],
+  );
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVisibilityChange = () => {
+      setIsPageVisible(document.visibilityState !== "hidden");
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, []);
 
   const usedShapeIds = useMemo(
     () => leaders.map((item) => parseNavigatorAvatar(item.leader.avatar, item.leader.id).shapeId),
@@ -561,6 +885,7 @@ export function LeaderSidebarSlot({
         const leader =
           res.leader ?? readLeaderDirectorySnapshot().leaders.find((item) => item.id === leaderId);
         if (leader) upsertDirectoryLeader({ ...leader, pinnedThreadId: res.threadId });
+        acknowledgeLeaderCompletion(leaderId);
         navigateToThread(res.threadId);
       }
     } catch (cause) {
@@ -1054,10 +1379,51 @@ export function LeaderSidebarSlot({
           {sortedLeaders.map((item) => {
             const isPrimary = item.leader.id === primaryLeaderId;
             const isActiveRoute =
-              Boolean(item.leader.pinnedThreadId) && pathname.includes(item.leader.pinnedThreadId!);
+              Boolean(item.leader.pinnedThreadId) &&
+              (activeRouteThreadId !== null
+                ? activeRouteThreadId === item.leader.pinnedThreadId
+                : pathname.includes(item.leader.pinnedThreadId!));
             const pinnedThread = item.leader.pinnedThreadId
               ? (threadShellById.get(item.leader.pinnedThreadId) ?? null)
               : null;
+            const pinnedShell = item.leader.pinnedThreadId
+              ? rawThreadShellById.get(item.leader.pinnedThreadId)
+              : undefined;
+            const pinnedLastVisitedAtMs = resolveLastVisitedTimestampMs(
+              primaryEnvironmentId,
+              item.leader.pinnedThreadId,
+              pinnedShell,
+              threadLastVisitedAtById,
+            );
+            const parsedServer = parseServerCompletedKey(
+              item.latestCompletedKey,
+              item.latestCompletedAtMs,
+            );
+            const serverOwnedByOther =
+              parsedServer?.threadId !== null &&
+              parsedServer?.threadId !== undefined &&
+              ((leaderByPinnedThreadId.has(parsedServer.threadId) &&
+                leaderByPinnedThreadId.get(parsedServer.threadId)?.id !== item.leader.id) ||
+                (workTaskByThreadId.has(parsedServer.threadId) &&
+                  workTaskByThreadId.get(parsedServer.threadId)?.assigneeLeaderId !==
+                    item.leader.id));
+            const filteredCompletedKey = serverOwnedByOther
+              ? null
+              : (item.latestCompletedKey ?? null);
+            const filteredCompletedAtMs = serverOwnedByOther
+              ? null
+              : (item.latestCompletedAtMs ?? parsedServer?.completedAtMs ?? null);
+            const filteredCompletedLastVisitedAtMs =
+              !serverOwnedByOther && parsedServer?.threadId
+                ? resolveLastVisitedTimestampMs(
+                    primaryEnvironmentId,
+                    parsedServer.threadId,
+                    rawThreadShellById.get(parsedServer.threadId),
+                    threadLastVisitedAtById,
+                  )
+                : null;
+            const subordinateThreads =
+              subordinateThreadsByLeaderId.get(item.leader.id) ?? EMPTY_SUBORDINATE_THREADS;
             const editingProject = editingProjectLeaderId === item.leader.id;
             return (
               <div key={item.leader.id} className="flex flex-col gap-1">
@@ -1065,6 +1431,13 @@ export function LeaderSidebarSlot({
                   item={item}
                   isPrimary={isPrimary}
                   pinnedThread={pinnedThread}
+                  pinnedLastVisitedAtMs={pinnedLastVisitedAtMs}
+                  subordinateThreads={subordinateThreads}
+                  filteredCompletedKey={filteredCompletedKey}
+                  filteredCompletedAtMs={filteredCompletedAtMs}
+                  filteredCompletedLastVisitedAtMs={filteredCompletedLastVisitedAtMs}
+                  activeRouteThreadId={activeRouteThreadId}
+                  isPageVisible={isPageVisible}
                   isActiveRoute={isActiveRoute}
                   isOpening={openingId === item.leader.id}
                   disabled={openingId !== null}
