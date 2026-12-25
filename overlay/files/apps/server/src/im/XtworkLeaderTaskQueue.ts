@@ -6,11 +6,15 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { randomUUID } from "node:crypto";
 import type { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import type { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
-import { PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
-import { MODEL_PROVIDER, STANDARD_MODEL } from "../xtwork/gateway.ts";
+import type { ProviderRegistry } from "../provider/ProviderRegistry.ts";
+import type { ServerSettingsService } from "../serverSettings.ts";
 import { activeStatuses, isTerminal } from "./XtworkImDispatch.ts";
 import { ImError, imError } from "./XtworkImSecurity.ts";
 import type { LeaderStore } from "./XtworkLeaderStore.ts";
+import {
+  noAvailableModelErrorMessage,
+  resolveServerModelSelection,
+} from "./XtworkModelSelectionResolver.ts";
 
 export const LEADER_TASK_MAX_TITLE_CHARS = 200;
 export const LEADER_TASK_MAX_DESC_CHARS = 4_000;
@@ -347,6 +351,8 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
   readonly leaders: LeaderStore;
   readonly orchestrator?: OrchestratorV2["Service"];
   readonly projects?: ManagedProjectFolders["Service"];
+  readonly serverSettings?: ServerSettingsService["Service"];
+  readonly providerRegistry?: ProviderRegistry["Service"];
   readonly onTodoSync?: (input: {
     readonly todoItemId: string;
     readonly status: LeaderTaskStatus;
@@ -833,6 +839,41 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
       .getThreadShell(targetThreadId)
       .pipe(Effect.orElseSucceed(() => null));
 
+    const ownerLeader =
+      deps.leaders.getLeaderSync(task.leaderId) ??
+      (yield* deps.leaders.getLeader(task.leaderId).pipe(Effect.orElseSucceed(() => undefined)));
+    const modelSelection = yield* resolveServerModelSelection({
+      requireBuiltInPi: false,
+      allowAuthenticatedCompanyFallback: true,
+      allowUnverifiedFallbackWithoutRegistry: true,
+      targetThreadId,
+      targetThreadModelSelection:
+        existingShell && existingShell.deletedAt === null && existingShell.archivedAt === null
+          ? existingShell.modelSelection
+          : undefined,
+      leader: ownerLeader,
+      projectId: task.projectId,
+      orchestrator,
+      projects: deps.projects,
+      serverSettings: deps.serverSettings,
+      providerRegistry: deps.providerRegistry,
+    });
+    if (modelSelection === null) {
+      const now = Date.now();
+      const reason = noAvailableModelErrorMessage(false);
+      yield* sql`
+        UPDATE xtwork_leader_tasks
+        SET status = 'blocked',
+            outcome_kind = 'failed',
+            blocked_reason = ${reason},
+            revision = revision + 1,
+            updated_at = ${now}
+        WHERE id = ${task.id} AND status = 'in_progress'
+      `;
+      yield* syncTodoBestEffort(task.todoItemId, "blocked", "failed", reason);
+      return;
+    }
+
     if (!existingShell) {
       let projectId: ProjectId;
       if (task.projectId) {
@@ -850,10 +891,7 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
           threadId: targetThreadId,
           projectId,
           title: `任务 · ${task.title}`,
-          modelSelection: {
-            instanceId: PI_INSTANCE_ID,
-            model: `${MODEL_PROVIDER}/${STANDARD_MODEL}`,
-          },
+          modelSelection,
           worktreePath: null,
           branch: null,
           runtimeMode: "approval-required",
@@ -909,10 +947,7 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
         messageId,
         text: promptText,
         attachments: [],
-        modelSelection: {
-          instanceId: PI_INSTANCE_ID,
-          model: `${MODEL_PROVIDER}/${STANDARD_MODEL}`,
-        },
+        modelSelection,
         createdBy: "user",
         creationSource: "server",
         dispatchMode: { type: "queue_after_active" },

@@ -4,6 +4,7 @@ import {
   ProjectId,
   RunId,
   ThreadId,
+  type ModelSelection,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -18,8 +19,8 @@ import type { ThreadLaunchService, ThreadLaunchWorkspaceStrategy } from "../orch
 import type { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
 import type { ProjectService } from "../project/ProjectService.ts";
 import type { ScratchThreadPromotion } from "../project/ScratchThreadPromotion.ts";
-import { PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
-import { MODEL_PROVIDER, STANDARD_MODEL } from "../xtwork/gateway.ts";
+import type { ProviderRegistry } from "../provider/ProviderRegistry.ts";
+import type { ServerSettingsService } from "../serverSettings.ts";
 import { isRecord } from "./XtworkImBridgeHost.ts";
 import { activeStatuses } from "./XtworkImDispatch.ts";
 import {
@@ -31,6 +32,11 @@ import {
   type AwarenessScope,
 } from "./XtworkImSecurity.ts";
 import type { LeaderStore } from "./XtworkLeaderStore.ts";
+import {
+  NO_AVAILABLE_MODEL_ERROR_CODE,
+  noAvailableModelErrorMessage,
+  resolveServerModelSelection,
+} from "./XtworkModelSelectionResolver.ts";
 import {
   LEADER_TASK_MAX_DESC_CHARS,
   LEADER_TASK_MAX_TITLE_CHARS,
@@ -283,6 +289,8 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
   readonly projects?: ManagedProjectFolders["Service"];
   readonly projectService?: ProjectService["Service"];
   readonly scratchPromotion?: ScratchThreadPromotion["Service"];
+  readonly serverSettings?: ServerSettingsService["Service"];
+  readonly providerRegistry?: ProviderRegistry["Service"];
   readonly onWorkThreadDispatched?: (input: {
     readonly taskId: string;
     readonly threadId: ThreadId;
@@ -1038,16 +1046,48 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
             continue;
           }
 
+          const requireBuiltInPi = task.workspaceMode === "read";
+          const assigneeLeader =
+            deps.leaders.getLeaderSync(task.leaderId) ??
+            (yield* deps.leaders.getLeader(task.leaderId).pipe(Effect.orElseSucceed(() => undefined)));
+          const modelSelection = yield* resolveServerModelSelection({
+            requireBuiltInPi,
+            allowAuthenticatedCompanyFallback: true,
+            allowUnverifiedFallbackWithoutRegistry: true,
+            leader: assigneeLeader,
+            projectId: task.projectId,
+            orchestrator: deps.orchestrator,
+            projects: deps.projects,
+            serverSettings: deps.serverSettings,
+            providerRegistry: deps.providerRegistry,
+          });
+          if (modelSelection === null) {
+            const reason = noAvailableModelErrorMessage(requireBuiltInPi);
+            const failedRow =
+              (yield* markClaimedFailed(
+                task.id,
+                reason,
+                launchCommandId,
+                task.projectId,
+              )) ?? task;
+            finalTasks.push({
+              taskId: failedRow.id,
+              threadId: failedRow.threadId!,
+              status: failedRow.status,
+              assigneeLeaderId: failedRow.leaderId,
+              projectId: failedRow.projectId,
+              workspaceMode: failedRow.workspaceMode,
+            });
+            continue;
+          }
+
           const launched = yield* deps.threadLaunch!
             .launch({
               commandId: launchCommandId,
               threadId: targetThreadId,
               projectId: launchProjectId,
               title: task.title,
-              modelSelection: {
-                instanceId: PI_INSTANCE_ID,
-                model: `${MODEL_PROVIDER}/${STANDARD_MODEL}`,
-              },
+              modelSelection,
               runtimeMode: "approval-required",
               interactionMode: "default",
               workspaceStrategy,
@@ -1365,6 +1405,30 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
           });
         }
 
+        let continueModelSelection: ModelSelection | undefined;
+        if (deps.providerRegistry !== undefined) {
+          const requireBuiltInPi = task.workspaceMode === "read";
+          const resolvedContinueModel = yield* resolveServerModelSelection({
+            requireBuiltInPi,
+            allowAuthenticatedCompanyFallback: true,
+            targetThreadId: workThreadId,
+            targetThreadModelSelection: shell.modelSelection,
+            leader: assignee,
+            projectId: task.projectId,
+            orchestrator,
+            projects: deps.projects,
+            serverSettings: deps.serverSettings,
+            providerRegistry: deps.providerRegistry,
+          });
+          if (resolvedContinueModel === null) {
+            return yield* new ImError({
+              message: noAvailableModelErrorMessage(requireBuiltInPi),
+              code: NO_AVAILABLE_MODEL_ERROR_CODE,
+            });
+          }
+          continueModelSelection = resolvedContinueModel;
+        }
+
         const preDispatchSeq = task.lastProjectedSeq;
         const { commandId, messageId } = deriveContinueDispatchIds(task.id, cleanRequestId);
         const reservedAt = yield* Clock.currentTimeMillis;
@@ -1426,6 +1490,7 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
             messageId,
             text: cleanText,
             attachments: [],
+            ...(continueModelSelection !== undefined ? { modelSelection: continueModelSelection } : {}),
             createdBy: input.caller.kind === "desktop" ? "user" : "agent",
             creationSource: "server",
             deliveryIntent: "auto",

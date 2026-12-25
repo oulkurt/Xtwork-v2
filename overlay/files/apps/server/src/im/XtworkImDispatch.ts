@@ -1,19 +1,21 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
 import { CommandId, MessageId, RunId, ThreadId, type OrchestrationV2Run } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as FileSystem from "effect/FileSystem";
 import { join } from "node:path";
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
+import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { PI_DRIVER, PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
-import { MODEL_PROVIDER, STANDARD_MODEL } from "../xtwork/gateway.ts";
 import { type BridgePayload, isRecord } from "./XtworkImBridgeHost.ts";
 import {
   DEFAULT_LEADER_ID,
   ImDispatchAuthority,
+  ImError,
   LEADER_ARCHIVED_ERROR,
   LEADER_PAUSED_ERROR,
   containsLeaderArchivedError,
@@ -32,6 +34,11 @@ import {
   type LeaderMemoryStore,
 } from "./XtworkLeaderMemoryStore.ts";
 import type { LeaderBindingRecord, LeaderStore } from "./XtworkLeaderStore.ts";
+import {
+  NO_AVAILABLE_MODEL_ERROR_CODE,
+  NO_BUILT_IN_MODEL_ERROR_MESSAGE,
+  resolveServerModelSelection,
+} from "./XtworkModelSelectionResolver.ts";
 
 const serializeDelivery = (context: TurnExecutionContext, payload: BridgePayload) =>
   [JSON.stringify(context), JSON.stringify(payload)] as const;
@@ -179,12 +186,15 @@ export const makeDispatcher = Effect.fnUntraced(function* (
   memory: XtworkImMemory,
   leaders: LeaderStore,
   leaderMemories?: LeaderMemoryStore,
+  explicitProviderRegistry?: ProviderRegistry["Service"],
 ) {
   const sql = yield* SqlClient.SqlClient;
   const fs = yield* FileSystem.FileSystem;
   const orchestrator = yield* OrchestratorV2;
   const projects = yield* ManagedProjectFolders;
   const settings = yield* ServerSettingsService;
+  const providerRegistry =
+    explicitProviderRegistry ?? Option.getOrUndefined(yield* Effect.serviceOption(ProviderRegistry));
   const permits = yield* Semaphore.make(1);
   yield* sql`CREATE TABLE IF NOT EXISTS xtwork_im_delivery (
     key TEXT PRIMARY KEY, thread_id TEXT NOT NULL, message_id TEXT UNIQUE NOT NULL, context_json TEXT NOT NULL,
@@ -329,6 +339,29 @@ export const makeDispatcher = Effect.fnUntraced(function* (
           current.providerInstances[PI_INSTANCE_ID]?.enabled === false) {
         return yield* imError("Remote conversations require the bundled Pi assistant.");
       }
+      const existingThread = yield* orchestrator.getThreadShell(threadId);
+      const modelSelection = yield* resolveServerModelSelection({
+        requireBuiltInPi: true,
+        allowAuthenticatedCompanyFallback: true,
+        allowUnverifiedFallbackWithoutRegistry: true,
+        targetThreadId: threadId,
+        targetThreadModelSelection:
+          existingThread && existingThread.deletedAt === null && existingThread.archivedAt === null
+            ? existingThread.modelSelection
+            : undefined,
+        leader: startLeader,
+        orchestrator,
+        projects,
+        serverSettings: settings,
+        providerRegistry,
+        preloaded: { settings: current },
+      });
+      if (modelSelection === null) {
+        return yield* new ImError({
+          message: NO_BUILT_IN_MODEL_ERROR_MESSAGE,
+          code: NO_AVAILABLE_MODEL_ERROR_CODE,
+        });
+      }
       yield* fs.makeDirectory(context.isolatedWorkspaceRoot!, { recursive: true, mode: 0o700 });
 
       // ADR-013 §2 + S23: Persist the run's execution policy and pause generation BEFORE Orchestrator dispatches!
@@ -372,7 +405,6 @@ export const makeDispatcher = Effect.fnUntraced(function* (
             try: () => memory.read(context.companionScope, undefined, leaderId),
             catch: imError,
           });
-      const modelSelection = { instanceId: PI_INSTANCE_ID, model: `${MODEL_PROVIDER}/${STANDARD_MODEL}` };
       const content = typeof payload.formatted === "string"
         ? payload.formatted
         : typeof payload.body === "string"

@@ -6,7 +6,6 @@ import {
   CommandId,
   MessageId,
   ThreadId,
-  type ModelSelection,
   type OrchestrationV2Run,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -40,11 +39,15 @@ import {
   type TeamWireEvent,
 } from "../../../../packages/shared/src/xtworkTeam.ts";
 import { ServerConfig } from "../config.ts";
+import {
+  NO_AVAILABLE_MODEL_ERROR_CODE,
+  NO_BUILT_IN_MODEL_ERROR_MESSAGE,
+  resolveServerModelSelection,
+} from "../im/XtworkModelSelectionResolver.ts";
 import { OrchestratorV2, type OrchestratorV2Shape } from "../orchestration-v2/Orchestrator.ts";
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
+import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
-import { PI_INSTANCE_ID } from "./bundledPiSettings.ts";
-import { MODEL_PROVIDER, STANDARD_MODEL } from "./gateway.ts";
 import { TeamClient, TeamClientError } from "./teamClient.ts";
 import {
   TeamHost,
@@ -130,6 +133,7 @@ export interface MakeTeamServiceOptions {
   readonly orchestrator?: OrchestratorV2Shape | undefined;
   readonly projects?: ManagedProjectFolders["Service"] | undefined;
   readonly serverSettings?: ServerSettingsService["Service"] | undefined;
+  readonly providerRegistry?: ProviderRegistry["Service"] | undefined;
   readonly relayWebSocketCtor?: TeamWebSocketConstructor | undefined;
   readonly clientFetchFn?: typeof fetch | undefined;
   readonly clientWebSocketCtor?: TeamWebSocketConstructor | undefined;
@@ -270,6 +274,7 @@ function buildOrchestratorAiAdapter(deps: {
   readonly orchestrator: OrchestratorV2Shape;
   readonly projects: ManagedProjectFolders["Service"];
   readonly serverSettings?: ServerSettingsService["Service"] | undefined;
+  readonly providerRegistry?: ProviderRegistry["Service"] | undefined;
 }): (input: TeamHostAiTurnInput) => Promise<TeamHostAiTurnOutput> {
   return async (input) => {
     const program = Effect.gen(function* () {
@@ -295,18 +300,31 @@ function buildOrchestratorAiAdapter(deps: {
         quote: input.triggerMessage.quote,
       });
 
-      let modelSelection: ModelSelection = {
-        instanceId: PI_INSTANCE_ID,
-        model: `${MODEL_PROVIDER}/${STANDARD_MODEL}`,
-      };
-      if (deps.serverSettings) {
-        const settingsOpt = yield* deps.serverSettings.getSettings.pipe(Effect.option);
-        if (Option.isSome(settingsOpt) && settingsOpt.value.defaultModelSelection) {
-          modelSelection = settingsOpt.value.defaultModelSelection;
-        }
+      const existingShell = yield* deps.orchestrator.getThreadShell(threadId);
+      const modelSelection = yield* resolveServerModelSelection({
+        requireBuiltInPi: true,
+        allowAuthenticatedCompanyFallback: true,
+        allowUnverifiedFallbackWithoutRegistry: true,
+        targetThreadId: threadId,
+        targetThreadModelSelection:
+          existingShell &&
+          (existingShell.deletedAt === null || existingShell.deletedAt === undefined) &&
+          (existingShell.archivedAt === null || existingShell.archivedAt === undefined)
+            ? existingShell.modelSelection
+            : undefined,
+        orchestrator: deps.orchestrator,
+        projects: deps.projects,
+        serverSettings: deps.serverSettings,
+        providerRegistry: deps.providerRegistry,
+      });
+      if (modelSelection === null) {
+        return yield* new TeamServiceError({
+          status: 400,
+          message: NO_BUILT_IN_MODEL_ERROR_MESSAGE,
+          code: NO_AVAILABLE_MODEL_ERROR_CODE,
+        });
       }
 
-      const existingShell = yield* deps.orchestrator.getThreadShell(threadId);
       const dispatchResult = yield* (existingShell === null
         ? Effect.gen(function* () {
             const { projectId } = yield* deps.projects.ensureScratchProject;
@@ -422,6 +440,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
           orchestrator: options.orchestrator,
           projects: options.projects,
           serverSettings: options.serverSettings,
+          providerRegistry: options.providerRegistry,
         })
       : undefined);
 
@@ -1105,6 +1124,7 @@ export const layer = Layer.effect(
     const orchestratorOpt = yield* Effect.serviceOption(OrchestratorV2);
     const projectsOpt = yield* Effect.serviceOption(ManagedProjectFolders);
     const settingsOpt = yield* Effect.serviceOption(ServerSettingsService);
+    const providerRegistryOpt = yield* Effect.serviceOption(ProviderRegistry);
 
     const stateDir = Option.isSome(configOpt) ? configOpt.value.stateDir : process.cwd();
 
@@ -1115,6 +1135,7 @@ export const layer = Layer.effect(
           orchestrator: Option.getOrUndefined(orchestratorOpt),
           projects: Option.getOrUndefined(projectsOpt),
           serverSettings: Option.getOrUndefined(settingsOpt),
+          providerRegistry: Option.getOrUndefined(providerRegistryOpt),
         }),
       ),
       (instance) => Effect.promise(() => instance.close()),

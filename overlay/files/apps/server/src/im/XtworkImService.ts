@@ -7,7 +7,6 @@ import {
   MessageId,
   ModelSelection,
   ProjectId,
-  type ProviderInstanceId,
   ProviderInteractionMode,
   resolveDefaultRuntimeModeForAgent,
   resolveProviderInstanceEnabled,
@@ -48,8 +47,12 @@ import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { XtworkPlugins } from "../mcp/XtworkPluginService.ts";
 import { forkParked } from "../serverActivation.ts";
-import { PI_DRIVER, PI_INHERIT_MODEL, PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
-import { COMPANY_CHANNEL_ID, MODEL_PROVIDER, STANDARD_MODEL } from "../xtwork/gateway.ts";
+import { PI_DRIVER, PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
+import {
+  NO_AVAILABLE_MODEL_ERROR_CODE,
+  UNSELECTED_PI_MODEL_SELECTION,
+  resolveServerModelSelection,
+} from "./XtworkModelSelectionResolver.ts";
 import {
   makeCheckoutScheduler,
   type CheckoutScheduler,
@@ -732,6 +735,39 @@ export const makeBridgeEventHandler = (
           }
           return;
         }
+        if (
+          typeof accepted.failure === "object" &&
+          accepted.failure !== null &&
+          "code" in accepted.failure &&
+          accepted.failure.code === NO_AVAILABLE_MODEL_ERROR_CODE
+        ) {
+          const idempotencyKey =
+            typeof payload.idempotencyKey === "string" ? payload.idempotencyKey : undefined;
+          const nestedMessage = isRecord(payload.message) ? payload.message : undefined;
+          const replyMessageId =
+            typeof nestedMessage?.messageId === "string"
+              ? nestedMessage.messageId
+              : typeof payload.messageId === "string"
+                ? payload.messageId
+                : undefined;
+          if (replyMessageId) {
+            yield* callHost(host, "messages.reply", {
+              messageId: replyMessageId,
+              text: accepted.failure.message,
+              ...(idempotencyKey ? { operationKey: `${idempotencyKey}:no-model` } : {}),
+            }).pipe(Effect.ignore);
+          }
+          if (idempotencyKey) {
+            yield* callHost(host, "inbound.settle", {
+              idempotencyKey,
+              event: "fail",
+            }).pipe(Effect.ignore);
+          }
+          yield* Effect.logWarning("IM dispatch refused because no built-in Pi model is available.", {
+            reason: accepted.failure.message,
+          });
+          return;
+        }
         return yield* accepted.failure;
       }
       const { threadId, turnId, inbound } = accepted.success;
@@ -917,6 +953,9 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     ? yield* makeLeaderMentionService({
         leaders,
         ...(orchestrator ? { orchestrator } : {}),
+        ...(projects ? { projects } : {}),
+        ...(serverSettings ? { serverSettings } : {}),
+        ...(providerRegistry ? { providerRegistry } : {}),
         ensureLeaderThread: (targetLeaderId) =>
           ensureLeaderDesktopThread(baseService, targetLeaderId, false).pipe(
             Effect.mapError((error) => (error._tag === "ImError" ? error : imError(String(error)))),
@@ -945,6 +984,8 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
         leaders,
         ...(orchestrator ? { orchestrator } : {}),
         ...(projects ? { projects } : {}),
+        ...(serverSettings ? { serverSettings } : {}),
+        ...(providerRegistry ? { providerRegistry } : {}),
         onStopWorkThread: (taskId) =>
           activeCheckoutScheduler
             ? activeCheckoutScheduler.stopTask(taskId, "user")
@@ -1041,6 +1082,8 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           ...(projects ? { projects } : {}),
           ...(projectService ? { projectService } : {}),
           ...(scratchPromotion ? { scratchPromotion } : {}),
+          ...(serverSettings ? { serverSettings } : {}),
+          ...(providerRegistry ? { providerRegistry } : {}),
           ...(taskProjection
             ? {
                 resolveProjectTitle: (projectId) => taskProjection.resolveProjectTitle(projectId),
@@ -1388,7 +1431,13 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     yield* leaders.updateLeader(DEFAULT_LEADER_ID, { role: migratedRole });
   }
 
-  const dispatch = yield* makeDispatcher(options.dataDir, memory, leaders, leaderMemories);
+  const dispatch = yield* makeDispatcher(
+    options.dataDir,
+    memory,
+    leaders,
+    leaderMemories,
+    providerRegistry,
+  );
   const queue = yield* Queue.unbounded<BridgeEvent>();
   const epoch = (yield* Clock.currentTimeMillis) * 1000;
   let sequence = epoch;
@@ -1485,7 +1534,11 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
 
   yield* forkParked(Queue.take(queue).pipe(
     Effect.flatMap(handle),
-    Effect.catch(() => Effect.logWarning("An IM bridge notification could not be processed.")),
+    Effect.catch((error) =>
+      Effect.logWarning("An IM bridge notification could not be processed.", {
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    ),
     Effect.forever,
   ));
   yield* forkParked(makeDeliveryWorker(host, dispatch, leaders, approvals, pendingBindingSyncs, defaultService.hasReplySucceeded));
@@ -1569,113 +1622,6 @@ const parseOptionalDefaultProjectId = (
 
 const decodeOptionalModelSelection = Schema.decodeUnknownOption(ModelSelection);
 
-const UNSELECTED_PI_MODEL_SELECTION: ModelSelection = {
-  instanceId: PI_INSTANCE_ID,
-  model: PI_INHERIT_MODEL,
-};
-
-const LEGACY_STANDARD_MODEL_SLUG = `${MODEL_PROVIDER}/${STANDARD_MODEL}`;
-const COMPANY_CHANNEL_PREFIX = `${COMPANY_CHANNEL_ID}/`;
-
-const isUsableProviderForFreshThread = (
-  provider: ServerProvider,
-  settings: ServerSettings | undefined,
-): boolean => {
-  const configured = settings?.providerInstances[provider.instanceId];
-  if (configured !== undefined && !resolveProviderInstanceEnabled(configured)) {
-    return false;
-  }
-  if (
-    !provider.enabled ||
-    provider.installed === false ||
-    provider.status === "disabled" ||
-    provider.status === "error" ||
-    provider.availability === "unavailable"
-  ) {
-    return false;
-  }
-  if (provider.instanceId === PI_INSTANCE_ID) {
-    return provider.driver === PI_DRIVER;
-  }
-  return provider.status === "ready";
-};
-
-const isHiddenCatalogModel = (
-  instanceId: ProviderInstanceId,
-  slug: string,
-  settings: ServerSettings | undefined,
-  isCustom: boolean,
-): boolean => {
-  if (isCustom) return false;
-  const hiddenModels = settings?.providerModelPreferences?.[instanceId]?.hiddenModels;
-  return hiddenModels !== undefined && hiddenModels.includes(slug);
-};
-
-const isVerifiedSelectionInCatalog = (
-  selection: ModelSelection | null | undefined,
-  providers: ReadonlyArray<ServerProvider> | undefined,
-  settings: ServerSettings | undefined,
-): selection is ModelSelection => {
-  if (!selection || !providers) return false;
-  const slug = selection.model.trim();
-  if (!slug) return false;
-  const provider = providers.find((item) => item.instanceId === selection.instanceId);
-  if (!provider || !isUsableProviderForFreshThread(provider, settings)) {
-    return false;
-  }
-  const isPi = provider.instanceId === PI_INSTANCE_ID || provider.driver === PI_DRIVER;
-  if (isPi && slug === PI_INHERIT_MODEL) return false;
-  const matched =
-    provider.models.find((item) => item.slug === slug && !item.isCustom) ??
-    provider.models.find((item) => item.slug === slug);
-  if (!matched) return false;
-  if (isHiddenCatalogModel(provider.instanceId, slug, settings, matched.isCustom)) {
-    return false;
-  }
-  if (
-    provider.instanceId === PI_INSTANCE_ID &&
-    slug.startsWith(COMPANY_CHANNEL_PREFIX) &&
-    matched.isCustom
-  ) {
-    return false;
-  }
-  return true;
-};
-
-const pickSafeBuiltInPiFallbackModel = (
-  providers: ReadonlyArray<ServerProvider> | undefined,
-  settings: ServerSettings | undefined,
-): ModelSelection => {
-  if (!providers) return UNSELECTED_PI_MODEL_SELECTION;
-  const piProvider = providers.find((item) => item.instanceId === PI_INSTANCE_ID);
-  if (!piProvider || !isUsableProviderForFreshThread(piProvider, settings)) {
-    return UNSELECTED_PI_MODEL_SELECTION;
-  }
-  const realModels = piProvider.models.filter((item) => item.slug !== PI_INHERIT_MODEL);
-  const visibleModels = realModels.filter(
-    (item) => !isHiddenCatalogModel(PI_INSTANCE_ID, item.slug, settings, item.isCustom),
-  );
-  const personalModel = visibleModels.find(
-    (item) =>
-      !item.isCustom &&
-      !item.slug.startsWith(COMPANY_CHANNEL_PREFIX) &&
-      item.slug !== LEGACY_STANDARD_MODEL_SLUG,
-  );
-  if (personalModel) {
-    return { instanceId: PI_INSTANCE_ID, model: personalModel.slug };
-  }
-  const hasCompanyModel = realModels.some(
-    (item) => item.slug.startsWith(COMPANY_CHANNEL_PREFIX) && !item.isCustom,
-  );
-  if (
-    !hasCompanyModel &&
-    visibleModels.some((item) => item.slug === LEGACY_STANDARD_MODEL_SLUG)
-  ) {
-    return { instanceId: PI_INSTANCE_ID, model: LEGACY_STANDARD_MODEL_SLUG };
-  }
-  return UNSELECTED_PI_MODEL_SELECTION;
-};
-
 const resolveFreshLeaderThreadModelSelection = Effect.fnUntraced(function* (
   service: ImService,
   leader: { readonly defaultProjectId?: string | null | undefined },
@@ -1685,63 +1631,17 @@ const resolveFreshLeaderThreadModelSelection = Effect.fnUntraced(function* (
     readonly scratchProjectId?: ProjectId | null;
   },
 ) {
-  let settings: ServerSettings | undefined;
-  if (preloaded && "settings" in preloaded) {
-    if (preloaded.settings === null) return UNSELECTED_PI_MODEL_SELECTION;
-    settings = preloaded.settings;
-  } else if (service.serverSettings) {
-    const settingsRes = yield* service.serverSettings.getSettings.pipe(Effect.result);
-    if (settingsRes._tag === "Failure") return UNSELECTED_PI_MODEL_SELECTION;
-    settings = settingsRes.success;
-  }
-
-  let providers: ReadonlyArray<ServerProvider> | undefined;
-  if (preloaded && "providers" in preloaded) {
-    if (preloaded.providers === null) return UNSELECTED_PI_MODEL_SELECTION;
-    providers = preloaded.providers;
-  } else if (service.providerRegistry) {
-    const providersRes = yield* service.providerRegistry.getProviders.pipe(Effect.result);
-    if (providersRes._tag === "Failure") return UNSELECTED_PI_MODEL_SELECTION;
-    providers = providersRes.success;
-  }
-
-  let scratchProjectId: ProjectId | undefined;
-  if (preloaded && "scratchProjectId" in preloaded) {
-    scratchProjectId = preloaded.scratchProjectId ?? undefined;
-  } else if (service.projects) {
-    const scratchRes = yield* service.projects.ensureScratchProject.pipe(Effect.result);
-    if (scratchRes._tag === "Success") {
-      scratchProjectId = scratchRes.success.projectId;
-    }
-  }
-
-  const candidateSelections: Array<ModelSelection | null | undefined> = [];
-  if (settings) {
-    const pushProjectCandidate = (projectId: ProjectId) => {
-      const override = settings.projectSettingsOverrides[projectId];
-      const selection = override?.defaultModelSelection;
-      if (!selection) return;
-      if (override.providerInstances?.[selection.instanceId]?.enabled === false) {
-        return;
-      }
-      candidateSelections.push(selection);
-    };
-    if (leader.defaultProjectId) {
-      pushProjectCandidate(ProjectId.make(leader.defaultProjectId));
-    }
-    if (scratchProjectId) {
-      pushProjectCandidate(scratchProjectId);
-    }
-    candidateSelections.push(settings.defaultModelSelection);
-  }
-
-  for (const candidate of candidateSelections) {
-    if (isVerifiedSelectionInCatalog(candidate, providers, settings)) {
-      return candidate;
-    }
-  }
-
-  return pickSafeBuiltInPiFallbackModel(providers, settings);
+  const resolved = yield* resolveServerModelSelection({
+    requireBuiltInPi: false,
+    allowAuthenticatedCompanyFallback: false,
+    allowUnselectedPiFallback: true,
+    leader: { defaultProjectId: leader.defaultProjectId },
+    projects: service.projects,
+    serverSettings: service.serverSettings,
+    providerRegistry: service.providerRegistry,
+    ...(preloaded !== undefined ? { preloaded } : {}),
+  });
+  return resolved ?? UNSELECTED_PI_MODEL_SELECTION;
 });
 
 const isUntouchedFactoryDefaultPrimaryRole = (rawRole: string | undefined): boolean => {
