@@ -21,8 +21,9 @@ import {
   exceededDispatchModeLimit,
 } from "../orchestration-v2/DispatchModeLimit.ts";
 import type { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
-import { PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
-import { MODEL_PROVIDER, STANDARD_MODEL } from "../xtwork/gateway.ts";
+import type { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
+import type { ProviderRegistry } from "../provider/ProviderRegistry.ts";
+import type { ServerSettingsService } from "../serverSettings.ts";
 import { activeStatuses, isTerminal } from "./XtworkImDispatch.ts";
 import {
   ImError,
@@ -31,6 +32,10 @@ import {
   isImThread,
 } from "./XtworkImSecurity.ts";
 import type { LeaderRecord, LeaderStore } from "./XtworkLeaderStore.ts";
+import {
+  noAvailableModelErrorMessage,
+  resolveServerModelSelection,
+} from "./XtworkModelSelectionResolver.ts";
 
 export const MENTION_EXCERPT_MAX_ITEMS = 8;
 export const MENTION_EXCERPT_MAX_CHARS_PER_ITEM = 600;
@@ -232,6 +237,9 @@ export function buildMentionPromptText(input: {
 export const makeLeaderMentionService = Effect.fnUntraced(function* (deps: {
   readonly leaders: LeaderStore;
   readonly orchestrator?: OrchestratorV2["Service"];
+  readonly projects?: ManagedProjectFolders["Service"];
+  readonly serverSettings?: ServerSettingsService["Service"];
+  readonly providerRegistry?: ProviderRegistry["Service"];
   readonly ensureLeaderThread: (leaderId: string) => Effect.Effect<{ readonly leader: LeaderRecord; readonly threadId: string }, ImError>;
   readonly pollIntervalMs?: number;
   readonly maxWaitMs?: number;
@@ -429,6 +437,28 @@ export const makeLeaderMentionService = Effect.fnUntraced(function* (deps: {
           }
         }
 
+        const modelSelection = yield* resolveServerModelSelection({
+          requireBuiltInPi: false,
+          allowAuthenticatedCompanyFallback: true,
+          allowUnverifiedFallbackWithoutRegistry: true,
+          targetThreadId,
+          targetThreadModelSelection: targetShell.modelSelection,
+          leader: freshLeader,
+          orchestrator,
+          projects: deps.projects,
+          serverSettings: deps.serverSettings,
+          providerRegistry: deps.providerRegistry,
+        });
+        if (modelSelection === null) {
+          yield* markMention(input.mentionId, {
+            status: "failed",
+            targetThreadId,
+            error: noAvailableModelErrorMessage(false),
+            completedAt: Date.now(),
+          });
+          return;
+        }
+
         yield* markMention(input.mentionId, {
           status: "running",
           targetThreadId,
@@ -445,10 +475,7 @@ export const makeLeaderMentionService = Effect.fnUntraced(function* (deps: {
             messageId,
             text: input.dispatchText,
             attachments: [],
-            modelSelection: {
-              instanceId: PI_INSTANCE_ID,
-              model: `${MODEL_PROVIDER}/${STANDARD_MODEL}`,
-            },
+            modelSelection,
             createdBy: "user",
             creationSource: "server",
             dispatchMode: {

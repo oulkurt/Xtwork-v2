@@ -60,6 +60,21 @@ Windows 打包版通过两条调用链规避新版 Node 直接 `spawn` `.cmd`/`.
   - Windows 激活 `powershell` 时明确禁止 PowerShell 5.1 不兼容的 Bash 惯用法（`&&`、`rm -rf`、`ls -la`、`cat << 'EOF'`、`export K=V`、`head`/`tail`/`grep`/`sed`/`awk`、`/dev/null`），给出 PowerShell 原生写法（`Get-ChildItem`、`Get-Content -Raw -Encoding utf8`、`Select-String`、`Remove-Item -Recurse -Force`、`$env:K = 'V'`、`$null`、`;` + `$LASTEXITCODE` / `if ($?)`）、含空格/中文路径引用（`& "C:\path with spaces\tool.exe"`），明确 `-Encoding utf8` 仅用于读取而写入无 BOM 的 UTF-8 文件应使用内置 `write`/`edit`、随包 `node -e` 或 `[IO.File]::WriteAllText($p, $s, [Text.UTF8Encoding]::new($false))`（禁用 PS 5.1 的 `>`、`Out-File` 与 `Set-Content -Encoding utf8`），并禁止主动调用 WSL `bash.exe`。
   - 外部编码 Agent 复用同一单源函数：Codex 通过每回合 `additionalContext.workspace_environment`、Claude 通过 `systemPrompt.append`（均不写入用户消息历史），其余外部 harness（ACP、OpenCode 等）通过 `ProviderTurnStartService` 仅在新建原生线程首轮注入，且绝不与 Pi 的 `before_agent_start` 重复叠加。
 
+## 服务端自动派发模型解析与沙箱约束
+
+服务端所有自动派发链路统一通过单源解析器 [XtworkModelSelectionResolver.ts](../overlay/files/apps/server/src/im/XtworkModelSelectionResolver.ts) 从实时 `ProviderRegistry` 目录与 `ServerSettings` 解析真实可用模型，彻底清除对 `xtwork/standard` 的硬编码：
+
+- **统一优先级与旧会话自愈**：
+  1. 目标会话已有 `thread.modelSelection`：若在实时目录中验证可用且满足沙箱约束则保留；若记录为已失效的 `xtwork/standard`、`default`、已隐藏或已下线模型，则自动跳过并向下解析，实现旧 IM / 团队 / 领航员会话的无感自愈。
+  2. 目标领航员桌面固定对话 `leader.pinnedThreadId` 当前所选模型（通过目录与安全约束校验）。
+  3. 任务显式绑定的 `projectId`、领航员 `leader.defaultProjectId` 与 `scratchProjectId` 的项目级 `defaultModelSelection` 覆盖（跳过在该项目中被禁用的实例）。
+  4. 全局 `settings.defaultModelSelection`。
+  5. 安全内置 Pi 回退：优先选用可见的非 custom 个人渠道真实模型（排除 `default`、`xtwork/standard` 与公司渠道）；若无个人渠道模型、用户已通过企业认证使实时 Pi 目录存在可见的非 custom 公司模型（`xiaotong-work-team/...`）且 `allowAuthenticatedCompanyFallback: true`，则优先选用网关默认或 `xiaotong-work-team/deepseek-flash` / 首个可见公司模型；仅当无个人且无公司模型且开发回退开启（`xtwork/standard` 真实存在于可见 Pi 目录）时，才回退 `xtwork/standard`。
+  6. 若全部无可用模型，自动派发链路直接失败并返回清晰中文提示，绝不写入或派发 `xtwork/standard`；空白桌面领航员草稿（`ensureLeaderDesktopThread`）继续保持 `allowAuthenticatedCompanyFallback: false`，不自动选中公司模型。
+- **受保护会话与只读工作线程的 `xtworkPi` 沙箱边界**：
+  - `requireBuiltInPi: true`（仅接受 `instanceId === "xtworkPi" && driver === "pi"`）：应用于 **IM 受保护会话（`xtwork-im-*`、`XtworkImDispatch.ts`）**、**团队频道（`xtwork-team-*`、`teamService.ts`）** 与 **只读工作线程（`workspaceMode === "read"`、`XTWORK_READONLY_WORK_THREAD`、`XtworkLeaderWorkThreads.ts`）**。即使全局默认或领航员桌面会话选择了外部 CLI（如 Claude / Codex），这三条依赖 Pi 扩展钩子执行沙箱与只读工具限制的链路也绝不逃逸到外部 CLI。
+  - `requireBuiltInPi: false`：应用于普通桌面领航员对话、`@提及`（`XtworkLeaderMentions.ts`）、后台任务队列（`XtworkLeaderTaskQueue.ts`）与可写工作线程（`workspaceMode === "write"`），因为这些路径通过标准 T3 MCP 协议暴露领航员工具，不依赖 Pi 专属沙箱钩子。
+
 ## 验证命令
 
 ```sh
@@ -69,4 +84,4 @@ node scripts/prepare.mjs
 node --test runtime/providerCatalog.test.ts runtime/gateway.test.ts runtime/channelManager.test.ts
 ```
 
-针对 Mix 的回归测试位于 `runtime/gateway.test.ts`、`runtime/channelManager.test.ts`、`runtime/providerCatalog.test.ts` 和 `overlay/files/apps/server/src/xtwork/modelChannelsRoutes.test.ts`。
+针对 Mix 与服务端模型解析的回归测试位于 `runtime/gateway.test.ts`、`runtime/channelManager.test.ts`、`runtime/providerCatalog.test.ts`、`overlay/files/apps/server/src/xtwork/modelChannelsRoutes.test.ts` 和 `overlay/files/apps/server/src/im/XtworkModelSelectionResolver.test.ts`。
