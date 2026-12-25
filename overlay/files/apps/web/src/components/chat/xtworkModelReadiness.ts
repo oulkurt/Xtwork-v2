@@ -421,6 +421,21 @@ export function evaluateModelReadiness(
         activeSourceLabel,
       );
     }
+    const availableModels = selectedProviderEntry.models.filter(
+      (model) =>
+        model.slug.trim().length > 0 &&
+        !(selectedProviderEntry.driverKind === "pi" && model.slug === "default"),
+    );
+    if (availableModels.length === 0) {
+      return blocked(
+        "provider-unavailable",
+        "provider-setup",
+        en
+          ? "No usable models were reported by this agent yet. Check its authorization or switch models."
+          : "当前智能体暂未返回可用模型，请检查授权配置或切换其他模型。",
+        activeSourceLabel,
+      );
+    }
     return { ready: true, kind: "ready", action: "none", shortReason: null, activeSourceLabel };
   }
 
