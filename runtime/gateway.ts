@@ -1974,14 +1974,21 @@ function shouldEnableDevFallback(
   );
 }
 
+const READ_ONLY_DIR_TOOLS = ["ls", "find", "grep"] as const;
+const WINDOWS_DEFAULT_TOOLS = ["read", "powershell", "edit", "write", ...READ_ONLY_DIR_TOOLS] as const;
+const POSIX_DEFAULT_TOOL_MODIFIERS = READ_ONLY_DIR_TOOLS.map((tool) => `+${tool}`);
+
 export function resolveBundledPiShellConfig(
   piDir: string,
   platform: NodeJS.Platform = process.platform,
-): { shellPath: string } | { defaultTools: string[] } {
+): { shellPath: string; defaultTools: string[] } | { defaultTools: string[] } {
   if (platform === "win32") {
-    return { defaultTools: ["read", "powershell", "edit", "write"] };
+    return { defaultTools: [...WINDOWS_DEFAULT_TOOLS] };
   }
-  return { shellPath: join(piDir, "pi-shell") };
+  return {
+    shellPath: join(piDir, "pi-shell"),
+    defaultTools: [...POSIX_DEFAULT_TOOL_MODIFIERS],
+  };
 }
 
 export async function startBundledPi(

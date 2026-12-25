@@ -113,6 +113,12 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
         assert.equal(settingsJson.transport, "sse");
         assert.equal(settingsJson.defaultProvider, undefined);
         assert.equal(settingsJson.defaultModel, undefined);
+        assert.deepEqual(
+          settingsJson.defaultTools,
+          process.platform === "win32"
+            ? ["read", "powershell", "edit", "write", "ls", "find", "grep"]
+            : ["+ls", "+find", "+grep"],
+        );
         assert.equal(runtime.agentDir, join(dir, "runtime", "pi"));
         assert.equal(
           runtime.environment.find((entry) => entry.name === "PI_CODING_AGENT_DIR")?.value,
@@ -2135,6 +2141,12 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
         // 2) settings.json on disk MUST ALREADY be rev 3 (`grok-1`)
         const settingsBeforeCommit = JSON.parse(readFileSync(join(runtime.agentDir, "settings.json"), "utf8"));
         assert.equal(settingsBeforeCommit.defaultModel, "grok-1");
+        assert.deepEqual(
+          settingsBeforeCommit.defaultTools,
+          process.platform === "win32"
+            ? ["read", "powershell", "edit", "write", "ls", "find", "grep"]
+            : ["+ls", "+find", "+grep"],
+        );
         // 3) Gateway routes MUST ALREADY accept rev 3 (`grok-1`) with acct-1!
         const liveRev3 = await fetch(
           `http://127.0.0.1:${runtime.port}/c/xai-swap-req/openai-responses/responses`,
@@ -2748,17 +2760,25 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
     }
   });
 
-  it("resolves the pi shell config to pi-shell on posix and the powershell tool on windows", () => {
+  it("resolves the pi shell config to pi-shell with read-only dir tools on posix and powershell plus read-only dir tools on windows", () => {
     const posixConfig = resolveBundledPiShellConfig("/opt/app/runtime/pi", "darwin");
-    assert.deepEqual(posixConfig, { shellPath: "/opt/app/runtime/pi/pi-shell" });
+    assert.deepEqual(posixConfig, {
+      shellPath: "/opt/app/runtime/pi/pi-shell",
+      defaultTools: ["+ls", "+find", "+grep"],
+    });
     const linuxConfig = resolveBundledPiShellConfig("/opt/app/runtime/pi", "linux");
-    assert.deepEqual(linuxConfig, { shellPath: "/opt/app/runtime/pi/pi-shell" });
+    assert.deepEqual(linuxConfig, {
+      shellPath: "/opt/app/runtime/pi/pi-shell",
+      defaultTools: ["+ls", "+find", "+grep"],
+    });
     const windowsConfig = resolveBundledPiShellConfig("C:\\app\\runtime\\pi", "win32");
-    assert.deepEqual(windowsConfig, { defaultTools: ["read", "powershell", "edit", "write"] });
+    assert.deepEqual(windowsConfig, {
+      defaultTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
+    });
     assert.equal("shellPath" in windowsConfig, false);
   });
 
-  it("compiles settings.json with the powershell tool selection and no shellPath on windows", async () => {
+  it("compiles settings.json with the powershell and read-only dir tools and no shellPath on windows", async () => {
     const dir = mkdtempSync(join(tmpdir(), "xtwork-gw-winsettings-"));
     try {
       const piDir = join(dir, "pi");
@@ -2774,7 +2794,15 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
         const settings = JSON.parse(
           readFileSync(join(runtime.agentDir, "settings.json"), "utf8"),
         ) as Record<string, unknown>;
-        assert.deepEqual(settings.defaultTools, ["read", "powershell", "edit", "write"]);
+        assert.deepEqual(settings.defaultTools, [
+          "read",
+          "powershell",
+          "edit",
+          "write",
+          "ls",
+          "find",
+          "grep",
+        ]);
         assert.equal("shellPath" in settings, false);
       } finally {
         await runtime.close();
@@ -2784,7 +2812,7 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
     }
   });
 
-  it("compiles settings.json with the pi-shell path and no defaultTools override on posix", async () => {
+  it("compiles settings.json with the pi-shell path and read-only dir tool modifiers on posix", async () => {
     const dir = mkdtempSync(join(tmpdir(), "xtwork-gw-posixsettings-"));
     try {
       const piDir = join(dir, "pi");
@@ -2801,7 +2829,7 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
           readFileSync(join(runtime.agentDir, "settings.json"), "utf8"),
         ) as Record<string, unknown>;
         assert.equal(settings.shellPath, join(piDir, "pi-shell"));
-        assert.equal("defaultTools" in settings, false);
+        assert.deepEqual(settings.defaultTools, ["+ls", "+find", "+grep"]);
       } finally {
         await runtime.close();
       }
