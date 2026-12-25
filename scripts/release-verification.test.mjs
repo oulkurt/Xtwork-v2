@@ -10,7 +10,9 @@ import {
   DEFAULT_UPDATE_DELTAS,
   WINDOWS_BUILD_EVIDENCE_FILENAME,
   assertSafeEmptyStageDir,
+  buildSanitizedAwsEnv,
   compareOsVersions,
+  compareSemver,
   expectedPublicReleaseAssets,
   inspectWindowsReleaseArtifacts,
   isForbiddenPublicReleaseFile,
@@ -1221,4 +1223,151 @@ test("verifyEd25519UpdateManifest rejects tampered delta bytes, bad delta signat
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("verifyEd25519UpdateManifest handles real mygo omitempty manifests, trailing-slash updateUrl, and prerelease versions", () => {
+  const dir = mkdtempSync(join(tmpdir(), "xtwork-manifest-edge-"));
+  try {
+    const { publicKeyBase64, privateKey } = createEd25519Keypair();
+    const target = "darwin-arm64";
+    const archiveName = `xtwork-v2-0.2.1-${target}.tar.gz`;
+    const archivePath = join(dir, archiveName);
+    const archiveBytes = Buffer.alloc(512, 0x11);
+    writeFileSync(archivePath, archiveBytes);
+    const manifestPath = join(dir, `update-${target}.json`);
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        version: "0.2.1",
+        date: "2026-12-25T00:00:00Z",
+        url: `${SAMPLE_BRAND.updateUrl}/${archiveName}`,
+        size: archiveBytes.byteLength,
+        signature: signPayloadSha256(archiveBytes, privateKey),
+      }),
+    );
+
+    const omittedRes = verifyEd25519UpdateManifest({
+      manifestPath,
+      archivePath,
+      publicKeyBase64,
+      expectedVersion: "0.2.1",
+      expectedUpdateUrl: `${SAMPLE_BRAND.updateUrl}/`,
+      expectedTarget: target,
+      expectedSlug: SAMPLE_BRAND.slug,
+    });
+    assert.equal(omittedRes.ok, true, omittedRes.errors.join("; "));
+    assert.deepEqual(omittedRes.deltas, []);
+
+    const preArchiveName = `xtwork-v2-0.2.2-beta.1-${target}.tar.gz`;
+    const preArchivePath = join(dir, preArchiveName);
+    const preArchiveBytes = Buffer.alloc(600, 0x12);
+    writeFileSync(preArchivePath, preArchiveBytes);
+    const preDeltaName = `xtwork-v2-0.2.1-to-0.2.2-beta.1-${target}.delta`;
+    const preDeltaPath = join(dir, preDeltaName);
+    const preDeltaBytes = Buffer.from("mygo delta 1\nbeta-delta");
+    writeFileSync(preDeltaPath, preDeltaBytes);
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        version: "0.2.2-beta.1",
+        url: `${SAMPLE_BRAND.updateUrl}/${preArchiveName}`,
+        size: preArchiveBytes.byteLength,
+        signature: signPayloadSha256(preArchiveBytes, privateKey),
+        deltas: [
+          {
+            from: "0.2.1",
+            url: `${SAMPLE_BRAND.updateUrl}/${preDeltaName}`,
+            size: preDeltaBytes.byteLength,
+            signature: signPayloadSha256(preDeltaBytes, privateKey),
+          },
+        ],
+      }),
+    );
+
+    const preRes = verifyEd25519UpdateManifest({
+      manifestPath,
+      archivePath: preArchivePath,
+      publicKeyBase64,
+      expectedVersion: "0.2.2-beta.1",
+      expectedUpdateUrl: `${SAMPLE_BRAND.updateUrl}/`,
+      expectedTarget: target,
+      expectedSlug: SAMPLE_BRAND.slug,
+    });
+    assert.equal(preRes.ok, true, preRes.errors.join("; "));
+    assert.equal(preRes.deltas.length, 1);
+    assert.equal(preRes.deltas[0].from, "0.2.1");
+
+    assert.equal(compareSemver("0.2.2", "0.2.1") > 0, true);
+    assert.equal(compareSemver("0.2.2-beta.2", "0.2.2-beta.10") < 0, true);
+    assert.equal(compareSemver("0.2.2-beta.10", "0.2.2") < 0, true);
+    assert.equal(compareSemver("v0.2.2+build.1", "0.2.2") === 0, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("validateReleasePreflight blocks cross-host Windows --upload unless opted in, and updater private key is scrubbed from non-mygo subprocesses", () => {
+  const winTarget = resolveDesktopTarget("win32", "x64");
+  const fullEnv = {
+    XTWORK_UPDATE_PUBLIC_KEY: "pub",
+    MYGO_UPDATER_PRIVATE_KEY: "super-secret-updater-priv",
+    MYGO_WINDOWS_CERTIFICATE_PASSWORD: "super-secret-pfx-pass",
+    XTWORK_WINDOWS_SIGN_COMMAND: "signtool-wrapper",
+    R2_ACCOUNT_ID: "acc",
+    R2_BUCKET: "bucket",
+    R2_ACCESS_KEY_ID: "ak",
+    R2_SECRET_ACCESS_KEY: "sk",
+  };
+
+  const blocked = validateReleasePreflight({
+    target: winTarget,
+    brand: SAMPLE_BRAND,
+    options: parseReleaseBuildOptions(["--upload"], fullEnv),
+    env: fullEnv,
+    hostPlatform: "darwin",
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(
+    blocked.errors.some((e) => e.includes("non-Windows host without live Authenticode")),
+    true,
+  );
+
+  const optedIn = validateReleasePreflight({
+    target: winTarget,
+    brand: SAMPLE_BRAND,
+    options: parseReleaseBuildOptions(["--upload", "--allow-unsigned-windows-cross-upload"], fullEnv),
+    env: fullEnv,
+    hostPlatform: "darwin",
+  });
+  assert.equal(optedIn.ok, true, optedIn.errors.join("; "));
+  assert.equal(
+    optedIn.warnings.some((w) => w.includes("--allow-unsigned-windows-cross-upload")),
+    true,
+  );
+
+  const nativeWin = validateReleasePreflight({
+    target: winTarget,
+    brand: SAMPLE_BRAND,
+    options: parseReleaseBuildOptions(["--upload"], fullEnv),
+    env: fullEnv,
+    hostPlatform: "win32",
+  });
+  assert.equal(nativeWin.ok, true, nativeWin.errors.join("; "));
+
+  const sanitizedAwsEnv = buildSanitizedAwsEnv(
+    { accessKeyId: "ak", secretAccessKey: "sk" },
+    fullEnv,
+  );
+  assert.equal("MYGO_UPDATER_PRIVATE_KEY" in sanitizedAwsEnv, false);
+  assert.equal("MYGO_WINDOWS_CERTIFICATE_PASSWORD" in sanitizedAwsEnv, false);
+  assert.equal(sanitizedAwsEnv.AWS_ACCESS_KEY_ID, "ak");
+  assert.equal(sanitizedAwsEnv.AWS_SECRET_ACCESS_KEY, "sk");
+
+  const buildDesktopSrc = readFileSync(join(process.cwd(), "scripts", "build-desktop.mjs"), "utf8");
+  const deleteIdx = buildDesktopSrc.indexOf("delete process.env.MYGO_UPDATER_PRIVATE_KEY;");
+  const pnpmIdx = buildDesktopSrc.indexOf('run("pnpm"');
+  const mygoEnvIdx = buildDesktopSrc.indexOf("mygoBuildEnv.MYGO_UPDATER_PRIVATE_KEY = updaterPrivateKey;");
+  assert.equal(deleteIdx > 0, true);
+  assert.equal(deleteIdx < pnpmIdx, true);
+  assert.equal(mygoEnvIdx > pnpmIdx, true);
 });

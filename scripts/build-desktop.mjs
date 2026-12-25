@@ -58,7 +58,9 @@ const upload = buildOptions.upload;
 const skipDmg = buildOptions.skipDmg;
 const skipInstaller = buildOptions.skipInstaller;
 const publicKey = buildOptions.updatePublicKey;
+const updaterPrivateKey = buildOptions.updatePrivateKey;
 const preflight = validateReleasePreflight({ target, brand, options: buildOptions, env: process.env });
+delete process.env.MYGO_UPDATER_PRIVATE_KEY;
 for (const warning of preflight.warnings) {
   console.warn(`[desktop-build] ${warning}`);
 }
@@ -332,7 +334,11 @@ const flags = ["build", "-platform", `${target.goos}/${target.goarch}`, "-o", di
 if (isMac && skipDmg) flags.push("-skip-dmg");
 if (isWindows && (skipInstaller || skipDmg)) flags.push("-skip-installer");
 if (isMac && buildOptions.macSignIdentity) flags.push("-sign", buildOptions.macSignIdentity);
-run("go", ["run", `github.com/egoist/mygo/cmd/mygo@${lock.mygo}`, ...flags], { cwd: desktop });
+const mygoBuildEnv = { ...process.env };
+if (publicKey && updaterPrivateKey) {
+  mygoBuildEnv.MYGO_UPDATER_PRIVATE_KEY = updaterPrivateKey;
+}
+run("go", ["run", `github.com/egoist/mygo/cmd/mygo@${lock.mygo}`, ...flags], { cwd: desktop, env: mygoBuildEnv });
 let appResources = release;
 let desktopExe = join(release, isWindows ? `${brand.displayName}.exe` : brand.slug);
 if (isMac) {
@@ -601,21 +607,30 @@ if (buildOptions.stageDir) {
 }
 
 if (upload) {
+  if (isWindows && process.platform !== "win32") {
+    if (!buildOptions.allowUnsignedWindowsCrossUpload) {
+      throw new Error(
+        "Refusing to upload Windows update artifacts from a non-Windows host without live Authenticode verification (pass --allow-unsigned-windows-cross-upload to override)",
+      );
+    }
+    console.warn(
+      "[desktop-build] WARNING: Uploading Windows update artifacts from a non-Windows host without live Authenticode verification (--allow-unsigned-windows-cross-upload)",
+    );
+  }
   const uploadPlan = buildSingleTargetR2UploadPlan({
     releaseDir: release,
     target,
     brand,
     publicKeyBase64: publicKey,
-    skipDmg,
-    skipInstaller,
   });
   if (!uploadPlan.ok) {
     throw new Error(`Signed update verification failed:\n- ${uploadPlan.errors.join("\n- ")}`);
   }
-  executeR2UploadPlan(uploadPlan, {
+  await executeR2UploadPlan(uploadPlan, {
     bucket: process.env.R2_BUCKET,
     accountId: process.env.R2_ACCOUNT_ID,
     accessKeyId: process.env.R2_ACCESS_KEY_ID,
     secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
+    allowRepublish: buildOptions.allowRepublish,
   });
 }
