@@ -2294,4 +2294,118 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
       }).pipe(Effect.provide(dbLayer)),
     );
   });
+
+  it("isolates pinned and assigned work thread completions across two all_local leaders", async () => {
+    const dbLayer = NodeSqliteClient.layer({ filename: ":memory:" });
+    const testAuthLayer = Layer.succeed(EnvironmentAuth, {
+      authenticateHttpRequest: () =>
+        Effect.succeed({
+          subject: "desktop-bootstrap",
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+        }),
+    } as never);
+
+    const pinnedAt = DateTime.makeUnsafe("2026-11-26T05:00:00.000Z");
+    const workAt = DateTime.makeUnsafe("2026-11-26T06:00:00.000Z");
+    const workMs = DateTime.toEpochMillis(workAt);
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const leaders = yield* makeLeaderStore();
+        const approvals = new ImApprovals();
+        const leaderA = yield* leaders.ensureDefaultLeader();
+        const leaderB = yield* leaders.createLeader({
+          name: "研发领航员",
+          awarenessScope: { kind: "all_local", projectIds: [] },
+        });
+        yield* leaders.updateLeader(leaderA.id, { pinnedThreadId: ThreadId.make("xtwork-leader-a-pin") });
+        yield* leaders.updateLeader(leaderB.id, { pinnedThreadId: ThreadId.make("xtwork-leader-b-pin") });
+
+        const snapshotThreads = [
+          makeAwarenessThread("xtwork-leader-a-pin", "proj-a", "A Pin", {
+            status: "completed",
+            activityRunStatus: null,
+            latestRunId: RunId.make("run-pin-a"),
+            latestRunCompletedAt: pinnedAt,
+            updatedAt: pinnedAt,
+          }),
+          makeAwarenessThread(`xtwork-leader-${leaderA.id}-reset-old`, "proj-a", "A Reset Old", {
+            status: "completed",
+            activityRunStatus: null,
+            latestRunId: RunId.make("run-reset-a"),
+            latestRunCompletedAt: workAt,
+            updatedAt: workAt,
+          }),
+          makeAwarenessThread("xtwork-work-a-1", "proj-a", "A Work", {
+            status: "completed",
+            activityRunStatus: null,
+            latestRunId: RunId.make("run-work-a"),
+            latestRunCompletedAt: workAt,
+            updatedAt: workAt,
+          }),
+        ];
+
+        const observedFilters: Array<Record<string, unknown> | undefined> = [];
+        const fakeTaskQueue = {
+          listTasks: (filter?: Record<string, unknown>) => {
+            observedFilters.push(filter);
+            return Effect.succeed([
+              {
+                id: "task-a-1",
+                leaderId: leaderA.id,
+                threadId: "xtwork-work-a-1",
+                status: "done",
+              },
+            ]);
+          },
+        };
+
+        const fakeProjection = {
+          getAgentAwarenessSnapshot: () =>
+            Effect.succeed({
+              snapshotSequence: 12,
+              threads: snapshotThreads,
+            }),
+        };
+        const serviceLayer = Layer.succeed(XtworkIm, {
+          leaders,
+          taskQueue: fakeTaskQueue as never,
+          projection: fakeProjection as never,
+          approvals,
+          pendingBindingSyncs: new Map<string, string>(),
+          markReplySucceeded: () => undefined,
+          hasReplySucceeded: () => false,
+          eventsSince: () => [],
+        });
+        const fullLayer = Layer.mergeAll(
+          xtworkImRoute.pipe(Layer.provide(Layer.mergeAll(serviceLayer, testAuthLayer))),
+          testAuthLayer,
+          HttpPlatform.layer.pipe(Layer.provide(NodeServices.layer)),
+          Etag.layerWeak,
+          NodeServices.layer,
+        );
+        const { handler, dispose } = HttpRouter.toWebHandler(fullLayer as never);
+        try {
+          const res = yield* Effect.promise(async () => {
+            const raw = await handler(
+              new Request("http://localhost/api/xtwork/im/leaders", {
+                method: "GET",
+                headers: { Authorization: "Bearer test-token" },
+              }),
+            );
+            return { status: raw.status, json: (await raw.json()) as { leaders: Array<Record<string, unknown>> } };
+          });
+          expect(res.status).toBe(200);
+          const byId = new Map(
+            res.json.leaders.map((item) => [(item.leader as { id: string }).id, item]),
+          );
+          expect(byId.get(leaderA.id)?.latestCompletedKey).toBe(`xtwork-work-a-1:run-work-a:${workMs}`);
+          expect(byId.get(leaderB.id)?.latestCompletedKey).toBeNull();
+          expect(observedFilters.every((filter) => filter?.unbounded === true)).toBe(true);
+        } finally {
+          yield* Effect.promise(() => dispose());
+        }
+      }).pipe(Effect.provide(dbLayer)),
+    );
+  });
 });

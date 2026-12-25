@@ -1,6 +1,7 @@
 import { AlertCircleIcon, XIcon } from "lucide-react";
 import { useLayoutEffect, useRef, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
+import { ComposerFloatNotice } from "./ComposerFloatNotice";
 import type { CompanyInvitationClaimState } from "./useCompanyInvitationClaim";
 import "./xtworkInvitationClaim.css";
 
@@ -179,12 +180,47 @@ export function XtworkInvitationClaimErrorBanner({
 }: XtworkInvitationClaimErrorBannerProps) {
   const isEn = lang === "en";
 
+  if (variant === "composer") {
+    return (
+      <ComposerFloatNotice
+        role="alert"
+        tone="error"
+        data-testid={testId}
+        data-variant={variant}
+        icon={<AlertCircleIcon aria-hidden="true" />}
+        actions={
+          <>
+            <button
+              type="button"
+              className="xt-inv-composer-retry"
+              data-testid="invitation-claim-retry-btn"
+              onClick={onRetry}
+            >
+              {isEn ? "Retry" : "重试"}
+            </button>
+            <button
+              type="button"
+              className="xt-inv-composer-dismiss"
+              data-testid="invitation-claim-dismiss-btn"
+              aria-label={isEn ? "Dismiss" : "关闭提示"}
+              onClick={onDismiss}
+            >
+              <XIcon className="size-3.5" aria-hidden="true" />
+            </button>
+          </>
+        }
+      >
+        {message}
+      </ComposerFloatNotice>
+    );
+  }
+
   return (
     <div
       role="alert"
       data-testid={testId}
       data-variant={variant}
-      className={variant === "onboarding" ? "xt-onb-error-banner" : "xt-inv-composer-error"}
+      className="xt-onb-error-banner"
     >
       <span className="inline-flex min-w-0 flex-1 items-center gap-2">
         <AlertCircleIcon className="size-4 shrink-0" aria-hidden="true" />
@@ -193,7 +229,7 @@ export function XtworkInvitationClaimErrorBanner({
       <span className="inline-flex shrink-0 items-center gap-1.5">
         <button
           type="button"
-          className={variant === "onboarding" ? "xt-onb-btn xt-inv-retry-btn" : "xt-inv-composer-retry"}
+          className="xt-onb-btn xt-inv-retry-btn"
           data-testid="invitation-claim-retry-btn"
           onClick={onRetry}
         >
@@ -201,7 +237,7 @@ export function XtworkInvitationClaimErrorBanner({
         </button>
         <button
           type="button"
-          className={variant === "onboarding" ? "xt-onb-chip-remove" : "xt-inv-composer-dismiss"}
+          className="xt-onb-chip-remove"
           data-testid="invitation-claim-dismiss-btn"
           aria-label={isEn ? "Dismiss" : "关闭提示"}
           onClick={onDismiss}

@@ -42,6 +42,14 @@ Mix 候选维护内存中的连通性和 TTFB 状态。连通性得分占 62.5%�
 
 ![深色模式下的公司 Mix 和工牌详情](screenshots/company-badge-mix-dark.png)
 
+## Windows 命令执行与环境隔离
+
+Windows 打包版通过两条调用链规避新版 Node 直接 `spawn` `.cmd`/`.bat` 触发的 `EINVAL`：
+
+- **Server → Pi CLI**：[runtime/pi/pi.cmd](../runtime/pi/pi.cmd) 采用规范两行 shim（`"%~dp0..\..\node\bin\node.exe" "%~dp0launch.mjs" %*`），`packages/shared/src/shell.ts` 中的 `nodeScriptCmdShim` 与 `resolveSpawnCommand` 在启动 Pi（含总主管、子智能体、状态探测与文本生成）时将其直接解包为 `node.exe` + `launch.mjs`（`shell: false`），不经过 `cmd.exe`，兼容含空格与中文的安装目录和引号参数。
+- **Pi CLI → 命令执行**：[runtime/gateway.ts](../runtime/gateway.ts) 在 Windows 上不再写入 `shellPath: pi-shell.cmd`（已移除 `runtime/pi/pi-shell.cmd`），而是为 `settings.json` 编译 `defaultTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"]`，直接复用 Pi 内置 PowerShell 与只读目录工具（优先 `pwsh.exe`，默认回退系统 `powershell.exe`，不依赖用户预装 Git Bash）；POSIX（macOS/Linux）保持 `shellPath: pi-shell` 并通过 `defaultTools: ["+ls", "+find", "+grep"]` 启用只读目录工具。
+- **凭据脱敏、防 WSL 误派与旧会话兼容**：`packages/provider-pi/src/server/mcpExtensionSource.ts` 在 Windows 下以 `defaultActive: false` 包装 `powershell` 与 `bash` 工具的 `spawnHook`，大小写不敏感地剥离 `XTWORK_MODEL_GATEWAY_TOKEN`、`XTWORK_MODEL_UPSTREAM_KEY_FILE`、`T3_MCP_BEARER_TOKEN`、`T3_MCP_URL` 且保留审批拦截；当探测结果落到 `System32/Sysnative/SysWOW64/WindowsApps` 下的 WSL `bash.exe` 时拒绝误派到 WSL，无原生 Git Bash 环境下恢复仅含 `bash` 的历史会话时自动切换为 `powershell`，已安装 Git Bash 时保留 `bash`。
+
 ## 验证命令
 
 ```sh

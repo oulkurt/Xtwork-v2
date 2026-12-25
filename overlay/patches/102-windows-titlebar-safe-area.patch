@@ -1,0 +1,628 @@
+diff --git a/apps/web/src/appInit.tsx b/apps/web/src/appInit.tsx
+index 05170cdd..d2ab7bd3 100644
+--- a/apps/web/src/appInit.tsx
++++ b/apps/web/src/appInit.tsx
+@@ -268,7 +268,7 @@ export function startAppServices(): AppRouter {
+   const router = getRouter(isElectron ? createHashHistory() : createBrowserHistory());
+ 
+   if (isElectron) {
+-    syncDocumentElectronPlatformClasses(navigator.platform);
++    syncDocumentElectronPlatformClasses();
+     syncDocumentWindowControlsOverlayClass();
+   }
+ 
+diff --git a/apps/web/src/components/AppRouteModal.tsx b/apps/web/src/components/AppRouteModal.tsx
+index 6e96cdc5..91bbdc5a 100644
+--- a/apps/web/src/components/AppRouteModal.tsx
++++ b/apps/web/src/components/AppRouteModal.tsx
+@@ -79,10 +79,11 @@ export function AppRouteModal({
+         <DialogPrimitive.Viewport
+           style={
+             {
+-              "--app-modal-titlebar-height": `max(${nativeTitlebarHeight}px, var(--mygo-titlebar-height, 0px), var(--mygo-titlebar-controls-bottom, 0px))`,
+-              "--app-modal-top-inset": `max(env(safe-area-inset-top), ${nativeTitlebarHeight}px, var(--mygo-titlebar-height, 0px), var(--mygo-titlebar-controls-bottom, 0px))`,
+-              "--app-modal-sm-top": `max(1.5rem, ${nativeTitlebarHeight}px, var(--mygo-titlebar-height, 0px), var(--mygo-titlebar-controls-bottom, 0px))`,
+-              "--app-modal-lg-top": `max(2.5rem, ${nativeTitlebarHeight}px, var(--mygo-titlebar-height, 0px), var(--mygo-titlebar-controls-bottom, 0px))`,
++              "--app-modal-titlebar-height": `max(${nativeTitlebarHeight}px, var(--workspace-native-controls-top, 0px))`,
++              "--app-modal-top-inset":
++                "max(env(safe-area-inset-top), var(--app-modal-titlebar-height))",
++              "--app-modal-sm-top": "max(1.5rem, var(--app-modal-titlebar-height))",
++              "--app-modal-lg-top": "max(2.5rem, var(--app-modal-titlebar-height))",
+             } as CSSProperties
+           }
+           // Electron hit-tests drag regions under the backdrop regardless of z-index; without
+@@ -117,7 +118,7 @@ export function AppRouteModal({
+             {/* The emptied strip still moves the window, as the titlebar it replaces does. */}
+             <div
+               aria-hidden
+-              className="absolute inset-x-0 top-0 hidden h-(--app-modal-titlebar-height) [-webkit-app-region:drag] max-sm:block"
++              className="drag-region absolute inset-x-0 top-0 hidden h-(--app-modal-titlebar-height) [-webkit-app-region:drag] max-sm:block"
+             />
+             {children}
+             <GlobalVoiceInputIndicator />
+diff --git a/apps/web/src/components/AppSidebarLayout.tsx b/apps/web/src/components/AppSidebarLayout.tsx
+index d47f2f4e..8369650c 100644
+--- a/apps/web/src/components/AppSidebarLayout.tsx
++++ b/apps/web/src/components/AppSidebarLayout.tsx
+@@ -30,7 +30,8 @@ import { isTerminalFocused } from "../lib/terminalFocus";
+ import { isModelPickerOpen } from "../modelPickerVisibility";
+ import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
+ import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
+-import { cn, isMacPlatform } from "../lib/utils";
++import { cn } from "../lib/utils";
++import { isMacDesktopPlatform } from "../lib/windowControlsOverlay";
+ import { primaryServerKeybindingsAtom } from "../state/server";
+ import { useEnvironmentIdentificationMode } from "../hooks/useSettings";
+ import {
+@@ -82,7 +83,7 @@ function readViewportWidth(): number {
+ let windowFullscreenSnapshot: boolean | null = null;
+ 
+ function macosDesktopBridge() {
+-  if (!isElectron || !isMacPlatform(navigator.platform)) return null;
++  if (!isElectron || !isMacDesktopPlatform()) return null;
+   return window.desktopBridge ?? null;
+ }
+ 
+@@ -432,7 +433,7 @@ export function AppSidebarLayout({
+   const pathname = useLocation({ select: (location) => location.pathname });
+   const panelAnimationsSuppressed = usePanelNavigationSuppression(pathname);
+   const routePanelAnimationsActive = panelAnimationsActive && !panelAnimationsSuppressed;
+-  const isMacosDesktop = isElectron && isMacPlatform(navigator.platform);
++  const isMacosDesktop = isElectron && isMacDesktopPlatform();
+   const [sidebarWidth, setSidebarWidth] = useState(readInitialThreadSidebarWidth);
+   // A clamped drag may not change width, so viewport changes need a separate subscription.
+   const viewportWidth = useSyncExternalStore(subscribeToViewportWidth, readViewportWidth);
+@@ -474,7 +475,6 @@ export function AppSidebarLayout({
+       >
+         {showSidebar ? (
+           <>
+-            <div aria-hidden="true" className="drag-region" data-xtwork-window-drag-strip="" />
+             <SidebarBrandWidthProbe isElectron={isElectron} onWidthChange={setBrandWidth} />
+             <Sidebar
+               side="left"
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 81f76597..e653bcd8 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -3915,9 +3915,11 @@ export default function ChatView(props: ChatViewProps) {
+     isElectron
+       ? cn(
+           "drag-region flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center",
+-          reserveTitleBarControlInset && !inlineRightPanelOwnsTitleBar
+-            ? "pl-3 sm:pl-5 pr-[calc(0.75rem+var(--mygo-titlebar-inset-right,0px))] sm:pr-[calc(1.25rem+var(--mygo-titlebar-inset-right,0px))] wco:pr-(--workspace-native-controls-inset)"
+-            : "px-3 sm:px-5",
++          reserveTitleBarControlInset &&
++            !inlineRightPanelOwnsTitleBar &&
++            !inlinePluginDockOwnsTitleBar
++            ? "pl-(--workspace-gutter-start) pr-(--workspace-native-controls-inset)"
++            : "pl-(--workspace-gutter-start) pr-(--workspace-gutter-end)",
+         )
+       : "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center pl-(--workspace-gutter-start) pr-(--workspace-gutter-end)",
+     COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
+@@ -3929,7 +3931,7 @@ export default function ChatView(props: ChatViewProps) {
+       data-navigator-header={isNavigatorThread ? "true" : undefined}
+       className={chatHeaderClassName}
+     >
+-      {isElectron && rightPanelControlsAtRoot ? (
++      {isElectron && rightPanelControlsAtRoot && !inlinePluginDockOwnsTitleBar ? (
+         <span
+           aria-hidden
+           data-workspace-titlebar-no-drag=""
+@@ -3956,7 +3958,7 @@ export default function ChatView(props: ChatViewProps) {
+       activeProject={activeProject ?? null}
+       parentThreadLink={headerParentThreadLink}
+       onOpenThread={onOpenRelatedThreadStable}
+-      rightPanelOpen={inlineRightPanelOwnsTitleBar}
++      rightPanelOpen={inlineRightPanelOwnsTitleBar || inlinePluginDockOwnsTitleBar}
+       onNewThreadInProject={handleNewThreadInActiveProjectStable}
+       {...(activeDraftLogicalProjectKey
+         ? { onOpenProjectSettings: handleOpenDraftProjectSettingsStable }
+@@ -3995,7 +3997,7 @@ export default function ChatView(props: ChatViewProps) {
+             key={`${activeThread.environmentId}:${activeThread.id}`}
+             threadId={activeThread.id}
+             environmentId={activeThread.environmentId}
+-            rightPanelOpen={inlineRightPanelOwnsTitleBar}
++            rightPanelOpen={inlineRightPanelOwnsTitleBar || inlinePluginDockOwnsTitleBar}
+             renderHeader={renderChatHeaderShell}
+             fallbackHeader={chatHeaderNode}
+           />
+diff --git a/apps/web/src/components/DiffPanelShell.tsx b/apps/web/src/components/DiffPanelShell.tsx
+index 456f7051..8718b59b 100644
+--- a/apps/web/src/components/DiffPanelShell.tsx
++++ b/apps/web/src/components/DiffPanelShell.tsx
+@@ -13,7 +13,7 @@ function getDiffPanelHeaderRowClassName(mode: DiffPanelMode) {
+     "flex items-center justify-between gap-2",
+     mode === "embedded" ? "px-2" : "px-4",
+     shouldUseDragRegion
+-      ? "drag-region h-[var(--workspace-topbar-height)] border-b border-border wco:pr-(--workspace-native-controls-inset)"
++      ? "drag-region h-[var(--workspace-topbar-height)] border-b border-border pr-(--workspace-native-controls-inset)"
+       : "flex h-10 min-h-10 shrink-0 items-center border-b border-border/60 bg-background in-data-[preview-panel-mode=inline]:mb-3 in-data-[preview-panel-mode=inline]:h-7 in-data-[preview-panel-mode=inline]:min-h-7 in-data-[preview-panel-mode=inline]:border-b-transparent",
+   );
+ }
+diff --git a/apps/web/src/components/RightPanelSheet.tsx b/apps/web/src/components/RightPanelSheet.tsx
+index 5efe1863..d83f78b1 100644
+--- a/apps/web/src/components/RightPanelSheet.tsx
++++ b/apps/web/src/components/RightPanelSheet.tsx
+@@ -1,5 +1,5 @@
+ import { T } from "gt-react";
+-import { type CSSProperties, type ReactNode } from "react";
++import { type ReactNode } from "react";
+ 
+ import { Sheet, SheetHeader, SheetPopup, SheetTitle } from "./ui/sheet";
+ 
+@@ -23,13 +23,7 @@ export function RightPanelSheet(props: {
+         side="right"
+         showCloseButton={false}
+         keepMounted
+-        style={
+-          {
+-            "--right-panel-sheet-top":
+-              "max(var(--mygo-titlebar-height, 0px), var(--mygo-titlebar-controls-bottom, 0px))",
+-          } as CSSProperties
+-        }
+-        className="w-[min(42vw,28rem)] min-w-80 max-w-[28rem] max-[760px]:w-[min(88vw,24rem)] max-[760px]:min-w-0 mt-(--right-panel-sheet-top) h-[calc(100%-var(--right-panel-sheet-top))] max-h-[calc(100%-var(--right-panel-sheet-top))] wco:mt-(--workspace-topbar-height) wco:h-[calc(100%-var(--workspace-topbar-height))] wco:max-h-[calc(100%-var(--workspace-topbar-height))]"
++        className="w-[min(42vw,28rem)] min-w-80 max-w-[28rem] max-[760px]:w-[min(88vw,24rem)] max-[760px]:min-w-0 mt-(--workspace-native-controls-top) h-[calc(100%-var(--workspace-native-controls-top))] max-h-[calc(100%-var(--workspace-native-controls-top))]"
+       >
+         <SheetHeader className="sr-only">
+           <SheetTitle>
+diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/components/RightPanelTabs.tsx
+index 41ac4a24..0970f444 100644
+--- a/apps/web/src/components/RightPanelTabs.tsx
++++ b/apps/web/src/components/RightPanelTabs.tsx
+@@ -1508,13 +1508,12 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
+           "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center gap-1 pl-2",
+           props.mode === "inline" && !props.layoutControls
+             ? ownsDesktopTitleBar
+-              ? "pr-[calc(7rem+var(--mygo-titlebar-inset-right,0px))]"
++              ? "pr-[calc(7rem+var(--workspace-native-controls-right))]"
+               : "pr-28"
+             : ownsDesktopTitleBar
+-              ? "pr-[calc(0.75rem+var(--mygo-titlebar-inset-right,0px))]"
++              ? "pr-[calc(0.75rem+var(--workspace-native-controls-right))]"
+               : "pr-3",
+           ownsDesktopTitleBar && "drag-region",
+-          ownsDesktopTitleBar && "wco:pr-(--workspace-native-controls-inset)",
+           props.mode === "inline" && props.maximized && COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
+         )}
+         data-right-panel-tabbar
+@@ -1720,9 +1719,6 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
+           </div>
+         ) : null}
+         {props.layoutControls}
+-        {ownsDesktopTitleBar && !props.layoutControls ? (
+-          <span aria-hidden className="hidden w-24 shrink-0 wco:block" />
+-        ) : null}
+         {ownsDesktopTitleBar ? (
+           <span
+             aria-hidden
+diff --git a/apps/web/src/components/WorkspacePageHeader.tsx b/apps/web/src/components/WorkspacePageHeader.tsx
+index 9c4f455f..b9877ca8 100644
+--- a/apps/web/src/components/WorkspacePageHeader.tsx
++++ b/apps/web/src/components/WorkspacePageHeader.tsx
+@@ -15,9 +15,9 @@ export function WorkspacePageHeader({
+   return (
+     <header
+       className={cn(
+-        "flex h-[var(--workspace-topbar-height)]! min-h-[var(--workspace-topbar-height)]! max-h-[var(--workspace-topbar-height)]! shrink-0 items-center gap-3 pl-(--workspace-gutter-start) pr-(--workspace-gutter-end) [[data-panel-animations=true]_&]:motion-safe:transition-[padding-left,padding-right] [[data-panel-animations=true]_&]:motion-safe:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:motion-safe:ease-out",
++        "flex h-[var(--workspace-topbar-height)]! min-h-[var(--workspace-topbar-height)]! max-h-[var(--workspace-topbar-height)]! shrink-0 items-center gap-3 pl-(--workspace-gutter-start) [[data-panel-animations=true]_&]:motion-safe:transition-[padding-left,padding-right] [[data-panel-animations=true]_&]:motion-safe:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:motion-safe:ease-out",
+         electron && "drag-region",
+-        reserveNativeControls && "wco:pr-(--workspace-native-controls-inset)",
++        reserveNativeControls ? "pr-(--workspace-native-controls-inset)" : "pr-(--workspace-gutter-end)",
+         COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
+         className,
+       )}
+diff --git a/apps/web/src/components/ui/command.tsx b/apps/web/src/components/ui/command.tsx
+index 13ca9953..70b58084 100644
+--- a/apps/web/src/components/ui/command.tsx
++++ b/apps/web/src/components/ui/command.tsx
+@@ -40,7 +40,7 @@ function CommandDialogViewport({ className, ...props }: CommandDialogPrimitive.V
+   // Short desktop windows would put the search field under the native window controls.
+   const nativeTitlebarHeight = useNativeTitlebarHeight();
+   const titlebarStyle = {
+-    "--command-titlebar-height": `${nativeTitlebarHeight}px`,
++    "--command-titlebar-height": `max(${nativeTitlebarHeight}px, var(--workspace-native-controls-top, 0px))`,
+   } as React.CSSProperties;
+   return (
+     <CommandDialogPrimitive.Viewport
+diff --git a/apps/web/src/components/ui/dialog.tsx b/apps/web/src/components/ui/dialog.tsx
+index f0b4171b..cb13840c 100644
+--- a/apps/web/src/components/ui/dialog.tsx
++++ b/apps/web/src/components/ui/dialog.tsx
+@@ -98,7 +98,7 @@ function DialogViewport({ className, ...props }: DialogPrimitive.Viewport.Props)
+     <DialogPrimitive.Viewport
+       // Electron drag regions ignore z-index, so without no-drag a click over a header drag strip never reaches the page.
+       className={cn(
+-        "fixed inset-0 z-50 grid grid-rows-[1fr_auto_1fr] justify-items-center p-4 [-webkit-app-region:no-drag]",
++        "fixed inset-0 z-50 grid grid-rows-[1fr_auto_1fr] justify-items-center p-4 pt-[max(--spacing(4),var(--workspace-native-controls-top,0px))] [-webkit-app-region:no-drag]",
+         className,
+       )}
+       data-slot="dialog-viewport"
+@@ -160,7 +160,8 @@ function DialogPopup({
+       <DialogBackdrop className={variant === "media" ? "z-[60]" : undefined} variant={variant} />
+       <DialogViewport
+         className={cn(
+-          bottomStickOnMobile && "max-sm:grid-rows-[1fr_auto] max-sm:p-0 max-sm:pt-12",
++          bottomStickOnMobile &&
++            "max-sm:grid-rows-[1fr_auto] max-sm:p-0 max-sm:pt-[max(--spacing(12),var(--workspace-native-controls-top,0px))]",
+           variant === "media" &&
+             "z-[60] grid-rows-1 place-items-center px-4 max-[8rem]:px-0 pb-6 pt-[calc(var(--media-dialog-titlebar-height,0px)+1.5rem)] [-webkit-app-region:no-drag]",
+           variant === "media" &&
+@@ -169,7 +170,9 @@ function DialogPopup({
+         )}
+         style={
+           variant === "media"
+-            ? ({ "--media-dialog-titlebar-height": `${nativeTitlebarHeight}px` } as CSSProperties)
++            ? ({
++                "--media-dialog-titlebar-height": `max(${nativeTitlebarHeight}px, var(--workspace-native-controls-top, 0px))`,
++              } as CSSProperties)
+             : undefined
+         }
+       >
+diff --git a/apps/web/src/index.css b/apps/web/src/index.css
+index 4bf43a7b..a3c9c381 100644
+--- a/apps/web/src/index.css
++++ b/apps/web/src/index.css
+@@ -148,20 +148,27 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
+   --glass-opacity: 80%;
+   --glass-saturation: 1.14;
+   --desktop-window-right-resize-inset: 0px;
+-  --xtwork-window-topbar-height: 52px;
++  --xtwork-window-topbar-height: max(52px, var(--mygo-titlebar-height, 0px));
+   --workspace-topbar-height: var(--xtwork-window-topbar-height);
+   --workspace-controls-top: 0px;
+-  --xtwork-window-controls-left: max(
+-    calc(env(safe-area-inset-left) + 0.75rem),
+-    calc(var(--mygo-titlebar-inset-left, 0px) + 0.75rem)
++  --workspace-native-controls-top: max(
++    var(--mygo-titlebar-height, 0px),
++    var(--mygo-titlebar-controls-bottom, 0px)
++  );
++  --workspace-native-controls-left: var(--mygo-titlebar-inset-left, 0px);
++  --workspace-native-controls-right: var(--mygo-titlebar-inset-right, 0px);
++  --xtwork-window-controls-left: calc(
++    max(env(safe-area-inset-left), var(--workspace-native-controls-left)) + 0.75rem
+   );
+   --workspace-controls-left: var(--xtwork-window-controls-left);
+-  --xtwork-window-controls-right: max(
+-    calc(env(safe-area-inset-right) + 0.75rem),
+-    calc(var(--mygo-titlebar-inset-right, 0px) + 0.75rem)
++  --xtwork-window-controls-right: calc(
++    max(env(safe-area-inset-right), var(--workspace-native-controls-right)) + 0.75rem
+   );
+   --workspace-controls-right: var(--xtwork-window-controls-right);
+-  --workspace-native-controls-inset: 0px;
++  --workspace-native-controls-inset: calc(
++    var(--workspace-gutter) +
++      max(env(safe-area-inset-right), var(--workspace-native-controls-right))
++  );
+   --workspace-titlebar-control-size: 1.75rem;
+   --workspace-titlebar-control-gap: 0.75rem;
+   --workspace-titlebar-scroll-fade-height: 1.5rem;
+@@ -189,22 +196,34 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
+   }
+ }
+ 
++html.electron-windows {
++  --desktop-window-right-resize-inset: 0px;
++  --workspace-native-controls-top: max(
++    var(--mygo-titlebar-height, 52px),
++    var(--mygo-titlebar-controls-bottom, 52px)
++  );
++  --workspace-native-controls-right: var(--mygo-titlebar-inset-right, 138px);
++}
++
++html.wco,
+ .wco {
+   --native-titlebar-height: env(titlebar-area-height, 0px);
+   --xtwork-window-topbar-height: max(40px, env(titlebar-area-height, 52px));
+   --workspace-topbar-height: var(--xtwork-window-topbar-height);
+   --workspace-controls-top: env(titlebar-area-y, 0px);
+-  --xtwork-window-controls-left: max(
+-    calc(env(titlebar-area-x, 0px) + 0.75rem),
+-    calc(var(--mygo-titlebar-inset-left, 0px) + 0.75rem)
++  --workspace-native-controls-top: max(
++    calc(env(titlebar-area-y, 0px) + env(titlebar-area-height, 0px)),
++    var(--mygo-titlebar-height, 0px),
++    var(--mygo-titlebar-controls-bottom, 0px)
+   );
+-  --workspace-controls-left: var(--xtwork-window-controls-left);
+-  --xtwork-window-controls-right: max(
+-    calc(100vw - env(titlebar-area-width, 100vw) - env(titlebar-area-x, 0px) + 0.75rem),
+-    calc(var(--mygo-titlebar-inset-right, 0px) + 0.75rem)
++  --workspace-native-controls-left: max(
++    env(titlebar-area-x, 0px),
++    var(--mygo-titlebar-inset-left, 0px)
++  );
++  --workspace-native-controls-right: max(
++    calc(100vw - env(titlebar-area-width, 100vw) - env(titlebar-area-x, 0px)),
++    var(--mygo-titlebar-inset-right, 0px)
+   );
+-  --workspace-controls-right: var(--xtwork-window-controls-right);
+-  --workspace-native-controls-inset: var(--xtwork-window-controls-right);
+ }
+ 
+ /* The font tokens are declared outside the inline theme so utilities reference
+@@ -1424,10 +1443,6 @@ html[data-xtwork-surface-frame] [data-slot="composer-shell"] {
+   }
+ }
+ 
+-[data-xtwork-window-drag-strip] {
+-  display: none;
+-}
+-
+ @media (min-width: 48rem) {
+   html[data-xtwork-surface-frame] {
+     --xtwork-pane-inset: 0px;
+@@ -1876,10 +1891,6 @@ body {
+   padding-right: var(--desktop-window-right-resize-inset);
+ }
+ 
+-.electron-windows {
+-  --desktop-window-right-resize-inset: 6px;
+-}
+-
+ /* App-chrome grain. Baked into each surface's own background (behind
+    content) rather than a fixed overlay on top: a full-viewport overlay
+    forces the compositor to re-blend every frame any animation produces,
+diff --git a/apps/web/src/lib/windowControlsOverlay.ts b/apps/web/src/lib/windowControlsOverlay.ts
+index 9b2e90e6..ae52cdcb 100644
+--- a/apps/web/src/lib/windowControlsOverlay.ts
++++ b/apps/web/src/lib/windowControlsOverlay.ts
+@@ -7,8 +7,7 @@ import { isMacPlatform, isWindowsPlatform } from "./utils";
+ const WCO_CLASS_NAME = "wco";
+ const ELECTRON_CLASS_NAME = "electron";
+ const ELECTRON_WINDOWS_CLASS_NAME = "electron-windows";
+-// macOS has no overlay API; traffic lights stay inside this topbar at every zoom level.
+-const MACOS_TITLEBAR_HEIGHT = 52;
++const DESKTOP_DEFAULT_TITLEBAR_HEIGHT = 52;
+ 
+ interface WindowControlsOverlayLike {
+   readonly visible: boolean;
+@@ -21,6 +20,17 @@ interface NavigatorWithWindowControlsOverlay extends Navigator {
+   readonly windowControlsOverlay?: WindowControlsOverlayLike;
+ }
+ 
++interface MyGoEventHost {
++  readonly on?: (
++    event: string,
++    listener: (...args: ReadonlyArray<unknown>) => void,
++  ) => (() => void) | void;
++}
++
++interface WindowWithMyGo extends Window {
++  readonly mygo?: MyGoEventHost;
++}
++
+ function getWindowControlsOverlay(): WindowControlsOverlayLike | null {
+   if (typeof navigator === "undefined") {
+     return null;
+@@ -29,21 +39,138 @@ function getWindowControlsOverlay(): WindowControlsOverlayLike | null {
+   return (navigator as NavigatorWithWindowControlsOverlay).windowControlsOverlay ?? null;
+ }
+ 
+-/** Height of the native caption strip drawn over the page, or 0 when the window has none. */
++export function getDesktopPlatform(): string {
++  const bridgePlatform =
++    typeof window !== "undefined" ? window.desktopBridge?.getClientPlatform?.() : undefined;
++  if (typeof bridgePlatform === "string" && bridgePlatform.trim().length > 0) {
++    return bridgePlatform;
++  }
++  return typeof navigator === "undefined" ? "" : navigator.platform;
++}
++
++export function isMacDesktopPlatform(platform = getDesktopPlatform()): boolean {
++  return isMacPlatform(platform) || /^darwin$/i.test(platform);
++}
++
++export function isWindowsDesktopPlatform(platform = getDesktopPlatform()): boolean {
++  return isWindowsPlatform(platform);
++}
++
++function readRootCssPx(property: string): number | null {
++  if (typeof document === "undefined" || typeof getComputedStyle !== "function") {
++    return null;
++  }
++  const raw = getComputedStyle(document.documentElement).getPropertyValue(property).trim();
++  if (!raw) {
++    return null;
++  }
++  const parsed = Number.parseFloat(raw);
++  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
++}
++
++function getMyGoTitlebarHeight(): number | null {
++  const height = readRootCssPx("--mygo-titlebar-height");
++  const bottom = readRootCssPx("--mygo-titlebar-controls-bottom");
++  if (height === null && bottom === null) {
++    return null;
++  }
++  return Math.max(height ?? 0, bottom ?? 0);
++}
++
++function isDesktopWindowFullscreen(): boolean {
++  return (
++    typeof window !== "undefined" && window.desktopBridge?.getWindowFullscreenState?.() === true
++  );
++}
++
++export function getNativeTitlebarHeight(): number {
++  const overlay = getWindowControlsOverlay();
++  const overlayBottom = overlay?.visible ? overlay.getTitlebarAreaRect().bottom : 0;
++  const macMinHeight =
++    isElectron && isMacDesktopPlatform() && !isDesktopWindowFullscreen()
++      ? DESKTOP_DEFAULT_TITLEBAR_HEIGHT
++      : 0;
++  const mygoHeight = getMyGoTitlebarHeight();
++  if (mygoHeight !== null) {
++    return Math.max(overlayBottom, mygoHeight, macMinHeight);
++  }
++  if (overlayBottom > 0) {
++    return Math.max(overlayBottom, macMinHeight);
++  }
++  if (
++    isElectron &&
++    !isDesktopWindowFullscreen() &&
++    (isMacDesktopPlatform() ||
++      isWindowsDesktopPlatform() ||
++      (typeof document !== "undefined" &&
++        document.documentElement.classList.contains(ELECTRON_WINDOWS_CLASS_NAME)))
++  ) {
++    return DESKTOP_DEFAULT_TITLEBAR_HEIGHT;
++  }
++  return 0;
++}
++
+ export function windowControlsOverlayHeight(): number {
+   const overlay = getWindowControlsOverlay();
+-  return overlay?.visible ? overlay.getTitlebarAreaRect().height : 0;
++  if (overlay?.visible) {
++    return overlay.getTitlebarAreaRect().height;
++  }
++  const mygoHeight = getMyGoTitlebarHeight();
++  if (mygoHeight !== null) {
++    return mygoHeight;
++  }
++  if (
++    isElectron &&
++    !isDesktopWindowFullscreen() &&
++    (isWindowsDesktopPlatform() ||
++      (typeof document !== "undefined" &&
++        document.documentElement.classList.contains(ELECTRON_WINDOWS_CLASS_NAME)))
++  ) {
++    return DESKTOP_DEFAULT_TITLEBAR_HEIGHT;
++  }
++  return 0;
+ }
+ 
+ export function onWindowControlsOverlayGeometryChange(listener: () => void): () => void {
++  const disposers: Array<() => void> = [];
+   const overlay = getWindowControlsOverlay();
+-  if (!overlay) {
+-    return () => {};
++  if (overlay) {
++    overlay.addEventListener("geometrychange", listener);
++    disposers.push(() => {
++      overlay.removeEventListener("geometrychange", listener);
++    });
++  }
++  if (typeof window !== "undefined") {
++    const mygo = (window as WindowWithMyGo).mygo;
++    const offMygo = mygo?.on?.("mygo:title-bar", () => {
++      listener();
++    });
++    if (typeof offMygo === "function") {
++      disposers.push(offMygo);
++    }
++    const offFullscreen = window.desktopBridge?.onWindowFullscreenStateChange?.(() => {
++      listener();
++    });
++    if (typeof offFullscreen === "function") {
++      disposers.push(offFullscreen);
++    }
++  }
++  if (typeof document !== "undefined" && typeof MutationObserver !== "undefined") {
++    const observer = new MutationObserver(() => {
++      listener();
++    });
++    observer.observe(document.documentElement, {
++      attributes: true,
++      attributeFilter: ["style", "class"],
++    });
++    disposers.push(() => {
++      observer.disconnect();
++    });
+   }
+-
+-  overlay.addEventListener("geometrychange", listener);
+   return () => {
+-    overlay.removeEventListener("geometrychange", listener);
++    for (const dispose of disposers) {
++      dispose();
++    }
+   };
+ }
+ 
+@@ -58,23 +185,21 @@ export function syncDocumentWindowControlsOverlayClass(): () => void {
+   };
+ 
+   update();
+-  return onWindowControlsOverlayGeometryChange(update);
+-}
+-
+-function subscribeTitlebarArea(listener: () => void): () => void {
+-  const overlay = getWindowControlsOverlay();
+-  overlay?.addEventListener("geometrychange", listener);
+-  return () => overlay?.removeEventListener("geometrychange", listener);
+-}
+-
+-function getNativeTitlebarHeight(): number {
+-  if (isElectron && isMacPlatform(navigator.platform)) return MACOS_TITLEBAR_HEIGHT;
+-  const overlay = getWindowControlsOverlay();
+-  return overlay?.visible ? overlay.getTitlebarAreaRect().bottom : 0;
++  if (!overlay) {
++    return () => {};
++  }
++  overlay.addEventListener("geometrychange", update);
++  return () => {
++    overlay.removeEventListener("geometrychange", update);
++  };
+ }
+ 
+ export function useNativeTitlebarHeight(): number {
+-  return useSyncExternalStore(subscribeTitlebarArea, getNativeTitlebarHeight, () => 0);
++  return useSyncExternalStore(
++    onWindowControlsOverlayGeometryChange,
++    getNativeTitlebarHeight,
++    () => 0,
++  );
+ }
+ 
+ function getElectronPlatformClassNames(
+@@ -82,12 +207,12 @@ function getElectronPlatformClassNames(
+ ):
+   | readonly [typeof ELECTRON_CLASS_NAME]
+   | readonly [typeof ELECTRON_CLASS_NAME, typeof ELECTRON_WINDOWS_CLASS_NAME] {
+-  return isWindowsPlatform(platform)
++  return isWindowsDesktopPlatform(platform)
+     ? [ELECTRON_CLASS_NAME, ELECTRON_WINDOWS_CLASS_NAME]
+     : [ELECTRON_CLASS_NAME];
+ }
+ 
+-export function syncDocumentElectronPlatformClasses(platform: string): () => void {
++export function syncDocumentElectronPlatformClasses(platform = getDesktopPlatform()): () => void {
+   if (typeof document === "undefined") {
+     return () => {};
+   }
+diff --git a/apps/web/src/themePalette.browser.test.ts b/apps/web/src/themePalette.browser.test.ts
+index 08ba547d..578e5905 100644
+--- a/apps/web/src/themePalette.browser.test.ts
++++ b/apps/web/src/themePalette.browser.test.ts
+@@ -116,11 +116,6 @@ describe("standard painted theme colors", () => {
+       "calc(var(--workspace-controls-left) + var(--workspace-titlebar-control-size) + var(--workspace-titlebar-control-gap))",
+     );
+ 
+-    const dragStrip = document.createElement("div");
+-    dragStrip.setAttribute("aria-hidden", "true");
+-    dragStrip.className = "drag-region";
+-    dragStrip.dataset.xtworkWindowDragStrip = "";
+-
+     const sidebarGroup = document.createElement("div");
+     sidebarGroup.className = "group peer hidden md:block";
+     sidebarGroup.dataset.slot = "sidebar";
+@@ -189,7 +184,7 @@ describe("standard painted theme colors", () => {
+ 
+     chatWrapper.append(header, rightPanelHeader, nestedCard, composerShell, fixedControls);
+     inset.append(chatWrapper);
+-    wrapper.append(dragStrip, sidebarGroup, inset);
++    wrapper.append(sidebarGroup, inset);
+     document.body.append(wrapper);
+ 
+     const setCollapsed = (collapsed: boolean) => {
+@@ -201,7 +196,6 @@ describe("standard painted theme colors", () => {
+ 
+     return {
+       wrapper,
+-      dragStrip,
+       sidebarGroup,
+       sidebar,
+       sidebarTopbar,

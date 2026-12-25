@@ -168,6 +168,7 @@
 - `LeaderSidebarSlot.tsx` & `LeaderSupervisoryBar.tsx`：
   - 总主管始终置顶（index 0）并展示“总主管 / Chief”徽标；当领航员列表加载完成且为空时保留清晰的领航员区块与“创建总主管”入口按钮，点击即可打开首位创建表单。
   - 非总主管活跃领航员支持“设为总主管”（`PATCH /leaders/primary`），领航员创建表单与行内/设置面板均支持配置 `defaultProjectId`（`PATCH /leaders/:id`）；当尚未存在领航员时侧栏新建表单走幂等 `POST /leaders/primary` 并在重放字段差异时自动 `PATCH` 补齐。
+  - 领航员完成流光与感叹号贴纸提醒（`navigatorAvatarModel.ts` + `leaderDirectoryStore.ts` + `LeaderSidebarSlot.tsx` + `XtworkLeaderAwareness.ts`）：统一覆盖「领航员自身专属对话完成」与「领航员下属工作会话完成」两条成功完成路径，并通过服务端 `excludeThreadIds` 与前端归属过滤保证多个 `all_local` 领航员之间严格隔离；未查看时在卡片圆角边缘沿用一束淡色流光绕行 2 圈后安静停止并保留浅色描边 + 头像旁真实手绘 `exclamation-mark` 贴纸（同步加入 `curatedStickers.mjs` 41 枚贴纸池，不影响用户既有选择），直到用户打开对应领航员/工作线程或 `lastVisitedAt` 覆盖后消除；前台正在查看对应对话时仅给 1 圈短暂轻扫反馈后自动收口，后台选中不误清、连续新完成不吞事件，首屏旧数据/重渲染/重连/失败/取消不假报，保留状态点、忙碌、失败与审批优先提示，并完整适配 `prefers-reduced-motion` 与 `forced-colors`。
 - `leaderSidebarWorkThreads.tsx` + `Sidebar.tsx` + `SidebarThreadRow.tsx` + `hooks/useThreadActionMenu.ts`：
   - 派发工作线程仅在所属项目或“无项目”下出现一次，不重复出现在领航员区；徽标与折叠逻辑均严格限定于本机主环境。
   - 侧栏行渲染柔和的派发来源图标及悬停提示（展示派发总主管与执行领航员名称、只读标识）。

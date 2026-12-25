@@ -470,6 +470,18 @@ export async function scopedPath(root: string, input: string): Promise<string> {
   return canonicalTarget;
 }
 
+function hasUnsafePattern(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  return (
+    value.includes("\0") ||
+    value.includes("..") ||
+    value.startsWith("/") ||
+    value.startsWith("\\") ||
+    value.startsWith("~") ||
+    /^[a-zA-Z]:/.test(value)
+  );
+}
+
 export async function nativeNeedsApproval(context: TurnExecutionContext, name: string, args: unknown) {
   if (!protectedExecution(context)) return false;
   if (name === "bash") return true;
@@ -478,8 +490,8 @@ export async function nativeNeedsApproval(context: TurnExecutionContext, name: s
   if (!root || !isRecord(args)) return true;
   const path = args.path ?? (["grep", "find", "ls"].includes(name) ? "." : undefined);
   if (typeof path !== "string" || path.startsWith("~") || path.startsWith("@") || path.includes("\0")) return true;
-  const glob = ["grep", "find"].includes(name) && typeof args.glob === "string" ? args.glob : undefined;
-  if (glob !== undefined && (glob.includes("..") || glob.startsWith("/") || glob.startsWith("~"))) return true;
+  if (["grep", "find"].includes(name) && hasUnsafePattern(args.glob)) return true;
+  if (name === "find" && hasUnsafePattern(args.pattern)) return true;
   try {
     await scopedPath(root, path);
     return false;

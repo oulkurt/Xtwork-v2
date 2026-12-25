@@ -968,7 +968,7 @@ function validateMacosAttestationPayload(attestation, brand, expectedDmgSha256) 
 }
 
 export function parseWindowsAuthenticodeResult(rawOutput) {
-  const trimmed = String(rawOutput ?? "").trim();
+  const trimmed = String(rawOutput ?? "").replace(/^\uFEFF/, "").trim();
   if (!trimmed) {
     return {
       status: "Unknown",
@@ -1007,29 +1007,46 @@ export function parseWindowsAuthenticodeResult(rawOutput) {
   };
 }
 
-function defaultWindowsAuthenticodeProbe(filePath) {
-  const script = [
+function buildWindowsAuthenticodeProbeScript() {
+  const fields = [
+    "Status = [string]$sig.Status",
+    "StatusMessage = [string]$sig.StatusMessage",
+    "SignerSubject = $signerSubject",
+    "SignerIssuer = $signerIssuer",
+    "SignerThumbprint = $signerThumbprint",
+    "HasTimestamp = [bool]($null -ne $timestamper)",
+    "TimestamperSubject = $timestamperSubject",
+    "IsOSBinary = [bool]$sig.IsOSBinary",
+    "FileVersion = [string]$vi.FileVersion",
+    "ProductVersion = [string]$vi.ProductVersion",
+    "ProductName = [string]$vi.ProductName",
+  ];
+  return [
     "$ErrorActionPreference = 'Stop'",
+    "$utf8 = [System.Text.UTF8Encoding]::new($false)",
     "$p = $env:XTWORK_INSPECT_FILE",
-    "$sig = Get-AuthenticodeSignature -FilePath $p",
+    "$sig = Get-AuthenticodeSignature -LiteralPath $p",
     "$vi = (Get-Item -LiteralPath $p).VersionInfo",
-    "$obj = [ordered]@{",
-    "  Status = [string]$sig.Status",
-    "  StatusMessage = [string]$sig.StatusMessage",
-    "  SignerSubject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { $null }",
-    "  SignerIssuer = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Issuer } else { $null }",
-    "  SignerThumbprint = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Thumbprint } else { $null }",
-    "  HasTimestamp = [bool]($null -ne $sig.TimeStamperCertificate)",
-    "  TimestamperSubject = if ($sig.TimeStamperCertificate) { [string]$sig.TimeStamperCertificate.Subject } else { $null }",
-    "  IsOSBinary = [bool]$sig.IsOSBinary",
-    "  FileVersion = [string]$vi.FileVersion",
-    "  ProductVersion = [string]$vi.ProductVersion",
-    "  ProductName = [string]$vi.ProductName",
-    "}",
-    "$obj | ConvertTo-Json -Compress",
+    "$signer = $sig.SignerCertificate",
+    "$timestamper = $sig.TimeStamperCertificate",
+    "$signerSubject = if ($signer) { [string]$signer.Subject } else { $null }",
+    "$signerIssuer = if ($signer) { [string]$signer.Issuer } else { $null }",
+    "$signerThumbprint = if ($signer) { [string]$signer.Thumbprint } else { $null }",
+    "$timestamperSubject = if ($timestamper) { [string]$timestamper.Subject } else { $null }",
+    `$obj = [ordered]@{ ${fields.join("; ")} }`,
+    "$json = [string](ConvertTo-Json -InputObject $obj -Compress)",
+    "$bytes = $utf8.GetBytes($json)",
+    "$stdout = [Console]::OpenStandardOutput()",
+    "$stdout.Write($bytes, 0, $bytes.Length)",
+    "$stdout.Flush()",
   ].join("; ");
+}
+
+function defaultWindowsAuthenticodeProbe(filePath) {
+  const script = buildWindowsAuthenticodeProbeScript();
   const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
     encoding: "utf8",
+    windowsHide: true,
     env: { ...process.env, XTWORK_INSPECT_FILE: filePath },
   });
   if (res.error || res.status !== 0) {

@@ -9,6 +9,7 @@ import {
   userInputDraftKey,
 } from "@t3tools/client-runtime/state/thread-requests";
 import { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
+import { useState } from "react";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
@@ -37,7 +38,14 @@ import type { ModelChannelsStateView } from "../settings/XtworkModelChannelsSett
 import { ToastProvider } from "../ui/toast";
 import { resetModelChannelsStoreForTests } from "../xtwork/modelChannelsStore";
 import { XtworkOnboardingScreen } from "../onboarding/XtworkOnboardingScreen";
-import { XtworkCompanyBadge } from "./XtworkCompanyBadge";
+import { CompanyBadgeControl, XtworkCompanyBadge } from "./XtworkCompanyBadge";
+import {
+  COMPOSER_FLOAT_NOTICE_RESIZE_EVENT,
+  ComposerFloatLane,
+  ComposerFloatNotice,
+  measureComposerFloatNoticeClearance,
+} from "./ComposerFloatNotice";
+import { XtworkLegacyContinuationBar } from "./XtworkLegacyContinuationBar";
 import {
   companyChannel,
   companyModelGranted,
@@ -823,4 +831,305 @@ it("suppresses click after Escape under 4px movement, keeps clear snapped gaps a
   pointer(card, "pointerup", cAfter.left + cAfter.width / 2, cAfter.top + cAfter.height / 2, 50);
   card.dispatchEvent(new MouseEvent("click", { detail: 1, bubbles: true, cancelable: true }));
   await expect.poll(() => loginCalls).toBe(1);
+});
+
+it("floats signed-in badge and legacy notice above composer without shifting messages, handles outside click/Esc/focus return, and fits narrow viewports", async () => {
+  await page.viewport(1280, 820);
+  stubBadgeBridge();
+
+  const signedInState = makeBadgeState({
+    channels: [
+      {
+        id: "xiaotong-work-team",
+        name: "Team",
+        provider: "company-team",
+        baseUrl: "",
+        enabled: true,
+        hasCredentials: true,
+        isTeamChannel: true,
+        mixEnabled: true,
+        immutableFields: [],
+        createdAt: 0,
+        updatedAt: 0,
+        models: [{ id: "mix", name: "Mix", enabled: true }],
+      },
+    ],
+    companyAuth: {
+      phase: "signed-in",
+      revision: 3,
+      member: { subject: "u1", userId: 1, name: "Test", username: "test" },
+    },
+    defaultModelSlug: "xiaotong-work-team/mix",
+    enabledModelCount: 1,
+    zeroChannelState: false,
+  });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/channels/state")) return jsonResponse(signedInState);
+      return jsonResponse({});
+    }),
+  );
+
+  function FloatingComposerHarness() {
+    const [badgeOpen, setBadgeOpen] = useState(false);
+    const [freshArmed, setFreshArmed] = useState(false);
+    return (
+      <ToastProvider>
+        <div
+          data-chat-canvas=""
+          style={{ position: "relative", height: 680, width: "100%", display: "flex", flexDirection: "column" }}
+        >
+          <div
+            data-testid="mock-timeline"
+            style={{ flex: 1, overflowY: "auto", padding: "16px 24px 160px" }}
+          >
+            {Array.from({ length: 16 }, (_, idx) => (
+              <p
+                key={idx}
+                data-testid={idx === 14 ? "anchor-message" : undefined}
+                style={{ margin: "0 0 18px", lineHeight: 1.5 }}
+              >
+                History message line {idx + 1}
+              </p>
+            ))}
+          </div>
+          <div
+            data-chat-composer-overlay="true"
+            style={{ position: "absolute", left: 0, right: 0, bottom: 0, padding: "0 12px 12px" }}
+          >
+            <form
+              data-chat-composer-form="true"
+              className="relative mx-auto w-full"
+              style={{ maxWidth: 736 }}
+            >
+              <ComposerFloatLane>
+                {badgeOpen ? (
+                  <XtworkCompanyBadge
+                    catalog={[]}
+                    threadId="t-float"
+                    modelName="Mix"
+                    canSelect={false}
+                    onClose={() => setBadgeOpen(false)}
+                  />
+                ) : null}
+                <XtworkLegacyContinuationBar
+                  policy={{ status: "loaded", scope: "full" }}
+                  readiness={{
+                    ready: false,
+                    kind: "no-channel",
+                    action: "connect",
+                    activeSourceLabel: null,
+                    shortReason: null,
+                    detailMessage: null,
+                  }}
+                  freshSessionAvailable={true}
+                  freshSessionArmed={freshArmed}
+                  badgeOpen={badgeOpen}
+                  canOpenBadge={true}
+                  syncingCompany={false}
+                  onStartFreshTopic={() => setFreshArmed(true)}
+                  onCancelFreshTopic={() => setFreshArmed(false)}
+                  onOpenBadge={() => setBadgeOpen(true)}
+                />
+              </ComposerFloatLane>
+              <div
+                data-chat-composer-main-surface="true"
+                style={{
+                  border: "1px solid var(--border)",
+                  borderRadius: 16,
+                  padding: 12,
+                  background: "var(--card)",
+                }}
+              >
+                <textarea
+                  data-testid="composer-editor"
+                  defaultValue="draft"
+                  style={{ width: "100%", height: 56 }}
+                />
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                  <CompanyBadgeControl
+                    threadId="t-float"
+                    connect={false}
+                    open={badgeOpen}
+                    onOpen={() => setBadgeOpen((v) => !v)}
+                  />
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      </ToastProvider>
+    );
+  }
+
+  await using _screen = await render(<FloatingComposerHarness />, { router: "/" });
+
+  const timeline = page.getByTestId("mock-timeline").element() as HTMLElement;
+  timeline.scrollTop = 180;
+  const anchorMsg = page.getByTestId("anchor-message").element() as HTMLElement;
+  const mainSurface = document.querySelector<HTMLElement>('[data-chat-composer-main-surface="true"]')!;
+  const overlay = document.querySelector<HTMLElement>('[data-chat-composer-overlay="true"]')!;
+  const legacyBar = page.getByTestId("xtwork-legacy-continuation-bar").element() as HTMLElement;
+  const legacyRow = legacyBar.querySelector<HTMLElement>(".xt-composer-float-row")!;
+
+  await expect
+    .poll(() => mainSurface.getBoundingClientRect().top - legacyBar.getBoundingClientRect().bottom)
+    .toBeGreaterThanOrEqual(8);
+
+  const surfaceBefore = mainSurface.getBoundingClientRect();
+  const msgBefore = anchorMsg.getBoundingClientRect();
+  const scrollBefore = timeline.scrollTop;
+  const overlayHeightBefore = overlay.getBoundingClientRect().height;
+  const rowStyle = getComputedStyle(legacyRow);
+
+  expect(Number.parseFloat(rowStyle.paddingTop)).toBeGreaterThanOrEqual(8);
+  expect(Number.parseFloat(rowStyle.paddingBottom)).toBeGreaterThanOrEqual(8);
+  expect(Number.parseFloat(rowStyle.paddingLeft)).toBeGreaterThanOrEqual(10);
+  expect(Number.parseFloat(rowStyle.paddingRight)).toBeGreaterThanOrEqual(10);
+
+  const miniBtn = document.querySelector<HTMLButtonElement>(".xt-badge-mini")!;
+  miniBtn.focus();
+  await userEvent.click(miniBtn);
+  const tray = document.querySelector<HTMLElement>(".xt-badge-tray")!;
+  expect(tray).not.toBeNull();
+
+  await expect
+    .poll(() => mainSurface.getBoundingClientRect().top - tray.getBoundingClientRect().bottom)
+    .toBeGreaterThanOrEqual(8);
+
+  const surfaceOpen = mainSurface.getBoundingClientRect();
+  const msgOpen = anchorMsg.getBoundingClientRect();
+
+  expect(Math.abs(surfaceOpen.top - surfaceBefore.top)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(surfaceOpen.height - surfaceBefore.height)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(overlay.getBoundingClientRect().height - overlayHeightBefore)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(msgOpen.top - msgBefore.top)).toBeLessThanOrEqual(0.5);
+  expect(timeline.scrollTop).toBe(scrollBefore);
+
+  await userEvent.keyboard("{Escape}");
+  await expect.poll(() => document.querySelector(".xt-badge-tray")).toBeNull();
+  await expect.poll(() => document.activeElement).toBe(miniBtn);
+
+  await userEvent.click(miniBtn);
+  await expect.poll(() => document.querySelector(".xt-badge-tray")).not.toBeNull();
+  await userEvent.click(miniBtn);
+  await expect.poll(() => document.querySelector(".xt-badge-tray")).toBeNull();
+
+  await userEvent.click(miniBtn);
+  await expect.poll(() => document.querySelector(".xt-badge-tray")).not.toBeNull();
+  const editor = page.getByTestId("composer-editor").element() as HTMLTextAreaElement;
+  await userEvent.click(editor);
+  await expect.poll(() => document.querySelector(".xt-badge-tray")).toBeNull();
+  expect(document.activeElement).toBe(editor);
+
+  await page.viewport(360, 640);
+  await new Promise((r) => setTimeout(r, 60));
+  const narrowBar = page.getByTestId("xtwork-legacy-continuation-bar").element() as HTMLElement;
+  const narrowRect = narrowBar.getBoundingClientRect();
+  const narrowSurface = mainSurface.getBoundingClientRect();
+  expect(narrowRect.left).toBeGreaterThanOrEqual(8);
+  expect(narrowRect.right).toBeLessThanOrEqual(352);
+  expect(narrowSurface.top - narrowRect.bottom).toBeGreaterThanOrEqual(8);
+  await page.getByTestId("legacy-start-fresh-topic-btn").click();
+  await expect.element(page.getByTestId("xtwork-legacy-continuation-bar")).toHaveAttribute(
+    "data-legacy-state",
+    "fresh-topic",
+  );
+});
+
+it("measures notice-only clearance excluding badge and keeps hero notices above bottom toolbar", async () => {
+  await page.viewport(1280, 820);
+  stubBadgeBridge();
+
+  const resizeEvents: number[] = [];
+
+  function ReviewHarness() {
+    const [showBadge, setShowBadge] = useState(false);
+    const [showNotice, setShowNotice] = useState(true);
+    return (
+      <ToastProvider>
+        <div
+          data-testid="review-overlay"
+          style={{ position: "relative", height: 760, display: "flex", alignItems: "center", justifyContent: "center" }}
+        >
+          <div
+            data-chat-composer-stack="true"
+            style={{ position: "relative", width: 640 }}
+          >
+            <div className="absolute inset-x-0 bottom-full" data-testid="hero-headline">
+              <div style={{ height: 48 }}>Hero Headline</div>
+            </div>
+            <form
+              data-chat-composer-form="true"
+              className="relative mx-auto w-full"
+            >
+              <ComposerFloatLane>
+                {showBadge ? (
+                  <div className="xt-badge-dock">
+                    <div className="xt-badge-tray" style={{ height: 140 }}>
+                      Badge Overlay
+                    </div>
+                  </div>
+                ) : null}
+                {showNotice ? (
+                  <ComposerFloatNotice data-testid="persistent-float-notice">
+                    Persistent readiness notice
+                  </ComposerFloatNotice>
+                ) : null}
+              </ComposerFloatLane>
+              <div
+                data-chat-composer-main-surface="true"
+                style={{ height: 88, border: "1px solid var(--border)", padding: 12 }}
+              >
+                <textarea data-testid="review-editor" defaultValue="hello" />
+                <button type="button" data-testid="toggle-badge" onClick={() => setShowBadge((v) => !v)}>
+                  Toggle Badge
+                </button>
+                <button type="button" data-testid="toggle-notice" onClick={() => setShowNotice((v) => !v)}>
+                  Toggle Notice
+                </button>
+              </div>
+            </form>
+            <div
+              data-testid="below-form-toolbar"
+              style={{ height: 36, display: "flex", alignItems: "center" }}
+            >
+              Context and Runtime Toolbar
+            </div>
+          </div>
+        </div>
+      </ToastProvider>
+    );
+  }
+
+  await using _screen = await render(<ReviewHarness />, { router: "/" });
+  const overlay = page.getByTestId("review-overlay").element() as HTMLElement;
+  const onResize = () => {
+    resizeEvents.push(measureComposerFloatNoticeClearance(overlay));
+  };
+  overlay.addEventListener(COMPOSER_FLOAT_NOTICE_RESIZE_EVENT, onResize);
+
+  const notice = page.getByTestId("persistent-float-notice").element() as HTMLElement;
+  const form = overlay.querySelector<HTMLElement>('form[data-chat-composer-form="true"]')!;
+  const toolbar = page.getByTestId("below-form-toolbar").element() as HTMLElement;
+
+  await expect.poll(() => measureComposerFloatNoticeClearance(overlay)).toBeGreaterThan(20);
+  const clearanceWithoutBadge = measureComposerFloatNoticeClearance(overlay);
+  expect(notice.getBoundingClientRect().bottom).toBeLessThanOrEqual(form.getBoundingClientRect().top);
+  expect(toolbar.getBoundingClientRect().top).toBeGreaterThanOrEqual(form.getBoundingClientRect().bottom - 1);
+
+  await userEvent.click(page.getByTestId("toggle-badge"));
+  await expect.poll(() => document.querySelector(".xt-badge-dock")).not.toBeNull();
+  expect(measureComposerFloatNoticeClearance(overlay)).toBe(clearanceWithoutBadge);
+
+  await userEvent.click(page.getByTestId("toggle-badge"));
+  await expect.poll(() => document.querySelector(".xt-badge-dock")).toBeNull();
+
+  await userEvent.click(page.getByTestId("toggle-notice"));
+  await expect.poll(() => measureComposerFloatNoticeClearance(overlay)).toBe(0);
+  expect(resizeEvents.length).toBeGreaterThan(0);
+  overlay.removeEventListener(COMPOSER_FLOAT_NOTICE_RESIZE_EVENT, onResize);
 });

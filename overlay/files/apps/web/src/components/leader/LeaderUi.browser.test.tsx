@@ -1,6 +1,7 @@
 import "~/index.css";
+import { useState } from "react";
 import { afterEach, expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 import { presentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import {
@@ -15,8 +16,14 @@ import * as DateTime from "effect/DateTime";
 import { render } from "../../../test/render";
 import { ToastProvider } from "../ui/toast";
 import { AppRouteModal, AppRouteModalClose } from "../AppRouteModal";
+import { LeaderReplyQuoteBar } from "./LeaderReplyQuoteBar";
 import { LeaderSidebarSlot } from "./LeaderSidebarSlot";
-import { readLeaderDirectorySnapshot } from "./leaderDirectoryStore";
+import { clearReplyQuote, setReplyQuote } from "./leaderWorkCardsStore";
+import {
+  readLeaderDirectorySnapshot,
+  resetLeaderDirectorySnapshotForTests,
+  upsertWorkThreadMeta,
+} from "./leaderDirectoryStore";
 import { LeaderSupervisoryBar } from "./LeaderSupervisoryBar";
 import { NavigatorBotAvatar } from "./NavigatorBotAvatar";
 import { NAVIGATOR_NICKNAMES_ZH, WINKFOLD_PACKS, getWinkfoldPackAvatars } from "./navigatorAvatarModel";
@@ -93,6 +100,7 @@ vi.mock("../../state/entities", async (importOriginal) => {
 
 afterEach(() => {
   mockThreadShells = [];
+  resetLeaderDirectorySnapshotForTests();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -1783,4 +1791,340 @@ it("guards unsaved config edits on panel switch/Escape, never renders legacy ins
   await expect
     .element(page.getByLabelText("公开角色介绍（ROLE.md）"))
     .toHaveValue(sampleOverview.leader.role);
+});
+
+it("shows marquee sweep, resting outline, and exclamation-mark sticker for unseen pinned and subordinate completions with strict two-leader isolation", async () => {
+  stubDesktopBridge();
+  const leaderA: LeaderListItem = {
+    ...sampleLeaderItem,
+    leader: {
+      ...sampleLeaderItem.leader,
+      id: "leader-alpha",
+      name: "阿尔法",
+      pinnedThreadId: "xtwork-leader-alpha-1",
+    },
+    needsYouCount: 1,
+    runningCount: 0,
+    pendingApprovalCount: 1,
+    pausedPendingCount: 0,
+  };
+  const leaderB: LeaderListItem = {
+    ...secondLeaderItem,
+    leader: {
+      ...secondLeaderItem.leader,
+      id: "leader-beta",
+      name: "贝塔",
+      pinnedThreadId: "xtwork-leader-beta-1",
+    },
+    needsYouCount: 0,
+    runningCount: 0,
+    pendingApprovalCount: 0,
+    pausedPendingCount: 0,
+  };
+
+  const opened: Array<{ envId: string; threadId: string }> = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const path = url.replace(/^.*\/api\/xtwork\/im\//, "").split("?")[0] ?? "";
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (path === "leaders") return json({ leaders: [leaderA, leaderB] });
+      if (path === "leaders/primary") return json({ primaryLeaderId: "leader-alpha", onboardingRequired: false });
+      if (path === "tasks") return json({ tasks: [] });
+      if (path === "leaders/leader-alpha/open-thread") return json({ threadId: "xtwork-leader-alpha-1" });
+      if (path === "leaders/leader-beta/open-thread") return json({ threadId: "xtwork-leader-beta-1" });
+      return json({});
+    }),
+  );
+
+  mockThreadShells = [
+    makeRealThreadShell("xtwork-leader-alpha-1", {
+      status: "running",
+      activityRunStatus: "running",
+      latestRunId: RunId.make("run-a1"),
+      activeRunId: RunId.make("run-a1"),
+    }),
+    makeRealThreadShell("xtwork-leader-beta-1", {
+      status: "completed",
+      activityRunStatus: null,
+      latestRunId: RunId.make("run-b0"),
+      activeRunId: null,
+      latestRunCompletedAt: DateTime.makeUnsafe("2026-11-26T00:00:00.000Z"),
+    }),
+  ];
+
+  await page.viewport(1280, 900);
+  const renderSlot = () => (
+    <LeaderSidebarSlot onOpenThread={(envId, threadId) => opened.push({ envId, threadId })} />
+  );
+  await using screen = await render(renderSlot(), { router: "/" });
+
+  await expect.element(page.getByTestId("leader-slot-leader-alpha")).toBeVisible();
+  await expect.element(page.getByTestId("leader-slot-leader-beta")).toBeVisible();
+  expect(page.getByTestId("leader-slot-leader-alpha").element().getAttribute("data-completion-phase")).toBe("none");
+  expect(page.getByTestId("leader-slot-leader-beta").element().getAttribute("data-completion-phase")).toBe("none");
+  expect(page.getByTestId("leader-completion-sticker-leader-beta").query()).toBeNull();
+
+  mockThreadShells = [
+    makeRealThreadShell("xtwork-leader-alpha-1", {
+      status: "completed",
+      activityRunStatus: null,
+      latestRunId: RunId.make("run-a1"),
+      activeRunId: null,
+      latestRunStopRequested: false,
+      latestRunCompletedAt: DateTime.makeUnsafe("2026-11-26T01:00:00.000Z"),
+    }),
+    mockThreadShells[1]!,
+  ];
+  await screen.rerender(renderSlot());
+
+  await vi.waitFor(() => {
+    const slotA = page.getByTestId("leader-slot-leader-alpha").element();
+    expect(slotA.getAttribute("data-completion-phase")).toBe("sweeping");
+    expect(slotA.getAttribute("data-completion-mode")).toBe("unseen");
+    expect(slotA.getAttribute("data-completion-sweep-nonce")).toBe("1");
+    expect(page.getByTestId("leader-completion-marquee-leader-alpha").query()).not.toBeNull();
+    expect(page.getByTestId("leader-completion-outline-leader-alpha").query()).not.toBeNull();
+    const sticker = page.getByTestId("leader-completion-sticker-leader-alpha").element();
+    expect(sticker.getAttribute("data-sticker-id")).toBe("exclamation-mark");
+    expect(sticker.querySelector("svg")).not.toBeNull();
+    expect(page.getByTestId("leader-needs-you-badge-leader-alpha").element().textContent).toBe("1");
+    expect(page.getByTestId("leader-slot-leader-beta").element().getAttribute("data-completion-phase")).toBe("none");
+    expect(page.getByTestId("leader-completion-sticker-leader-beta").query()).toBeNull();
+  });
+
+  mockThreadShells = [
+    makeRealThreadShell("xtwork-leader-alpha-1", {
+      status: "completed",
+      activityRunStatus: null,
+      latestRunId: RunId.make("run-a2"),
+      activeRunId: null,
+      latestRunStopRequested: false,
+      latestRunCompletedAt: DateTime.makeUnsafe("2026-11-26T01:05:00.000Z"),
+    }),
+    mockThreadShells[1]!,
+  ];
+  await screen.rerender(renderSlot());
+  await vi.waitFor(() => {
+    expect(page.getByTestId("leader-slot-leader-alpha").element().getAttribute("data-completion-sweep-nonce")).toBe("2");
+  });
+
+  await page.getByTestId("leader-slot-leader-beta").click();
+  await vi.waitFor(() => {
+    expect(opened.some((entry) => entry.threadId === "xtwork-leader-beta-1")).toBe(true);
+  });
+  expect(page.getByTestId("leader-completion-sticker-leader-alpha").query()).not.toBeNull();
+
+  await page.getByTestId("leader-slot-leader-alpha").click();
+  await vi.waitFor(() => {
+    expect(page.getByTestId("leader-slot-leader-alpha").element().getAttribute("data-completion-phase")).toBe("none");
+    expect(page.getByTestId("leader-completion-sticker-leader-alpha").query()).toBeNull();
+    expect(page.getByTestId("leader-completion-outline-leader-alpha").query()).toBeNull();
+  });
+
+  upsertWorkThreadMeta({
+    taskId: "task-sub-1",
+    threadId: "xtwork-work-sub-1",
+    title: "子任务",
+    assigneeLeaderId: "leader-beta",
+    assigneeName: "贝塔",
+    originLeaderId: "leader-alpha",
+    originThreadId: "xtwork-leader-alpha-1",
+    projectId: null,
+    status: "in_progress",
+    workspaceMode: "write",
+    waitingReason: null,
+    outcomeKind: null,
+    revision: 1,
+  });
+  mockThreadShells = [
+    ...mockThreadShells,
+    makeRealThreadShell("xtwork-work-sub-1", {
+      status: "running",
+      activityRunStatus: "running",
+      latestRunId: RunId.make("run-sub-1"),
+      activeRunId: RunId.make("run-sub-1"),
+    }),
+  ];
+  await screen.rerender(renderSlot());
+  await vi.waitFor(() => {
+    expect(page.getByTestId("leader-slot-leader-beta").element().getAttribute("data-completion-phase")).toBe("none");
+  });
+
+  mockThreadShells = [
+    mockThreadShells[0]!,
+    mockThreadShells[1]!,
+    makeRealThreadShell("xtwork-work-sub-1", {
+      status: "completed",
+      activityRunStatus: null,
+      latestRunId: RunId.make("run-sub-1"),
+      activeRunId: null,
+      latestRunStopRequested: false,
+      latestRunCompletedAt: DateTime.makeUnsafe("2026-11-26T02:00:00.000Z"),
+    }),
+  ];
+  await screen.rerender(renderSlot());
+  await vi.waitFor(() => {
+    expect(page.getByTestId("leader-slot-leader-beta").element().getAttribute("data-completion-phase")).toBe("sweeping");
+    expect(page.getByTestId("leader-completion-sticker-leader-beta").query()).not.toBeNull();
+    expect(page.getByTestId("leader-slot-leader-alpha").element().getAttribute("data-completion-phase")).toBe("none");
+    expect(page.getByTestId("leader-completion-sticker-leader-alpha").query()).toBeNull();
+  });
+});
+
+it("plays a brief foreground marquee sweep without leaving outline or sticker when already viewing the leader thread", async () => {
+  stubDesktopBridge();
+  const leaderA: LeaderListItem = {
+    ...secondLeaderItem,
+    leader: {
+      ...secondLeaderItem.leader,
+      id: "leader-fg",
+      name: "前台领航员",
+      pinnedThreadId: "xtwork-leader-fg-1",
+    },
+    needsYouCount: 0,
+    runningCount: 0,
+    pendingApprovalCount: 0,
+    pausedPendingCount: 0,
+  };
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const path = url.replace(/^.*\/api\/xtwork\/im\//, "").split("?")[0] ?? "";
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (path === "leaders") return json({ leaders: [leaderA] });
+      if (path === "leaders/primary") return json({ primaryLeaderId: "leader-fg", onboardingRequired: false });
+      if (path === "tasks") return json({ tasks: [] });
+      return json({});
+    }),
+  );
+
+  mockThreadShells = [
+    makeRealThreadShell("xtwork-leader-fg-1", {
+      status: "running",
+      activityRunStatus: "running",
+      latestRunId: RunId.make("run-fg-1"),
+      activeRunId: RunId.make("run-fg-1"),
+    }),
+  ];
+
+  await page.viewport(1280, 900);
+  await using screen = await render(<LeaderSidebarSlot />, { router: "/local/xtwork-leader-fg-1" });
+  await expect.element(page.getByTestId("leader-slot-leader-fg")).toBeVisible();
+
+  mockThreadShells = [
+    makeRealThreadShell("xtwork-leader-fg-1", {
+      status: "completed",
+      activityRunStatus: null,
+      latestRunId: RunId.make("run-fg-1"),
+      activeRunId: null,
+      latestRunStopRequested: false,
+      latestRunCompletedAt: DateTime.makeUnsafe("2026-11-26T03:00:00.000Z"),
+    }),
+  ];
+  await screen.rerender(<LeaderSidebarSlot />);
+
+  await vi.waitFor(() => {
+    const slot = page.getByTestId("leader-slot-leader-fg").element();
+    expect(slot.getAttribute("data-completion-phase")).toBe("sweeping");
+    expect(slot.getAttribute("data-completion-mode")).toBe("foreground");
+    expect(page.getByTestId("leader-completion-marquee-leader-fg").query()).not.toBeNull();
+    expect(page.getByTestId("leader-completion-outline-leader-fg").query()).toBeNull();
+    expect(page.getByTestId("leader-completion-sticker-leader-fg").query()).toBeNull();
+  });
+
+  await vi.waitFor(
+    () => {
+      const slot = page.getByTestId("leader-slot-leader-fg").element();
+      expect(slot.getAttribute("data-completion-phase")).toBe("none");
+      expect(page.getByTestId("leader-completion-marquee-leader-fg").query()).toBeNull();
+    },
+    { timeout: 2500 },
+  );
+});
+
+it("scopes LeaderReplyQuoteBar Escape handling to composer form focus when no overlay or menu is open", async () => {
+  const prevBridge = window.desktopBridge;
+  window.desktopBridge = {} as NonNullable<Window["desktopBridge"]>;
+  const envId = EnvironmentId.make("local");
+  const threadId = ThreadId.make("thread-reply-esc-scope");
+  setReplyQuote({
+    environmentId: envId,
+    originThreadId: threadId,
+    taskId: "task-esc-1",
+    threadId: "work-esc-1",
+    title: "Esc Scoping",
+    assigneeName: "小瞳",
+  });
+
+  function ReplyQuoteEscHarness() {
+    const [showBadge, setShowBadge] = useState(true);
+    const [showMenu, setShowMenu] = useState(false);
+    return (
+      <div>
+        <button type="button" data-testid="outside-btn">
+          Outside
+        </button>
+        <form
+          data-chat-composer-form="true"
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && showMenu) {
+              event.preventDefault();
+              setShowMenu(false);
+            }
+          }}
+        >
+          {showBadge ? <div className="xt-badge-dock">Badge</div> : null}
+          <LeaderReplyQuoteBar environmentId={envId} activeThreadId={threadId} />
+          <textarea data-testid="quote-editor" defaultValue="reply" />
+          <button type="button" data-testid="hide-badge" onClick={() => setShowBadge(false)}>
+            Hide Badge
+          </button>
+          <button type="button" data-testid="open-menu" onClick={() => setShowMenu(true)}>
+            Open Menu
+          </button>
+          {showMenu ? <div role="menu" data-testid="mock-menu">Menu</div> : null}
+        </form>
+      </div>
+    );
+  }
+
+  try {
+    await using _screen = await render(<ReplyQuoteEscHarness />, { router: "/" });
+    await expect.element(page.getByTestId("leader-reply-quote-bar")).toBeVisible();
+
+    const editor = page.getByTestId("quote-editor").element() as HTMLTextAreaElement;
+    editor.focus();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByTestId("leader-reply-quote-bar")).toBeVisible();
+
+    await userEvent.click(page.getByTestId("hide-badge"));
+    await userEvent.click(page.getByTestId("open-menu"));
+    await expect.element(page.getByTestId("mock-menu")).toBeVisible();
+    editor.focus();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByTestId("leader-reply-quote-bar")).toBeVisible();
+    await expect.poll(() => document.querySelector('[data-testid="mock-menu"]')).toBeNull();
+
+    const outside = page.getByTestId("outside-btn").element() as HTMLButtonElement;
+    outside.focus();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(page.getByTestId("leader-reply-quote-bar")).toBeVisible();
+
+    editor.focus();
+    await userEvent.keyboard("{Escape}");
+    await expect.poll(() => document.querySelector('[data-testid="leader-reply-quote-bar"]')).toBeNull();
+  } finally {
+    clearReplyQuote(envId, threadId);
+    if (prevBridge === undefined) {
+      delete window.desktopBridge;
+    } else {
+      window.desktopBridge = prevBridge;
+    }
+  }
 });

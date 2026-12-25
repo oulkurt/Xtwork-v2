@@ -35,10 +35,24 @@ describe("XtworkImSecurity", () => {
 
   it("requires approval for protected native tools", async () => {
     const root = await mkdtemp(join(tmpdir(), "xtwork-im-security-"));
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(join(root, "sub"));
     await writeFile(join(root, "note.txt"), "ok");
     const scoped = { ...imContext, isolatedWorkspaceRoot: root };
     await expect(nativeNeedsApproval(scoped, "read", { path: "note.txt" })).resolves.toBe(false);
+    await expect(nativeNeedsApproval(scoped, "ls", {})).resolves.toBe(false);
+    await expect(nativeNeedsApproval(scoped, "ls", { path: "sub" })).resolves.toBe(false);
+    await expect(nativeNeedsApproval(scoped, "find", { pattern: "*.txt", path: "sub" })).resolves.toBe(false);
+    await expect(nativeNeedsApproval(scoped, "grep", { pattern: "ok", glob: "*.txt" })).resolves.toBe(false);
     await expect(nativeNeedsApproval(scoped, "read", { path: "../private.txt" })).resolves.toBe(true);
+    await expect(nativeNeedsApproval(scoped, "ls", { path: ".." })).resolves.toBe(true);
+    await expect(nativeNeedsApproval(scoped, "ls", { path: "/etc" })).resolves.toBe(true);
+    await expect(nativeNeedsApproval(scoped, "ls", { path: "~" })).resolves.toBe(true);
+    await expect(nativeNeedsApproval(scoped, "ls", { path: "@note.txt" })).resolves.toBe(true);
+    await expect(nativeNeedsApproval(scoped, "find", { pattern: "../**/*.txt" })).resolves.toBe(true);
+    await expect(nativeNeedsApproval(scoped, "find", { pattern: "/etc/*" })).resolves.toBe(true);
+    await expect(nativeNeedsApproval(scoped, "find", { pattern: "..\\*" })).resolves.toBe(true);
+    await expect(nativeNeedsApproval(scoped, "find", { pattern: "C:\\Windows\\*" })).resolves.toBe(true);
     await expect(nativeNeedsApproval(scoped, "bash", { command: "pwd" })).resolves.toBe(true);
   });
 

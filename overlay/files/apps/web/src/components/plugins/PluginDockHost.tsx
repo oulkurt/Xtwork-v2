@@ -194,7 +194,7 @@ export function PluginDockHost({
         className={cn(
           "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center gap-1 border-b border-border/70 pl-2",
           ownsDesktopTitleBar
-            ? "drag-region pr-[calc(0.5rem+var(--mygo-titlebar-inset-right,0px))] wco:pr-(--workspace-native-controls-inset)"
+            ? "drag-region pr-[calc(0.75rem+var(--workspace-native-controls-right))]"
             : "pr-2",
         )}
       >

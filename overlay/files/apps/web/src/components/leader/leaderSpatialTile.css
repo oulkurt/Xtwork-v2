@@ -595,25 +595,12 @@
   }
 }
 
-.xtwork-quote-bar {
-  transition:
-    opacity 150ms var(--xtwork-ease-out),
-    transform 150ms var(--xtwork-ease-out),
-    border-color 150ms ease,
-    background-color 150ms ease;
-  @starting-style {
-    opacity: 0;
-    transform: translateY(4px);
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .xtwork-spatial-spin {
     animation: none;
   }
 
-  .xtwork-spatial-card,
-  .xtwork-quote-bar {
+  .xtwork-spatial-card {
     transition:
       opacity 120ms ease,
       background-color 120ms ease,

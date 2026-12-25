@@ -1956,6 +1956,7 @@ export interface StartBundledPiOptions {
   readonly devFallback?: boolean;
   /** Skip executable permission checks on `binaryPath` / `pi-shell` (for unit tests). */
   readonly skipBinaryAccessCheck?: boolean;
+  readonly platform?: NodeJS.Platform;
   /** Optional lifecycle hook invoked right before atomically committing a Pi config file (for tests). */
   readonly onBeforeCommitFile?: (file: "settings.json" | "models.json") => void | Promise<void>;
 }
@@ -1973,6 +1974,23 @@ function shouldEnableDevFallback(
   );
 }
 
+const READ_ONLY_DIR_TOOLS = ["ls", "find", "grep"] as const;
+const WINDOWS_DEFAULT_TOOLS = ["read", "powershell", "edit", "write", ...READ_ONLY_DIR_TOOLS] as const;
+const POSIX_DEFAULT_TOOL_MODIFIERS = READ_ONLY_DIR_TOOLS.map((tool) => `+${tool}`);
+
+export function resolveBundledPiShellConfig(
+  piDir: string,
+  platform: NodeJS.Platform = process.platform,
+): { shellPath: string; defaultTools: string[] } | { defaultTools: string[] } {
+  if (platform === "win32") {
+    return { defaultTools: [...WINDOWS_DEFAULT_TOOLS] };
+  }
+  return {
+    shellPath: join(piDir, "pi-shell"),
+    defaultTools: [...POSIX_DEFAULT_TOOL_MODIFIERS],
+  };
+}
+
 export async function startBundledPi(
   binaryPath: string,
   dataDir: string,
@@ -1980,9 +1998,13 @@ export async function startBundledPi(
   options: StartBundledPiOptions = {},
 ) {
   const launcher = resolve(binaryPath);
-  const shellPath = join(dirname(launcher), process.platform === "win32" ? "pi-shell.cmd" : "pi-shell");
+  const shellConfig = resolveBundledPiShellConfig(dirname(launcher), options.platform ?? process.platform);
   if (!options.skipBinaryAccessCheck) {
-    await Promise.all([access(launcher, constants.X_OK), access(shellPath, constants.X_OK)]);
+    const executableChecks = [access(launcher, constants.X_OK)];
+    if ("shellPath" in shellConfig) {
+      executableChecks.push(access(shellConfig.shellPath, constants.X_OK));
+    }
+    await Promise.all(executableChecks);
   }
 
   const agentDir = join(dataDir, "runtime", "pi");
@@ -2079,7 +2101,7 @@ export async function startBundledPi(
   const buildPiSettingsJson = (defaultSlug: string | null) => {
     const parsedDefault = defaultSlug ? parseModelSlug(defaultSlug) : null;
     return {
-      shellPath,
+      ...shellConfig,
       // Deterministic HTTP/SSE transport ensures Codex & all channels route reliably via the local loopback proxy.
       transport: "sse",
       ...(parsedDefault

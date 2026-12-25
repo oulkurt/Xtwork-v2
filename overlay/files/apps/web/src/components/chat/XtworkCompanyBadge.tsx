@@ -21,6 +21,7 @@ import { emitModelChannelsChanged } from "../xtwork/modelChannelsStore";
 import { ComposerControl } from "./ComposerControl";
 import { companyChannel, firstCompanyModel, hasCompanyAccess } from "./companyBadge";
 import { attachBadgeMotion } from "./companyBadgeMotion";
+import "./composerFloatLayer.css";
 import "./companyBadge.css";
 
 function BadgePortrait({
@@ -172,6 +173,7 @@ export function XtworkCompanyBadge(props: {
   const navigate = useNavigate();
   const tray = useRef<HTMLDivElement>(null);
   const primary = useRef<HTMLButtonElement>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
   const request = useRef<AbortController | null>(null);
   const ownedLogin = useRef<number | undefined>(undefined);
   const verifyInFlight = useRef(false);
@@ -182,16 +184,30 @@ export function XtworkCompanyBadge(props: {
   const [busy, setBusy] = useState(true);
   const [success, setSuccess] = useState(false);
   const [dropSensing, setDropSensing] = useState(false);
+  const [compactLevel, setCompactLevel] = useState<"sm" | "xs" | undefined>(undefined);
   const phase = state?.companyAuth.phase;
   const waiting = phase === "waiting" || phase === "connecting";
   const signedIn = phase === "signed-in";
   const team = state && companyChannel(state);
   const titleId = useId();
 
-  const close = useStableCallback(() => {
-    if (tray.current?.contains(document.activeElement)) {
-      tray.current.closest("form")?.querySelector<HTMLElement>('[data-testid="composer-editor"]')
-        ?.focus({ preventScroll: true });
+  const close = useStableCallback((options?: { readonly restoreFocus?: boolean }) => {
+    if (
+      !props.standalone &&
+      options?.restoreFocus !== false &&
+      (tray.current?.contains(document.activeElement) || document.activeElement === document.body)
+    ) {
+      const editor = tray.current
+        ?.closest("form")
+        ?.querySelector<HTMLElement>('[data-testid="composer-editor"]');
+      const opener = openerRef.current;
+      const canFocusOpener =
+        !completed.current &&
+        opener !== null &&
+        opener.isConnected &&
+        !opener.hasAttribute("disabled") &&
+        opener.getAttribute("aria-disabled") !== "true";
+      (canFocusOpener ? opener : editor)?.focus({ preventScroll: true });
     }
     if (completed.current) props.onCompleted?.();
     props.onClose();
@@ -361,6 +377,11 @@ export function XtworkCompanyBadge(props: {
   useLayoutEffect(refreshDetails, [refreshDetails, props.catalog]);
 
   useLayoutEffect(() => {
+    if (!props.standalone) {
+      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      openerRef.current =
+        active && active !== document.body && !tray.current?.contains(active) ? active : null;
+    }
     primary.current?.focus({ preventScroll: true });
     const onKeyDown = (event: KeyboardEvent) => {
       if (props.standalone) return;
@@ -371,7 +392,16 @@ export function XtworkCompanyBadge(props: {
       event.stopPropagation();
       close();
     };
+    const onPointerDown = (event: PointerEvent) => {
+      if (props.standalone || !event.isPrimary || event.button > 0) return;
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (tray.current?.contains(target)) return;
+      if (target instanceof Element && target.closest(".xt-badge-mini")) return;
+      close({ restoreFocus: false });
+    };
     window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("pointerdown", onPointerDown, true);
     return () => {
       verifyInFlight.current = false;
       request.current?.abort();
@@ -380,8 +410,31 @@ export function XtworkCompanyBadge(props: {
         toastManager.add({ type: "error", title: cause.message });
       });
       window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("pointerdown", onPointerDown, true);
     };
   }, [close, props.standalone]);
+  useLayoutEffect(() => {
+    if (props.standalone) return;
+    const form = tray.current?.closest("form");
+    if (!form) return;
+    const measureSpace = () => {
+      const container =
+        form.closest<HTMLElement>("[data-chat-canvas]") ??
+        form.closest<HTMLElement>('[data-workspace-area="conversation"]');
+      const topBound = container ? container.getBoundingClientRect().top : 0;
+      const available = form.getBoundingClientRect().top - topBound - 16;
+      const next = available < 186 ? "xs" : available < 228 ? "sm" : undefined;
+      setCompactLevel((prev) => (prev === next ? prev : next));
+    };
+    measureSpace();
+    window.addEventListener("resize", measureSpace);
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(measureSpace) : null;
+    observer?.observe(form);
+    return () => {
+      window.removeEventListener("resize", measureSpace);
+      observer?.disconnect();
+    };
+  }, [props.standalone]);
   useLayoutEffect(() => {
     if (success && !tray.current?.getAnimations().length) close();
   }, [success, close]);
@@ -433,7 +486,6 @@ export function XtworkCompanyBadge(props: {
   return (
     <div
       className={props.standalone ? "xt-badge-dock xt-badge-dock-standalone" : "xt-badge-dock"}
-      data-composer-banner-surface={props.standalone ? undefined : "attached"}
     >
       <div
         ref={tray}
@@ -441,6 +493,7 @@ export function XtworkCompanyBadge(props: {
         aria-labelledby={titleId}
         className="xt-badge-tray"
         data-company-badge=""
+        data-compact={props.standalone ? undefined : compactLevel}
         data-standalone-droppable={canDropVerify ? "true" : undefined}
         data-success={success || undefined}
         onAnimationEnd={(event) => {
@@ -498,12 +551,12 @@ export function XtworkCompanyBadge(props: {
                 {en ? "Reopen" : "重新打开"}
               </button>
             ) : !waiting && !props.standalone ? (
-              <button type="button" onClick={close}>{en ? "Later" : "稍后"}</button>
+              <button type="button" onClick={() => close()}>{en ? "Later" : "稍后"}</button>
             ) : null}
           </div>
         </div>
         {!props.standalone ? (
-          <button className="xt-badge-close" type="button" aria-label={en ? "Close badge" : "收起工牌"} onClick={close}>
+          <button className="xt-badge-close" type="button" aria-label={en ? "Close badge" : "收起工牌"} onClick={() => close()}>
             <XIcon />
           </button>
         ) : null}

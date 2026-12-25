@@ -39,4 +39,5 @@ export const CURATED_TRAZO_STICKERS = [
   { id: "game-coral-key", labelZh: "珊瑚钥匙", labelEn: "Coral Key", group: "treats" },
   { id: "music-notes", labelZh: "音符", labelEn: "Music Notes", group: "treats" },
   { id: "floppy-disk", labelZh: "软盘", labelEn: "Floppy Disk", group: "treats" },
+  { id: "exclamation-mark", labelZh: "感叹号", labelEn: "Exclamation", group: "sparks" },
 ];

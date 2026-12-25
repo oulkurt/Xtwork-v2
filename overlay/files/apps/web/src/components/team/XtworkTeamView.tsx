@@ -2530,31 +2530,31 @@ export function XtworkTeamView({
           electron={isElectron}
           className="border-b border-border/60 bg-background"
         >
-        <div className="flex min-w-0 items-center gap-3">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5 overflow-hidden">
           <div className="flex min-w-0 items-center gap-2">
             <UsersIcon className="size-4 shrink-0 text-muted-foreground" />
             <h1 className="truncate text-sm font-semibold text-foreground">{teamDisplayName}</h1>
           </div>
-          <div className="hidden min-w-0 items-center gap-2 sm:flex">
+          <div className="hidden min-w-0 items-center gap-2 @[640px]:flex">
             <TeamStatusBadge pill={connectionSummary.primary} />
             {mode === "host" && status?.host?.running ? (
-              <span className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-muted/50 px-2 py-1 text-[11px] leading-none font-medium text-muted-foreground">
-                <WifiIcon className="size-3" />
+              <span className="hidden shrink-0 items-center gap-1 rounded-full border border-border/70 bg-muted/50 px-2 py-1 text-[11px] leading-none font-medium text-muted-foreground @[820px]:inline-flex">
+                <WifiIcon className="size-3 shrink-0" />
                 局域网直连
               </span>
             ) : null}
             {connectionSummary.secondary ? (
-              <TeamStatusBadge pill={connectionSummary.secondary} />
+              <span className="hidden min-w-0 @[940px]:inline-flex">
+                <TeamStatusBadge pill={connectionSummary.secondary} />
+              </span>
             ) : null}
           </div>
         </div>
 
-        <div className="min-w-0 flex-1" />
-
-        <div className="flex items-center gap-2 [-webkit-app-region:no-drag]">
+        <div className="flex shrink-0 items-center gap-1.5 [-webkit-app-region:no-drag]">
           {!sseConnected ? (
             <span
-              className="hidden items-center gap-1 rounded-full border border-amber-500/25 bg-amber-500/[0.08] px-2 py-1 text-[11px] leading-none font-medium text-amber-700 md:inline-flex dark:text-amber-300"
+              className="hidden shrink-0 items-center gap-1 rounded-full border border-amber-500/25 bg-amber-500/[0.08] px-2 py-1 text-[11px] leading-none font-medium text-amber-700 @[720px]:inline-flex dark:text-amber-300"
               title="正在重新建立本地实时推送通道"
             >
               <Loader2Icon className="size-3 motion-safe:animate-spin" />
@@ -2565,6 +2565,7 @@ export function XtworkTeamView({
           <Button
             aria-busy={refreshing}
             aria-label="刷新团队状态"
+            className="shrink-0"
             disabled={refreshing}
             onClick={() => void handleRefreshWorkspace()}
             size="icon-sm"
@@ -2574,6 +2575,7 @@ export function XtworkTeamView({
           </Button>
 
           <Button
+            className="shrink-0 whitespace-nowrap"
             onClick={(event) => {
               if (!drawerOpen) {
                 drawerTriggerRef.current = event.currentTarget;

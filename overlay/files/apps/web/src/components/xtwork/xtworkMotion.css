@@ -1,6 +1,21 @@
+@property --xtwork-marquee-angle {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
 :root {
   --xtwork-gen-line: color-mix(in oklab, var(--foreground, #292929) 34%, transparent);
   --xtwork-gen-dot: color-mix(in oklab, var(--foreground, #292929) 14%, transparent);
+  --xtwork-leader-complete-outline: color-mix(in oklab, var(--primary, #108dfb) 34%, var(--sidebar-border, #d4d4d8));
+  --xtwork-leader-complete-beam: color-mix(in oklab, var(--primary, #108dfb) 72%, #ffffff 28%);
+  --xtwork-leader-complete-beam-tail: color-mix(in oklab, var(--primary, #108dfb) 26%, transparent);
+}
+
+.dark {
+  --xtwork-leader-complete-outline: color-mix(in oklab, var(--primary, #60a5fa) 44%, #ffffff 20%);
+  --xtwork-leader-complete-beam: color-mix(in oklab, #ffffff 78%, var(--primary, #60a5fa) 22%);
+  --xtwork-leader-complete-beam-tail: color-mix(in oklab, var(--primary, #60a5fa) 34%, transparent);
 }
 
 .xtwork-press:not([data-slot="button"]):not([aria-haspopup]) {
@@ -231,6 +246,109 @@
   animation: xtwork-avatar-done-pop 340ms var(--xtwork-ease-out) both;
 }
 
+@keyframes xtwork-leader-marquee-unseen {
+  0% {
+    --xtwork-marquee-angle: 0deg;
+    opacity: 0;
+  }
+  10% {
+    opacity: 1;
+  }
+  80% {
+    opacity: 0.96;
+  }
+  100% {
+    --xtwork-marquee-angle: 720deg;
+    opacity: 0;
+  }
+}
+
+@keyframes xtwork-leader-marquee-foreground {
+  0% {
+    --xtwork-marquee-angle: 0deg;
+    opacity: 0;
+  }
+  16% {
+    opacity: 0.85;
+  }
+  78% {
+    opacity: 0.65;
+  }
+  100% {
+    --xtwork-marquee-angle: 360deg;
+    opacity: 0;
+  }
+}
+
+@keyframes xtwork-leader-marquee-reduced-fade {
+  0% {
+    opacity: 0;
+  }
+  25% {
+    opacity: 0.72;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes xtwork-leader-sticker-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.62) rotate(-10deg);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+.xtwork-leader-complete-outline {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  border: 1.25px solid var(--xtwork-leader-complete-outline);
+}
+
+.xtwork-leader-complete-marquee {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  padding: 1.5px;
+  background: conic-gradient(
+    from var(--xtwork-marquee-angle),
+    transparent 0deg,
+    var(--xtwork-leader-complete-beam-tail) 32deg,
+    var(--xtwork-leader-complete-beam) 60deg,
+    var(--xtwork-leader-complete-beam-tail) 84deg,
+    transparent 112deg,
+    transparent 360deg
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+}
+
+.xtwork-leader-complete-marquee[data-completion-mode="unseen"] {
+  animation: xtwork-leader-marquee-unseen 2100ms var(--xtwork-ease-out) 1 forwards;
+}
+
+.xtwork-leader-complete-marquee[data-completion-mode="foreground"] {
+  animation: xtwork-leader-marquee-foreground 1050ms var(--xtwork-ease-out) 1 forwards;
+}
+
+.xtwork-leader-complete-sticker {
+  transform-origin: center;
+  animation: xtwork-leader-sticker-pop 220ms var(--xtwork-ease-spring) both;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .xtwork-avatar-swatch:hover {
     transform: scale(1.1);
@@ -400,6 +518,25 @@
     transform: none;
   }
 
+  .xtwork-leader-complete-marquee[data-completion-mode="unseen"] {
+    animation: none;
+    opacity: 0;
+  }
+
+  .xtwork-leader-complete-marquee[data-completion-mode="foreground"] {
+    background: none;
+    padding: 0;
+    -webkit-mask: none;
+    mask: none;
+    border: 1.25px solid var(--xtwork-leader-complete-outline);
+    animation: xtwork-leader-marquee-reduced-fade 320ms ease-out 1 forwards;
+  }
+
+  .xtwork-leader-complete-sticker {
+    animation: none;
+    transform: none;
+  }
+
   .xtwork-panel-enter-top,
   .xtwork-panel-enter-right,
   .xtwork-panel-enter-bottom,
@@ -453,5 +590,17 @@
   .xtwork-ai-reveal::after {
     border-color: Highlight;
     background-image: none;
+  }
+
+  .xtwork-leader-complete-outline {
+    border-color: Highlight;
+  }
+
+  .xtwork-leader-complete-marquee {
+    animation: none;
+    background: none;
+    -webkit-mask: none;
+    mask: none;
+    border: 1.5px solid Highlight;
   }
 }

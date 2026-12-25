@@ -1,0 +1,873 @@
+diff --git a/apps/server/src/preview/PreviewBrowser.test.ts b/apps/server/src/preview/PreviewBrowser.test.ts
+index 22a20c2e..b85f07a6 100644
+--- a/apps/server/src/preview/PreviewBrowser.test.ts
++++ b/apps/server/src/preview/PreviewBrowser.test.ts
+@@ -3,16 +3,22 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
+ import * as Layer from "effect/Layer";
+ import { expect, it } from "@effect/vitest";
+ import * as HostProcess from "@t3tools/shared/HostProcess";
++import * as Deferred from "effect/Deferred";
+ import * as Digest from "effect/crypto/Digest";
+ import type * as Duration from "effect/Duration";
+ import * as DateTime from "effect/DateTime";
+ import * as Effect from "effect/Effect";
++import * as Exit from "effect/Exit";
++import * as Fiber from "effect/Fiber";
+ import * as Hex from "effect/encoding/Hex";
+ import * as FileSystem from "effect/FileSystem";
+ import * as Option from "effect/Option";
+ import * as Path from "effect/Path";
++import * as Scope from "effect/Scope";
+ import * as Stream from "effect/Stream";
++import * as TestClock from "effect/testing/TestClock";
+ import { HttpClient, HttpClientResponse } from "effect/http";
++import type { HttpClientRequest } from "effect/http";
+ import * as NodeZlib from "node:zlib";
+ 
+ import * as PreviewBrowser from "./PreviewBrowser.ts";
+@@ -75,22 +81,41 @@ const browserArchive = makeZip([
+ 
+ const makeHarness = Effect.fn("test.makePreviewBrowser")(function* (
+   options: {
++    readonly baseDir?: string;
+     readonly version?: string;
+     readonly archive?: Buffer;
+     readonly sha256?: string;
+     readonly body?: Stream.Stream<Uint8Array>;
++    readonly respond?: (
++      request: HttpClientRequest.HttpClientRequest,
++      attempt: number,
++      archive: Buffer,
++    ) => Effect.Effect<
++      {
++        readonly status?: number;
++        readonly headers?: Record<string, string>;
++        readonly stream: Stream.Stream<Uint8Array, Error>;
++      },
++      Error
++    >;
+     readonly wait?: Duration.Input;
++    readonly stallTimeout?: Duration.Input;
++    readonly retryDelay?: Duration.Input;
++    readonly maxDownloadAttempts?: number;
++    readonly lockStaleAfter?: Duration.Input;
+     readonly unsupported?: boolean;
+   } = {},
+ ) {
+   const fs = yield* FileSystem.FileSystem;
+   const path = yield* Path.Path;
+-  const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-preview-browser-test-" });
++  const baseDir =
++    options.baseDir ?? (yield* fs.makeTempDirectoryScoped({ prefix: "t3-preview-browser-test-" }));
+   const archive = options.archive ?? browserArchive;
+   const digest = yield* Digest.Digest;
+   const sha256 =
+     options.sha256 ?? Hex.encode(yield* digest.digest(Digest.sha256, archive).pipe(Effect.orDie));
+   const requests: Array<string> = [];
++  const ranges: Array<string | undefined> = [];
+   const browser = yield* PreviewBrowser.makePreviewBrowser({
+     baseDir,
+     release: options.unsupported
+@@ -103,14 +128,35 @@ const makeHarness = Effect.fn("test.makePreviewBrowser")(function* (
+           sha256,
+         },
+     ...(options.wait === undefined ? {} : { wait: options.wait }),
++    ...(options.stallTimeout === undefined ? {} : { stallTimeout: options.stallTimeout }),
++    ...(options.retryDelay === undefined ? {} : { retryDelay: options.retryDelay }),
++    ...(options.maxDownloadAttempts === undefined
++      ? {}
++      : { maxDownloadAttempts: options.maxDownloadAttempts }),
++    ...(options.lockStaleAfter === undefined ? {} : { lockStaleAfter: options.lockStaleAfter }),
+   }).pipe(
+     Effect.provideService(HostProcess.Platform, hostPlatform),
+     Effect.provideService(HostProcess.Architecture, "x64"),
+     Effect.provideService(
+       HttpClient.HttpClient,
+       HttpClient.make((request) =>
+-        Effect.sync(() => {
++        Effect.gen(function* () {
++          const attempt = requests.length + 1;
+           requests.push(request.url);
++          ranges.push(request.headers["range"]);
++          if (options.respond) {
++            const spec = yield* options.respond(request, attempt, archive).pipe(
++              Effect.mapError((cause) => cause as never),
++            );
++            const response = HttpClientResponse.fromWeb(
++              request,
++              new Response(null, {
++                status: spec.status ?? 200,
++                ...(spec.headers === undefined ? {} : { headers: spec.headers }),
++              }),
++            );
++            return Object.defineProperty(response, "stream", { value: spec.stream });
++          }
+           const response = HttpClientResponse.fromWeb(request, new Response(null));
+           return Object.defineProperty(response, "stream", {
+             value: options.body ?? Stream.make(archive.subarray(0, 40), archive.subarray(40)),
+@@ -120,7 +166,7 @@ const makeHarness = Effect.fn("test.makePreviewBrowser")(function* (
+     ),
+   );
+   const installRoot = path.join(baseDir, "tools", "chrome-headless-shell", "fixture");
+-  return { browser, fs, path, baseDir, installRoot, requests };
++  return { browser, fs, path, baseDir, installRoot, requests, ranges };
+ });
+ 
+ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("PreviewBrowser", (it) => {
+@@ -201,4 +247,302 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("PreviewBrowser",
+       );
+     }),
+   );
++
++  it.effect("resumes an interrupted download with HTTP Range and verifies full SHA-256", () =>
++    Effect.gen(function* () {
++      const splitAt = 60;
++      const { browser, fs, installRoot, ranges } = yield* makeHarness({
++        retryDelay: "0 millis",
++        respond: (request, attempt, archive) =>
++          Effect.sync(() => {
++            if (attempt === 1) {
++              return {
++                status: 200,
++                headers: { "content-length": String(archive.byteLength) },
++                stream: Stream.concat(
++                  Stream.make(archive.subarray(0, splitAt)),
++                  Stream.fail(new Error("connection reset")),
++                ),
++              };
++            }
++            const range = request.headers["range"];
++            expect(range).toBe(`bytes=${splitAt}-`);
++            return {
++              status: 206,
++              headers: {
++                "content-range": `bytes ${splitAt}-${archive.byteLength - 1}/${archive.byteLength}`,
++                "content-length": String(archive.byteLength - splitAt),
++              },
++              stream: Stream.make(archive.subarray(splitAt)),
++            };
++          }),
++      });
++
++      const executable = yield* browser.executable;
++      expect(executable).toContain(executableName);
++      expect(ranges).toEqual([undefined, `bytes=${splitAt}-`]);
++      expect(yield* fs.readDirectory(installRoot)).toEqual(["1.2.3"]);
++    }),
++  );
++
++  it.effect("preserves partial archive across failed attempts and resumes on a later retry", () =>
++    Effect.gen(function* () {
++      const splitAt = 50;
++      const { browser, ranges } = yield* makeHarness({
++        retryDelay: "0 millis",
++        maxDownloadAttempts: 1,
++        respond: (request, attempt, archive) =>
++          Effect.sync(() => {
++            if (attempt === 1) {
++              return {
++                status: 200,
++                headers: { "content-length": String(archive.byteLength) },
++                stream: Stream.make(archive.subarray(0, splitAt)),
++              };
++            }
++            expect(request.headers["range"]).toBe(`bytes=${splitAt}-`);
++            return {
++              status: 206,
++              headers: {
++                "content-range": `bytes ${splitAt}-${archive.byteLength - 1}/${archive.byteLength}`,
++                "content-length": String(archive.byteLength - splitAt),
++              },
++              stream: Stream.make(archive.subarray(splitAt)),
++            };
++          }),
++      });
++
++      const firstError = yield* browser.executable.pipe(Effect.flip);
++      expect(firstError._tag).toBe("PreviewBrowserInstallError");
++      expect(yield* browser.installed).toEqual(Option.none());
++
++      const executable = yield* browser.executable;
++      expect(executable).toContain(executableName);
++      expect(ranges).toEqual([undefined, `bytes=${splitAt}-`]);
++      expect(yield* browser.installed).toEqual(Option.some(executable));
++    }),
++  );
++
++  it.effect("recovers from a stalled download stream using Range resume", () =>
++    Effect.gen(function* () {
++      const splitAt = 48;
++      const firstChunkDelivered = yield* Deferred.make<void>();
++      const { browser, ranges } = yield* makeHarness({
++        stallTimeout: "1 second",
++        retryDelay: "0 millis",
++        respond: (request, attempt, archive) =>
++          Effect.sync(() => {
++            if (attempt === 1) {
++              return {
++                status: 200,
++                headers: { "content-length": String(archive.byteLength) },
++                stream: Stream.concat(
++                  Stream.make(archive.subarray(0, splitAt)),
++                  Stream.fromEffect(
++                    Deferred.succeed(firstChunkDelivered, undefined).pipe(
++                      Effect.andThen(Effect.never),
++                    ),
++                  ),
++                ),
++              };
++            }
++            expect(request.headers["range"]).toBe(`bytes=${splitAt}-`);
++            return {
++              status: 206,
++              headers: {
++                "content-range": `bytes ${splitAt}-${archive.byteLength - 1}/${archive.byteLength}`,
++                "content-length": String(archive.byteLength - splitAt),
++              },
++              stream: Stream.make(archive.subarray(splitAt)),
++            };
++          }),
++      });
++
++      const pending = yield* Effect.forkChild(browser.executable);
++      yield* Deferred.await(firstChunkDelivered);
++      yield* TestClock.adjust("1 second");
++      const executable = yield* Fiber.join(pending);
++      expect(executable).toContain(executableName);
++      expect(ranges).toEqual([undefined, `bytes=${splitAt}-`]);
++    }),
++  );
++
++  it.effect("recovers cleanly from HTTP 416 by discarding stale partial data", () =>
++    Effect.gen(function* () {
++      const splitAt = 40;
++      const { browser, ranges } = yield* makeHarness({
++        retryDelay: "0 millis",
++        maxDownloadAttempts: 3,
++        respond: (_request, attempt, archive) =>
++          Effect.sync(() => {
++            if (attempt === 1) {
++              return {
++                status: 200,
++                headers: { "content-length": String(archive.byteLength) },
++                stream: Stream.make(archive.subarray(0, splitAt)),
++              };
++            }
++            if (attempt === 2) {
++              return { status: 416, stream: Stream.empty };
++            }
++            return {
++              status: 200,
++              headers: { "content-length": String(archive.byteLength) },
++              stream: Stream.make(archive),
++            };
++          }),
++      });
++
++      const executable = yield* browser.executable;
++      expect(executable).toContain(executableName);
++      expect(ranges).toEqual([undefined, `bytes=${splitAt}-`, undefined]);
++    }),
++  );
++
++  it.effect("reports installing progress without blocking or claiming ready until complete", () =>
++    Effect.gen(function* () {
++      const splitAt = 44;
++      const firstChunkDelivered = yield* Deferred.make<void>();
++      const releaseTail = yield* Deferred.make<void>();
++      const { browser } = yield* makeHarness({
++        wait: "5 seconds",
++        stallTimeout: "10 minutes",
++        respond: (_request, _attempt, archive) =>
++          Effect.sync(() => ({
++            status: 200,
++            headers: { "content-length": String(archive.byteLength) },
++            stream: Stream.concat(
++              Stream.make(archive.subarray(0, splitAt)),
++              Stream.fromEffect(
++                Deferred.succeed(firstChunkDelivered, undefined).pipe(
++                  Effect.andThen(Deferred.await(releaseTail)),
++                  Effect.as(archive.subarray(splitAt)),
++                ),
++              ),
++            ),
++          })),
++      });
++
++      const pending = yield* Effect.forkChild(browser.executable.pipe(Effect.flip));
++      yield* Deferred.await(firstChunkDelivered);
++      yield* TestClock.adjust("6 seconds");
++      const installingError = yield* Fiber.join(pending);
++      expect(installingError._tag).toBe("PreviewBrowserInstallingError");
++      if (installingError._tag === "PreviewBrowserInstallingError") {
++        expect(installingError.downloadedBytes).toBe(splitAt);
++        expect(installingError.totalBytes).toBe(browserArchive.byteLength);
++        expect(installingError.unpacking).toBe(false);
++      }
++      expect(yield* browser.installed).toEqual(Option.none());
++
++      yield* Deferred.succeed(releaseTail, undefined);
++      const executable = yield* browser.executable;
++      expect(executable).toContain(executableName);
++      expect(yield* browser.installed).toEqual(Option.some(executable));
++    }),
++  );
++
++  it.effect("preserves partial archive on service interruption and resumes after restart", () =>
++    Effect.gen(function* () {
++      const fs = yield* FileSystem.FileSystem;
++      const path = yield* Path.Path;
++      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-preview-browser-interrupt-" });
++      const splitAt = 52;
++      const firstChunkDelivered = yield* Deferred.make<void>();
++      const serviceScope = yield* Scope.make();
++
++      const first = yield* makeHarness({
++        baseDir,
++        stallTimeout: "10 minutes",
++        respond: (_request, _attempt, archive) =>
++          Effect.sync(() => ({
++            status: 200,
++            headers: { "content-length": String(archive.byteLength) },
++            stream: Stream.concat(
++              Stream.make(archive.subarray(0, splitAt)),
++              Stream.fromEffect(
++                Deferred.succeed(firstChunkDelivered, undefined).pipe(Effect.andThen(Effect.never)),
++              ),
++            ),
++          })),
++      }).pipe(Scope.provide(serviceScope));
++
++      const pending = yield* Effect.forkChild(first.browser.executable);
++      yield* Deferred.await(firstChunkDelivered);
++      yield* Scope.close(serviceScope, Exit.void);
++      yield* Fiber.interrupt(pending);
++
++      const staging = path.join(first.installRoot, ".install-1.2.3");
++      const archivePath = path.join(staging, "download.zip");
++      const lockPath = path.join(staging, ".download.lock");
++      const partialInfo = yield* fs.stat(archivePath);
++      expect(Number(partialInfo.size)).toBe(splitAt);
++      expect(yield* fs.exists(lockPath)).toBe(false);
++
++      const second = yield* makeHarness({
++        baseDir,
++        retryDelay: "0 millis",
++        respond: (request, _attempt, archive) =>
++          Effect.sync(() => {
++            expect(request.headers["range"]).toBe(`bytes=${splitAt}-`);
++            return {
++              status: 206,
++              headers: {
++                "content-range": `bytes ${splitAt}-${archive.byteLength - 1}/${archive.byteLength}`,
++                "content-length": String(archive.byteLength - splitAt),
++              },
++              stream: Stream.make(archive.subarray(splitAt)),
++            };
++          }),
++      });
++
++      const executable = yield* second.browser.executable;
++      expect(executable).toContain(executableName);
++      expect(second.ranges).toEqual([`bytes=${splitAt}-`]);
++      expect(yield* fs.exists(staging)).toBe(false);
++    }),
++  );
++
++  it.effect("respects an active cross-process download lock and takes over a stale lock", () =>
++    Effect.gen(function* () {
++      const splitAt = 46;
++      const { browser, fs, path, installRoot, ranges } = yield* makeHarness({
++        lockStaleAfter: "5 minutes",
++        retryDelay: "0 millis",
++        respond: (request, _attempt, archive) =>
++          Effect.sync(() => {
++            expect(request.headers["range"]).toBe(`bytes=${splitAt}-`);
++            return {
++              status: 206,
++              headers: {
++                "content-range": `bytes ${splitAt}-${archive.byteLength - 1}/${archive.byteLength}`,
++                "content-length": String(archive.byteLength - splitAt),
++              },
++              stream: Stream.make(archive.subarray(splitAt)),
++            };
++          }),
++      });
++
++      const staging = path.join(installRoot, ".install-1.2.3");
++      const archivePath = path.join(staging, "download.zip");
++      const lockPath = path.join(staging, ".download.lock");
++      yield* fs.makeDirectory(staging, { recursive: true });
++      yield* fs.writeFile(archivePath, browserArchive.subarray(0, splitAt));
++      yield* fs.writeFileString(lockPath, "99999");
++
++      const blocked = yield* browser.executable.pipe(Effect.flip);
++      expect(blocked._tag).toBe("PreviewBrowserInstallError");
++      expect(ranges).toEqual([]);
++      expect(yield* fs.exists(archivePath)).toBe(true);
++      expect(yield* fs.exists(lockPath)).toBe(true);
++
++      const staleTime = DateTime.toDate(DateTime.subtract(yield* DateTime.now, { minutes: 10 }));
++      yield* fs.utimes(lockPath, staleTime, staleTime);
++
++      const executable = yield* browser.executable;
++      expect(executable).toContain(executableName);
++      expect(ranges).toEqual([`bytes=${splitAt}-`]);
++      expect(yield* fs.exists(staging)).toBe(false);
++    }),
++  );
+ });
+diff --git a/apps/server/src/preview/PreviewBrowser.ts b/apps/server/src/preview/PreviewBrowser.ts
+index 0e477883..c92dc97d 100644
+--- a/apps/server/src/preview/PreviewBrowser.ts
++++ b/apps/server/src/preview/PreviewBrowser.ts
+@@ -5,7 +5,7 @@ import * as Cause from "effect/Cause";
+ import * as Clock from "effect/Clock";
+ import * as Context from "effect/Context";
+ import * as Deferred from "effect/Deferred";
+-import type * as Duration from "effect/Duration";
++import * as Duration from "effect/Duration";
+ import * as Effect from "effect/Effect";
+ import * as Exit from "effect/Exit";
+ import * as FileSystem from "effect/FileSystem";
+@@ -140,14 +140,59 @@ export interface PreviewBrowserOptions {
+   readonly release?: PreviewBrowserRelease | null;
+   /** How long a caller waits on an install in progress. Provider tool calls time out near 60s. */
+   readonly wait?: Duration.Input;
++  readonly stallTimeout?: Duration.Input;
++  readonly retryDelay?: Duration.Input;
++  readonly maxDownloadAttempts?: number;
++  readonly lockStaleAfter?: Duration.Input;
+ }
+ 
+ const DOWNLOAD_TIMEOUT = "15 minutes";
++const DOWNLOAD_STALL_TIMEOUT = "45 seconds";
++const DOWNLOAD_RETRY_DELAY = "500 millis";
++const DOWNLOAD_MAX_ATTEMPTS = 4;
++const DOWNLOAD_LOCK_STALE_AFTER = "5 minutes";
++const DOWNLOAD_LOCK_TOUCH_INTERVAL_MS = 30_000;
+ const STAGING_STALE_AFTER_MS = 60 * 60_000;
++const DOWNLOAD_TRANSPORT_FAILURE =
++  "The download from storage.googleapis.com failed. Check this machine's network access.";
++
++const isAlreadyExists = (error: unknown): boolean =>
++  typeof error === "object" &&
++  error !== null &&
++  "_tag" in error &&
++  error._tag === "PlatformError" &&
++  "reason" in error &&
++  typeof error.reason === "object" &&
++  error.reason !== null &&
++  "_tag" in error.reason &&
++  error.reason._tag === "AlreadyExists";
+ 
+ const wrapFailure = (detail: string) => (cause: unknown) =>
+   isInstallError(cause) ? cause : new PreviewBrowserInstallError({ detail, cause });
+ 
++class DownloadFailure extends Schema.TaggedError<
++  DownloadFailure,
++  { readonly brand: unique symbol }
++>()("DownloadFailure", {
++  detail: Schema.String,
++  retryable: Schema.Boolean,
++  keepPartial: Schema.Boolean,
++  resetArchive: Schema.Boolean,
++  cause: Schema.optional(Schema.Defect()),
++}) {}
++const isDownloadFailure = Schema.is(DownloadFailure);
++
++const asTransportFailure = (cause: unknown) =>
++  isDownloadFailure(cause)
++    ? cause
++    : new DownloadFailure({
++        detail: DOWNLOAD_TRANSPORT_FAILURE,
++        retryable: true,
++        keepPartial: true,
++        resetArchive: false,
++        cause,
++      });
++
+ type InstallState =
+   | { readonly _tag: "idle" }
+   | {
+@@ -170,6 +215,21 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
+   const release =
+     options.release === undefined ? previewBrowserRelease(platform, arch) : options.release;
+   const wait = options.wait ?? "45 seconds";
++  const stallTimeoutMs = Math.max(
++    1,
++    Duration.toMillis(Duration.fromInputUnsafe(options.stallTimeout ?? DOWNLOAD_STALL_TIMEOUT)),
++  );
++  const retryDelayMs = Math.max(
++    0,
++    Duration.toMillis(Duration.fromInputUnsafe(options.retryDelay ?? DOWNLOAD_RETRY_DELAY)),
++  );
++  const maxDownloadAttempts = Math.max(1, options.maxDownloadAttempts ?? DOWNLOAD_MAX_ATTEMPTS);
++  const lockStaleMs = Math.max(
++    1,
++    Duration.toMillis(
++      Duration.fromInputUnsafe(options.lockStaleAfter ?? DOWNLOAD_LOCK_STALE_AFTER),
++    ),
++  );
+   const installRoot = path.join(
+     options.baseDir,
+     "tools",
+@@ -194,51 +254,202 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
+     );
+   };
+ 
++  const statPartialBytes = (archivePath: string) =>
++    fs.stat(archivePath).pipe(
++      Effect.map((info) => (info.type === "File" ? Number(info.size) : 0)),
++      Effect.orElseSucceed(() => 0),
++    );
++
+   const download = Effect.fn("PreviewBrowser.download")(
+-    function* (release: PreviewBrowserRelease, archivePath: string) {
+-      const response = yield* http
+-        .execute(HttpClientRequest.get(release.url))
+-        .pipe(Effect.flatMap(HttpClientResponse.filterStatusOk));
+-      const contentLength = response.headers["content-length"];
+-      const contentEncoding = response.headers["content-encoding"]?.trim().toLowerCase();
+-      if (
+-        (contentEncoding === undefined || contentEncoding === "identity") &&
+-        contentLength !== undefined &&
+-        Number(contentLength) !== release.bytes
+-      ) {
+-        return yield* new PreviewBrowserInstallError({
+-          detail: "The download size did not match the pinned release.",
+-        });
+-      }
+-      const hash = NodeCrypto.createHash("sha256");
+-      yield* response.stream.pipe(
+-        Stream.tap((chunk) =>
+-          Effect.suspend(() => {
+-            progress.downloadedBytes += chunk.byteLength;
+-            if (progress.downloadedBytes > release.bytes) {
+-              return Effect.fail(
+-                new PreviewBrowserInstallError({
+-                  detail: "The download was larger than the pinned release.",
+-                }),
+-              );
++    function* (release: PreviewBrowserRelease, archivePath: string, lockPath: string) {
++      let lastProgressAt = yield* Clock.currentTimeMillis;
++      let lastLockTouchAt = lastProgressAt;
++
++      const stallWatchdog = Effect.gen(function* () {
++        for (;;) {
++          const now = yield* Clock.currentTimeMillis;
++          const remaining = stallTimeoutMs - (now - lastProgressAt);
++          if (remaining <= 0) {
++            return yield* new DownloadFailure({
++              detail: "The download stalled without progress.",
++              retryable: true,
++              keepPartial: true,
++              resetArchive: false,
++            });
++          }
++          yield* Effect.sleep(Duration.millis(remaining));
++        }
++      });
++
++      const attemptOnce = Effect.fn("PreviewBrowser.downloadAttempt")(function* () {
++        let resumeFrom = yield* statPartialBytes(archivePath);
++        if (resumeFrom >= release.bytes) {
++          yield* fs.remove(archivePath, { force: true }).pipe(Effect.ignore);
++          resumeFrom = 0;
++        }
++        progress.downloadedBytes = resumeFrom;
++
++        const baseRequest = HttpClientRequest.get(release.url);
++        const request =
++          resumeFrom > 0
++            ? HttpClientRequest.setHeader(baseRequest, "range", `bytes=${resumeFrom}-`)
++            : baseRequest;
++        const response = yield* http.execute(request).pipe(Effect.mapError(asTransportFailure));
++
++        if (response.status === 416 && resumeFrom > 0) {
++          return yield* new DownloadFailure({
++            detail: "The server rejected the resume range.",
++            retryable: true,
++            keepPartial: false,
++            resetArchive: true,
++          });
++        }
++
++        const okResponse = yield* HttpClientResponse.filterStatusOk(response).pipe(
++          Effect.mapError(
++            (cause) =>
++              new DownloadFailure({
++                detail: DOWNLOAD_TRANSPORT_FAILURE,
++                retryable:
++                  response.status >= 500 || response.status === 429 || response.status === 408,
++                keepPartial: true,
++                resetArchive: false,
++                cause,
++              }),
++          ),
++        );
++
++        let writeFlag: "a" | "w" = "w";
++        if (resumeFrom > 0) {
++          if (okResponse.status === 206) {
++            const contentRange = okResponse.headers["content-range"] ?? "";
++            const rangeStart = Number(/^bytes\s+(\d+)-/.exec(contentRange)?.[1]);
++            if (rangeStart !== resumeFrom) {
++              return yield* new DownloadFailure({
++                detail: "The server answered the range request with a mismatching range.",
++                retryable: true,
++                keepPartial: false,
++                resetArchive: true,
++              });
+             }
+-            hash.update(chunk);
+-            return Effect.void;
+-          }),
+-        ),
+-        Stream.run(fs.sink(archivePath, { flag: "wx", mode: 0o600 })),
+-      );
+-      if (progress.downloadedBytes !== release.bytes || hash.digest("hex") !== release.sha256) {
+-        return yield* new PreviewBrowserInstallError({
+-          detail: "The download failed its size or SHA-256 check. Nothing was installed.",
+-        });
+-      }
++            writeFlag = "a";
++          } else {
++            resumeFrom = 0;
++            progress.downloadedBytes = 0;
++          }
++        }
++
++        const contentLength = okResponse.headers["content-length"];
++        const contentEncoding = okResponse.headers["content-encoding"]?.trim().toLowerCase();
++        if (
++          resumeFrom === 0 &&
++          (contentEncoding === undefined || contentEncoding === "identity") &&
++          contentLength !== undefined &&
++          Number(contentLength) !== release.bytes
++        ) {
++          return yield* new DownloadFailure({
++            detail: "The download size did not match the pinned release.",
++            retryable: false,
++            keepPartial: false,
++            resetArchive: true,
++          });
++        }
++
++        const hash = NodeCrypto.createHash("sha256");
++        if (resumeFrom > 0) {
++          yield* fs.stream(archivePath, { bytesToRead: BigInt(resumeFrom) }).pipe(
++            Stream.runForEach((chunk) => Effect.sync(() => hash.update(chunk))),
++          );
++        }
++
++        let received = resumeFrom;
++        yield* okResponse.stream.pipe(
++          Stream.tap((chunk) =>
++            Effect.gen(function* () {
++              received += chunk.byteLength;
++              progress.downloadedBytes = received;
++              lastProgressAt = yield* Clock.currentTimeMillis;
++              if (lastProgressAt - lastLockTouchAt >= DOWNLOAD_LOCK_TOUCH_INTERVAL_MS) {
++                lastLockTouchAt = lastProgressAt;
++                yield* fs.writeFileString(lockPath, String(process.pid)).pipe(Effect.ignore);
++              }
++              if (received > release.bytes) {
++                return yield* new DownloadFailure({
++                  detail: "The download was larger than the pinned release.",
++                  retryable: false,
++                  keepPartial: false,
++                  resetArchive: true,
++                });
++              }
++              hash.update(chunk);
++            }),
++          ),
++          Stream.run(fs.sink(archivePath, { flag: writeFlag, mode: 0o600 })),
++          Effect.mapError(asTransportFailure),
++        );
++
++        if (received < release.bytes) {
++          const truncatedTransfer =
++            okResponse.status === 206 ||
++            (contentLength !== undefined && Number(contentLength) === release.bytes);
++          return yield* new DownloadFailure({
++            detail: truncatedTransfer
++              ? "The download ended before the pinned size."
++              : "The download failed its size or SHA-256 check. Nothing was installed.",
++            retryable: truncatedTransfer,
++            keepPartial: truncatedTransfer && received > 0,
++            resetArchive: !truncatedTransfer,
++          });
++        }
++
++        if (hash.digest("hex") !== release.sha256) {
++          return yield* new DownloadFailure({
++            detail: "The download failed its size or SHA-256 check. Nothing was installed.",
++            retryable: resumeFrom > 0,
++            keepPartial: false,
++            resetArchive: true,
++          });
++        }
++      });
++
++      const runAttempt = (attempt: number): Effect.Effect<void, DownloadFailure> =>
++        Effect.gen(function* () {
++          lastProgressAt = yield* Clock.currentTimeMillis;
++          return yield* attemptOnce().pipe(
++            Effect.mapError(asTransportFailure),
++            Effect.raceFirst(stallWatchdog),
++          );
++        }).pipe(
++          Effect.catch((failure) =>
++            Effect.gen(function* () {
++              if (failure.resetArchive) {
++                yield* fs.remove(archivePath, { force: true }).pipe(Effect.ignore);
++                progress.downloadedBytes = 0;
++              }
++              if (failure.retryable && attempt < maxDownloadAttempts) {
++                if (retryDelayMs > 0) {
++                  yield* Effect.sleep(Duration.millis(retryDelayMs * attempt));
++                }
++                return yield* runAttempt(attempt + 1);
++              }
++              return yield* failure;
++            }),
++          ),
++        );
++
++      yield* runAttempt(1);
+     },
+     Effect.timeout(DOWNLOAD_TIMEOUT),
+-    Effect.mapError(
+-      wrapFailure(
+-        "The download from storage.googleapis.com failed. Check this machine's network access.",
+-      ),
++    Effect.mapError((cause) =>
++      isDownloadFailure(cause)
++        ? cause
++        : new DownloadFailure({
++            detail: DOWNLOAD_TRANSPORT_FAILURE,
++            retryable: false,
++            keepPartial: true,
++            resetArchive: false,
++            cause,
++          }),
+     ),
+   );
+ 
+@@ -303,24 +514,91 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
+     ),
+   );
+ 
++  const acquireDownloadLock = Effect.fn("PreviewBrowser.acquireDownloadLock")(function* (
++    lockPath: string,
++  ) {
++    for (let attempt = 0; attempt < 2; attempt += 1) {
++      const acquired = yield* fs
++        .writeFileString(lockPath, String(process.pid), { flag: "wx", mode: 0o600 })
++        .pipe(
++          Effect.as(true),
++          Effect.catchIf(isAlreadyExists, () => Effect.succeed(false)),
++        );
++      if (acquired) return true;
++      if (attempt > 0) return false;
++      const now = yield* Clock.currentTimeMillis;
++      const lockInfo = yield* fs.stat(lockPath).pipe(Effect.option);
++      const mtime = Option.flatMap(lockInfo, (info) => info.mtime);
++      if (Option.isSome(mtime) && now - mtime.value.getTime() >= lockStaleMs) {
++        yield* fs.remove(lockPath, { force: true }).pipe(Effect.ignore);
++        continue;
++      }
++      return false;
++    }
++    return false;
++  });
++
+   const install = Effect.fn("PreviewBrowser.install")(
+     function* (release: PreviewBrowserRelease) {
++      const staging = path.join(installRoot, `.install-${release.version}`);
++      const archivePath = path.join(staging, "download.zip");
++      const lockPath = path.join(staging, ".download.lock");
++      let preservePartial = false;
++      let lockAcquired = false;
+       yield* Effect.gen(function* () {
+-        yield* fs.makeDirectory(installRoot, { recursive: true });
+-        // Staging shares the install root's filesystem so publishing is one rename.
+-        const staging = yield* fs.makeTempDirectoryScoped({
+-          directory: installRoot,
+-          prefix: ".install-",
+-        });
+-        const archivePath = path.join(staging, "download.zip");
+-        const unpacked = path.join(staging, "browser");
+-        yield* download(release, archivePath);
++        yield* fs.makeDirectory(staging, { recursive: true });
++        lockAcquired = yield* acquireDownloadLock(lockPath);
++        if (!lockAcquired) {
++          return yield* new PreviewBrowserInstallError({
++            detail: "Another preview browser download is already in progress.",
++          });
++        }
++        const alreadyInstalled = yield* installedExecutable(release);
++        if (Option.isSome(alreadyInstalled)) {
++          return;
++        }
++        yield* download(release, archivePath, lockPath).pipe(
++          Effect.tapError((failure) =>
++            Effect.sync(() => {
++              preservePartial = failure.keepPartial;
++            }),
++          ),
++          Effect.mapError(
++            (failure) =>
++              new PreviewBrowserInstallError({ detail: failure.detail, cause: failure.cause }),
++          ),
++        );
+         progress.unpacking = true;
+-        yield* extract(release, archivePath, unpacked);
+-        const destination = path.join(installRoot, release.version);
+-        yield* fs.remove(destination, { recursive: true, force: true });
+-        yield* fs.rename(unpacked, destination);
+-      }).pipe(Effect.scoped);
++        yield* Effect.scoped(
++          Effect.gen(function* () {
++            const unpackDir = yield* fs.makeTempDirectoryScoped({
++              directory: installRoot,
++              prefix: `.unpack-${release.version}-`,
++            });
++            const unpacked = path.join(unpackDir, "browser");
++            yield* extract(release, archivePath, unpacked);
++            const destination = path.join(installRoot, release.version);
++            yield* fs.remove(destination, { recursive: true, force: true });
++            yield* fs.rename(unpacked, destination);
++          }),
++        );
++      }).pipe(
++        Effect.onExit((exit) =>
++          Effect.gen(function* () {
++            if (!lockAcquired) return;
++            yield* fs.remove(lockPath, { force: true }).pipe(Effect.ignore);
++            if (Exit.isSuccess(exit)) {
++              yield* fs.remove(staging, { recursive: true, force: true }).pipe(Effect.ignore);
++              return;
++            }
++            const keep = preservePartial || Exit.hasInterrupts(exit);
++            const partialBytes = keep ? yield* statPartialBytes(archivePath) : 0;
++            if (!(keep && partialBytes > 0 && partialBytes < release.bytes)) {
++              yield* fs.remove(staging, { recursive: true, force: true }).pipe(Effect.ignore);
++            }
++          }),
++        ),
++      );
+       // Shared homes may still use the newest other version or staging directories touched within the last hour.
+       const entries = yield* fs.readDirectory(installRoot);
+       const previous = entries
+@@ -332,7 +610,7 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
+         (name) =>
+           Effect.gen(function* () {
+             const target = path.join(installRoot, name);
+-            if (name.startsWith(".install-")) {
++            if (name.startsWith(".install-") || name.startsWith(".unpack-")) {
+               const info = yield* fs.stat(target);
+               const modifiedAt = Option.match(info.mtime, {
+                 onNone: () => now,

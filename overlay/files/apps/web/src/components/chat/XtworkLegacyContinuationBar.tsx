@@ -6,7 +6,7 @@ import {
   ShieldCheckIcon,
   ZapIcon,
 } from "lucide-react";
-import { memo, useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useState, type ReactNode } from "react";
 import { useNavigatorLang } from "../leader/leaderTypes";
 import {
   fetchLegacyThreadContinuationPolicy,
@@ -14,6 +14,7 @@ import {
 } from "../settings/legacyImportClient";
 import { Button } from "../ui/button";
 import "../xtwork/xtworkMotion.css";
+import { ComposerFloatNotice, type ComposerFloatTone } from "./ComposerFloatNotice";
 import { XtworkReadinessActions } from "./XtworkComposerReadinessBar";
 import type { ModelReadinessEvaluation } from "./xtworkModelReadiness";
 
@@ -204,86 +205,84 @@ export const XtworkLegacyContinuationBar = memo(function XtworkLegacyContinuatio
     />
   );
 
+  const retryPolicyButton = onRetryPolicy ? (
+    <Button
+      type="button"
+      size="xs"
+      variant="outline"
+      data-testid="legacy-retry-policy-btn"
+      onClick={onRetryPolicy}
+    >
+      <RefreshCwIcon className="size-3" aria-hidden="true" />
+      <span>{isEn ? "Retry" : "重试"}</span>
+    </Button>
+  ) : null;
+
+  const freshTopicButton = (variant: "outline" | "default") => (
+    <Button
+      type="button"
+      size="xs"
+      variant={variant}
+      data-testid="legacy-start-fresh-topic-btn"
+      onClick={onStartFreshTopic}
+    >
+      {isEn ? "Start fresh topic" : "改开新话题"}
+    </Button>
+  );
+
+  let tone: ComposerFloatTone;
+  let role: "status" | "alert";
+  let legacyState: string;
+  let scope: LegacyThreadContinuationScope | undefined;
+  let icon: ReactNode;
+  let text: string;
+  let strongText = false;
+  let actions: ReactNode = null;
+  let detail: ReactNode = null;
+
   if (freshSessionArmed) {
-    const freshText = readiness.ready
+    tone = "success";
+    role = "status";
+    legacyState = "fresh-topic";
+    icon = <CheckCircle2Icon aria-hidden="true" />;
+    text = readiness.ready
       ? isEn
         ? `Fresh topic armed: your next message to "${channelLabel}" won't include the imported history above.`
         : `已开启新话题：接下来发给「${channelLabel}」的消息不会带上上方旧版记录。`
       : isEn
         ? "Fresh topic armed: once a model is ready, sending won't include the imported history above."
         : "已开启新话题：模型就绪后发送，不会带上上方旧版记录。";
-
-    return (
-      <div
-        role="status"
-        data-testid="xtwork-legacy-continuation-bar"
-        data-legacy-state="fresh-topic"
-        className="xtwork-panel-enter-bottom mx-3 mb-1.5 flex flex-col items-stretch gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/8 px-3 py-2 text-xs text-foreground sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"
-      >
-        <div className="flex min-w-0 items-start gap-2 sm:min-w-[14rem] sm:flex-1 sm:items-center">
-          <CheckCircle2Icon
-            className="mt-0.5 size-3.5 shrink-0 text-emerald-700 dark:text-emerald-300 sm:mt-0"
-            aria-hidden="true"
-          />
-          <span className="xtwork-cjk-prose min-w-0 flex-1 break-words leading-snug">
-            {freshText}
-          </span>
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          {!readiness.ready && !hideReadinessActions ? readinessActions : null}
-          <Button
-            type="button"
-            size="xs"
-            variant="ghost"
-            data-testid="legacy-cancel-fresh-topic-btn"
-            onClick={onCancelFreshTopic}
-          >
-            {isEn ? "Cancel fresh topic" : "取消新话题"}
-          </Button>
-        </div>
-      </div>
+    actions = (
+      <>
+        {!readiness.ready && !hideReadinessActions ? readinessActions : null}
+        <Button
+          type="button"
+          size="xs"
+          variant="ghost"
+          data-testid="legacy-cancel-fresh-topic-btn"
+          onClick={onCancelFreshTopic}
+        >
+          {isEn ? "Cancel fresh topic" : "取消新话题"}
+        </Button>
+      </>
     );
-  }
-
-  if (policy.status === "loading") {
-    return (
-      <div
-        role="status"
-        data-testid="xtwork-legacy-continuation-bar"
-        data-legacy-state="loading"
-        className="xtwork-panel-enter-bottom mx-3 mb-1.5 flex flex-col items-stretch gap-2 rounded-xl border border-border/80 bg-muted/45 px-3 py-2 text-xs text-muted-foreground sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"
-      >
-        <div className="flex min-w-0 items-start gap-2 sm:min-w-[14rem] sm:flex-1 sm:items-center">
-          <Loader2Icon
-            className="mt-0.5 size-3.5 shrink-0 motion-safe:animate-spin sm:mt-0"
-            aria-hidden="true"
-          />
-          <span className="xtwork-cjk-prose min-w-0 flex-1 break-words leading-snug">
-            {isEn ? "Checking imported history range…" : "正在确认这条旧记录可带入的历史范围…"}
-          </span>
-        </div>
-        {freshSessionAvailable ? (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              data-testid="legacy-start-fresh-topic-btn"
-              onClick={onStartFreshTopic}
-            >
-              {isEn ? "Start fresh topic" : "改开新话题"}
-            </Button>
-          </div>
-        ) : null}
-      </div>
-    );
-  }
-
-  const scope: LegacyThreadContinuationScope =
-    policy.status === "loaded" ? policy.scope : "unavailable";
-
-  if (!readiness.ready) {
-    const leadText = syncingCompany
+  } else if (policy.status === "loading") {
+    tone = "neutral";
+    role = "status";
+    legacyState = "loading";
+    icon = <Loader2Icon className="motion-safe:animate-spin" aria-hidden="true" />;
+    text = isEn
+      ? "Checking imported history range…"
+      : "正在确认这条旧记录可带入的历史范围…";
+    actions = freshSessionAvailable ? freshTopicButton("outline") : null;
+  } else if (!readiness.ready) {
+    tone = "amber";
+    role = "status";
+    legacyState = "local-review";
+    scope = policy.status === "loaded" ? policy.scope : "unavailable";
+    strongText = true;
+    icon = <ShieldCheckIcon aria-hidden="true" />;
+    text = syncingCompany
       ? isEn
         ? "Syncing company models — viewing locally only."
         : "正在同步公司模型，当前只在本机回看。"
@@ -302,7 +301,6 @@ export const XtworkLegacyContinuationBar = memo(function XtworkLegacyContinuatio
             : isEn
               ? "No model connected — viewing locally only."
               : "未连接模型，当前只在本机回看。";
-
     const detailText =
       scope === "partial"
         ? isEn
@@ -319,166 +317,79 @@ export const XtworkLegacyContinuationBar = memo(function XtworkLegacyContinuatio
             : isEn
               ? "After connecting a model, continuing may send this legacy chat to the selected channel. Click 'Start fresh topic' to start clean."
               : "连接模型后，续聊可能会把这段旧对话发给所选渠道；不想带旧记录可点「改开新话题」。";
-
-    return (
-      <div
-        role="status"
-        data-testid="xtwork-legacy-continuation-bar"
-        data-legacy-state="local-review"
-        data-legacy-scope={scope}
-        className="xtwork-panel-enter-bottom mx-3 mb-1.5 flex flex-col rounded-xl border border-amber-500/35 bg-amber-500/8 text-xs text-foreground"
-      >
-        <div className="flex flex-col items-stretch gap-2 px-3 py-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
-          <div className="flex min-w-0 items-start gap-2 sm:min-w-[14rem] sm:flex-1 sm:items-center">
-            <ShieldCheckIcon
-              className="mt-0.5 size-3.5 shrink-0 text-amber-700 dark:text-amber-300 sm:mt-0"
-              aria-hidden="true"
-            />
-            <span className="xtwork-cjk-prose min-w-0 flex-1 break-words leading-snug font-medium">
-              {leadText}
-            </span>
-          </div>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {!hideReadinessActions ? readinessActions : null}
-            {scope === "unavailable" && onRetryPolicy ? (
-              <Button
-                type="button"
-                size="xs"
-                variant="outline"
-                data-testid="legacy-retry-policy-btn"
-                onClick={onRetryPolicy}
-              >
-                <RefreshCwIcon className="size-3" aria-hidden="true" />
-                <span>{isEn ? "Retry" : "重试"}</span>
-              </Button>
-            ) : null}
-            {freshSessionAvailable && scope !== "none_boundary_unclear" ? (
-              <Button
-                type="button"
-                size="xs"
-                variant="outline"
-                data-testid="legacy-start-fresh-topic-btn"
-                onClick={onStartFreshTopic}
-              >
-                {isEn ? "Start fresh topic" : "改开新话题"}
-              </Button>
-            ) : null}
-            <Button
-              type="button"
-              size="xs"
-              variant="ghost"
-              data-testid="legacy-toggle-detail-btn"
-              aria-expanded={detailExpanded}
-              onClick={() => setDetailExpanded((prev) => !prev)}
-            >
-              {detailExpanded ? (isEn ? "Hide" : "收起") : isEn ? "Details" : "说明"}
-            </Button>
-          </div>
-        </div>
-        {detailExpanded ? (
-          <div
-            data-testid="legacy-detail-panel"
-            className="xtwork-cjk-prose break-words border-t border-amber-500/20 px-3 py-2 leading-relaxed text-muted-foreground"
-          >
-            {detailText}
-          </div>
-        ) : null}
-      </div>
+    actions = (
+      <>
+        {!hideReadinessActions ? readinessActions : null}
+        {scope === "unavailable" ? retryPolicyButton : null}
+        {freshSessionAvailable && scope !== "none_boundary_unclear" ? freshTopicButton("outline") : null}
+        <Button
+          type="button"
+          size="xs"
+          variant="ghost"
+          data-testid="legacy-toggle-detail-btn"
+          aria-expanded={detailExpanded}
+          onClick={() => setDetailExpanded((prev) => !prev)}
+        >
+          {detailExpanded ? (isEn ? "Hide" : "收起") : isEn ? "Details" : "说明"}
+        </Button>
+      </>
     );
+    detail = detailExpanded ? (
+      <p data-testid="legacy-detail-panel" className="leading-relaxed">
+        {detailText}
+      </p>
+    ) : null;
+  } else {
+    scope = policy.status === "loaded" ? policy.scope : "unavailable";
+    if (scope === "unavailable") {
+      tone = "amber";
+      role = "alert";
+      legacyState = "boundary-unavailable";
+      icon = <AlertCircleIcon aria-hidden="true" />;
+      text = isEn
+        ? `Could not confirm the history range for this imported chat. Retry or click 'Start fresh topic' first to message "${channelLabel}" without the history above.`
+        : `暂未确认这条旧记录的历史范围，为避免带入旧内容，请重试确认或先点「改开新话题」，再向「${channelLabel}」发送新消息。`;
+      actions = (
+        <>
+          {retryPolicyButton}
+          {freshSessionAvailable ? freshTopicButton("default") : null}
+        </>
+      );
+    } else {
+      tone = "info";
+      role = "status";
+      legacyState = "ready-disclosure";
+      icon = <ZapIcon aria-hidden="true" />;
+      text =
+        scope === "partial"
+          ? isEn
+            ? `Continuing sends only the usable part of this legacy chat to "${channelLabel}". Earlier messages stay on this device.`
+            : `续聊时，只会把这段旧对话中可用的部分发给「${channelLabel}」，更早的记录只在本机显示。`
+          : scope === "none_boundary_unclear"
+            ? isEn
+              ? `The history range for this legacy chat is unclear. Continuing won't send the messages above to "${channelLabel}"—only your new message.`
+              : `这段旧对话的范围不明确，续聊时不会把上方记录发给「${channelLabel}」，只会发你新写的内容。`
+            : isEn
+              ? `Continuing may send this legacy chat to "${channelLabel}".`
+              : `续聊时，可能会把这段旧对话发给「${channelLabel}」。`;
+      actions =
+        freshSessionAvailable && scope !== "none_boundary_unclear" ? freshTopicButton("outline") : null;
+    }
   }
-
-  if (scope === "unavailable") {
-    return (
-      <div
-        role="alert"
-        data-testid="xtwork-legacy-continuation-bar"
-        data-legacy-state="boundary-unavailable"
-        data-legacy-scope="unavailable"
-        className="xtwork-panel-enter-bottom mx-3 mb-1.5 flex flex-col items-stretch gap-2 rounded-xl border border-amber-500/35 bg-amber-500/8 px-3 py-2 text-xs text-foreground sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"
-      >
-        <div className="flex min-w-0 items-start gap-2 sm:min-w-[14rem] sm:flex-1 sm:items-center">
-          <AlertCircleIcon
-            className="mt-0.5 size-3.5 shrink-0 text-amber-700 dark:text-amber-300 sm:mt-0"
-            aria-hidden="true"
-          />
-          <span className="xtwork-cjk-prose min-w-0 flex-1 break-words leading-snug">
-            {isEn
-              ? `Could not confirm the history range for this imported chat. Retry or click 'Start fresh topic' first to message "${channelLabel}" without the history above.`
-              : `暂未确认这条旧记录的历史范围，为避免带入旧内容，请重试确认或先点「改开新话题」，再向「${channelLabel}」发送新消息。`}
-          </span>
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          {onRetryPolicy ? (
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              data-testid="legacy-retry-policy-btn"
-              onClick={onRetryPolicy}
-            >
-              <RefreshCwIcon className="size-3" aria-hidden="true" />
-              <span>{isEn ? "Retry" : "重试"}</span>
-            </Button>
-          ) : null}
-          {freshSessionAvailable ? (
-            <Button
-              type="button"
-              size="xs"
-              variant="default"
-              data-testid="legacy-start-fresh-topic-btn"
-              onClick={onStartFreshTopic}
-            >
-              {isEn ? "Start fresh topic" : "改开新话题"}
-            </Button>
-          ) : null}
-        </div>
-      </div>
-    );
-  }
-
-  const readyText =
-    scope === "partial"
-      ? isEn
-        ? `Continuing sends only the usable part of this legacy chat to "${channelLabel}". Earlier messages stay on this device.`
-        : `续聊时，只会把这段旧对话中可用的部分发给「${channelLabel}」，更早的记录只在本机显示。`
-      : scope === "none_boundary_unclear"
-        ? isEn
-          ? `The history range for this legacy chat is unclear. Continuing won't send the messages above to "${channelLabel}"—only your new message.`
-          : `这段旧对话的范围不明确，续聊时不会把上方记录发给「${channelLabel}」，只会发你新写的内容。`
-        : isEn
-          ? `Continuing may send this legacy chat to "${channelLabel}".`
-          : `续聊时，可能会把这段旧对话发给「${channelLabel}」。`;
 
   return (
-    <div
-      role="status"
+    <ComposerFloatNotice
+      role={role}
+      tone={tone}
       data-testid="xtwork-legacy-continuation-bar"
-      data-legacy-state="ready-disclosure"
+      data-legacy-state={legacyState}
       data-legacy-scope={scope}
-      className="xtwork-panel-enter-bottom mx-3 mb-1.5 flex flex-col items-stretch gap-2 rounded-xl border border-blue-500/30 bg-blue-500/8 px-3 py-2 text-xs text-foreground sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"
+      icon={icon}
+      textClassName={strongText ? "font-medium" : undefined}
+      detail={detail}
+      actions={actions}
     >
-      <div className="flex min-w-0 items-start gap-2 sm:min-w-[14rem] sm:flex-1 sm:items-center">
-        <ZapIcon
-          className="mt-0.5 size-3.5 shrink-0 text-blue-700 dark:text-blue-300 sm:mt-0"
-          aria-hidden="true"
-        />
-        <span className="xtwork-cjk-prose min-w-0 flex-1 break-words leading-snug">
-          {readyText}
-        </span>
-      </div>
-      {freshSessionAvailable && scope !== "none_boundary_unclear" ? (
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Button
-            type="button"
-            size="xs"
-            variant="outline"
-            data-testid="legacy-start-fresh-topic-btn"
-            onClick={onStartFreshTopic}
-          >
-            {isEn ? "Start fresh topic" : "改开新话题"}
-          </Button>
-        </div>
-      ) : null}
-    </div>
+      {text}
+    </ComposerFloatNotice>
   );
 });

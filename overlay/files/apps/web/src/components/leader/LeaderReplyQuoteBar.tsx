@@ -1,9 +1,8 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { AlertCircleIcon, ArrowUpRightIcon, CornerDownRightIcon, XIcon } from "lucide-react";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { usePrimaryEnvironmentId } from "../../state/environments";
-import "../xtwork/xtworkMotion.css";
-import "./leaderSpatialTile.css";
+import { ComposerFloatNotice } from "../chat/ComposerFloatNotice";
 import { isPrimaryDesktopEnvironment } from "./leaderDirectoryStore";
 import { useNavigatorLang } from "./leaderTypes";
 import { useLeaderWorkCardsContext } from "./LeaderWorkCardsContext";
@@ -19,11 +18,29 @@ export interface LeaderReplyQuoteBarProps {
   readonly onOpenThread?: (threadId: string) => void;
 }
 
+const REPLY_QUOTE_BLOCKING_SELECTORS = [
+  '[role="dialog"]',
+  '[role="alertdialog"]',
+  '[role="menu"]',
+  '[role="listbox"]',
+  "[data-app-modal]",
+  ".xt-badge-dock",
+  ".xt-badge-tray",
+  '[data-slot="dialog-popup"]:is([data-open],[data-ending-style])',
+  '[data-slot="alert-dialog-popup"]:is([data-open],[data-ending-style])',
+  '[data-slot="command-dialog-popup"]:is([data-open],[data-ending-style])',
+  '[data-slot="menu-popup"]:is([data-open],[data-ending-style])',
+  '[data-slot="select-popup"]:is([data-open],[data-ending-style])',
+  '[data-slot="popover-popup"]:is([data-open],[data-ending-style])',
+  '[data-slot="combobox-popup"]:is([data-open],[data-ending-style])',
+].join(",");
+
 export function LeaderReplyQuoteBar({
   environmentId: environmentIdProp,
   activeThreadId,
   onOpenThread,
 }: LeaderReplyQuoteBarProps) {
+  const barRef = useRef<HTMLDivElement>(null);
   const workCardsCtx = useLeaderWorkCardsContext();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const resolvedEnvironmentId = environmentIdProp ?? workCardsCtx?.environmentId ?? null;
@@ -44,17 +61,29 @@ export function LeaderReplyQuoteBar({
 
   useEffect(() => {
     if (!quote) return;
-    const onKeyDown = (event: KeyboardEvent) => {
+    const form = barRef.current?.closest<HTMLElement>('form[data-chat-composer-form="true"]') ?? null;
+    const target: EventTarget = form ?? window;
+    const onKeyDown = (rawEvent: Event) => {
+      const event = rawEvent as KeyboardEvent;
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) {
+        return;
+      }
+      if (form) {
+        const active = document.activeElement;
+        if (!(active instanceof Node) || !form.contains(active)) {
+          return;
+        }
+      }
+      if (document.querySelector(REPLY_QUOTE_BLOCKING_SELECTORS)) {
         return;
       }
       event.preventDefault();
       event.stopPropagation();
       clearReplyQuote(quote.environmentId, quote.originThreadId);
     };
-    window.addEventListener("keydown", onKeyDown, true);
+    target.addEventListener("keydown", onKeyDown, false);
     return () => {
-      window.removeEventListener("keydown", onKeyDown, true);
+      target.removeEventListener("keydown", onKeyDown, false);
     };
   }, [quote]);
 
@@ -73,27 +102,29 @@ export function LeaderReplyQuoteBar({
     : `回复「${quote.title}」 · ${quote.assigneeName}`;
 
   return (
-    <div
+    <ComposerFloatNotice
+      ref={barRef}
+      role="status"
+      tone="primary"
       data-testid="leader-reply-quote-bar"
       data-task-id={quote.taskId}
       data-work-thread-id={quote.threadId}
-      className="xtwork-quote-bar mx-3 mb-1.5 flex flex-col gap-1 rounded-[11px] border border-primary/30 bg-primary/[0.06] px-3 py-1.5 text-xs text-foreground"
-    >
-      <div className="flex min-w-0 items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          <CornerDownRightIcon
-            aria-hidden="true"
-            className="size-3.5 shrink-0 text-primary"
-          />
-          <span
-            data-testid="leader-reply-quote-label"
-            title={quoteLabel}
-            className="min-w-0 truncate font-medium"
+      icon={<CornerDownRightIcon aria-hidden="true" />}
+      textClassName="truncate font-medium"
+      detail={
+        error ? (
+          <div
+            data-testid="leader-reply-quote-error"
+            role="alert"
+            className="flex items-start gap-1.5 leading-snug text-destructive"
           >
-            {quoteLabel}
-          </span>
-        </div>
-        <div className="flex shrink-0 items-center gap-1">
+            <AlertCircleIcon aria-hidden="true" className="mt-0.5 size-3 shrink-0" />
+            <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{error}</span>
+          </div>
+        ) : null
+      }
+      actions={
+        <>
           {onOpenThread || workCardsCtx ? (
             <button
               type="button"
@@ -115,18 +146,12 @@ export function LeaderReplyQuoteBar({
           >
             <XIcon aria-hidden="true" className="size-3.5" />
           </button>
-        </div>
-      </div>
-      {error ? (
-        <div
-          data-testid="leader-reply-quote-error"
-          role="alert"
-          className="flex items-start gap-1.5 text-[11px] leading-snug text-destructive"
-        >
-          <AlertCircleIcon aria-hidden="true" className="mt-0.5 size-3 shrink-0" />
-          <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{error}</span>
-        </div>
-      ) : null}
-    </div>
+        </>
+      }
+    >
+      <span data-testid="leader-reply-quote-label" title={quoteLabel}>
+        {quoteLabel}
+      </span>
+    </ComposerFloatNotice>
   );
 }
