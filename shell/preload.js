@@ -245,7 +245,9 @@
   const titlebar = new CSSStyleSheet();
   titlebar.replaceSync(`
     .drag-region { --app-region: drag; }
+    [class~="[-webkit-app-region:drag]"] { --app-region: drag; }
     .drag-region :is(button, input, textarea, select, a), [class~="[-webkit-app-region:no-drag]"] { --app-region: no-drag; }
+    .drag-region :is([role="button"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="combobox"], [role="menuitem"], summary, label) { --app-region: no-drag; }
   `);
   document.adoptedStyleSheets = [...document.adoptedStyleSheets, titlebar];
 

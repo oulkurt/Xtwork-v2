@@ -87,7 +87,9 @@ func TestWindowOptionsLinux(t *testing.T) {
 func TestPreloadDragRegionAndCornerRadiusHooks(t *testing.T) {
 	required := []string{
 		`.drag-region { --app-region: drag; }`,
+		`[class~="[-webkit-app-region:drag]"] { --app-region: drag; }`,
 		`.drag-region :is(button, input, textarea, select, a), [class~="[-webkit-app-region:no-drag]"] { --app-region: no-drag; }`,
+		`.drag-region :is([role="button"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="combobox"], [role="menuitem"], summary, label) { --app-region: no-drag; }`,
 		`syncWindowCornerRadius`,
 		`native.on("xtwork:fullscreen", (value) => { fullscreen = value; syncWindowCornerRadius(); });`,
 		`native.on("xtwork:window-state", () => { syncWindowCornerRadius(); });`,
