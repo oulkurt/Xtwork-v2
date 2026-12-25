@@ -86,7 +86,7 @@ JS
 
 [Patch 050](../overlay/patches/050-debrand-pi-to-xiaotong.patch) sets `piClient.icon` in `packages/provider-pi/src/client.ts`. The first filled path joins the head and earcups. The second draws both eyes in white. Each subpath is closed. The existing `ProviderPackageIcon` reads the light and dark fills directly. The patch also sets the Agent color in `usageProviders.ts`.
 
-The classic [wordmark](../overlay/files/apps/web/src/components/xtwork/XtworkBrandWordmark.tsx) loads the 32 px favicon. Selectable Trazo stickers and [model channel provider icons](./model-channel-provider-icons.md) have separate artwork.
+The classic [wordmark](../overlay/files/apps/web/src/components/xtwork/XtworkBrandWordmark.tsx) loads the 32 px favicon. Selectable Trazo stickers (41 curated non-IP entries in [curatedStickers.mjs](../brand-assets-kit/src/curatedStickers.mjs), including `exclamation-mark` in the `sparks` group which is also reused beside Navigator avatars on unseen task completion without altering existing user sticker selections) and [model channel provider icons](./model-channel-provider-icons.md) have separate artwork.
 
 ## Worktree Branch Prefix
 

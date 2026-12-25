@@ -118,8 +118,11 @@ it("drives XtworkBrandStickerRow live preview, shuffle, category filter tabs, pi
 
   const picker = page.getByTestId("brand-sticker-picker");
   expect(picker.element().querySelectorAll('[data-testid^="brand-sticker-option-"]').length).toBe(
-    40,
+    41,
   );
+  const exclamationOption = page.getByTestId("brand-sticker-option-exclamation-mark");
+  await expect.element(exclamationOption).toBeVisible();
+  expect(exclamationOption.element().querySelector("svg")).not.toBeNull();
 
   const crittersTab = page.getByTestId("brand-sticker-group-critters");
   await userEvent.click(crittersTab);

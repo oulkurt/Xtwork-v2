@@ -2,7 +2,10 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   CELEBRATION_DURATION_MS,
   DOWNGRADE_DWELL_MS,
+  INITIAL_LEADER_COMPLETION_STATE,
   INITIAL_NAVIGATOR_AVATAR_CONTROLLER_STATE,
+  LEADER_COMPLETION_FOREGROUND_SWEEP_MS,
+  LEADER_COMPLETION_SWEEP_MS,
   NAVIGATOR_NICKNAMES_EN,
   NAVIGATOR_NICKNAMES_ZH,
   NavigatorAvatarShuffleBag,
@@ -10,8 +13,11 @@ import {
   WINKFOLD_AVATAR_SWATCHES,
   WINKFOLD_PACKS,
   WINKFOLD_PACK_LABELS,
+  acknowledgeLeaderCompletionState,
+  createLeaderCompletionState,
   createNavigatorAvatarControllerState,
   encodeNavigatorAvatar,
+  extractActiveRouteThreadId,
   extractPinnedThreadSignal,
   getWinkfoldAvatarEntry,
   getWinkfoldPackAvatars,
@@ -19,12 +25,16 @@ import {
   isConnectionStrictlyOnline,
   isLightAvatarBodyColor,
   parseNavigatorAvatar,
+  parseServerCompletedKey,
   pickRandomNavigatorAvatar,
   pickRandomNavigatorName,
   resolveAvatarPresentation,
+  resolveLeaderCompletionPresentation,
   resolveNavigatorBoundChannels,
   rollupNavigatorWorkState,
+  stepLeaderCompletionState,
   stepNavigatorAvatarController,
+  type LeaderCompletionSignals,
   type NavigatorWorkSignals,
 } from "./navigatorAvatarModel";
 
@@ -999,6 +1009,393 @@ describe("stepNavigatorAvatarController & resolveAvatarPresentation", () => {
       state: "done",
       mood: "happy",
       nextWakeMs: CELEBRATION_DURATION_MS,
+    });
+  });
+});
+
+function completionSignals(overrides?: Partial<LeaderCompletionSignals>): LeaderCompletionSignals {
+  return {
+    leaderId: "leader-a",
+    pinnedThreadId: "xtwork-leader-a",
+    pinnedThread: { status: "idle", latestRunId: "run-0" },
+    pinnedLastVisitedAtMs: null,
+    subordinateThreads: [],
+    latestCompletedKey: null,
+    latestCompletedAtMs: null,
+    latestCompletedLastVisitedAtMs: null,
+    awarenessScopeKey: '{"kind":"all_local","projectIds":[]}',
+    activeRouteThreadId: null,
+    isPageVisible: true,
+    ...overrides,
+  };
+}
+
+describe("Leader completion reminder state machine", () => {
+  it("hydrates initial old data silently and ignores rerenders, reconnect backfills, failures, stops, and scope changes", () => {
+    expect(createLeaderCompletionState()).toEqual(INITIAL_LEADER_COMPLETION_STATE);
+    expect(extractActiveRouteThreadId("/local/xtwork-leader-a", "local")).toBe("xtwork-leader-a");
+    expect(extractActiveRouteThreadId("/remote/xtwork-leader-a", "local")).toBeNull();
+    expect(extractActiveRouteThreadId("/settings/appearance", "local")).toBeNull();
+    expect(parseServerCompletedKey("work-1:run-9:5000")).toEqual({
+      canonicalKey: "thread:work-1:run-9",
+      threadId: "work-1",
+      runId: "run-9",
+      completedAtMs: 5000,
+    });
+
+    let state = stepLeaderCompletionState(
+      createLeaderCompletionState(),
+      completionSignals({
+        pinnedThread: { status: "completed", latestRunId: "run-old", latestRunCompletedAt: 1000 },
+        subordinateThreads: [
+          {
+            threadId: "work-old",
+            originThreadId: "xtwork-leader-a",
+            status: "completed",
+            completionKey: "thread:work-old:run-old",
+            completedAtMs: 900,
+            lastVisitedAtMs: null,
+          },
+        ],
+        latestCompletedKey: "work-old:run-old:900",
+        latestCompletedAtMs: 900,
+      }),
+      2000,
+    );
+    expect(resolveLeaderCompletionPresentation(state, 2000).phase).toBe("none");
+
+    const rerendered = stepLeaderCompletionState(
+      state,
+      completionSignals({
+        pinnedThread: { status: "completed", latestRunId: "run-old", latestRunCompletedAt: 1000 },
+        subordinateThreads: [
+          {
+            threadId: "work-old",
+            originThreadId: "xtwork-leader-a",
+            status: "completed",
+            completionKey: "thread:work-old:run-old",
+            completedAtMs: 900,
+            lastVisitedAtMs: null,
+          },
+        ],
+        latestCompletedKey: "work-old:run-old:900",
+        latestCompletedAtMs: 900,
+      }),
+      2500,
+    );
+    expect(rerendered).toBe(state);
+
+    state = stepLeaderCompletionState(
+      state,
+      completionSignals({
+        pinnedThread: { status: "failed", latestRunId: "run-fail", latestRunCompletedAt: 3000 },
+      }),
+      3000,
+    );
+    expect(resolveLeaderCompletionPresentation(state, 3000).phase).toBe("none");
+
+    state = stepLeaderCompletionState(
+      state,
+      completionSignals({
+        pinnedThread: {
+          status: "completed",
+          latestRunId: "run-stop",
+          latestRunStopRequested: true,
+          latestRunCompletedAt: 3500,
+        },
+      }),
+      3500,
+    );
+    expect(resolveLeaderCompletionPresentation(state, 3500).phase).toBe("none");
+
+    state = stepLeaderCompletionState(
+      state,
+      completionSignals({
+        pinnedThread: {
+          status: "completed",
+          latestRunId: "run-bg",
+          hasAwaitedBackgroundWork: true,
+          latestRunCompletedAt: 3600,
+        },
+      }),
+      3600,
+    );
+    expect(resolveLeaderCompletionPresentation(state, 3600).phase).toBe("none");
+
+    state = stepLeaderCompletionState(
+      state,
+      completionSignals({
+        pinnedThread: { status: "completed", latestRunId: "run-backfill", latestRunCompletedAt: 500 },
+      }),
+      3700,
+    );
+    expect(resolveLeaderCompletionPresentation(state, 3700).phase).toBe("none");
+
+    state = stepLeaderCompletionState(
+      state,
+      completionSignals({
+        pinnedThread: { status: "completed", latestRunId: "run-old", latestRunCompletedAt: 1000 },
+        latestCompletedKey: "scope-new:run-1:9000",
+        latestCompletedAtMs: 9000,
+        awarenessScopeKey: '{"kind":"projects","projectIds":["proj-1"]}',
+      }),
+      3800,
+    );
+    expect(resolveLeaderCompletionPresentation(state, 3800).phase).toBe("none");
+  });
+
+  it("handles unseen pinned completion sweep, resting outline+sticker, consecutive completions, and clearing by route or lastVisitedAt", () => {
+    let state = stepLeaderCompletionState(
+      createLeaderCompletionState(),
+      completionSignals({ pinnedThread: { status: "running", latestRunId: "run-1" } }),
+      1000,
+    );
+
+    state = stepLeaderCompletionState(
+      state,
+      completionSignals({
+        pinnedThread: { status: "completed", latestRunId: "run-1", latestRunCompletedAt: 2000 },
+      }),
+      2000,
+    );
+    expect(resolveLeaderCompletionPresentation(state, 2000)).toEqual({
+      phase: "sweeping",
+      mode: "unseen",
+      showMarquee: true,
+      showOutline: true,
+      showSticker: true,
+      sweepNonce: 1,
+      unseenCount: 1,
+      nextWakeMs: LEADER_COMPLETION_SWEEP_MS,
+    });
+
+    const settledAt = 2000 + LEADER_COMPLETION_SWEEP_MS;
+    state = stepLeaderCompletionState(
+      state,
+      completionSignals({
+        pinnedThread: { status: "completed", latestRunId: "run-1", latestRunCompletedAt: 2000 },
+      }),
+      settledAt,
+    );
+    expect(resolveLeaderCompletionPresentation(state, settledAt)).toEqual({
+      phase: "resting",
+      mode: "unseen",
+      showMarquee: false,
+      showOutline: true,
+      showSticker: true,
+      sweepNonce: 1,
+      unseenCount: 1,
+      nextWakeMs: null,
+    });
+
+    state = stepLeaderCompletionState(
+      state,
+      completionSignals({
+        pinnedThread: { status: "completed", latestRunId: "run-2", latestRunCompletedAt: 5000 },
+      }),
+      5000,
+    );
+    expect(resolveLeaderCompletionPresentation(state, 5000)).toEqual({
+      phase: "sweeping",
+      mode: "unseen",
+      showMarquee: true,
+      showOutline: true,
+      showSticker: true,
+      sweepNonce: 2,
+      unseenCount: 2,
+      nextWakeMs: LEADER_COMPLETION_SWEEP_MS,
+    });
+
+    state = stepLeaderCompletionState(
+      state,
+      completionSignals({
+        pinnedThread: { status: "completed", latestRunId: "run-2", latestRunCompletedAt: 5000 },
+        pinnedLastVisitedAtMs: 5000,
+      }),
+      5500,
+    );
+    expect(resolveLeaderCompletionPresentation(state, 5500).phase).toBe("none");
+
+    state = stepLeaderCompletionState(
+      state,
+      completionSignals({
+        pinnedThread: { status: "completed", latestRunId: "run-3", latestRunCompletedAt: 7000 },
+        pinnedLastVisitedAtMs: 5000,
+      }),
+      7000,
+    );
+    expect(resolveLeaderCompletionPresentation(state, 7000).phase).toBe("sweeping");
+    state = acknowledgeLeaderCompletionState(state);
+    expect(resolveLeaderCompletionPresentation(state, 7000).phase).toBe("none");
+  });
+
+  it("handles subordinate work thread completion, deduplicates server latestCompletedKey, and clears when work thread is viewed", () => {
+    let state = stepLeaderCompletionState(
+      createLeaderCompletionState(),
+      completionSignals({
+        subordinateThreads: [
+          {
+            threadId: "work-1",
+            originThreadId: "xtwork-leader-a",
+            status: "active",
+            completionKey: null,
+            completedAtMs: null,
+            lastVisitedAtMs: null,
+          },
+        ],
+      }),
+      1000,
+    );
+
+    state = stepLeaderCompletionState(
+      state,
+      completionSignals({
+        subordinateThreads: [
+          {
+            threadId: "work-1",
+            originThreadId: "xtwork-leader-a",
+            status: "completed",
+            completionKey: "thread:work-1:run-w1",
+            completedAtMs: 2000,
+            lastVisitedAtMs: null,
+          },
+        ],
+      }),
+      2000,
+    );
+    expect(resolveLeaderCompletionPresentation(state, 2000)).toMatchObject({
+      phase: "sweeping",
+      mode: "unseen",
+      showMarquee: true,
+      showOutline: true,
+      showSticker: true,
+      sweepNonce: 1,
+    });
+
+    state = stepLeaderCompletionState(
+      state,
+      completionSignals({
+        subordinateThreads: [
+          {
+            threadId: "work-1",
+            originThreadId: "xtwork-leader-a",
+            status: "completed",
+            completionKey: "thread:work-1:run-w1",
+            completedAtMs: 2000,
+            lastVisitedAtMs: null,
+          },
+        ],
+        latestCompletedKey: "work-1:run-w1:2000",
+        latestCompletedAtMs: 2000,
+      }),
+      2400,
+    );
+    expect(state.sweepNonce).toBe(1);
+
+    state = stepLeaderCompletionState(
+      state,
+      completionSignals({
+        subordinateThreads: [
+          {
+            threadId: "work-1",
+            originThreadId: "xtwork-leader-a",
+            status: "completed",
+            completionKey: "thread:work-1:run-w1",
+            completedAtMs: 2000,
+            lastVisitedAtMs: null,
+          },
+        ],
+        latestCompletedKey: "work-1:run-w1:2000",
+        latestCompletedAtMs: 2000,
+        activeRouteThreadId: "work-1",
+        isPageVisible: true,
+      }),
+      2600,
+    );
+    expect(resolveLeaderCompletionPresentation(state, 2600).phase).toBe("none");
+  });
+
+  it("plays brief foreground sweep when actively viewing and defers clearing when selected in background", () => {
+    let state = stepLeaderCompletionState(
+      createLeaderCompletionState(),
+      completionSignals({
+        pinnedThread: { status: "running", latestRunId: "run-1" },
+        activeRouteThreadId: "xtwork-leader-a",
+        isPageVisible: true,
+      }),
+      1000,
+    );
+
+    state = stepLeaderCompletionState(
+      state,
+      completionSignals({
+        pinnedThread: { status: "completed", latestRunId: "run-1", latestRunCompletedAt: 2000 },
+        activeRouteThreadId: "xtwork-leader-a",
+        isPageVisible: true,
+      }),
+      2000,
+    );
+    expect(resolveLeaderCompletionPresentation(state, 2000)).toEqual({
+      phase: "sweeping",
+      mode: "foreground",
+      showMarquee: true,
+      showOutline: false,
+      showSticker: false,
+      sweepNonce: 1,
+      unseenCount: 0,
+      nextWakeMs: LEADER_COMPLETION_FOREGROUND_SWEEP_MS,
+    });
+
+    const afterFg = 2000 + LEADER_COMPLETION_FOREGROUND_SWEEP_MS;
+    state = stepLeaderCompletionState(
+      state,
+      completionSignals({
+        pinnedThread: { status: "completed", latestRunId: "run-1", latestRunCompletedAt: 2000 },
+        activeRouteThreadId: "xtwork-leader-a",
+        isPageVisible: true,
+      }),
+      afterFg,
+    );
+    expect(resolveLeaderCompletionPresentation(state, afterFg).phase).toBe("none");
+
+    state = stepLeaderCompletionState(
+      state,
+      completionSignals({
+        pinnedThread: { status: "completed", latestRunId: "run-2", latestRunCompletedAt: 5000 },
+        activeRouteThreadId: "xtwork-leader-a",
+        isPageVisible: false,
+      }),
+      5000,
+    );
+    expect(resolveLeaderCompletionPresentation(state, 5000)).toEqual({
+      phase: "resting",
+      mode: "unseen",
+      showMarquee: false,
+      showOutline: true,
+      showSticker: true,
+      sweepNonce: 1,
+      unseenCount: 1,
+      nextWakeMs: null,
+    });
+
+    state = stepLeaderCompletionState(
+      state,
+      completionSignals({
+        pinnedThread: { status: "completed", latestRunId: "run-2", latestRunCompletedAt: 5000 },
+        activeRouteThreadId: "xtwork-leader-a",
+        isPageVisible: true,
+      }),
+      6000,
+    );
+    expect(resolveLeaderCompletionPresentation(state, 6000)).toEqual({
+      phase: "sweeping",
+      mode: "foreground",
+      showMarquee: true,
+      showOutline: false,
+      showSticker: false,
+      sweepNonce: 2,
+      unseenCount: 0,
+      nextWakeMs: LEADER_COMPLETION_FOREGROUND_SWEEP_MS,
     });
   });
 });

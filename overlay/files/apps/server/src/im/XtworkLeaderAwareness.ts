@@ -68,6 +68,7 @@ export function buildScopedAwareness(input: {
   readonly approvals: Pick<ImApprovals, "listStatusSummary">;
   readonly environmentId?: EnvironmentId;
   readonly excludeThreadId?: string | null;
+  readonly excludeThreadIds?: ReadonlySet<string>;
 }): ScopedAwarenessView {
   const {
     caller,
@@ -78,6 +79,7 @@ export function buildScopedAwareness(input: {
     leaderStore,
     approvals,
     excludeThreadId,
+    excludeThreadIds,
   } = input;
   const environmentId = input.environmentId ?? EnvironmentId.make("local");
   const ownerDmGrants = new Set(leader.ownerDmDesktopGrants);
@@ -92,6 +94,7 @@ export function buildScopedAwareness(input: {
 
   for (const thread of snapshotThreads) {
     if (excludeThreadId && thread.id === excludeThreadId) continue;
+    if (excludeThreadIds?.has(thread.id)) continue;
     const isProtected = leaderStore.isProtectedThreadSync(thread.id);
     const protectedCtx = isProtected ? leaderStore.getProtectedContextSync(thread.id) : undefined;
     const replyAudience: ReplyAudience = protectedCtx?.replyAudience ?? (isProtected ? "group" : "local_only");
@@ -240,10 +243,12 @@ export function buildOwnerNeedsYou(input: {
   readonly leaderStore: Pick<LeaderStore, "isProtectedThreadSync" | "getProtectedContextSync">;
   readonly approvals: Pick<ImApprovals, "list" | "listStatusSummary">;
   readonly environmentId?: EnvironmentId;
+  readonly excludeThreadIds?: ReadonlySet<string>;
 }): OwnerNeedsYouView {
   const awareness = buildScopedAwareness({
     ...input,
     excludeThreadId: input.leader.pinnedThreadId,
+    ...(input.excludeThreadIds ? { excludeThreadIds: input.excludeThreadIds } : {}),
   });
   const isVerifiedDesktopOwner =
     input.caller.source === "desktop" &&

@@ -1,6 +1,13 @@
 import { useSyncExternalStore } from "react";
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import {
+  INITIAL_LEADER_COMPLETION_STATE,
+  acknowledgeLeaderCompletionState,
+  stepLeaderCompletionState,
+  type LeaderCompletionSignals,
+  type LeaderCompletionState,
+} from "./navigatorAvatarModel";
+import {
   leaderApiRequest,
   leaderRequest,
   type DispatchedWorkThreadSummary,
@@ -65,6 +72,45 @@ let workTasksLoadPromise: Promise<void> | null = null;
 
 const maxRevisionByTaskId = new Map<string, number>();
 const removedRevisionByTaskId = new Map<string, number>();
+const completionStateByLeaderId = new Map<string, LeaderCompletionState>();
+const completionListeners = new Set<() => void>();
+
+function notifyCompletion() {
+  for (const listener of completionListeners) listener();
+}
+
+export function readLeaderCompletionState(leaderId: string): LeaderCompletionState {
+  return completionStateByLeaderId.get(leaderId) ?? INITIAL_LEADER_COMPLETION_STATE;
+}
+
+export function syncLeaderCompletionSignals(
+  signals: LeaderCompletionSignals,
+  nowMs: number = Date.now(),
+): LeaderCompletionState {
+  const prev = completionStateByLeaderId.get(signals.leaderId) ?? INITIAL_LEADER_COMPLETION_STATE;
+  const next = stepLeaderCompletionState(prev, signals, nowMs);
+  if (next !== prev || !completionStateByLeaderId.has(signals.leaderId)) {
+    completionStateByLeaderId.set(signals.leaderId, next);
+    notifyCompletion();
+  }
+  return next;
+}
+
+export function acknowledgeLeaderCompletion(leaderId: string): void {
+  const prev = completionStateByLeaderId.get(leaderId);
+  if (!prev) return;
+  const next = acknowledgeLeaderCompletionState(prev);
+  if (next === prev) return;
+  completionStateByLeaderId.set(leaderId, next);
+  notifyCompletion();
+}
+
+export function subscribeLeaderCompletion(listener: () => void): () => void {
+  completionListeners.add(listener);
+  return () => {
+    completionListeners.delete(listener);
+  };
+}
 
 export function isPrimaryDesktopEnvironment(
   environmentId: string | null | undefined,
@@ -537,9 +583,11 @@ export function resetLeaderDirectorySnapshotForTests(): void {
   workTasksLoadPromise = null;
   maxRevisionByTaskId.clear();
   removedRevisionByTaskId.clear();
+  completionStateByLeaderId.clear();
   notifyDirectory();
   notifyPromote();
   notifyAssignTask();
+  notifyCompletion();
 }
 
 export function readLeaderDirectorySnapshot(): LeaderDirectorySnapshot {
