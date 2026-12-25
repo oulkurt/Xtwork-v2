@@ -740,6 +740,27 @@ test("Windows release preflight, Authenticode verification, and cross-host attes
     assert.equal(unsignedCandidate.ok, true);
     assert.equal(unsignedCandidate.warnings.some((w) => w.includes("not Authenticode-signed")), true);
 
+    if (process.platform === "win32") {
+      const liveCandidate = inspectWindowsReleaseArtifacts({
+        targetDir,
+        installerPath,
+        expectedBrand: SAMPLE_BRAND,
+        mode: "candidate",
+      });
+      assert.equal(liveCandidate.ok, true, liveCandidate.errors.join("; "));
+      assert.notEqual(liveCandidate.distribution.installer.authenticode.status, "Valid");
+      assert.notEqual(liveCandidate.distribution.appExecutable.authenticode.status, "Valid");
+
+      const liveRelease = inspectWindowsReleaseArtifacts({
+        targetDir,
+        installerPath,
+        expectedBrand: SAMPLE_BRAND,
+        mode: "release",
+      });
+      assert.equal(liveRelease.ok, false);
+      assert.equal(liveRelease.errors.some((e) => e.includes("Authenticode")), true);
+    }
+
     const installerSha256 = createHash("sha256").update(peBytes).digest("hex");
     const nonWinReleaseNoAttestation = validateWindowsReleaseProof({
       targetDir,
