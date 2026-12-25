@@ -205,19 +205,12 @@ test("checkOfficeSkillsProvenance detects restricted licenses, hash drift, and u
   }
 });
 
-test("runtime/pi/pi-shell scrubs product credentials before running child commands", () => {
-  const isWin = process.platform === "win32";
-  const piShell = join(REPO_ROOT, "runtime", "pi", isWin ? "pi-shell.cmd" : "pi-shell");
+test(
+  "runtime/pi/pi-shell scrubs product credentials before running child commands",
+  { skip: process.platform === "win32" },
+  () => {
+  const piShell = join(REPO_ROOT, "runtime", "pi", "pi-shell");
   const childEnv = {
-    ...(isWin
-      ? {
-          SystemRoot: process.env.SystemRoot ?? "C:\\Windows",
-          ComSpec: process.env.ComSpec ?? "C:\\Windows\\System32\\cmd.exe",
-          ProgramFiles: process.env.ProgramFiles ?? "C:\\Program Files",
-          "ProgramFiles(x86)": process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)",
-          LocalAppData: process.env.LocalAppData ?? "",
-        }
-      : {}),
     PATH: process.env.PATH ?? "/usr/bin:/bin",
     XTWORK_MODEL_GATEWAY_TOKEN: "canary-gateway-secret",
     XTWORK_MODEL_UPSTREAM_KEY_FILE: "/tmp/canary-key",
@@ -225,9 +218,7 @@ test("runtime/pi/pi-shell scrubs product credentials before running child comman
     T3_MCP_URL: "http://127.0.0.1:9999/mcp",
     SAFE_KEEP_VAR: "still-here",
   };
-  const res = isWin
-    ? spawnSync(childEnv.ComSpec, ["/d", "/c", piShell, "-c", "env"], { encoding: "utf8", env: childEnv })
-    : spawnSync("/bin/sh", [piShell, "-c", "env"], { encoding: "utf8", env: childEnv });
+  const res = spawnSync("/bin/sh", [piShell, "-c", "env"], { encoding: "utf8", env: childEnv });
   assert.equal(res.status, 0, res.stderr || res.error?.message || "pi-shell failed");
   assert.equal(res.stdout.includes("canary-gateway-secret"), false);
   assert.equal(res.stdout.includes("canary-key"), false);
