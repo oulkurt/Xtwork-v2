@@ -16,6 +16,7 @@ import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import { syncCompanyModelsFromClient } from "../xtwork/modelChannelsStore";
 import "../xtwork/xtworkMotion.css";
+import { ComposerFloatNotice } from "./ComposerFloatNotice";
 import type { ModelReadinessEvaluation } from "./xtworkModelReadiness";
 
 export interface XtworkReadinessActionsProps {
@@ -367,18 +368,15 @@ export const XtworkComposerReadinessBar = memo(function XtworkComposerReadinessB
     </>
   );
 
-  const renderConnectExpandedPanel = () => (
-    <div
-      data-testid="readiness-expanded-panel"
-      className="flex flex-col gap-2 border-t border-border/70 px-3 py-2.5 text-muted-foreground"
-    >
-      <p className="xtwork-cjk-prose break-words leading-relaxed">
-        {isEn
-          ? "Use a WeCom badge for company models or set up a personal channel. Your draft and attachments stay saved."
-          : "可领企业微信工牌用公司模型，或配置个人渠道；草稿和附件会保留。"}
-      </p>
-      <div className="flex flex-wrap items-center gap-1.5">
-        {canOpenBadge ? (
+  const connectExpandedDetail =
+    expanded && canOpenBadge && readiness.kind === "no-channel" ? (
+      <div data-testid="readiness-expanded-panel">
+        <p className="leading-relaxed">
+          {isEn
+            ? "Use a WeCom badge for company models or set up a personal channel. Your draft and attachments stay saved."
+            : "可领企业微信工牌用公司模型，或配置个人渠道；草稿和附件会保留。"}
+        </p>
+        <div className="xt-composer-float-actions">
           <Button
             type="button"
             size="xs"
@@ -392,134 +390,103 @@ export const XtworkComposerReadinessBar = memo(function XtworkComposerReadinessB
             <ScanLineIcon className="size-3" aria-hidden="true" />
             <span>{isEn ? "WeCom badge" : "企业微信领工牌"}</span>
           </Button>
-        ) : null}
-        <Button
-          type="button"
-          size="xs"
-          variant={canOpenBadge ? "outline" : "default"}
-          data-testid="readiness-open-channels-btn"
-          onClick={() => void navigate({ to: "/settings/channels" })}
-        >
-          <KeyRoundIcon className="size-3" aria-hidden="true" />
-          <span>{isEn ? "Personal channels" : "个人渠道"}</span>
-        </Button>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            data-testid="readiness-open-channels-btn"
+            onClick={() => void navigate({ to: "/settings/channels" })}
+          >
+            <KeyRoundIcon className="size-3" aria-hidden="true" />
+            <span>{isEn ? "Personal channels" : "个人渠道"}</span>
+          </Button>
+        </div>
       </div>
-    </div>
-  );
+    ) : null;
 
-  return (
-    <div
-      className="mx-3 mb-1.5 flex flex-col gap-1.5"
-      data-testid="xtwork-composer-readiness-container"
-    >
-      {showCompactStrip ? (
-        <div
-          role="status"
-          data-testid="xtwork-composer-readiness-bar"
-          data-readiness-kind={readiness.kind}
-          className={`xtwork-panel-enter-bottom flex flex-col rounded-xl border text-xs ${
-            isAmber
-              ? "border-amber-500/35 bg-amber-500/8 text-foreground"
-              : "border-border/80 bg-muted/45 text-foreground"
-          }`}
-        >
-          <div className="flex flex-col items-stretch gap-2 px-3 py-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
-            <div className="flex min-w-0 items-start gap-2 sm:min-w-[14rem] sm:flex-1 sm:items-center">
-              {isAmber ? (
-                <AlertCircleIcon
-                  className="mt-0.5 size-3.5 shrink-0 text-amber-700 dark:text-amber-300 sm:mt-0"
-                  aria-hidden="true"
-                />
-              ) : (
-                <CpuIcon
-                  className="mt-0.5 size-3.5 shrink-0 text-muted-foreground sm:mt-0"
-                  aria-hidden="true"
-                />
-              )}
-              <span className="xtwork-cjk-prose min-w-0 flex-1 break-words leading-snug font-medium">
-                {headline}
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {readiness.kind === "no-channel" ? (
-                renderConnectActions(true)
+  const syncFailureDetail =
+    !syncingCompany && readiness.kind === "company-sync-failed" && readiness.detailMessage ? (
+      <p className="leading-relaxed">{readiness.detailMessage}</p>
+    ) : null;
+
+  if (showAlert) {
+    return (
+      <ComposerFloatNotice
+        role="alert"
+        tone="error"
+        data-testid="composer-model-blocked-alert"
+        icon={<AlertCircleIcon aria-hidden="true" />}
+        detail={connectExpandedDetail}
+        actions={
+          <>
+            {!readiness.ready ? (
+              readiness.kind === "no-channel" ? (
+                renderConnectActions(false)
               ) : (
                 <XtworkReadinessActions
                   readiness={readiness}
                   canOpenBadge={canOpenBadge}
                   syncingCompany={syncingCompany}
+                  testIdPrefix="blocked-alert"
                   onOpenBadge={onOpenBadge}
                   onOpenProviderSetup={onOpenProviderSetup}
                   onOpenModelPicker={onOpenModelPicker}
                   onRefreshProvider={onRefreshProvider}
                 />
-              )}
-            </div>
-          </div>
+              )
+            ) : null}
+            <Button
+              type="button"
+              size="icon-xs"
+              variant="ghost-muted"
+              aria-label={isEn ? "Dismiss notice" : "收起提示"}
+              onClick={() => {
+                setExpanded(false);
+                onDismissBlockedAttempt();
+              }}
+            >
+              <XIcon className="size-3" />
+            </Button>
+          </>
+        }
+      >
+        {blockedAttemptNotice}
+      </ComposerFloatNotice>
+    );
+  }
 
-          {expanded && canOpenBadge && readiness.kind === "no-channel"
-            ? renderConnectExpandedPanel()
-            : null}
-
-          {!syncingCompany &&
-          readiness.kind === "company-sync-failed" &&
-          readiness.detailMessage ? (
-            <div className="xtwork-cjk-prose break-words border-t border-amber-500/20 px-3 py-1.5 text-[11px] leading-relaxed text-amber-900 dark:text-amber-200">
-              {readiness.detailMessage}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-
-      {showAlert ? (
-        <div
-          role="alert"
-          data-testid="composer-model-blocked-alert"
-          className="xtwork-panel-enter-bottom flex flex-col rounded-xl border border-destructive/30 bg-destructive/8 text-xs text-destructive"
-        >
-          <div className="flex flex-col items-stretch gap-2 px-3 py-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
-            <div className="flex min-w-0 items-start gap-2 sm:min-w-[14rem] sm:flex-1 sm:items-center">
-              <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0 sm:mt-0" aria-hidden="true" />
-              <span className="xtwork-cjk-prose min-w-0 flex-1 break-words leading-snug">
-                {blockedAttemptNotice}
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {!readiness.ready ? (
-                readiness.kind === "no-channel" ? (
-                  renderConnectActions(false)
-                ) : (
-                  <XtworkReadinessActions
-                    readiness={readiness}
-                    canOpenBadge={canOpenBadge}
-                    syncingCompany={syncingCompany}
-                    testIdPrefix="blocked-alert"
-                    onOpenBadge={onOpenBadge}
-                    onOpenProviderSetup={onOpenProviderSetup}
-                    onOpenModelPicker={onOpenModelPicker}
-                    onRefreshProvider={onRefreshProvider}
-                  />
-                )
-              ) : null}
-              <Button
-                type="button"
-                size="icon-xs"
-                variant="ghost-muted"
-                aria-label={isEn ? "Dismiss notice" : "收起提示"}
-                onClick={() => {
-                  setExpanded(false);
-                  onDismissBlockedAttempt();
-                }}
-              >
-                <XIcon className="size-3" />
-              </Button>
-            </div>
-          </div>
-          {expanded && canOpenBadge && readiness.kind === "no-channel"
-            ? renderConnectExpandedPanel()
-            : null}
-        </div>
-      ) : null}
-    </div>
+  return (
+    <ComposerFloatNotice
+      role="status"
+      tone={isAmber ? "amber" : "neutral"}
+      data-testid="xtwork-composer-readiness-bar"
+      data-readiness-kind={readiness.kind}
+      icon={
+        isAmber ? (
+          <AlertCircleIcon aria-hidden="true" />
+        ) : (
+          <CpuIcon aria-hidden="true" />
+        )
+      }
+      textClassName="font-medium"
+      detail={connectExpandedDetail ?? syncFailureDetail}
+      actions={
+        readiness.kind === "no-channel" ? (
+          renderConnectActions(true)
+        ) : (
+          <XtworkReadinessActions
+            readiness={readiness}
+            canOpenBadge={canOpenBadge}
+            syncingCompany={syncingCompany}
+            onOpenBadge={onOpenBadge}
+            onOpenProviderSetup={onOpenProviderSetup}
+            onOpenModelPicker={onOpenModelPicker}
+            onRefreshProvider={onRefreshProvider}
+          />
+        )
+      }
+    >
+      {headline}
+    </ComposerFloatNotice>
   );
 });

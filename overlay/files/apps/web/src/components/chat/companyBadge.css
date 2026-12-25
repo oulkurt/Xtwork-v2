@@ -3,7 +3,6 @@
   position: relative;
   z-index: 24;
   container-type: inline-size;
-  margin-bottom: 10px;
 }
 
 .dark .xt-badge-dock {
@@ -59,7 +58,7 @@
 
 .xt-badge-copy { min-width: 0; padding: 2px 2px 2px 4px; }
 .xt-badge-kicker, .xt-badge-actions { display: flex; align-items: center; gap: 6px; }
-.xt-badge-kicker { font-size: 12px; color: var(--muted-foreground); margin-bottom: 7px; }
+.xt-badge-kicker { font-size: 12px; color: var(--muted-foreground); margin-bottom: 7px; padding-right: 26px; }
 .xt-badge-kicker svg, .xt-badge-close svg { width: 15px; height: 15px; }
 .xt-badge-copy h3 { font-size: 16px; font-weight: 630; line-height: 1.4; overflow-wrap: anywhere; }
 .xt-badge-copy p {
@@ -380,21 +379,31 @@
   background: #fffc;
 }
 
+.xt-badge-tray[data-compact="sm"] {
+  --badge-scale: .82;
+  min-height: 182px;
+  padding-block: 12px;
+}
+
+.xt-badge-tray[data-compact="xs"] {
+  --badge-scale: .66;
+  min-height: 146px;
+  padding-block: 8px;
+}
+
 @media (max-height: 42rem) {
-  [data-chat-composer-stack]:has(.xt-badge-dock) > .bottom-full { display: none; }
-  [data-chat-composer-overlay]:has(.xt-badge-dock) {
-    max-height: 100%;
-    overflow-y: auto;
-    align-items: safe center;
-    overscroll-behavior: contain;
+  .xt-badge-tray {
+    --badge-scale: .82;
+    min-height: 182px;
+    padding-block: 12px;
   }
 }
 
 @media (max-height: 29rem) {
   .xt-badge-tray {
-    --badge-scale: .75;
-    min-height: 160px;
-    padding-block: 10px;
+    --badge-scale: .68;
+    min-height: 152px;
+    padding-block: 8px;
   }
 }
 
@@ -410,7 +419,7 @@
 }
 
 @container (max-width: 342px) {
-  .xt-badge-tray { --badge-scale: .66; grid-template-columns: 93px minmax(0,1fr); }
+  .xt-badge-tray { --badge-scale: .66; grid-template-columns: 93px minmax(0,1fr); min-height: 152px; padding: 10px; }
   .xt-badge-actions button { font-size: 11px; padding-inline: 6px; }
 }
 
