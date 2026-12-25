@@ -1691,9 +1691,31 @@ describe("evaluateModelReadiness", () => {
       }),
     ];
 
+    const readyNoReportedModelsClaude = makeProviderEntry({
+      instanceId: "claude_empty_ready",
+      driverKind: ProviderDriverKind.make("claudeAgent"),
+      isBuiltInAssistant: false,
+      installed: true,
+      status: "ready",
+      authStatus: "authenticated",
+      authType: "apiKey",
+      models: [],
+    });
+    const emptyReadyCheck = evaluateModelReadiness({
+      selectedProviderEntry: readyNoReportedModelsClaude,
+      selectedModel: "claude-opus-4-6",
+      providerCatalogKnown: true,
+      channelsState: makeChannelsState(),
+      channelsLoaded: true,
+      isPrimaryDesktop: true,
+      lang: "zh",
+    });
+    expect(emptyReadyCheck.ready).toBe(false);
+    expect(emptyReadyCheck.kind).toBe("provider-unavailable");
+
     const emptyOptions = resolveOnboardingModelOptions({
       channelsState: makeChannelsState(),
-      providerEntries: [zeroBuiltInPi, ...unreadyExternalEntries],
+      providerEntries: [zeroBuiltInPi, ...unreadyExternalEntries, readyNoReportedModelsClaude],
       isPrimaryDesktop: true,
       isEn: false,
     });

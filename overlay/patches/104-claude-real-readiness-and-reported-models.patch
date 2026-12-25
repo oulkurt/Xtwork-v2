@@ -1,8 +1,8 @@
 diff --git a/apps/server/src/provider/ClaudeModelCatalog.ts b/apps/server/src/provider/ClaudeModelCatalog.ts
-index e3d4ea43..0d6d8bea 100644
+index e3d4ea43..6ff8dc4d 100644
 --- a/apps/server/src/provider/ClaudeModelCatalog.ts
 +++ b/apps/server/src/provider/ClaudeModelCatalog.ts
-@@ -175,28 +175,51 @@ function stripClaudeContextWindowSuffix(value: string): string {
+@@ -175,28 +175,54 @@ function stripClaudeContextWindowSuffix(value: string): string {
    return value.replace(/\[[^\]]*\]$/, "").trim();
  }
  
@@ -50,7 +50,10 @@ index e3d4ea43..0d6d8bea 100644
 -    for (const id of ids) known.add(id);
 +    if (ids.length === 0 || ids.some((id) => seen.has(id))) continue;
 +    for (const id of ids) seen.add(id);
-+    const entry = ids.map((id) => catalogEntriesById.get(id)).find((match) => match !== undefined);
++    const datedIds = ids.map((id) => id.replace(/-\d{8}$/, ""));
++    const entry =
++      ids.map((id) => catalogEntriesById.get(id)).find((match) => match !== undefined) ??
++      datedIds.map((id) => catalogEntriesById.get(id)).find((match) => match !== undefined);
 +    if (entry !== undefined) {
 +      if (!claimedEntries.has(entry)) {
 +        claimedEntries.add(entry);
@@ -63,42 +66,97 @@ index e3d4ea43..0d6d8bea 100644
      models.push({
        slug,
 diff --git a/apps/server/src/provider/ClaudeProvider.ts b/apps/server/src/provider/ClaudeProvider.ts
-index 6c6246b6..e2d4eaf3 100644
+index 9441d876..4bc5b7d7 100644
 --- a/apps/server/src/provider/ClaudeProvider.ts
 +++ b/apps/server/src/provider/ClaudeProvider.ts
-@@ -179,7 +179,8 @@ function formatClaudeSubscriptionAuthLabel(subscriptionType: string): string {
+@@ -74,7 +74,6 @@ import {
+   type ClaudeModelCatalog,
+   claudeReportedModels,
+   formatClaudeVersionUpgradeMessage,
+-  resolveClaudeModelsForVersion,
+   resolveClaudeUpdateRequiredModels,
+   withUltracodeToggle,
+ } from "./ClaudeModelCatalog.ts";
+@@ -178,8 +177,15 @@ function formatClaudeSubscriptionAuthLabel(subscriptionType: string): string {
+   return `Claude ${subscriptionLabel} Subscription`;
  }
  
++function hasPositiveAuthField(value: string | undefined): boolean {
++  const trimmed = value?.trim();
++  if (!trimmed) return false;
++  const lowered = trimmed.toLowerCase();
++  return lowered !== "none" && lowered !== "unknown";
++}
++
  function hasApiKey(apiKeySource: string | undefined): boolean {
 -  return Boolean(apiKeySource) && apiKeySource !== "none";
-+  const trimmed = apiKeySource?.trim();
-+  return Boolean(trimmed) && trimmed !== "none";
++  return hasPositiveAuthField(apiKeySource);
  }
  
  function claudeAuthMetadata(input: {
-@@ -217,12 +218,18 @@ function claudeAuthStatus(
+@@ -194,10 +200,19 @@ function claudeAuthMetadata(input: {
+     };
+   }
+ 
+-  if (input.subscriptionType) {
++  if (hasPositiveAuthField(input.subscriptionType)) {
++    const subscriptionType = input.subscriptionType!.trim();
+     return {
+-      type: input.subscriptionType,
+-      label: formatClaudeSubscriptionAuthLabel(input.subscriptionType),
++      type: subscriptionType,
++      label: formatClaudeSubscriptionAuthLabel(subscriptionType),
++    };
++  }
++
++  if (hasPositiveAuthField(input.authMethod)) {
++    const authMethod = input.authMethod!.trim();
++    return {
++      type: authMethod,
++      label: toTitleCaseWords(authMethod),
+     };
+   }
+ 
+@@ -207,22 +222,32 @@ function claudeAuthMetadata(input: {
+ function apiProviderAuthMetadata(
+   apiProvider: string | undefined,
+ ): { readonly type: string; readonly label: string } | undefined {
+-  return apiProvider === "bedrock" ? { type: "bedrock", label: "Amazon Bedrock" } : undefined;
++  if (!hasPositiveAuthField(apiProvider)) return undefined;
++  const trimmed = apiProvider!.trim();
++  const normalized = trimmed.toLowerCase();
++  if (normalized === "firstparty") return undefined;
++  if (normalized === "bedrock") return { type: "bedrock", label: "Amazon Bedrock" };
++  if (normalized === "vertex") return { type: "vertex", label: "Google Vertex AI" };
++  if (normalized === "foundry") return { type: "foundry", label: "Azure AI Foundry" };
++  return { type: trimmed, label: toTitleCaseWords(trimmed) };
+ }
+ 
+-/** Probe completion only proves Claude started. Only tokenSource: "none" disproves auth. */
+ function claudeAuthStatus(
+   capabilities: Pick<
+     ClaudeCapabilitiesProbe,
      "email" | "subscriptionType" | "tokenSource" | "apiKeySource" | "apiProvider"
    >,
  ): "authenticated" | "unauthenticated" {
 -  if (capabilities.apiProvider !== undefined && capabilities.apiProvider !== "firstParty") {
 +  const apiProvider = capabilities.apiProvider?.trim();
-+  if (apiProvider !== undefined && apiProvider !== "" && apiProvider !== "firstParty") {
-+    return "authenticated";
-+  }
-+  const tokenSource = capabilities.tokenSource?.trim();
-+  if (tokenSource !== undefined && tokenSource !== "" && tokenSource !== "none") {
++  if (hasPositiveAuthField(apiProvider) && apiProvider!.toLowerCase() !== "firstparty") {
      return "authenticated";
    }
 -  if (capabilities.tokenSource !== "none") return "authenticated";
-   // API keys can authenticate with tokenSource: none; also check key and account fields.
+-  // API keys can authenticate with tokenSource: none; also check key and account fields.
 -  return hasApiKey(capabilities.apiKeySource) || capabilities.email || capabilities.subscriptionType
++  if (hasPositiveAuthField(capabilities.tokenSource)) {
++    return "authenticated";
++  }
 +  return hasApiKey(capabilities.apiKeySource) ||
-+    Boolean(capabilities.email?.trim()) ||
-+    Boolean(capabilities.subscriptionType?.trim())
++    hasPositiveAuthField(capabilities.email) ||
++    hasPositiveAuthField(capabilities.subscriptionType)
      ? "authenticated"
      : "unauthenticated";
  }
-@@ -598,7 +605,7 @@ const probeClaudeCapabilities = (
+@@ -598,7 +623,7 @@ const probeClaudeCapabilities = (
            apiKeySource: account?.apiKeySource,
            apiProvider: account?.apiProvider,
            slashCommands: parseClaudeInitializationCommands(init.commands),
@@ -107,14 +165,61 @@ index 6c6246b6..e2d4eaf3 100644
            ...(usage ? { usage, usageCheckedAt } : {}),
            ...(effortCapSources ? { effortCapSources } : {}),
          } satisfies ClaudeCapabilitiesProbe;
-@@ -787,15 +794,13 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
+@@ -682,17 +707,14 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
+ > {
+   const resolvedEnvironment = environment ?? (yield* HostProcess.Environment);
+   const checkedAt = DateTime.formatIso(yield* DateTime.now);
+-  const allModels = claudeProviderModels(
+-    modelCatalog.models.map((entry) => entry.model),
+-    claudeSettings.customModels,
+-  );
++  const fallbackModels = claudeProviderModels([], claudeSettings.customModels);
+ 
+   if (!claudeSettings.enabled) {
+     return buildServerProvider({
+       presentation: CLAUDE_PRESENTATION,
+       enabled: false,
+       checkedAt,
+-      models: allModels,
++      models: fallbackModels,
+       probe: {
+         installed: false,
+         version: null,
+@@ -724,7 +746,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
+       presentation: CLAUDE_PRESENTATION,
+       enabled: claudeSettings.enabled,
+       checkedAt,
+-      models: allModels,
++      models: fallbackModels,
+       probe: {
+         installed: !isCommandMissingCause(error),
+         version: null,
+@@ -742,7 +764,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
+       presentation: CLAUDE_PRESENTATION,
+       enabled: claudeSettings.enabled,
+       checkedAt,
+-      models: allModels,
++      models: fallbackModels,
+       probe: {
+         installed: true,
+         version: null,
+@@ -766,7 +788,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
+       presentation: CLAUDE_PRESENTATION,
+       enabled: claudeSettings.enabled,
+       checkedAt,
+-      models: allModels,
++      models: fallbackModels,
+       probe: {
+         installed: true,
+         version: parsedVersion,
+@@ -787,15 +809,13 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
      probeResult && Result.isSuccess(probeResult) ? probeResult.success : undefined;
    const probeFailure =
      probeResult && Result.isFailure(probeResult) ? probeResult.failure : undefined;
 +  const usableModels =
 +    capabilities?.models !== undefined
 +      ? claudeReportedModels(modelCatalog, claudeSettings.customModels, capabilities.models)
-+      : resolveClaudeModelsForVersion(modelCatalog, parsedVersion);
++      : [];
    const models = capClaudeCatalogEffort(
      modelCatalog,
 -    claudeProviderModels(
@@ -128,7 +233,25 @@ index 6c6246b6..e2d4eaf3 100644
      capabilities?.effortCapSources ?? [],
    );
    const skills = yield* discoverClaudeSkills(claudeSettings, cwd, resolvedEnvironment);
-@@ -915,13 +920,10 @@ const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
+@@ -807,7 +827,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
+       presentation: CLAUDE_PRESENTATION,
+       enabled: claudeSettings.enabled,
+       checkedAt,
+-      models,
++      models: fallbackModels,
+       updateRequiredModels,
+       slashCommands: dedupedSlashCommands,
+       skills,
+@@ -839,7 +859,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
+       presentation: CLAUDE_PRESENTATION,
+       enabled: claudeSettings.enabled,
+       checkedAt,
+-      models,
++      models: fallbackModels,
+       updateRequiredModels,
+       slashCommands: dedupedSlashCommands,
+       skills,
+@@ -915,13 +935,10 @@ const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
  export const makePendingClaudeProvider = Effect.fn("ClaudeProvider.makePendingClaudeProvider")(
    function* (
      claudeSettings: ClaudeSettings,
@@ -144,8 +267,23 @@ index 6c6246b6..e2d4eaf3 100644
  
      if (!claudeSettings.enabled) {
        return buildServerProvider({
+diff --git a/apps/server/src/provider/Drivers/ClaudeDriver.ts b/apps/server/src/provider/Drivers/ClaudeDriver.ts
+index 8311fc0b..eedca4c4 100644
+--- a/apps/server/src/provider/Drivers/ClaudeDriver.ts
++++ b/apps/server/src/provider/Drivers/ClaudeDriver.ts
+@@ -292,7 +292,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
+           ),
+           Effect.tap((provider) =>
+             provider.auth.status === "unauthenticated"
+-              ? Cache.invalidateAll(capabilitiesProbeCache)
++              ? Ref.set(lastGoodCapabilities, undefined).pipe(
++                  Effect.andThen(Cache.invalidateAll(capabilitiesProbeCache)),
++                )
+               : Effect.void,
+           ),
+           Effect.map(stampIdentity),
 diff --git a/apps/server/src/provider/ProviderRegistry.test.ts b/apps/server/src/provider/ProviderRegistry.test.ts
-index e4e5443e..f1deb1f0 100644
+index e4e5443e..604c5f06 100644
 --- a/apps/server/src/provider/ProviderRegistry.test.ts
 +++ b/apps/server/src/provider/ProviderRegistry.test.ts
 @@ -53,7 +53,7 @@ import {
@@ -157,7 +295,7 @@ index e4e5443e..f1deb1f0 100644
  import { checkClaudeProviderStatus } from "./ClaudeProvider.ts";
  import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
  import * as AntigravityInstallation from "./AntigravityInstallation.ts";
-@@ -1444,6 +1444,36 @@ it.layer(
+@@ -1444,6 +1444,45 @@ it.layer(
            models: [previousProvider.models[0]],
          } satisfies ServerProvider;
  
@@ -188,13 +326,22 @@ index e4e5443e..f1deb1f0 100644
 +            [previousProvider.models[0]],
 +            "an unprobed pending placeholder must never leak static catalog models into a custom endpoint",
 +          );
++          const pendingDiskCache = {
++            ...previousProvider,
++            probePending: true,
++          } satisfies ServerProvider;
++          assert.deepStrictEqual(
++            ProviderRegistry.mergeProviderSnapshot(pendingDiskCache, gatewayProvider).models,
++            [previousProvider.models[0]],
++            "a probe-pending disk cache must never leak stale static catalog models into a live custom endpoint",
++          );
 +          return;
 +        }
 +
          assert.deepStrictEqual(
            ProviderRegistry.mergeProviderSnapshot(previousProvider, partialProvider).models,
            [...previousProvider.models],
-@@ -4276,7 +4306,7 @@ it.layer(
+@@ -4276,7 +4315,7 @@ it.layer(
    });
  
    describe("checkClaudeProviderStatus", () => {
@@ -203,7 +350,7 @@ index e4e5443e..f1deb1f0 100644
        Effect.gen(function* () {
          const status = yield* checkClaudeProviderStatus(
            {
-@@ -4284,6 +4314,7 @@ it.layer(
+@@ -4284,6 +4323,7 @@ it.layer(
              customModels: [{ slug: "gateway/kimi-3[1m]", name: "Kimi (mine)" }],
            },
            claudeCapabilities({
@@ -211,7 +358,7 @@ index e4e5443e..f1deb1f0 100644
              models: [
                { value: "default", displayName: "Default", description: "" },
                { value: "sonnet", displayName: "Sonnet", description: "" },
-@@ -4307,19 +4338,31 @@ it.layer(
+@@ -4307,19 +4347,31 @@ it.layer(
              ],
            }),
          );
@@ -248,11 +395,11 @@ index e4e5443e..f1deb1f0 100644
            {
              id: "effort",
              label: "Reasoning",
-@@ -4342,6 +4385,57 @@ it.layer(
+@@ -4342,6 +4394,94 @@ it.layer(
        ),
      );
  
-+    it.effect("falls back to the version-filtered catalog only when the CLI reports no model list", () =>
++    it.effect("does not fall back to bundled static catalog models when an authenticated CLI reports no model list, while preserving custom models", () =>
 +      Effect.gen(function* () {
 +        const catalog: ClaudeModelCatalog = {
 +          models: [
@@ -268,29 +415,66 @@ index e4e5443e..f1deb1f0 100644
 +            },
 +          ],
 +        };
-+        const unreported = yield* checkClaudeProviderStatus(
++        const emptyReport = yield* checkClaudeProviderStatus(
 +          defaultClaudeSettings,
 +          claudeCapabilities({ subscriptionType: "claudeprosubscription", models: [] }),
 +          undefined,
 +          undefined,
 +          catalog,
 +        );
-+        assert.deepStrictEqual(
-+          unreported.models.map((model) => model.slug),
-+          [],
-+          "an empty report is authoritative even when the catalog knows models",
-+        );
-+        const legacy = yield* checkClaudeProviderStatus(
++        assert.strictEqual(emptyReport.status, "ready");
++        assert.strictEqual(emptyReport.auth.status, "authenticated");
++        assert.deepStrictEqual(emptyReport.models, []);
++
++        const omittedReport = yield* checkClaudeProviderStatus(
 +          defaultClaudeSettings,
 +          claudeCapabilities({ subscriptionType: "claudeprosubscription" }),
 +          undefined,
 +          undefined,
 +          catalog,
 +        );
++        assert.strictEqual(omittedReport.status, "ready");
++        assert.strictEqual(omittedReport.auth.status, "authenticated");
++        assert.deepStrictEqual(omittedReport.models, []);
++
++        const customAuthWithCustomModel = yield* checkClaudeProviderStatus(
++          {
++            ...defaultClaudeSettings,
++            customModels: [{ slug: "proxy/custom-sonnet", name: "Proxy Sonnet" }],
++          },
++          claudeCapabilities({
++            tokenSource: "none",
++            apiKeySource: "none",
++            apiProvider: "firstParty",
++          }),
++          { ANTHROPIC_BASE_URL: "https://proxy.example/api" },
++          undefined,
++          catalog,
++        );
++        assert.strictEqual(customAuthWithCustomModel.status, "ready");
++        assert.strictEqual(customAuthWithCustomModel.auth.status, "authenticated");
++        assert.strictEqual(customAuthWithCustomModel.auth.type, "customEndpoint");
 +        assert.deepStrictEqual(
-+          legacy.models.map((model) => model.slug),
-+          ["claude-stable"],
-+          "without a report the catalog is filtered by CLI version",
++          customAuthWithCustomModel.models.map((model) => [model.slug, model.isCustom]),
++          [["proxy/custom-sonnet", true]],
++        );
++
++        const vertexReported = yield* checkClaudeProviderStatus(
++          defaultClaudeSettings,
++          claudeCapabilities({
++            apiProvider: "vertex",
++            models: [{ value: "claude-haiku-4-5-20251001", displayName: "Haiku 4.5", description: "" }],
++          }),
++          undefined,
++          undefined,
++          BUNDLED_CLAUDE_MODEL_CATALOG,
++        );
++        assert.strictEqual(vertexReported.status, "ready");
++        assert.strictEqual(vertexReported.auth.status, "authenticated");
++        assert.strictEqual(vertexReported.auth.type, "vertex");
++        assert.deepStrictEqual(
++          vertexReported.models.map((model) => model.slug),
++          ["claude-haiku-4-5"],
 +        );
 +      }).pipe(
 +        Effect.provide(
@@ -306,7 +490,7 @@ index e4e5443e..f1deb1f0 100644
      it.effect("does not let a lazy mise shim install Claude during a status check (#33415)", () =>
        Effect.gen(function* () {
          if ((yield* HostProcess.Platform) === "win32") return;
-@@ -4663,14 +4757,15 @@ it.layer(
+@@ -4663,14 +4803,17 @@ it.layer(
        ),
      );
  
@@ -316,7 +500,9 @@ index e4e5443e..f1deb1f0 100644
          const status = yield* checkClaudeProviderStatus(
            defaultClaudeSettings,
 -          claudeCapabilities(),
-+          claudeCapabilities({ models: [] }),
++          claudeCapabilities({
++            models: [{ value: "sonnet", displayName: "Sonnet", description: "" }],
++          }),
          );
 -        assert.strictEqual(status.status, "ready");
 -        assert.strictEqual(status.auth.status, "authenticated");
@@ -327,7 +513,7 @@ index e4e5443e..f1deb1f0 100644
          Effect.provide(
            layerMockSpawner((args) => {
 diff --git a/apps/server/src/provider/ProviderRegistry.ts b/apps/server/src/provider/ProviderRegistry.ts
-index 0871c031..fbe22f89 100644
+index 0871c031..7873bee0 100644
 --- a/apps/server/src/provider/ProviderRegistry.ts
 +++ b/apps/server/src/provider/ProviderRegistry.ts
 @@ -223,7 +223,10 @@ const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean =>
@@ -342,7 +528,7 @@ index 0871c031..fbe22f89 100644
    }
  
    const isAntigravity = provider.driver === ProviderDriverKind.make("antigravity");
-@@ -259,11 +262,13 @@ const shouldRetainMissingOpenCodeMetadata = (provider: ServerProvider): boolean
+@@ -259,11 +262,18 @@ const shouldRetainMissingOpenCodeMetadata = (provider: ServerProvider): boolean
    shouldRetainMissingProviderModels(provider);
  
  const mergeProviderModels = (
@@ -353,11 +539,16 @@ index 0871c031..fbe22f89 100644
  ): ReadonlyArray<ServerProvider["models"][number]> => {
 -  const shouldRetainMissingModels = shouldRetainMissingProviderModels(provider);
 +  const shouldRetainMissingModels =
-+    previousProvider.installed && shouldRetainMissingProviderModels(provider);
++    previousProvider.installed &&
++    !(
++      provider.driver === ProviderDriverKind.make("claudeAgent") &&
++      previousProvider.probePending === true
++    ) &&
++    shouldRetainMissingProviderModels(provider);
    const updateRequiredSlugs = new Set(provider.updateRequiredModels?.map((model) => model.slug));
    const retainablePreviousModels = previousModels.filter(
      (model) =>
-@@ -325,7 +330,12 @@ export const mergeProviderSnapshot = (
+@@ -325,7 +335,12 @@ export const mergeProviderSnapshot = (
    }
    const savedAccount = carrySavedAntigravityAccount(previousProvider, nextProvider);
    const { message: _uncheckedMessage, ...nextWithoutMessage } = nextProvider;
@@ -371,3 +562,89 @@ index 0871c031..fbe22f89 100644
    const keepNewerAdvisory =
      previousProvider.instanceId === nextProvider.instanceId &&
      previousProvider.driver === nextProvider.driver &&
+diff --git a/apps/server/src/provider/providerStatusCache.test.ts b/apps/server/src/provider/providerStatusCache.test.ts
+index feaac677..31ccd6a3 100644
+--- a/apps/server/src/provider/providerStatusCache.test.ts
++++ b/apps/server/src/provider/providerStatusCache.test.ts
+@@ -263,4 +263,46 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
+       [acpDefault],
+     );
+   });
++
++  it("rejects stale cached Claude readiness without auth evidence while hydrating verified Claude auth", () => {
++    const claudeDriver = ProviderDriverKind.make("claudeAgent");
++    const staticModel = {
++      slug: "claude-opus-5-5",
++      name: "Claude Opus 5.5",
++      isCustom: false,
++      capabilities: emptyCapabilities,
++    } as const;
++    const pendingFallback = makeProvider(claudeDriver, {
++      installed: false,
++      version: null,
++      status: "warning",
++      auth: { status: "unknown" },
++      models: [],
++    });
++    const staleUnverifiedClaude = makeProvider(claudeDriver, {
++      status: "ready",
++      auth: { status: "authenticated" },
++      models: [staticModel],
++    });
++    assert.deepStrictEqual(
++      hydrateCachedProvider({
++        cachedProvider: staleUnverifiedClaude,
++        fallbackProvider: pendingFallback,
++      }),
++      pendingFallback,
++    );
++
++    const verifiedClaude = makeProvider(claudeDriver, {
++      status: "ready",
++      auth: { status: "authenticated", type: "apiKey", label: "Claude API Key" },
++      models: [staticModel],
++    });
++    assert.strictEqual(
++      hydrateCachedProvider({
++        cachedProvider: verifiedClaude,
++        fallbackProvider: pendingFallback,
++      }).status,
++      "ready",
++    );
++  });
+ });
+diff --git a/apps/server/src/provider/providerStatusCache.ts b/apps/server/src/provider/providerStatusCache.ts
+index f90687bb..8fb06d8d 100644
+--- a/apps/server/src/provider/providerStatusCache.ts
++++ b/apps/server/src/provider/providerStatusCache.ts
+@@ -21,6 +21,20 @@ const isRetiredPiDefaultCatalogModel = (
+   model: ServerProvider["models"][number],
+ ): boolean => driver === "pi" && model.slug === "default";
+ 
++const hasClaudeAuthEvidence = (auth: ServerProvider["auth"]): boolean =>
++  Boolean(
++    auth.type?.trim() ||
++      auth.label?.trim() ||
++      auth.email?.trim() ||
++      auth.workspaceId?.trim() ||
++      auth.endpoint?.trim(),
++  );
++
++const isUnverifiedCachedClaudeAuth = (provider: ServerProvider): boolean =>
++  provider.driver === "claudeAgent" &&
++  provider.auth.status === "authenticated" &&
++  !hasClaudeAuthEvidence(provider.auth);
++
+ const mergeProviderModels = (
+   driver: ServerProvider["driver"],
+   fallbackModels: ReadonlyArray<ServerProvider["models"][number]>,
+@@ -87,7 +101,8 @@ export const hydrateCachedProvider = (input: {
+ 
+   if (
+     !input.fallbackProvider.enabled ||
+-    input.cachedProvider.enabled !== input.fallbackProvider.enabled
++    input.cachedProvider.enabled !== input.fallbackProvider.enabled ||
++    isUnverifiedCachedClaudeAuth(input.cachedProvider)
+   ) {
+     return input.fallbackProvider;
+   }
