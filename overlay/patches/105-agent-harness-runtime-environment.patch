@@ -27,7 +27,7 @@ index 9b29d3e9..23ced461 100644
  
  describe("ClaudeAdapterV2 device instructions", () => {
 diff --git a/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts b/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts
-index 1941620c..b1a21e81 100644
+index 1941620c..68bd7542 100644
 --- a/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts
 +++ b/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts
 @@ -218,6 +218,10 @@ import {
@@ -82,13 +82,7 @@ index 1941620c..b1a21e81 100644
            const queryOptions = makeClaudeQueryOptions({
              modelSelection: turnInput.modelSelection,
              modelCatalog: catalog,
-@@ -12911,20 +12935,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
-             cwd: turnInput.runtimePolicy.cwd,
-             attachmentsDir,
-             settings: adapterOptions.settings,
--            // Delegated threads have no one typing, so they never ask for suggestions.
-             promptSuggestions:
-               !isDelegatedAppThread(turnInput.appThread) && (yield* promptSuggestionsEnabled),
+@@ -12917,14 +12941,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
              ...(launchArgSettings === undefined
                ? {}
                : { sdkSettings: claudeSdkLaunchArgSettings(launchArgSettings) }),
@@ -106,7 +100,7 @@ index 1941620c..b1a21e81 100644
              ...(mcpOverrides.allowedTools === undefined
                ? {}
 diff --git a/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts b/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
-index fdd7c22e..554a51f9 100644
+index fdd7c22e..a9feb0aa 100644
 --- a/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
 +++ b/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
 @@ -112,6 +112,10 @@ import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
@@ -129,7 +123,7 @@ index fdd7c22e..554a51f9 100644
    }) {
      const runtimeModeDefaults = codexRuntimeModeTurnDefaults(input.runtimePolicy.runtimeMode);
      const approvalPolicy =
-@@ -847,6 +853,24 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
+@@ -846,6 +852,24 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
          { kind: "untrusted" as const, value: entry.text },
        ]),
      );
@@ -172,8 +166,6 @@ index fdd7c22e..554a51f9 100644
                ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
                ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
              });
-             yield* Ref.update(pendingRootTurns, (current) => {
-               const updated = new Map(current);
 diff --git a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
 index 986fcd9d..f155f83d 100644
 --- a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
@@ -283,7 +275,7 @@ index 469c2c64..8a2d5867 100644
 +  }),
 +);
 diff --git a/apps/server/src/os-jank.ts b/apps/server/src/os-jank.ts
-index 6d864c66..50aa2887 100644
+index 6d864c66..a26029bb 100644
 --- a/apps/server/src/os-jank.ts
 +++ b/apps/server/src/os-jank.ts
 @@ -48,24 +48,58 @@ function readSlowLoginShellEnvironment(shell: string): Partial<Record<string, st
@@ -368,11 +360,10 @@ index 6d864c66..50aa2887 100644
    }
  }
  
-@@ -152,8 +193,10 @@ export const fixPath = Effect.fn("fixPath")(function* (options?: {
-   const env = yield* HostProcess.Environment;
+@@ -153,7 +194,10 @@ export const fixPath = Effect.fn("fixPath")(function* (options?: {
  
    if (platform === "win32") {
--    // Desktop already populated the child env; repeating PowerShell probes costs seconds.
+     // Desktop already populated the child env; repeating PowerShell probes costs seconds.
 -    if (options?.shellEnvironmentPrepared === true) return;
 +    if (options?.shellEnvironmentPrepared === true) {
 +      applyBundledNodeFallbackPath(env, platform);
@@ -381,7 +372,7 @@ index 6d864c66..50aa2887 100644
      const repairedEnvironment = yield* resolveWindowsEnvironment(env).pipe(
        Effect.catchDefect((defect) =>
          Effect.sync(() => {
-@@ -170,6 +213,7 @@ export const fixPath = Effect.fn("fixPath")(function* (options?: {
+@@ -170,6 +214,7 @@ export const fixPath = Effect.fn("fixPath")(function* (options?: {
          env[key] = value;
        }
      }
@@ -389,7 +380,7 @@ index 6d864c66..50aa2887 100644
      return;
    }
  
-@@ -265,11 +309,14 @@ export const refreshWindowsPath = Effect.fn("refreshWindowsPath")(function* () {
+@@ -265,11 +310,14 @@ export const refreshWindowsPath = Effect.fn("refreshWindowsPath")(function* () {
    const env = yield* HostProcess.Environment;
    const readEnvironment = yield* WindowsShellEnvironment;
    const { PATH: registryPath } = yield* readEnvironment(["PATH"], { loadProfile: false });
@@ -456,22 +447,21 @@ index c28f5449..9ac9fe15 100644
 +  });
 +});
 diff --git a/apps/server/src/provider/CodexDeveloperInstructions.ts b/apps/server/src/provider/CodexDeveloperInstructions.ts
-index 636b8d53..0cac6523 100644
+index 636b8d53..d11b30c4 100644
 --- a/apps/server/src/provider/CodexDeveloperInstructions.ts
 +++ b/apps/server/src/provider/CodexDeveloperInstructions.ts
-@@ -41,9 +41,10 @@ export interface CodexRuntimeInfo {
+@@ -41,8 +41,10 @@ export interface CodexRuntimeInfo {
  export function buildCodexAdditionalContext(
    runtime: CodexRuntimeInfo,
    toolsAvailable: boolean | T3CodeToolAvailability = true,
 +  runtimeEnvironment?: string,
  ): Record<string, V2TurnStartParams__AdditionalContextEntry> {
    const tools = toolInstructions(toolsAvailable);
--  // Split values to fit per-entry caps; number keys because Codex emits them in key order.
 +  const envBlock = runtimeEnvironment?.trim();
+   // Split values to fit per-entry caps; number keys because Codex emits them in key order.
    return {
      ...Object.fromEntries(
-       T3_CODE_ORCHESTRATION_SECTIONS.map((section, index) => [
-@@ -55,6 +56,7 @@ export function buildCodexAdditionalContext(
+@@ -55,6 +57,7 @@ export function buildCodexAdditionalContext(
        kind: "application",
        value: buildRuntimeInstructions({ harness: "Codex", ...runtime }),
      },
@@ -636,10 +626,10 @@ index 374559f7..f08e2001 100644
 +  );
  });
 diff --git a/packages/provider-core/src/server/instanceEnvironment.ts b/packages/provider-core/src/server/instanceEnvironment.ts
-index 0ade5729..49394cc0 100644
+index 0ade5729..744e2eea 100644
 --- a/packages/provider-core/src/server/instanceEnvironment.ts
 +++ b/packages/provider-core/src/server/instanceEnvironment.ts
-@@ -1,27 +1,102 @@
+@@ -1,20 +1,96 @@
  import type { ProviderInstanceEnvironment } from "@t3tools/contracts";
  import * as HostProcess from "@t3tools/shared/HostProcess";
 +import { mergePathEntries, mergePathValues, setWindowsPath } from "@t3tools/shared/shell";
@@ -736,11 +726,11 @@ index 0ade5729..49394cc0 100644
    const next: NodeJS.ProcessEnv = { ...baseEnv };
 +  let pathModified = false;
    for (const variable of environment) {
--    // An unresolved secret reference carries no value; the registry resolves it for the provider.
+     // An unresolved secret reference carries no value; the registry resolves it for the provider.
      if (typeof variable.value !== "string") continue;
--    // Windows reads names without regard to case, and a child gets the first spelling in sort
--    // order. Upper case sorts first, so the configured value wins even where a spawn merges the
--    // parent environment back in.
+@@ -22,6 +98,9 @@ export const mergeProviderInstanceEnvironment = Effect.fn(function* (
+     // order. Upper case sorts first, so the configured value wins even where a spawn merges the
+     // parent environment back in.
      const name = windows ? variable.name.toUpperCase() : variable.name;
 +    if (name.toUpperCase() === "PATH") {
 +      pathModified = true;
@@ -748,7 +738,7 @@ index 0ade5729..49394cc0 100644
      if (windows) {
        for (const inherited of Object.keys(next)) {
          if (inherited.toUpperCase() === name) delete next[inherited];
-@@ -29,5 +104,5 @@ export const mergeProviderInstanceEnvironment = Effect.fn(function* (
+@@ -29,5 +108,5 @@ export const mergeProviderInstanceEnvironment = Effect.fn(function* (
      }
      next[name] = expandHomeVariable(name, variable.value, home);
    }
@@ -757,34 +747,42 @@ index 0ade5729..49394cc0 100644
  });
 diff --git a/packages/provider-core/src/server/runtimeEnvironment.test.ts b/packages/provider-core/src/server/runtimeEnvironment.test.ts
 new file mode 100644
-index 00000000..df5696f2
+index 00000000..de0ecf49
 --- /dev/null
 +++ b/packages/provider-core/src/server/runtimeEnvironment.test.ts
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,185 @@
 +import { assert, describe, it } from "@effect/vitest";
 +
 +import {
 +  formatRuntimeEnvironmentBlock,
++  formatRuntimeEnvironmentBody,
 +  resolveBundledNodeExecutablePath,
 +  resolveHostRuntimeEnvironmentContext,
++  RUNTIME_ENVIRONMENT_FORMATTER_SOURCE,
 +} from "./runtimeEnvironment.ts";
 +
 +describe("runtimeEnvironment", () => {
-+  it("renders Windows PowerShell constraints, bundled Node, native tools, and forbids Bash/WSL idioms", () => {
-+    const block = formatRuntimeEnvironmentBlock({
++  it("renders Windows PowerShell constraints, BOM-safe UTF-8 writing guidance, bundled Node, and forbids Bash/WSL idioms", () => {
++    const input = {
 +      platform: "win32",
 +      arch: "x64",
 +      osRelease: "10.0.22631",
 +      cwd: "C:\\Users\\张三\\项目 目录",
-+      shellKind: "powershell",
++      shellKind: "powershell" as const,
 +      shellExecutable: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
 +      bundledNodePath: "C:\\Program Files\\小瞳 Work\\resources\\node\\bin\\node.exe",
 +      bundledNodeVersion: "v22.14.0",
 +      nativeFileTools: ["read", "edit", "write", "ls", "find", "grep"],
-+    });
++    };
++    const block = formatRuntimeEnvironmentBlock(input);
++    const body = formatRuntimeEnvironmentBody(input);
 +
-+    assert.include(block, "<runtime_environment>");
-+    assert.include(block, "</runtime_environment>");
++    assert.isTrue(block.startsWith("<runtime_environment>\n"));
++    assert.isTrue(block.endsWith("\n</runtime_environment>"));
++    assert.equal(block, `<runtime_environment>\n${body}\n</runtime_environment>`);
++    assert.notInclude(body, "<runtime_environment>");
++    assert.notInclude(body, "</runtime_environment>");
++
 +    assert.include(block, "Windows 10.0.22631（platform=win32，arch=x64）");
 +    assert.include(block, "C:\\Users\\张三\\项目 目录");
 +    assert.include(block, "路径分隔符：`\\`");
@@ -801,13 +799,16 @@ index 00000000..df5696f2
 +    assert.include(block, "`export K=V`");
 +    assert.include(block, "`/dev/null`");
 +    assert.include(block, "`Get-ChildItem`");
-+    assert.include(block, "`Get-Content -Encoding utf8`");
++    assert.include(block, "`Get-Content -Raw -Encoding utf8`");
 +    assert.include(block, "`Select-String`");
 +    assert.include(block, "`Remove-Item -Recurse -Force`");
 +    assert.include(block, "`$env:K = 'V'`");
 +    assert.include(block, "`$null`");
 +    assert.include(block, "`$LASTEXITCODE`");
 +    assert.include(block, '& "C:\\path with spaces\\tool.exe"');
++    assert.include(block, "[IO.File]::WriteAllText($p, $s, [Text.UTF8Encoding]::new($false))");
++    assert.include(block, "Set-Content -Encoding utf8");
++    assert.include(block, "UTF-8 BOM");
 +    assert.include(block, "PYTHONUTF8=1");
 +    assert.include(block, "严禁主动调用 WSL `bash.exe`");
 +  });
@@ -822,7 +823,10 @@ index 00000000..df5696f2
 +      bundledNodePath: "C:\\Program Files\\小瞳 Work\\resources\\node\\bin\\node.exe",
 +      bundledNodeVersion: "v22.14.0",
 +    });
-+    assert.include(gitBash, "当前激活 Shell 工具：`bash`（实际可执行文件：`C:\\Program Files\\Git\\bin\\bash.exe`）");
++    assert.include(
++      gitBash,
++      "当前激活 Shell 工具：`bash`（实际可执行文件：`C:\\Program Files\\Git\\bin\\bash.exe`）",
++    );
 +    assert.include(gitBash, "本机原生 Git Bash（非 WSL）");
 +    assert.notInclude(gitBash, "Windows PowerShell 命令强约束");
 +
@@ -836,18 +840,52 @@ index 00000000..df5696f2
 +    assert.notInclude(wslSuppressed, "C:\\Windows\\System32\\bash.exe");
 +  });
 +
-+  it("renders read-only no-shell and macOS/Linux POSIX summaries accurately", () => {
-+    const readOnlyWin = formatRuntimeEnvironmentBlock({
++  it("tightens capability claims for teamSession, readOnly, and non-readonly no-shell sessions even when bundledNodePath is set", () => {
++    const teamWin = formatRuntimeEnvironmentBlock({
++      platform: "win32",
++      arch: "x64",
++      cwd: "C:\\Work\\team",
++      shellKind: "powershell",
++      bundledNodePath: "C:\\Program Files\\小瞳 Work\\resources\\node\\bin\\node.exe",
++      bundledNodeVersion: "v22.14.0",
++      nativeFileTools: ["read", "edit", "write"],
++      teamSession: true,
++    });
++    assert.include(teamWin, "团队频道会话，禁止调用任何宿主文件或命令工具");
++    assert.include(teamWin, "团队频道环境约束");
++    assert.notInclude(teamWin, "内置免 Shell 原生文件工具");
++    assert.notInclude(teamWin, "直接执行 `node -e`");
++    assert.notInclude(teamWin, "`read`");
++
++    const readOnlyWithNode = formatRuntimeEnvironmentBlock({
 +      platform: "win32",
 +      arch: "x64",
 +      cwd: "C:\\Work\\readonly",
 +      shellKind: "none",
 +      readOnly: true,
++      bundledNodePath: "C:\\Program Files\\小瞳 Work\\resources\\node\\bin\\node.exe",
++      bundledNodeVersion: "v22.14.0",
 +      nativeFileTools: ["read", "ls", "find", "grep"],
 +    });
-+    assert.include(readOnlyWin, "只读会话，禁止执行 Shell 命令");
-+    assert.include(readOnlyWin, "未检测到随包 Node 路径");
-+    assert.include(readOnlyWin, "`read`、`ls`、`find`、`grep`");
++    assert.include(readOnlyWithNode, "只读会话，禁止执行 Shell 命令");
++    assert.include(readOnlyWithNode, "Windows 只读环境约束");
++    assert.include(readOnlyWithNode, "`read`、`ls`、`find`、`grep`");
++    assert.notInclude(readOnlyWithNode, "直接执行 `node -e`");
++
++    const noShellWritable = formatRuntimeEnvironmentBlock({
++      platform: "win32",
++      arch: "x64",
++      cwd: "C:\\Work\\noshell",
++      shellKind: "none",
++      readOnly: false,
++      bundledNodePath: "C:\\Program Files\\小瞳 Work\\resources\\node\\bin\\node.exe",
++      bundledNodeVersion: "v22.14.0",
++      nativeFileTools: ["read", "edit", "write"],
++    });
++    assert.include(noShellWritable, "当前会话未启用 Shell 工具");
++    assert.include(noShellWritable, "Windows 无 Shell 环境约束");
++    assert.notInclude(noShellWritable, "只读环境约束");
++    assert.notInclude(noShellWritable, "直接执行 `node -e`");
 +
 +    const macBlock = formatRuntimeEnvironmentBlock({
 +      platform: "darwin",
@@ -865,7 +903,7 @@ index 00000000..df5696f2
 +    assert.notInclude(macBlock, "Windows PowerShell");
 +  });
 +
-+  it("resolves XTWORK_BUNDLED_NODE_BIN case-insensitively on Windows and stays self-contained for toString embedding", () => {
++  it("resolves XTWORK_BUNDLED_NODE_BIN case-insensitively on Windows and exports a clean standalone formatter source", () => {
 +    assert.equal(
 +      resolveBundledNodeExecutablePath(
 +        { Xtwork_Bundled_Node_Bin: "C:\\Program Files\\小瞳 Work\\resources\\node\\bin\\" },
@@ -890,16 +928,20 @@ index 00000000..df5696f2
 +    });
 +    assert.equal(ctx.bundledNodePath, "C:\\App\\resources\\node\\bin\\node.exe");
 +    assert.equal(ctx.bundledNodeVersion, "v22.14.0");
-+    const embedded = new Function(`return (${formatRuntimeEnvironmentBlock.toString()});`)() as typeof formatRuntimeEnvironmentBlock;
-+    assert.equal(embedded(ctx), formatRuntimeEnvironmentBlock(ctx));
++    assert.notInclude(RUNTIME_ENVIRONMENT_FORMATTER_SOURCE, "__name");
++    const standalone = new Function(
++      `return (${RUNTIME_ENVIRONMENT_FORMATTER_SOURCE});`,
++    )() as typeof formatRuntimeEnvironmentBlock;
++    assert.equal(standalone(ctx), formatRuntimeEnvironmentBlock(ctx));
++    assert.equal(standalone(ctx, { wrap: false }), formatRuntimeEnvironmentBody(ctx));
 +  });
 +});
 diff --git a/packages/provider-core/src/server/runtimeEnvironment.ts b/packages/provider-core/src/server/runtimeEnvironment.ts
 new file mode 100644
-index 00000000..579afc95
+index 00000000..e4bce9ab
 --- /dev/null
 +++ b/packages/provider-core/src/server/runtimeEnvironment.ts
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,270 @@
 +export type RuntimeShellKind = "powershell" | "bash" | "none" | "external";
 +
 +export interface RuntimeEnvironmentInput {
@@ -913,9 +955,15 @@ index 00000000..579afc95
 +  readonly bundledNodeVersion?: string | undefined;
 +  readonly nativeFileTools?: ReadonlyArray<string> | undefined;
 +  readonly readOnly?: boolean | undefined;
++  readonly teamSession?: boolean | undefined;
 +}
 +
-+export function formatRuntimeEnvironmentBlock(input: RuntimeEnvironmentInput): string {
++export interface RuntimeEnvironmentFormatOptions {
++  readonly wrap?: boolean | undefined;
++}
++
++export const RUNTIME_ENVIRONMENT_FORMATTER_SOURCE = `function formatRuntimeEnvironmentBlock(input, options) {
++  const wrap = options?.wrap !== false;
 +  const platform = input.platform || "unknown";
 +  const arch = input.arch || "unknown";
 +  const isWindows = platform === "win32";
@@ -927,121 +975,177 @@ index 00000000..579afc95
 +        : platform === "linux"
 +          ? "Linux"
 +          : platform;
-+  const osRelease = input.osRelease?.trim();
-+  const osLabel = osRelease ? `${osName} ${osRelease}` : osName;
-+  const pathSep = isWindows ? "\\" : "/";
++  const osRelease = typeof input.osRelease === "string" ? input.osRelease.trim() : "";
++  const osLabel = osRelease ? osName + " " + osRelease : osName;
++  const pathSep = isWindows ? "\\\\" : "/";
 +  const pathDelimiter = isWindows ? ";" : ":";
-+  const cwd = input.cwd?.trim();
-+  const rawShellExe = input.shellExecutable?.trim();
-+  const isWslCandidate = (candidate: string | undefined): boolean => {
++  const cwd = typeof input.cwd === "string" ? input.cwd.trim() : "";
++  const rawShellExe = typeof input.shellExecutable === "string" ? input.shellExecutable.trim() : "";
++  const isWslCandidate = (candidate) => {
 +    if (!candidate || !isWindows) return false;
-+    const lower = candidate.replaceAll("/", "\\").toLowerCase();
-+    const parts = lower.split("\\").filter((part) => part.length > 0);
++    const lower = candidate.replaceAll("/", "\\\\").toLowerCase();
++    const parts = lower.split("\\\\").filter((part) => part.length > 0);
 +    const base = parts.at(-1);
 +    if (base !== "bash.exe" && base !== "bash") return false;
 +    if (parts.includes("windowsapps")) return true;
-+    return /^[a-z]:\\windows\\(?:system32|sysnative|syswow64)\\bash\.exe$/.test(lower);
++    return /^[a-z]:\\\\windows\\\\(?:system32|sysnative|syswow64)\\\\bash\\.exe$/.test(lower);
 +  };
-+  const shellExe = isWslCandidate(rawShellExe) ? undefined : rawShellExe;
-+  const bundledNodePath = input.bundledNodePath?.trim();
-+  const bundledNodeVersion = input.bundledNodeVersion?.trim();
-+  const nativeFileTools = (input.nativeFileTools ?? []).filter((tool) => tool.trim().length > 0);
++  const shellExe = isWslCandidate(rawShellExe) ? "" : rawShellExe;
++  const bundledNodePath = typeof input.bundledNodePath === "string" ? input.bundledNodePath.trim() : "";
++  const bundledNodeVersion = typeof input.bundledNodeVersion === "string" ? input.bundledNodeVersion.trim() : "";
++  const teamSession = input.teamSession === true;
++  const readOnly = !teamSession && input.readOnly === true;
++  const effectiveShellKind = teamSession || readOnly ? "none" : input.shellKind;
++  const nativeFileTools = teamSession
++    ? []
++    : (Array.isArray(input.nativeFileTools) ? input.nativeFileTools : []).filter(
++        (tool) => typeof tool === "string" && tool.trim().length > 0,
++      );
 +
-+  const lines: string[] = [
-+    "<runtime_environment>",
-+    `- 操作系统与平台：${osLabel}（platform=${platform}，arch=${arch}）`,
-+    ...(cwd ? [`- 当前工作目录（cwd）：${cwd}`] : []),
-+    `- 路径分隔符：\`${pathSep}\`（PATH 分隔符：\`${pathDelimiter}\`）`,
++  const lines = [
++    "- 操作系统与平台：" + osLabel + "（platform=" + platform + "，arch=" + arch + "）",
 +  ];
++  if (cwd) {
++    lines.push("- 当前工作目录（cwd）：" + cwd);
++  }
++  lines.push("- 路径分隔符：\`" + pathSep + "\`（PATH 分隔符：\`" + pathDelimiter + "\`）");
 +
-+  if (input.shellKind === "powershell") {
++  if (teamSession) {
++    lines.push("- 当前激活 Shell 工具：无（团队频道会话，禁止调用任何宿主文件或命令工具）");
++  } else if (effectiveShellKind === "powershell") {
 +    lines.push(
 +      shellExe
-+        ? `- 当前激活 Shell 工具：\`powershell\`（实际可执行文件：\`${shellExe}\`）`
-+        : "- 当前激活 Shell 工具：`powershell`（默认回退系统 PowerShell）",
++        ? "- 当前激活 Shell 工具：\`powershell\`（实际可执行文件：\`" + shellExe + "\`）"
++        : "- 当前激活 Shell 工具：\`powershell\`（默认回退系统 PowerShell）",
 +    );
-+  } else if (input.shellKind === "bash") {
++  } else if (effectiveShellKind === "bash") {
 +    lines.push(
 +      shellExe
-+        ? `- 当前激活 Shell 工具：\`bash\`（实际可执行文件：\`${shellExe}\`）`
-+        : "- 当前激活 Shell 工具：`bash`",
++        ? "- 当前激活 Shell 工具：\`bash\`（实际可执行文件：\`" + shellExe + "\`）"
++        : "- 当前激活 Shell 工具：\`bash\`",
 +    );
-+  } else if (input.shellKind === "none") {
++  } else if (effectiveShellKind === "none") {
 +    lines.push(
-+      input.readOnly
++      readOnly
 +        ? "- 当前激活 Shell 工具：无（只读会话，禁止执行 Shell 命令）"
 +        : "- 当前激活 Shell 工具：无（当前会话未启用 Shell 工具）",
 +    );
 +  } else {
 +    lines.push(
 +      isWindows
-+        ? "- 终端执行环境：由当前外部智能体自身提供终端工具（Windows 宿主，请勿假定已安装 Bash 或主动调用 WSL `bash.exe`）"
++        ? "- 终端执行环境：由当前外部智能体自身提供终端工具（Windows 宿主，请勿假定已安装 Bash 或主动调用 WSL \`bash.exe\`）"
 +        : "- 终端执行环境：由当前外部智能体自身提供 POSIX 终端工具",
 +    );
 +  }
 +
-+  if (bundledNodePath) {
-+    const versionSuffix = bundledNodeVersion ? `，版本 ${bundledNodeVersion}` : "";
++  if (teamSession) {
++    lines.push("- 随包运行时与宿主工具：当前团队频道会话禁止调用任何宿主文件或命令工具，不可执行 Shell 命令或 \`node\` 脚本。");
++  } else if (effectiveShellKind === "none") {
 +    lines.push(
-+      `- 随包就绪运行时：随包 \`node\` 已就绪（路径：\`${bundledNodePath}\`${versionSuffix}），已挂载在 \`PATH\` 末尾兜底；无需用户另装 Node 即可直接执行 \`node -e\` 或 \`.mjs\` 脚本处理文本、JSON 与跨平台任务。`,
++      readOnly
++        ? "- Node 运行时：当前为只读会话，禁止执行 Shell 命令，不可运行 \`node -e\` 或 \`.mjs\` 脚本。"
++        : "- Node 运行时：当前会话未启用 Shell 工具，不可运行 \`node -e\` 或 \`.mjs\` 脚本。",
++    );
++  } else if (bundledNodePath) {
++    const versionSuffix = bundledNodeVersion ? "，版本 " + bundledNodeVersion : "";
++    lines.push(
++      "- 随包就绪运行时：随包 \`node\` 已就绪（路径：\`" +
++        bundledNodePath +
++        "\`" +
++        versionSuffix +
++        "），已挂载在 \`PATH\` 末尾兜底；无需用户另装 Node 即可直接执行 \`node -e\` 或 \`.mjs\` 脚本处理文本、JSON 与跨平台任务。",
 +    );
 +  } else {
-+    lines.push("- Node 运行时：未检测到随包 Node 路径，可用性取决于本机 `PATH` 环境。");
++    lines.push("- Node 运行时：未检测到随包 Node 路径，可用性取决于本机 \`PATH\` 环境。");
 +  }
 +
 +  if (nativeFileTools.length > 0) {
 +    lines.push(
-+      `- 内置免 Shell 原生文件工具：${nativeFileTools.map((tool) => `\`${tool}\``).join("、")}（读写、列目录与检索优先使用这些原生工具，无需启动子 Shell）。`,
++      "- 内置免 Shell 原生文件工具：" +
++        nativeFileTools.map((tool) => "\`" + tool + "\`").join("、") +
++        "（读写、列目录与检索优先使用这些原生工具，无需启动子 Shell）。",
 +    );
 +  }
 +
-+  lines.push(
-+    "- 其余宿主工具（如 `git`、`python`、`npm`、`rg`、`curl` 等）未随包内置，可用性取决于本机环境，调用前切勿假定已安装或虚报可用。",
-+  );
++  if (!teamSession) {
++    lines.push(
++      "- 其余宿主工具（如 \`git\`、\`python\`、\`npm\`、\`rg\`、\`curl\` 等）未随包内置，可用性取决于本机环境，调用前切勿假定已安装或虚报可用。",
++    );
++  }
 +
-+  if (isWindows) {
-+    if (input.shellKind === "powershell") {
++  if (teamSession) {
++    lines.push(
++      "",
++      "团队频道环境约束：宿主文件与命令工具均已被策略禁用，仅使用当前会话允许的对话与协作能力。",
++    );
++  } else if (isWindows) {
++    if (effectiveShellKind === "powershell") {
 +      lines.push(
 +        "",
 +        "Windows PowerShell 命令强约束：",
-+        "1. 禁止使用 Bash 惯用法：禁止 `&&`（Windows PowerShell 5.1 语法报错）、`rm -rf`、`ls -la`、`cat << 'EOF'`、`export K=V`、`head`/`tail`/`grep`/`sed`/`awk`、`/dev/null`。",
-+        "2. 必须使用 PowerShell 原生写法：列目录用 `Get-ChildItem`，读文件用 `Get-Content -Encoding utf8`，搜索用 `Select-String`，删除用 `Remove-Item -Recurse -Force`，环境变量用 `$env:K = 'V'`，空设备用 `$null`，串联命令用 `;` 并配合 `$LASTEXITCODE` 或 `if ($?) { ... }`。",
-+        "3. 优先使用内置原生文件工具，或直接用随包 `node -e` / `.mjs` 处理跨平台文本、JSON 与文件转换。",
-+        "4. 含空格或中文路径必须用双引号引用，调用可执行文件使用调用运算符 `&`（如 `& \"C:\\path with spaces\\tool.exe\"`）；文件读写显式指定 `-Encoding utf8`（子 Shell 默认已注入 `PYTHONUTF8=1`）。",
-+        "5. 严禁主动调用 WSL `bash.exe`（如 `System32\\bash.exe`、`Sysnative\\bash.exe` 或 `WindowsApps\\bash.exe`）。",
++        "1. 禁止使用 Bash 惯用法：禁止 \`&&\`（Windows PowerShell 5.1 语法报错）、\`rm -rf\`、\`ls -la\`、\`cat << 'EOF'\`、\`export K=V\`、\`head\`/\`tail\`/\`grep\`/\`sed\`/\`awk\`、\`/dev/null\`。",
++        "2. 必须使用 PowerShell 原生写法：列目录用 \`Get-ChildItem\`，读文件用 \`Get-Content -Raw -Encoding utf8\`，搜索用 \`Select-String\`，删除用 \`Remove-Item -Recurse -Force\`，环境变量用 \`$env:K = 'V'\`，空设备用 \`$null\`，串联命令用 \`;\` 并配合 \`$LASTEXITCODE\` 或 \`if ($?) { ... }\`。",
++        "3. 优先使用内置原生文件工具，或直接用随包 \`node -e\` / \`.mjs\` 处理跨平台文本、JSON 与文件转换。",
++        "4. 含空格或中文路径必须用双引号引用，调用可执行文件使用调用运算符 \`&\`（如 \`& \\"C:\\\\path with spaces\\\\tool.exe\\"\`）。读取 UTF-8 文件使用 \`-Encoding utf8\`；写入无 BOM 的 UTF-8 文件（JSON、代码、配置等）优先用内置 \`write\`/\`edit\` 工具、随包 \`node -e\` 或 \`[IO.File]::WriteAllText($p, $s, [Text.UTF8Encoding]::new($false))\`，切勿在 PowerShell 5.1 中用 \`>\`（写 UTF-16LE）、\`Out-File\` 或 \`Set-Content -Encoding utf8\`（会写入 UTF-8 BOM）（子 Shell 默认已注入 \`PYTHONUTF8=1\`）。",
++        "5. 严禁主动调用 WSL \`bash.exe\`（如 \`System32\\\\bash.exe\`、\`Sysnative\\\\bash.exe\` 或 \`WindowsApps\\\\bash.exe\`）。",
 +      );
-+    } else if (input.shellKind === "bash") {
++    } else if (effectiveShellKind === "bash") {
 +      lines.push(
 +        "",
 +        "Windows Git Bash 命令约束：",
-+        "1. 当前为本机原生 Git Bash（非 WSL），注意 Windows 路径分隔符 `\\` 与含空格/中文路径的双引号引用。",
-+        "2. 优先使用内置原生文件工具或随包 `node -e` / `.mjs` 完成文本、JSON 与文件处理；子 Shell 默认已注入 `PYTHONUTF8=1`。",
-+        "3. 严禁主动调用 WSL `bash.exe`。",
++        "1. 当前为本机原生 Git Bash（非 WSL），注意 Windows 路径分隔符 \`\\\\\` 与含空格/中文路径的双引号引用。",
++        "2. 优先使用内置原生文件工具或随包 \`node -e\` / \`.mjs\` 完成文本、JSON 与文件处理；子 Shell 默认已注入 \`PYTHONUTF8=1\`。",
++        "3. 严禁主动调用 WSL \`bash.exe\`。",
 +      );
-+    } else if (input.shellKind === "external") {
++    } else if (effectiveShellKind === "external") {
 +      lines.push(
 +        "",
 +        "Windows 宿主环境约束：",
-+        "1. 路径分隔符为 `\\`，含空格或中文路径必须正确引用；若终端为 Windows PowerShell 5.1，禁止使用 Bash 惯用法（`&&`、`rm -rf`、`ls -la`、`cat << 'EOF'`、`export K=V`、`head`/`tail`/`grep`/`sed`/`awk`、`/dev/null`），改用 PowerShell 写法（`Get-ChildItem`、`Get-Content -Encoding utf8`、`Select-String`、`Remove-Item -Recurse -Force`、`$env:K = 'V'`、`$null`、`;` + `$LASTEXITCODE` / `if ($?)`）及 `& \"C:\\path with spaces\\tool.exe\"`。",
-+        "2. 优先使用内置文件工具或随包 `node -e` / `.mjs` 做跨平台文本/JSON 处理，严禁主动调用 WSL `bash.exe`。",
++        "1. 路径分隔符为 \`\\\\\`，含空格或中文路径必须正确引用；若终端为 Windows PowerShell 5.1，禁止使用 Bash 惯用法（\`&&\`、\`rm -rf\`、\`ls -la\`、\`cat << 'EOF'\`、\`export K=V\`、\`head\`/\`tail\`/\`grep\`/\`sed\`/\`awk\`、\`/dev/null\`），改用 PowerShell 写法（\`Get-ChildItem\`、\`Get-Content -Raw -Encoding utf8\`、\`Select-String\`、\`Remove-Item -Recurse -Force\`、\`$env:K = 'V'\`、\`$null\`、\`;\` + \`$LASTEXITCODE\` / \`if ($?)\`）及 \`& \\"C:\\\\path with spaces\\\\tool.exe\\"\`；写入无 BOM 的 UTF-8 文件勿用 PowerShell 5.1 的 \`>\`、\`Out-File\` 或 \`Set-Content -Encoding utf8\`，改用内置编辑/写入工具、随包 \`node -e\` 或 \`[IO.File]::WriteAllText($p, $s, [Text.UTF8Encoding]::new($false))\`。",
++        "2. 优先使用内置文件工具或随包 \`node -e\` / \`.mjs\` 做跨平台文本/JSON 处理，严禁主动调用 WSL \`bash.exe\`。",
++      );
++    } else if (readOnly) {
++      lines.push(
++        "",
++        "Windows 只读环境约束：路径分隔符为 \`\\\\\`，当前禁止执行 Shell 命令，仅使用已启用的只读文件工具。",
 +      );
 +    } else {
 +      lines.push(
 +        "",
-+        "Windows 只读环境约束：路径分隔符为 `\\`，当前禁止执行 Shell 命令，仅使用已启用的只读文件工具。",
++        "Windows 无 Shell 环境约束：路径分隔符为 \`\\\\\`，当前未启用 Shell 命令工具，请仅使用已启用的原生文件工具。",
 +      );
 +    }
 +  } else {
 +    lines.push(
 +      "",
-+      input.shellKind === "none"
-+        ? "POSIX 只读环境约束：路径分隔符为 `/`，当前禁止执行 Shell 命令，仅使用已启用的只读文件工具。"
-+        : "POSIX 环境约束：路径分隔符为 `/`，使用标准 POSIX Shell 语法并正确引用含空格或中文的路径；读写、列目录与检索优先使用内置原生文件工具，跨平台文本与 JSON 处理可直接利用随包 `node -e` / `.mjs`。",
++      effectiveShellKind === "none"
++        ? readOnly
++          ? "POSIX 只读环境约束：路径分隔符为 \`/\`，当前禁止执行 Shell 命令，仅使用已启用的只读文件工具。"
++          : "POSIX 无 Shell 环境约束：路径分隔符为 \`/\`，当前未启用 Shell 命令工具，请仅使用已启用的原生文件工具。"
++        : "POSIX 环境约束：路径分隔符为 \`/\`，使用标准 POSIX Shell 语法并正确引用含空格或中文的路径；读写、列目录与检索优先使用内置原生文件工具，跨平台文本与 JSON 处理可直接利用随包 \`node -e\` / \`.mjs\`。",
 +    );
 +  }
 +
-+  lines.push("</runtime_environment>");
-+  return lines.join("\n");
++  const body = lines.join("\\n");
++  return wrap ? "<runtime_environment>\\n" + body + "\\n</runtime_environment>" : body;
++}`;
++
++const compiledRuntimeEnvironmentFormatter = new Function(
++  `return (${RUNTIME_ENVIRONMENT_FORMATTER_SOURCE});`,
++)() as (
++  input: RuntimeEnvironmentInput,
++  options?: RuntimeEnvironmentFormatOptions,
++) => string;
++
++export function formatRuntimeEnvironmentBlock(
++  input: RuntimeEnvironmentInput,
++  options?: RuntimeEnvironmentFormatOptions,
++): string {
++  return compiledRuntimeEnvironmentFormatter(input, options);
++}
++
++export function formatRuntimeEnvironmentBody(input: RuntimeEnvironmentInput): string {
++  return compiledRuntimeEnvironmentFormatter(input, { wrap: false });
 +}
 +
 +function readEnvCaseInsensitive(
@@ -1086,6 +1190,7 @@ index 00000000..579afc95
 +  readonly shellExecutable?: string | undefined;
 +  readonly nativeFileTools?: ReadonlyArray<string> | undefined;
 +  readonly readOnly?: boolean | undefined;
++  readonly teamSession?: boolean | undefined;
 +  readonly nodeVersion?: string | undefined;
 +}): RuntimeEnvironmentInput {
 +  const bundledNodePath = resolveBundledNodeExecutablePath(input.env, input.platform);
@@ -1104,6 +1209,7 @@ index 00000000..579afc95
 +    ...(nodeVersion ? { bundledNodeVersion: nodeVersion } : {}),
 +    ...(input.nativeFileTools ? { nativeFileTools: input.nativeFileTools } : {}),
 +    ...(input.readOnly !== undefined ? { readOnly: input.readOnly } : {}),
++    ...(input.teamSession !== undefined ? { teamSession: input.teamSession } : {}),
 +  };
 +}
 diff --git a/packages/provider-pi/src/server/mcpBridge.testkit.ts b/packages/provider-pi/src/server/mcpBridge.testkit.ts
@@ -1173,10 +1279,10 @@ index e0fafefa..98ee0df7 100644
      fetch: async (
        url: string,
 diff --git a/packages/provider-pi/src/server/mcpExtensionSource.test.ts b/packages/provider-pi/src/server/mcpExtensionSource.test.ts
-index c14a087b..444e354a 100644
+index c14a087b..6916fa89 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.test.ts
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.test.ts
-@@ -921,4 +921,162 @@ describe("Pi Windows shell tool credential isolation and fallback", () => {
+@@ -921,4 +921,301 @@ describe("Pi Windows shell tool credential isolation and fallback", () => {
      await posix.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
      assert.deepEqual(posix.getActiveTools(), ["read", "bash", "edit", "write"]);
    });
@@ -1253,7 +1359,8 @@ index c14a087b..444e354a 100644
 +    );
 +    assert.isUndefined(winPsRes);
 +    const psBlock = winPsSections.runtime_environment ?? "";
-+    assert.include(psBlock, "<runtime_environment>");
++    assert.notInclude(psBlock, "<runtime_environment>");
++    assert.notInclude(psBlock, "</runtime_environment>");
 +    assert.include(psBlock, "platform=win32，arch=x64");
 +    assert.include(psBlock, "C:\\Users\\张三\\项目 目录");
 +    assert.include(psBlock, "当前激活 Shell 工具：`powershell`");
@@ -1263,6 +1370,7 @@ index c14a087b..444e354a 100644
 +    assert.include(psBlock, "`read`、`edit`、`write`、`ls`、`find`、`grep`");
 +    assert.include(psBlock, "禁止 `&&`");
 +    assert.include(psBlock, "`Get-ChildItem`");
++    assert.include(psBlock, "[IO.File]::WriteAllText($p, $s, [Text.UTF8Encoding]::new($false))");
 +    assert.include(psBlock, "严禁主动调用 WSL `bash.exe`");
 +    assert.notInclude(psBlock, "fixture-token");
 +    assert.notInclude(psBlock, "fixture.invalid");
@@ -1276,7 +1384,16 @@ index c14a087b..444e354a 100644
 +    );
 +    assert.isDefined(forced);
 +    assert.include(forced!.systemPrompt, "<runtime_environment>");
++    assert.include(forced!.systemPrompt, "</runtime_environment>");
 +    assert.include(forced!.systemPrompt, "Windows PowerShell 命令强约束");
++
++    const fallbackNoSections = await winPsBridge.handlers.get("before_agent_start")!(
++      { systemPrompt: "legacy" },
++      { cwd: "C:\\Users\\张三\\项目 目录", ui: { notify: assert.fail } },
++    );
++    assert.isDefined(fallbackNoSections);
++    assert.include(fallbackNoSections!.systemPrompt, "<runtime_environment>");
++    assert.include(fallbackNoSections!.systemPrompt, "</runtime_environment>");
 +
 +    const winGitBashBridge = await loadMcpBridge({
 +      modern: true,
@@ -1295,6 +1412,7 @@ index c14a087b..444e354a 100644
 +      { systemPrompt: "base", systemPromptOptions: { sections: gitBashSections } },
 +      { cwd: "C:\\Work\\repo", ui: { notify: assert.fail } },
 +    );
++    assert.notInclude(gitBashSections.runtime_environment ?? "", "<runtime_environment>");
 +    assert.include(gitBashSections.runtime_environment ?? "", "当前激活 Shell 工具：`bash`");
 +    assert.include(gitBashSections.runtime_environment ?? "", "C:\\Program Files\\Git\\bin\\bash.exe");
 +    assert.include(gitBashSections.runtime_environment ?? "", "本机原生 Git Bash");
@@ -1303,10 +1421,12 @@ index c14a087b..444e354a 100644
 +      modern: true,
 +      platform: "win32",
 +      arch: "x64",
++      nodeVersion: "v22.14.0",
 +      activeTools: ["read", "ls", "find", "grep"],
 +      bashShell: null,
 +      env: {
 +        XTWORK_READONLY_WORK_THREAD: "1",
++        XTWORK_BUNDLED_NODE_BIN: "C:\\Program Files\\小瞳 Work\\resources\\node\\bin",
 +      },
 +    });
 +    const readOnlySections: Record<string, string> = {};
@@ -1315,7 +1435,49 @@ index c14a087b..444e354a 100644
 +      { cwd: "C:\\Work\\readonly", ui: { notify: assert.fail } },
 +    );
 +    assert.include(readOnlySections.runtime_environment ?? "", "只读会话，禁止执行 Shell 命令");
++    assert.notInclude(readOnlySections.runtime_environment ?? "", "直接执行 `node -e`");
 +    assert.notInclude(readOnlySections.runtime_environment ?? "", "`edit`");
++
++    const winTeamBridge = await loadMcpBridge({
++      modern: true,
++      platform: "win32",
++      arch: "x64",
++      nodeVersion: "v22.14.0",
++      activeTools: ["read", "powershell", "edit", "write"],
++      bashShell: null,
++      env: {
++        T3CODE_THREAD_ID: "xtwork-team-1",
++        XTWORK_BUNDLED_NODE_BIN: "C:\\Program Files\\小瞳 Work\\resources\\node\\bin",
++      },
++    });
++    const teamSections: Record<string, string> = {};
++    await winTeamBridge.handlers.get("before_agent_start")!(
++      { systemPrompt: "base", systemPromptOptions: { sections: teamSections } },
++      { cwd: "C:\\Work\\team", ui: { notify: assert.fail } },
++    );
++    assert.include(teamSections.runtime_environment ?? "", "团队频道会话，禁止调用任何宿主文件或命令工具");
++    assert.notInclude(teamSections.runtime_environment ?? "", "内置免 Shell 原生文件工具");
++    assert.notInclude(teamSections.runtime_environment ?? "", "直接执行 `node -e`");
++
++    const winNoShellBridge = await loadMcpBridge({
++      modern: true,
++      platform: "win32",
++      arch: "x64",
++      nodeVersion: "v22.14.0",
++      activeTools: ["read", "edit", "write"],
++      bashShell: null,
++      env: {
++        XTWORK_BUNDLED_NODE_BIN: "C:\\Program Files\\小瞳 Work\\resources\\node\\bin",
++      },
++    });
++    const noShellSections: Record<string, string> = {};
++    await winNoShellBridge.handlers.get("before_agent_start")!(
++      { systemPrompt: "base", systemPromptOptions: { sections: noShellSections } },
++      { cwd: "C:\\Work\\noshell", ui: { notify: assert.fail } },
++    );
++    assert.include(noShellSections.runtime_environment ?? "", "Windows 无 Shell 环境约束");
++    assert.notInclude(noShellSections.runtime_environment ?? "", "只读环境约束");
++    assert.notInclude(noShellSections.runtime_environment ?? "", "直接执行 `node -e`");
 +
 +    const macBridge = await loadMcpBridge({
 +      modern: true,
@@ -1333,24 +1495,107 @@ index c14a087b..444e354a 100644
 +      { systemPrompt: "base", systemPromptOptions: { sections: macSections } },
 +      { cwd: "/Users/dev/project", ui: { notify: assert.fail } },
 +    );
++    assert.notInclude(macSections.runtime_environment ?? "", "<runtime_environment>");
 +    assert.include(macSections.runtime_environment ?? "", "macOS");
 +    assert.include(macSections.runtime_environment ?? "", "platform=darwin，arch=arm64");
 +    assert.include(macSections.runtime_environment ?? "", "/Applications/小瞳 Work.app/Contents/Resources/node/bin/node");
 +    assert.include(macSections.runtime_environment ?? "", "POSIX 环境约束");
 +  });
++
++  it("caches resolved Windows PowerShell executable per PATH value across turns", async () => {
++    let shellStatCalls = 0;
++    const handlers = new Map<string, (...args: unknown[]) => unknown>();
++    const env: Record<string, string | undefined> = {
++      PATH: "C:\\FirstDir;C:\\SecondDir",
++      SystemRoot: "C:\\Windows",
++    };
++    const source = NodeModule.stripTypeScriptTypes(
++      PI_T3_MCP_EXTENSION_SOURCE.replace(/^import .*;$/gm, "").replace(
++        "export default async function",
++        "async function",
++      ),
++    );
++    await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
++      process: {
++        platform: "win32",
++        arch: "x64",
++        version: "v22.14.0",
++        cwd: () => "C:\\Work",
++        argv: [],
++        env,
++      },
++      NodeCrypto: process.getBuiltinModule("node:crypto"),
++      NodeFSP: {
++        ...NodeFSP,
++        stat: async (target: string) => {
++          if (target.endsWith("pwsh.exe") || target.endsWith("powershell.exe")) {
++            shellStatCalls += 1;
++          }
++          if (target === "C:\\SecondDir\\pwsh.exe") {
++            return { isDirectory: () => false };
++          }
++          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
++        },
++      },
++      NodeOS,
++      NodePath,
++      stripFrontmatter: (content: string) => content,
++      createPowerShellToolDefinition: () => ({ name: "powershell" }),
++      createBashToolDefinition: () => ({ name: "bash" }),
++      getShellConfig: () => {
++        throw new Error("No bash");
++      },
++      pi: {
++        on: (name: string, handler: (...args: unknown[]) => unknown) => handlers.set(name, handler),
++        registerCommand: () => {},
++        registerTool: () => {},
++        getAllTools: () => [{ name: "powershell", sourceInfo: { path: "builtin:powershell" } }],
++        getActiveTools: () => ["read", "powershell"],
++        setActiveTools: () => {},
++      },
++    });
++    const beforeStart = handlers.get("before_agent_start")!;
++    const s1: Record<string, string> = {};
++    await beforeStart(
++      { systemPrompt: "base", systemPromptOptions: { sections: s1 } },
++      { cwd: "C:\\Work", ui: { notify: () => {} } },
++    );
++    assert.include(s1.runtime_environment ?? "", "C:\\SecondDir\\pwsh.exe");
++    assert.equal(shellStatCalls, 2);
++
++    const s2: Record<string, string> = {};
++    await beforeStart(
++      { systemPrompt: "base", systemPromptOptions: { sections: s2 } },
++      { cwd: "C:\\Work", ui: { notify: () => {} } },
++    );
++    assert.include(s2.runtime_environment ?? "", "C:\\SecondDir\\pwsh.exe");
++    assert.equal(shellStatCalls, 2);
++
++    env.PATH = "C:\\ThirdDir";
++    const s3: Record<string, string> = {};
++    await beforeStart(
++      { systemPrompt: "base", systemPromptOptions: { sections: s3 } },
++      { cwd: "C:\\Work", ui: { notify: () => {} } },
++    );
++    assert.include(
++      s3.runtime_environment ?? "",
++      "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
++    );
++    assert.isAbove(shellStatCalls, 2);
++  });
  });
 diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
-index a0f4b7ca..2cc01cc1 100644
+index a0f4b7ca..2347109d 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.ts
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
 @@ -1,5 +1,6 @@
  // No T3 imports inside the string; resolve Pi and typebox from the user's Pi install.
  import { T3_CODE_ORCHESTRATION_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
-+import { formatRuntimeEnvironmentBlock } from "@t3tools/provider-core/server/runtimeEnvironment";
++import { RUNTIME_ENVIRONMENT_FORMATTER_SOURCE } from "@t3tools/provider-core/server/runtimeEnvironment";
  
  export const PI_T3_MCP_EXTENSION_FILENAME = "pi-t3-mcp-extension.ts";
  
-@@ -18,9 +19,23 @@ export const PI_T3_MCP_EXTENSION_SOURCE = `\
+@@ -18,9 +19,27 @@ export const PI_T3_MCP_EXTENSION_SOURCE = `\
  import { createBashToolDefinition, createLocalBashOperations, createPowerShellToolDefinition, getShellConfig, stripFrontmatter, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
  import * as NodeCrypto from "node:crypto";
  import * as NodeFSP from "node:fs/promises";
@@ -1358,23 +1603,27 @@ index a0f4b7ca..2cc01cc1 100644
  import * as NodePath from "node:path";
  import { Type } from "typebox";
  
-+const formatRuntimeEnvironmentBlock = (${formatRuntimeEnvironmentBlock.toString()}) as (input: {
-+  readonly platform: string;
-+  readonly arch: string;
-+  readonly osRelease?: string | undefined;
-+  readonly cwd?: string | undefined;
-+  readonly shellKind: "powershell" | "bash" | "none" | "external";
-+  readonly shellExecutable?: string | undefined;
-+  readonly bundledNodePath?: string | undefined;
-+  readonly bundledNodeVersion?: string | undefined;
-+  readonly nativeFileTools?: ReadonlyArray<string> | undefined;
-+  readonly readOnly?: boolean | undefined;
-+}) => string;
++const formatRuntimeEnvironmentBlock = (${RUNTIME_ENVIRONMENT_FORMATTER_SOURCE}) as (
++  input: {
++    readonly platform: string;
++    readonly arch: string;
++    readonly osRelease?: string | undefined;
++    readonly cwd?: string | undefined;
++    readonly shellKind: "powershell" | "bash" | "none" | "external";
++    readonly shellExecutable?: string | undefined;
++    readonly bundledNodePath?: string | undefined;
++    readonly bundledNodeVersion?: string | undefined;
++    readonly nativeFileTools?: ReadonlyArray<string> | undefined;
++    readonly readOnly?: boolean | undefined;
++    readonly teamSession?: boolean | undefined;
++  },
++  options?: { readonly wrap?: boolean | undefined },
++) => string;
 +
  const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
  const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
  const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
-@@ -39,6 +54,55 @@ const SCRUBBED_SHELL_ENV_KEYS = new Set([
+@@ -39,6 +58,55 @@ const SCRUBBED_SHELL_ENV_KEYS = new Set([
    "T3_MCP_URL",
  ]);
  
@@ -1430,7 +1679,7 @@ index a0f4b7ca..2cc01cc1 100644
  function scrubShellEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
    const cleaned: NodeJS.ProcessEnv = {};
    for (const [key, value] of Object.entries(source)) {
-@@ -49,6 +113,28 @@ function scrubShellEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+@@ -49,6 +117,28 @@ function scrubShellEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
    return cleaned;
  }
  
@@ -1459,11 +1708,11 @@ index a0f4b7ca..2cc01cc1 100644
  function isWslBashPath(shellPath: string | undefined): boolean {
    if (!shellPath) return false;
    const normalized = NodePath.win32.normalize(shellPath).toLowerCase();
-@@ -372,18 +458,25 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -372,18 +462,25 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
      if (endpoint !== undefined && token !== undefined && client !== undefined) {
        return undefined;
      }
-+    const runtimeEnvInstructions = await resolveRuntimeEnvironmentInstructions(ctx?.cwd);
++    const runtimeEnv = await resolveRuntimeEnvironmentInstructions(ctx?.cwd);
      const workspaceInstructions = await resolveNoProjectWorkspaceInstructions(ctx?.cwd);
 -    if (workspaceInstructions === "") return undefined;
      const sections = event.systemPromptOptions?.sections;
@@ -1473,14 +1722,14 @@ index a0f4b7ca..2cc01cc1 100644
        event.systemPromptOptions?.forceSystemPrompt === undefined
      ) {
 -      sections.workspace_context = workspaceInstructions;
-+      sections.runtime_environment = runtimeEnvInstructions;
++      sections.runtime_environment = runtimeEnv.body;
 +      if (workspaceInstructions !== "") {
 +        sections.workspace_context = workspaceInstructions;
 +      }
        return undefined;
      }
 -    return { systemPrompt: event.systemPrompt + "\\n\\n" + workspaceInstructions };
-+    const appended = [runtimeEnvInstructions, workspaceInstructions]
++    const appended = [runtimeEnv.block, workspaceInstructions]
 +      .filter((part) => part !== "")
 +      .join("\\n\\n");
 +    const basePrompt = typeof event.systemPrompt === "string" ? event.systemPrompt : "";
@@ -1488,25 +1737,42 @@ index a0f4b7ca..2cc01cc1 100644
    });
  
    // Keep skill chips in the request. Pi expands only one leading /skill:
-@@ -557,10 +650,99 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -557,10 +654,122 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
      pi.setActiveTools(active.map((name) => (name === "bash" ? "powershell" : name)));
    };
  
++  let cachedWindowsPowerShell: { readonly cacheKey: string; readonly executable: string } | undefined;
++
 +  const resolveWindowsPowerShellExecutable = async (): Promise<string> => {
 +    const { entries } = collectWindowsPathEntries(process.env);
++    const systemRoot = readEnvCaseInsensitive(process.env, "SystemRoot") ?? "C:\\\\Windows";
++    const cacheKey = entries.join(";") + "\\0" + systemRoot;
++    if (cachedWindowsPowerShell && cachedWindowsPowerShell.cacheKey === cacheKey) {
++      return cachedWindowsPowerShell.executable;
++    }
 +    for (const candidateName of ["pwsh.exe", "powershell.exe"]) {
 +      for (const dir of entries) {
 +        const candidate = NodePath.win32.join(dir, candidateName);
 +        if (await pathExists(candidate)) {
++          cachedWindowsPowerShell = { cacheKey, executable: candidate };
 +          return candidate;
 +        }
 +      }
 +    }
-+    const systemRoot = readEnvCaseInsensitive(process.env, "SystemRoot") ?? "C:\\\\Windows";
-+    return NodePath.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
++    const fallback = NodePath.win32.join(
++      systemRoot,
++      "System32",
++      "WindowsPowerShell",
++      "v1.0",
++      "powershell.exe",
++    );
++    cachedWindowsPowerShell = { cacheKey, executable: fallback };
++    return fallback;
 +  };
 +
-+  const resolveRuntimeEnvironmentInstructions = async (cwd: string | undefined): Promise<string> => {
++  const resolveRuntimeEnvironmentInstructions = async (
++    cwd: string | undefined,
++  ): Promise<{ readonly body: string; readonly block: string }> => {
 +    const platform = typeof process.platform === "string" ? process.platform : "linux";
 +    const arch = typeof process.arch === "string" ? process.arch : "unknown";
 +    const osRelease =
@@ -1520,8 +1786,9 @@ index a0f4b7ca..2cc01cc1 100644
 +          (typeof process.cwd === "function" ? process.cwd() : undefined));
 +    const activeTools = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : [];
 +    const toolOrder = readOnlyWorkThread ? READ_ONLY_FILE_TOOL_ORDER : NATIVE_FILE_TOOL_ORDER;
-+    const nativeFileTools =
-+      activeTools.length > 0
++    const nativeFileTools = teamSession
++      ? []
++      : activeTools.length > 0
 +        ? toolOrder.filter((tool) => activeTools.includes(tool))
 +        : readOnlyWorkThread
 +          ? [...READ_ONLY_FILE_TOOL_ORDER]
@@ -1567,7 +1834,7 @@ index a0f4b7ca..2cc01cc1 100644
 +      bundledNodePath && typeof process.version === "string" && process.version.length > 0
 +        ? process.version
 +        : undefined;
-+    return formatRuntimeEnvironmentBlock({
++    const runtimeInput = {
 +      platform,
 +      arch,
 +      osRelease,
@@ -1578,7 +1845,12 @@ index a0f4b7ca..2cc01cc1 100644
 +      bundledNodeVersion,
 +      nativeFileTools,
 +      readOnly: readOnlyWorkThread,
-+    });
++      teamSession,
++    };
++    return {
++      body: formatRuntimeEnvironmentBlock(runtimeInput, { wrap: false }),
++      block: formatRuntimeEnvironmentBlock(runtimeInput, { wrap: true }),
++    };
 +  };
 +
    if (process.platform === "win32" && typeof pi.registerTool === "function") {
@@ -1589,16 +1861,16 @@ index a0f4b7ca..2cc01cc1 100644
      });
      const cwd = typeof process.cwd === "function" ? process.cwd() : ".";
      if (typeof createPowerShellToolDefinition === "function") {
-@@ -799,19 +981,22 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -799,19 +1008,22 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
    pi.on("before_agent_start", async (event, ctx) => {
      reconcileWindowsShellTool();
      reconcileDiscovery(ctx);
-+    const runtimeEnvInstructions = await resolveRuntimeEnvironmentInstructions(ctx?.cwd);
++    const runtimeEnv = await resolveRuntimeEnvironmentInstructions(ctx?.cwd);
      const workspaceInstructions = await resolveNoProjectWorkspaceInstructions(ctx?.cwd);
      const sections = event.systemPromptOptions?.sections;
      if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
        sections.workspace_orchestration = ORCHESTRATION_INSTRUCTIONS;
-+      sections.runtime_environment = runtimeEnvInstructions;
++      sections.runtime_environment = runtimeEnv.body;
        if (workspaceInstructions !== "") {
          sections.workspace_context = workspaceInstructions;
        }
@@ -1608,7 +1880,7 @@ index a0f4b7ca..2cc01cc1 100644
 -      ? ORCHESTRATION_INSTRUCTIONS + "\\n\\n" + workspaceInstructions
 -      : ORCHESTRATION_INSTRUCTIONS;
 -    return { systemPrompt: event.systemPrompt + "\\n\\n" + appended };
-+    const appended = [ORCHESTRATION_INSTRUCTIONS, runtimeEnvInstructions, workspaceInstructions]
++    const appended = [ORCHESTRATION_INSTRUCTIONS, runtimeEnv.block, workspaceInstructions]
 +      .filter((part) => part !== "")
 +      .join("\\n\\n");
 +    const basePrompt = typeof event.systemPrompt === "string" ? event.systemPrompt : "";

@@ -151,6 +151,33 @@ func TestBundledNodeLayoutAndWindowsPathFallback(t *testing.T) {
 	if envValue(env, "KEEP_ME") != "1" {
 		t.Fatalf("expected unrelated env var KEEP_ME preserved")
 	}
+
+	posixEnv := buildBackendEnvironment(
+		config{
+			resources: resourcesDir,
+			dataDir:   filepath.Join(tempDir, "data"),
+			node:      filepath.Join(nodeBinDir, "node"),
+		},
+		[]string{
+			"path=/custom/lower",
+			"Path=/custom/mixed",
+			"PATH=/usr/bin:/bin",
+		},
+		"darwin",
+	)
+	if got := envValue(posixEnv, "path"); got != "/custom/lower" {
+		t.Fatalf("expected POSIX lowercase path preserved verbatim, got %q", got)
+	}
+	if got := envValue(posixEnv, "Path"); got != "/custom/mixed" {
+		t.Fatalf("expected POSIX mixed-case Path preserved verbatim, got %q", got)
+	}
+	expectedPosixPath := "/usr/bin:/bin:" + nodeBinDir
+	if got := envValue(posixEnv, "PATH"); got != expectedPosixPath {
+		t.Fatalf("expected POSIX PATH=%q without merging path/Path, got %q", expectedPosixPath, got)
+	}
+	if got := envValue(posixEnv, "XTWORK_BUNDLED_NODE_BIN"); got != nodeBinDir {
+		t.Fatalf("expected XTWORK_BUNDLED_NODE_BIN=%q on POSIX, got %q", nodeBinDir, got)
+	}
 }
 
 func TestDesktopBackendQuitBeforeReady(t *testing.T) {

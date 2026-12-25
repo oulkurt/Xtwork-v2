@@ -48,7 +48,7 @@ import {
   type SecretStore,
   SecretStoreUnavailableError,
 } from "./secretStore.ts";
-import { filterLaunchEnvironment } from "./pi/launch.mjs";
+import { filterLaunchEnvironment } from "./pi/launch-env.mjs";
 
 const allowLoopbackOAuthForTests: OAuthDestinationValidator = (provider, url, purpose, context) => {
   if (url.protocol === "http:" && url.hostname === "127.0.0.1") return;
@@ -2994,9 +2994,10 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
       const stubCliDir = join(piDir, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle");
       mkdirSync(stubCliDir, { recursive: true });
       cpSync(new URL("./pi/launch.mjs", import.meta.url), join(piDir, "launch.mjs"));
+      cpSync(new URL("./pi/launch-env.mjs", import.meta.url), join(piDir, "launch-env.mjs"));
       writeFileSync(
         join(stubCliDir, "cli.js"),
-        'console.log(JSON.stringify({ ro: process.env.XTWORK_READONLY_WORK_THREAD ?? null, leaked: process.env.OPENAI_API_KEY ?? null, tid: process.env.T3CODE_THREAD_ID ?? null }));\n',
+        'console.log(JSON.stringify({ ro: process.env.XTWORK_READONLY_WORK_THREAD ?? null, bundledNode: process.env.XTWORK_BUNDLED_NODE_BIN ?? null, leaked: process.env.OPENAI_API_KEY ?? null, tid: process.env.T3CODE_THREAD_ID ?? null }));\n',
       );
       const res = spawnSync(process.execPath, [join(piDir, "launch.mjs")], {
         encoding: "utf8",
@@ -3004,6 +3005,7 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
           PATH: process.env.PATH ?? "",
           HOME: dir,
           XTWORK_READONLY_WORK_THREAD: "1",
+          XTWORK_BUNDLED_NODE_BIN: join(dir, "node", "bin"),
           T3CODE_THREAD_ID: "xtwork-work-ro-1",
           OPENAI_API_KEY: "sk-must-not-leak",
         },
@@ -3011,10 +3013,12 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
       assert.equal(res.status, 0, res.stderr);
       const parsed = JSON.parse(res.stdout.trim()) as {
         readonly ro: string | null;
+        readonly bundledNode: string | null;
         readonly leaked: string | null;
         readonly tid: string | null;
       };
       assert.equal(parsed.ro, "1");
+      assert.equal(parsed.bundledNode, join(dir, "node", "bin"));
       assert.equal(parsed.tid, "xtwork-work-ro-1");
       assert.equal(parsed.leaked, null);
     } finally {
@@ -3142,6 +3146,7 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
       SystemRoot: "C:\\Windows",
       Xtwork_Bundled_Node_Bin: "C:\\Program Files\\小瞳 Work\\resources\\node\\bin",
       PSModulePath: "C:\\Program Files\\WindowsPowerShell\\Modules",
+      pythonutf8: "0",
       GH_TOKEN: "ghp-leaked",
       OPENAI_API_KEY: "sk-win-leaked",
     };
@@ -3153,6 +3158,7 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
     assert.equal(winEnv.Path, "C:\\Windows\\System32;C:\\Program Files\\小瞳 Work\\resources\\node\\bin");
     assert.equal(winEnv.SystemRoot, "C:\\Windows");
     assert.equal(winEnv.PSModulePath, "C:\\Program Files\\WindowsPowerShell\\Modules");
+    assert.equal(winEnv.pythonutf8, "0");
     assert.equal("GH_TOKEN" in winEnv, false);
     assert.equal("OPENAI_API_KEY" in winEnv, false);
   });

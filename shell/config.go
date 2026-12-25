@@ -245,7 +245,7 @@ func buildBackendEnvironment(cfg config, environ []string, goos string) []string
 	for _, pair := range environ {
 		key, value, _ := strings.Cut(pair, "=")
 		switch {
-		case strings.EqualFold(key, "PATH"):
+		case key == "PATH" || (goos == "windows" && strings.EqualFold(key, "PATH")):
 			if hasPath {
 				if value != "" {
 					if currentPath == "" {
