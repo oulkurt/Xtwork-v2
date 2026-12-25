@@ -14,6 +14,7 @@ const windowsInherited = new Set([
   "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
   "APPDATA", "LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA",
   "COMMONPROGRAMFILES", "OS", "SYSTEMDRIVE", "NUMBER_OF_PROCESSORS",
+  "PROCESSOR_ARCHITECTURE", "PSMODULEPATH",
 ]);
 const isWindows = process.platform === "win32";
 for (const name of Object.keys(process.env)) {

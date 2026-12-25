@@ -27,6 +27,7 @@ import {
   type GatewayChannelConfig,
   resolveFallbackModel,
   rewriteDeepSeekV4AnthropicBody,
+  resolveBundledPiShellConfig,
   startBundledPi,
 } from "./gateway.ts";
 import {
@@ -2743,6 +2744,68 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
       }
     } finally {
       await stub.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves the pi shell config to pi-shell on posix and the powershell tool on windows", () => {
+    const posixConfig = resolveBundledPiShellConfig("/opt/app/runtime/pi", "darwin");
+    assert.deepEqual(posixConfig, { shellPath: "/opt/app/runtime/pi/pi-shell" });
+    const linuxConfig = resolveBundledPiShellConfig("/opt/app/runtime/pi", "linux");
+    assert.deepEqual(linuxConfig, { shellPath: "/opt/app/runtime/pi/pi-shell" });
+    const windowsConfig = resolveBundledPiShellConfig("C:\\app\\runtime\\pi", "win32");
+    assert.deepEqual(windowsConfig, { defaultTools: ["read", "powershell", "edit", "write"] });
+    assert.equal("shellPath" in windowsConfig, false);
+  });
+
+  it("compiles settings.json with the powershell tool selection and no shellPath on windows", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "xtwork-gw-winsettings-"));
+    try {
+      const piDir = join(dir, "pi");
+      mkdirSync(piDir, { recursive: true });
+      const binaryPath = join(piDir, "pi.cmd");
+      writeFileSync(binaryPath, "@echo off\r\n");
+      const dataDir = join(dir, "data");
+      const runtime = await startBundledPi(binaryPath, dataDir, {}, {
+        skipBinaryAccessCheck: true,
+        platform: "win32",
+      });
+      try {
+        const settings = JSON.parse(
+          readFileSync(join(runtime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.deepEqual(settings.defaultTools, ["read", "powershell", "edit", "write"]);
+        assert.equal("shellPath" in settings, false);
+      } finally {
+        await runtime.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("compiles settings.json with the pi-shell path and no defaultTools override on posix", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "xtwork-gw-posixsettings-"));
+    try {
+      const piDir = join(dir, "pi");
+      mkdirSync(piDir, { recursive: true });
+      const binaryPath = join(piDir, "pi");
+      writeFileSync(binaryPath, "#!/bin/sh\nexit 0\n");
+      const dataDir = join(dir, "data");
+      const runtime = await startBundledPi(binaryPath, dataDir, {}, {
+        skipBinaryAccessCheck: true,
+        platform: process.platform === "win32" ? "linux" : process.platform,
+      });
+      try {
+        const settings = JSON.parse(
+          readFileSync(join(runtime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.equal(settings.shellPath, join(piDir, "pi-shell"));
+        assert.equal("defaultTools" in settings, false);
+      } finally {
+        await runtime.close();
+      }
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

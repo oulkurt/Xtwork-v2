@@ -1,0 +1,542 @@
+diff --git a/packages/provider-pi/src/server/mcpExtensionSource.test.ts b/packages/provider-pi/src/server/mcpExtensionSource.test.ts
+index 3dc830ca..bfd835f4 100644
+--- a/packages/provider-pi/src/server/mcpExtensionSource.test.ts
++++ b/packages/provider-pi/src/server/mcpExtensionSource.test.ts
+@@ -695,3 +695,230 @@ describe("Pi no-project workspace system prompt injection", () => {
+     }
+   });
+ });
++
++describe("Pi Windows shell tool credential isolation and fallback", () => {
++  async function loadWindowsExtension(options: {
++    readonly platform: NodeJS.Platform;
++    readonly activeTools: ReadonlyArray<string>;
++    readonly bashShell?: string | null;
++    readonly env?: Record<string, string>;
++  }) {
++    const handlers = new Map<string, (...args: unknown[]) => unknown>();
++    const bashExecCalls: Array<{
++      readonly command: string;
++      readonly cwd: string;
++      readonly options: Record<string, unknown>;
++    }> = [];
++    const registeredTools: Array<{
++      readonly name: string;
++      readonly defaultActive?: boolean;
++      readonly operations?: {
++        readonly exec: (
++          command: string,
++          cwd: string,
++          execOptions: Record<string, unknown>,
++        ) => Promise<{ readonly exitCode: number }>;
++      };
++      readonly spawnHook?: (context: {
++        readonly command: string;
++        readonly cwd: string;
++        readonly env: Record<string, string | undefined>;
++      }) => {
++        readonly command: string;
++        readonly cwd: string;
++        readonly env: Record<string, string | undefined>;
++      };
++    }> = [];
++    let activeTools = [...options.activeTools];
++    const source = NodeModule.stripTypeScriptTypes(
++      PI_T3_MCP_EXTENSION_SOURCE.replace(/^import .*;$/gm, "").replace(
++        "export default async function",
++        "async function",
++      ),
++    );
++    await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
++      process: {
++        platform: options.platform,
++        cwd: () => "C:\\Program Files\\小瞳 Work",
++        argv: [],
++        env: {
++          SystemRoot: "C:\\Windows",
++          T3_PI_RUNTIME_MODE: "approval-required",
++          ...(options.env ?? {}),
++        },
++      },
++      NodeCrypto: process.getBuiltinModule("node:crypto"),
++      NodeFSP,
++      NodePath,
++      stripFrontmatter: (content: string) => content,
++      createPowerShellToolDefinition: (
++        _cwd: string,
++        toolOptions?: { readonly spawnHook?: unknown },
++      ) => ({
++        name: "powershell",
++        spawnHook: toolOptions?.spawnHook,
++      }),
++      createLocalBashOperations: () => ({
++        exec: async (command: string, cwd: string, execOptions: Record<string, unknown>) => {
++          bashExecCalls.push({ command, cwd, options: execOptions });
++          return { exitCode: 0 };
++        },
++      }),
++      createBashToolDefinition: (
++        _cwd: string,
++        toolOptions?: { readonly spawnHook?: unknown; readonly operations?: unknown },
++      ) => ({
++        name: "bash",
++        spawnHook: toolOptions?.spawnHook,
++        operations: toolOptions?.operations,
++      }),
++      getShellConfig: () => {
++        if (!options.bashShell) throw new Error("No bash shell found.");
++        return { shell: options.bashShell, args: ["-c"] };
++      },
++      pi: {
++        on: (name: string, handler: (...args: unknown[]) => unknown) => handlers.set(name, handler),
++        registerCommand: () => {},
++        registerTool: (tool: (typeof registeredTools)[number]) => {
++          registeredTools.push(tool);
++        },
++        getAllTools: () => [
++          { name: "read", sourceInfo: { path: "builtin:read" } },
++          { name: "bash", sourceInfo: { path: "builtin:bash" } },
++          { name: "powershell", sourceInfo: { path: "builtin:powershell" } },
++          { name: "edit", sourceInfo: { path: "builtin:edit" } },
++          { name: "write", sourceInfo: { path: "builtin:write" } },
++        ],
++        getActiveTools: () => [...activeTools],
++        setActiveTools: (next: ReadonlyArray<string>) => {
++          activeTools = [...next];
++        },
++      },
++    });
++    return {
++      handlers,
++      registeredTools,
++      bashExecCalls,
++      getActiveTools: () => [...activeTools],
++    };
++  }
++
++  it("scrubs sensitive env vars case-insensitively for both powershell and bash on Windows while preserving approval", async () => {
++    const ext = await loadWindowsExtension({
++      platform: "win32",
++      activeTools: ["read", "powershell", "edit", "write"],
++      bashShell: null,
++    });
++    const powershell = ext.registeredTools.find((tool) => tool.name === "powershell");
++    const bash = ext.registeredTools.find((tool) => tool.name === "bash");
++    assert.isDefined(powershell);
++    assert.isDefined(bash);
++    assert.equal(powershell!.defaultActive, false);
++    assert.equal(bash!.defaultActive, false);
++
++    const rawEnv = {
++      PATH: "C:\\Windows\\System32",
++      SystemRoot: "C:\\Windows",
++      SAFE_KEEP: "visible",
++      XTWORK_MODEL_GATEWAY_TOKEN: "gw-secret",
++      xtwork_model_upstream_key_file: "C:\\secret\\key",
++      T3_Mcp_Bearer_Token: "mcp-secret",
++      t3_mcp_url: "http://127.0.0.1:9999/mcp",
++    };
++    for (const tool of [powershell!, bash!]) {
++      const next = tool.spawnHook!({
++        command: 'echo "ok"',
++        cwd: "C:\\Users\\张三\\work",
++        env: rawEnv,
++      });
++      assert.equal(next.env.PATH, "C:\\Windows\\System32");
++      assert.equal(next.env.SystemRoot, "C:\\Windows");
++      assert.equal(next.env.SAFE_KEEP, "visible");
++      assert.equal("XTWORK_MODEL_GATEWAY_TOKEN" in next.env, false);
++      assert.equal("xtwork_model_upstream_key_file" in next.env, false);
++      assert.equal("T3_Mcp_Bearer_Token" in next.env, false);
++      assert.equal("t3_mcp_url" in next.env, false);
++    }
++    assert.equal(rawEnv.XTWORK_MODEL_GATEWAY_TOKEN, "gw-secret");
++
++    const confirmCalls: string[] = [];
++    const toolCall = ext.handlers.get("tool_call")!;
++    const blocked = await toolCall(
++      { toolName: "powershell", input: { command: "echo ok" } },
++      {
++        ui: {
++          confirm: async (title: string) => {
++            confirmCalls.push(title);
++            return false;
++          },
++        },
++      },
++    );
++    assert.deepEqual(confirmCalls, ["Allow powershell?"]);
++    assert.equal((blocked as { readonly block?: boolean })?.block, true);
++  });
++
++  it("upgrades resumed bash-only sessions to powershell when Git Bash is absent or only WSL bash exists, and blocks direct WSL bash execution", async () => {
++    const noGitBash = await loadWindowsExtension({
++      platform: "win32",
++      activeTools: ["read", "bash", "edit", "write"],
++      bashShell: null,
++    });
++    await noGitBash.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
++    assert.deepEqual(noGitBash.getActiveTools(), ["read", "powershell", "edit", "write"]);
++
++    for (const wslShell of [
++      "C:\\Windows\\System32\\bash.exe",
++      "C:\\Windows\\Sysnative\\bash.exe",
++      "C:\\Users\\张三\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe",
++    ]) {
++      const wslOnly = await loadWindowsExtension({
++        platform: "win32",
++        activeTools: ["read", "bash", "edit", "write"],
++        bashShell: wslShell,
++      });
++      await wslOnly.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
++      assert.deepEqual(wslOnly.getActiveTools(), ["read", "powershell", "edit", "write"]);
++      const bashTool = wslOnly.registeredTools.find((tool) => tool.name === "bash")!;
++      let wslError: unknown;
++      try {
++        await bashTool.operations!.exec("echo ok", "C:\\work", {});
++      } catch (error) {
++        wslError = error;
++      }
++      assert.isDefined(wslError);
++      assert.include(String((wslError as { readonly message?: unknown })?.message), "WSL");
++      assert.equal(wslOnly.bashExecCalls.length, 0);
++    }
++
++    const withGitBash = await loadWindowsExtension({
++      platform: "win32",
++      activeTools: ["read", "bash", "edit", "write"],
++      bashShell: "C:\\Program Files\\Git\\bin\\bash.exe",
++    });
++    await withGitBash.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
++    assert.deepEqual(withGitBash.getActiveTools(), ["read", "bash", "edit", "write"]);
++    const gitBashTool = withGitBash.registeredTools.find((tool) => tool.name === "bash")!;
++    const result = await gitBashTool.operations!.exec("echo ok", "C:\\work", { env: { SAFE: "1" } });
++    assert.equal(result.exitCode, 0);
++    assert.equal(withGitBash.bashExecCalls.length, 1);
++
++    const readOnly = await loadWindowsExtension({
++      platform: "win32",
++      activeTools: ["read", "bash"],
++      bashShell: null,
++      env: { XTWORK_READONLY_WORK_THREAD: "1" },
++    });
++    await readOnly.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
++    assert.deepEqual(readOnly.getActiveTools(), ["read", "bash"]);
++
++    const posix = await loadWindowsExtension({
++      platform: "darwin",
++      activeTools: ["read", "bash", "edit", "write"],
++      bashShell: null,
++    });
++    assert.deepEqual(posix.registeredTools, []);
++    await posix.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
++    assert.deepEqual(posix.getActiveTools(), ["read", "bash", "edit", "write"]);
++  });
++});
+diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
+index 77f9905d..a0f4b7ca 100644
+--- a/packages/provider-pi/src/server/mcpExtensionSource.ts
++++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
+@@ -15,7 +15,7 @@ export const PI_XTWORK_RELOAD_SKILLS_COMMAND = "xtwork-reload-skills";
+ export const PI_FILE_CHANGE_TOOLS = ["edit", "write"] as const;
+ 
+ export const PI_T3_MCP_EXTENSION_SOURCE = `\
+-import { stripFrontmatter, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
++import { createBashToolDefinition, createLocalBashOperations, createPowerShellToolDefinition, getShellConfig, stripFrontmatter, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+ import * as NodeCrypto from "node:crypto";
+ import * as NodeFSP from "node:fs/promises";
+ import * as NodePath from "node:path";
+@@ -32,6 +32,38 @@ const RELOAD_SKILLS_COMMAND = ${JSON.stringify(PI_XTWORK_RELOAD_SKILLS_COMMAND)}
+ const PROTOCOL = "2025-06-18";
+ const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
+ const FILE_CHANGE_TOOLS = new Set(${JSON.stringify(PI_FILE_CHANGE_TOOLS)});
++const SCRUBBED_SHELL_ENV_KEYS = new Set([
++  "XTWORK_MODEL_GATEWAY_TOKEN",
++  "XTWORK_MODEL_UPSTREAM_KEY_FILE",
++  "T3_MCP_BEARER_TOKEN",
++  "T3_MCP_URL",
++]);
++
++function scrubShellEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
++  const cleaned: NodeJS.ProcessEnv = {};
++  for (const [key, value] of Object.entries(source)) {
++    if (value === undefined) continue;
++    if (SCRUBBED_SHELL_ENV_KEYS.has(key.toUpperCase())) continue;
++    cleaned[key] = value;
++  }
++  return cleaned;
++}
++
++function isWslBashPath(shellPath: string | undefined): boolean {
++  if (!shellPath) return false;
++  const normalized = NodePath.win32.normalize(shellPath).toLowerCase();
++  const segments = normalized.split("\\\\");
++  const base = segments.at(-1);
++  if (base !== "bash.exe" && base !== "bash") return false;
++  if (segments.includes("windowsapps")) return true;
++  const systemRoot = process.env.SystemRoot ?? process.env.SYSTEMROOT;
++  if (systemRoot && /^[a-z]:[\\\\/]/i.test(systemRoot)) {
++    return ["system32", "sysnative", "syswow64"].some(
++      (dir) => normalized === NodePath.win32.join(systemRoot, dir, "bash.exe").toLowerCase(),
++    );
++  }
++  return /^[a-z]:\\\\windows\\\\(?:system32|sysnative|syswow64)\\\\bash\\.exe$/.test(normalized);
++}
+ 
+ type RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
+ 
+@@ -336,6 +368,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+         );
+       }
+     }
++    reconcileWindowsShellTool();
+     if (endpoint !== undefined && token !== undefined && client !== undefined) {
+       return undefined;
+     }
+@@ -499,6 +532,69 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+   const readOnlyWorkThread = !imSession && !teamSession && process.env.XTWORK_READONLY_WORK_THREAD === "1";
+   const READ_ONLY_WORK_THREAD_BRIDGE_TOOLS = new Set(["navigator__task_update", "navigator__task_status"]);
+ 
++  const hasWindowsBash = (): boolean => {
++    if (process.platform !== "win32" || typeof getShellConfig !== "function") return true;
++    try {
++      const shellConfig = getShellConfig();
++      return !isWslBashPath(shellConfig?.shell);
++    } catch {
++      return false;
++    }
++  };
++
++  const reconcileWindowsShellTool = () => {
++    if (process.platform !== "win32" || readOnlyWorkThread || teamSession) return;
++    if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
++    const active = pi.getActiveTools();
++    if (!active.includes("bash") || active.includes("powershell")) return;
++    if (hasWindowsBash()) return;
++    if (
++      typeof pi.getAllTools === "function" &&
++      !pi.getAllTools().some((tool) => tool.name === "powershell")
++    ) {
++      return;
++    }
++    pi.setActiveTools(active.map((name) => (name === "bash" ? "powershell" : name)));
++  };
++
++  if (process.platform === "win32" && typeof pi.registerTool === "function") {
++    const spawnHook = <T extends { readonly env: NodeJS.ProcessEnv }>(context: T): T => ({
++      ...context,
++      env: scrubShellEnv(context.env),
++    });
++    const cwd = typeof process.cwd === "function" ? process.cwd() : ".";
++    if (typeof createPowerShellToolDefinition === "function") {
++      pi.registerTool({
++        ...createPowerShellToolDefinition(cwd, { spawnHook }),
++        defaultActive: false,
++      });
++    }
++    if (typeof createBashToolDefinition === "function") {
++      const operations =
++        typeof createLocalBashOperations === "function" && typeof getShellConfig === "function"
++          ? {
++              exec: async (
++                command: string,
++                execCwd: string,
++                options: Parameters<ReturnType<typeof createLocalBashOperations>["exec"]>[2],
++              ) => {
++                const shellConfig = getShellConfig();
++                if (isWslBashPath(shellConfig?.shell)) {
++                  throw new Error(
++                    "Native Windows bash is unavailable (refusing to route to WSL bash.exe). Use the powershell tool instead.",
++                  );
++                }
++                return createLocalBashOperations().exec(command, execCwd, options);
++              },
++            }
++          : undefined;
++      pi.registerTool({
++        ...createBashToolDefinition(cwd, { spawnHook, ...(operations ? { operations } : {}) }),
++        defaultActive: false,
++      });
++    }
++  }
++
+   pi.on("tool_call", async (event, ctx) => {
+     if (teamSession) {
+       if (event.toolName === "tool_search" && hasBuiltinToolSearch()) return;
+@@ -565,6 +661,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+ 
+   if (endpoint === undefined || token === undefined || client === undefined) {
+     pi.on("session_start", async (_event, ctx) => {
++      reconcileWindowsShellTool();
+       ctx.ui.notify(
+         "Workspace tools unavailable: T3_MCP_URL or T3_MCP_BEARER_TOKEN is missing.",
+         "warning",
+@@ -682,9 +779,13 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+   };
+ 
+   // Tree navigation restores its saved loadout after session_start.
+-  pi.on("session_tree", (_event, ctx) => reconcileDiscovery(ctx));
++  pi.on("session_tree", (_event, ctx) => {
++    reconcileWindowsShellTool();
++    reconcileDiscovery(ctx);
++  });
+   pi.on("model_select", (_event, ctx) => reconcileDiscovery(ctx));
+   pi.on("session_start", async (_event, ctx) => {
++    reconcileWindowsShellTool();
+     reconcileDiscovery(ctx);
+     try {
+       await ensureStarted();
+@@ -696,6 +797,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+   });
+ 
+   pi.on("before_agent_start", async (event, ctx) => {
++    reconcileWindowsShellTool();
+     reconcileDiscovery(ctx);
+     const workspaceInstructions = await resolveNoProjectWorkspaceInstructions(ctx?.cwd);
+     const sections = event.systemPromptOptions?.sections;
+diff --git a/packages/shared/src/shell.test.ts b/packages/shared/src/shell.test.ts
+index ac587dd1..184af6a5 100644
+--- a/packages/shared/src/shell.test.ts
++++ b/packages/shared/src/shell.test.ts
+@@ -27,6 +27,7 @@ import {
+   listLoginShellCandidates,
+   mergePathEntries,
+   mergePathValues,
++  nodeScriptCmdShim,
+   npmShimExecutable,
+   preferGitForWindowsBinary,
+   readEnvironmentFromLoginShell,
+@@ -850,6 +851,47 @@ describe("npmShimExecutable", () => {
+   });
+ });
+ 
++const PI_NODE_SCRIPT_SHIM = [
++  "@echo off",
++  '"%~dp0..\\..\\node\\bin\\node.exe" "%~dp0launch.mjs" %*',
++  "",
++].join("\r\n");
++
++describe("nodeScriptCmdShim", () => {
++  const shimPath = "C:\\Program Files\\小瞳 Work\\resources\\runtime\\pi\\pi.cmd";
++  const nodeExe = "C:\\Program Files\\小瞳 Work\\resources\\node\\bin\\node.exe";
++  const launchScript = "C:\\Program Files\\小瞳 Work\\resources\\runtime\\pi\\launch.mjs";
++  const exists = (filePath: string) => filePath === nodeExe || filePath === launchScript;
++
++  it("unwraps a canonical two-line node script .cmd shim with spaces and non-ASCII paths", () => {
++    expect(nodeScriptCmdShim(shimPath, () => PI_NODE_SCRIPT_SHIM, exists)).toEqual({
++      command: nodeExe,
++      script: launchScript,
++    });
++    expect(
++      nodeScriptCmdShim(shimPath.replace(".cmd", ".CMD"), () => PI_NODE_SCRIPT_SHIM, exists),
++    ).toEqual({
++      command: nodeExe,
++      script: launchScript,
++    });
++  });
++
++  it("rejects shims with extra statements, non-exe targets, missing files, or non-cmd extensions", () => {
++    const withSet = "@echo off\r\nset FOO=1\r\n\"%~dp0..\\..\\node\\bin\\node.exe\" \"%~dp0launch.mjs\" %*\r\n";
++    expect(nodeScriptCmdShim(shimPath, () => withSet, exists)).toBeUndefined();
++    const nonExe = "@echo off\r\n\"%~dp0..\\..\\node\\bin\\node.cmd\" \"%~dp0launch.mjs\" %*\r\n";
++    expect(nodeScriptCmdShim(shimPath, () => nonExe, () => true)).toBeUndefined();
++    const nbsp = PI_NODE_SCRIPT_SHIM.replace("launch.mjs\" %*", "launch.mjs\"\u00a0%*");
++    expect(nodeScriptCmdShim(shimPath, () => nbsp, exists)).toBeUndefined();
++    expect(
++      nodeScriptCmdShim(shimPath, () => PI_NODE_SCRIPT_SHIM, (filePath) => filePath === nodeExe),
++    ).toBeUndefined();
++    expect(
++      nodeScriptCmdShim(shimPath.replace(".cmd", ".bat"), () => PI_NODE_SCRIPT_SHIM, exists),
++    ).toBeUndefined();
++  });
++});
++
+ effectIt.layer(NodeServices.layer)("resolveSpawnCommand", (it) => {
+   it.effect("runs Windows executables directly without a shell", () =>
+     Effect.gen(function* () {
+@@ -899,6 +941,41 @@ effectIt.layer(NodeServices.layer)("resolveSpawnCommand", (it) => {
+       }),
+   );
+ 
++  it.effect.runIf(HostProcess.Platform.defaultValue() === "win32")(
++    "unwraps bundled pi.cmd directly to node.exe and launch.mjs without a shell",
++    () =>
++      Effect.gen(function* () {
++        const fs = yield* FileSystem.FileSystem;
++        const path = yield* Path.Path;
++        const prefix = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pi-shim-小瞳 Work-" });
++        const piDir = path.join(prefix, "resources", "runtime", "pi");
++        const nodeExe = path.join(prefix, "resources", "node", "bin", "node.exe");
++        const launchScript = path.join(piDir, "launch.mjs");
++        const shim = path.join(piDir, "pi.cmd");
++        yield* fs.makeDirectory(path.dirname(nodeExe), { recursive: true });
++        yield* fs.makeDirectory(piDir, { recursive: true });
++        yield* fs.writeFileString(nodeExe, "");
++        yield* fs.writeFileString(launchScript, "");
++        yield* fs.writeFileString(shim, PI_NODE_SCRIPT_SHIM);
++
++        const resolved = yield* resolveSpawnCommand(
++          shim,
++          ["--mode", "rpc", "--system-prompt", 'say "hi" & %PATH%'],
++          { env: { PATH: "", PATHEXT: ".COM;.EXE;.BAT;.CMD" } },
++        ).pipe(
++          Effect.provideService(HostProcess.Platform, "win32"),
++          Effect.provideService(CommandResolutionCache, new Map()),
++          Effect.provideService(SpawnExecutableResolution, () => shim),
++        );
++
++        expect(resolved).toEqual({
++          command: nodeExe,
++          args: [launchScript, "--mode", "rpc", "--system-prompt", 'say "hi" & %PATH%'],
++          shell: false,
++        });
++      }),
++  );
++
+   it.effect("builds one escaped cmd.exe line for Windows command shims", () =>
+     Effect.gen(function* () {
+       const command = yield* resolveSpawnCommand(
+diff --git a/packages/shared/src/shell.ts b/packages/shared/src/shell.ts
+index d9343fce..0f5ffbf8 100644
+--- a/packages/shared/src/shell.ts
++++ b/packages/shared/src/shell.ts
+@@ -856,6 +856,28 @@ export function npmShimExecutable(
+   return isFile(executable) ? executable : undefined;
+ }
+ 
++const NODE_SCRIPT_CMD_SHIM_RUN = /^"%~dp0([^"%]+)" +"%~dp0([^"%]+)" +%\*$/i;
++
++export function nodeScriptCmdShim(
++  shimPath: string,
++  readFile: (filePath: string) => string | undefined = readFileSyncOrUndefined,
++  isFile: (filePath: string) => boolean = isFileSync,
++): { readonly command: string; readonly script: string } | undefined {
++  const path = NodePath.win32;
++  if (path.extname(shimPath).toLowerCase() !== ".cmd") return undefined;
++  const lines = readFile(shimPath)
++    ?.split(/\r?\n/)
++    .filter((line) => line.length > 0);
++  if (lines?.length !== 2 || lines[0]!.toLowerCase() !== "@echo off") return undefined;
++  const match = NODE_SCRIPT_CMD_SHIM_RUN.exec(lines[1]!);
++  if (match === null) return undefined;
++  const shimDir = path.dirname(shimPath);
++  const command = path.resolve(shimDir, match[1]!);
++  const script = path.resolve(shimDir, match[2]!);
++  if (path.extname(command).toLowerCase() !== ".exe") return undefined;
++  return isFile(command) && isFile(script) ? { command, script } : undefined;
++}
++
+ export type XcodeGitLocator = (env: NodeJS.ProcessEnv) => string | undefined;
+ 
+ // xcrun honors DEVELOPER_DIR and the `xcode-select` choice, as the shim does.
+@@ -1021,6 +1043,10 @@ export const resolveSpawnCommand = Effect.fnUntraced(function* (
+   if (extension !== ".cmd" && extension !== ".bat") {
+     return { command: resolvedCommand, args: [...args], shell: false };
+   }
++  const scriptShim = nodeScriptCmdShim(resolvedCommand);
++  if (scriptShim !== undefined) {
++    return { command: scriptShim.command, args: [scriptShim.script, ...args], shell: false };
++  }
+   const shimExecutable = options.bypassNpmShim ? npmShimExecutable(resolvedCommand) : undefined;
+   if (shimExecutable !== undefined) {
+     return { command: shimExecutable, args: [...args], shell: false };
