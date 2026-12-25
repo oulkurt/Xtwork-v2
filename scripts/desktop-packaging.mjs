@@ -14,6 +14,7 @@ import { extname, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { brotliCompress, constants as zlibConstants, gzip } from "node:zlib";
+import { assertNoLeakedClientStaticBrand } from "./brandCatalog.mjs";
 
 const gzipAsync = promisify(gzip);
 const brotliAsync = promisify(brotliCompress);
@@ -429,6 +430,8 @@ export async function precompressStaticClient(
   if (!existsSync(clientDir)) {
     return { rawBytes: 0, outputBytes: 0, compressedFiles: 0 };
   }
+
+  assertNoLeakedClientStaticBrand(clientDir);
 
   const files = [];
   for (const entry of readdirSync(clientDir, { recursive: true, withFileTypes: true })) {

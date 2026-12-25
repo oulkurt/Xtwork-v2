@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 
@@ -165,6 +165,28 @@ const USER_VISIBLE_BRAND_LEAKS = [
   'displayName:"Pi"',
   "M165.29 165.29H517.36V400H400V517.36",
   "running inside pi, a coding agent harness",
+  "Enjoying 小瞳 Work?",
+  "Enjoying T3 Code?",
+  "Give us a star on GitHub",
+  "Star on GitHub",
+  "喜欢 小瞳 Work 吗？",
+  "喜欢 T3 Code 吗？",
+  "在 GitHub 上给我们一颗星",
+  "在 GitHub 上加星",
+  "t3code:github-star-prompt:",
+];
+
+const CLIENT_STATIC_BRAND_LEAKS = [
+  "Enjoying 小瞳 Work?",
+  "Enjoying T3 Code?",
+  "Give us a star on GitHub",
+  "Star on GitHub",
+  "喜欢 小瞳 Work 吗？",
+  "喜欢 T3 Code 吗？",
+  "在 GitHub 上给我们一颗星",
+  "在 GitHub 上加星",
+  "t3code:github-star-prompt:",
+  "pingdotgg/t3code",
 ];
 
 const RUNTIME_BRAND_LEAKS = [
@@ -348,9 +370,9 @@ export function brandTranslationCatalog(catalog, brandName, brandedMessageKeys) 
 /**
  * Verifies no user-visible upstream brand error or UI strings remain in built dist artifacts.
  */
-export function assertNoLeakedUserVisibleBrand(distDir) {
+function scanBundleDirForLeaks(rootDir, phrases) {
   const leaks = [];
-  for (const entry of readdirSync(distDir, { recursive: true, withFileTypes: true })) {
+  for (const entry of readdirSync(rootDir, { recursive: true, withFileTypes: true })) {
     if (!entry.isFile()) continue;
     const compression = entry.name.endsWith(".gz")
       ? "gz"
@@ -361,7 +383,9 @@ export function assertNoLeakedUserVisibleBrand(distDir) {
     if (
       !/\.(?:mjs|js|html|css|json)$/.test(baseName) ||
       baseName.endsWith(".map") ||
-      /(?:OpenSourceLicenses|THIRD_PARTY|package\.json)/i.test(baseName)
+      /(?:OpenSourceLicenses|THIRD_PARTY|third-party-licenses|package\.json)|^(?:license|licence|notice)/i.test(
+        baseName,
+      )
     ) {
       continue;
     }
@@ -372,10 +396,30 @@ export function assertNoLeakedUserVisibleBrand(distDir) {
         : compression === "br"
           ? brotliDecompressSync(readFileSync(filePath)).toString("utf8")
           : readFileSync(filePath, "utf8");
-    for (const phrase of USER_VISIBLE_BRAND_LEAKS) {
+    for (const phrase of phrases) {
       if (content.includes(phrase)) {
-        leaks.push(`${relative(distDir, filePath)}: ${phrase}`);
+        leaks.push(`${relative(rootDir, filePath)}: ${phrase}`);
       }
+    }
+  }
+  return leaks;
+}
+
+export function assertNoLeakedClientStaticBrand(clientDir) {
+  if (!existsSync(clientDir)) return;
+  const leaks = scanBundleDirForLeaks(clientDir, CLIENT_STATIC_BRAND_LEAKS);
+  if (leaks.length > 0) {
+    throw new Error(`Found leaked upstream brand strings in client bundle ${clientDir}:\n${leaks.join("\n")}`);
+  }
+}
+
+export function assertNoLeakedUserVisibleBrand(distDir) {
+  const leaks = scanBundleDirForLeaks(distDir, USER_VISIBLE_BRAND_LEAKS);
+  const clientDir = join(distDir, "client");
+  if (existsSync(clientDir)) {
+    for (const leak of scanBundleDirForLeaks(clientDir, CLIENT_STATIC_BRAND_LEAKS)) {
+      const entry = `client/${leak}`;
+      if (!leaks.includes(entry)) leaks.push(entry);
     }
   }
   if (leaks.length > 0) {

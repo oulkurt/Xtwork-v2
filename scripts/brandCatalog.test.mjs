@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { brotliCompressSync, gzipSync } from "node:zlib";
 import {
+  assertNoLeakedClientStaticBrand,
   assertNoLeakedRuntimeBrand,
   assertNoLeakedUserVisibleBrand,
   brandTranslationCatalog,
@@ -148,6 +149,10 @@ test("assertNoLeakedUserVisibleBrand rejects leaked server, prompt, SVG, and UI 
       'export const piDefault = "Pi default";\n',
       'export const piLabel = { label: "Pi" };\n',
       'export const piSvg = "M165.29 165.29H517.36V400H400V517.36";\n',
+      'export const starEn = "Enjoying 小瞳 Work?";\n',
+      'export const starDesc = "Give us a star on GitHub to let us know!";\n',
+      'export const starZh = "喜欢 小瞳 Work 吗？";\n',
+      'export const starKey = "t3code:github-star-prompt:sent";\n',
     ]) {
       writeFileSync(cleanFile, leaked);
       assert.throws(() => assertNoLeakedUserVisibleBrand(dir));
@@ -164,6 +169,38 @@ test("assertNoLeakedUserVisibleBrand rejects leaked server, prompt, SVG, and UI 
     writeFileSync(join(dir, "leaked.js.br"), brotliCompressSync(Buffer.from(compressedLeak, "utf8")));
     assert.throws(() => assertNoLeakedUserVisibleBrand(dir));
     rmSync(join(dir, "leaked.js.br"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("assertNoLeakedClientStaticBrand rejects star prompt copy and pingdotgg/t3code in client bundles while skipping license files", () => {
+  const dir = mkdtempSync(join(tmpdir(), "xtwork-client-brand-leak-"));
+  try {
+    mkdirSync(join(dir, "assets"), { recursive: true });
+    writeFileSync(join(dir, "third-party-licenses.json"), '{"repo":"https://github.com/pingdotgg/t3code"}\n');
+    writeFileSync(join(dir, "LICENSE.T3-Code"), "pingdotgg/t3code\n");
+    writeFileSync(join(dir, "assets", "main.js"), 'export const repo = "oulkurt/xiaotong-work-releases";\n');
+    assert.doesNotThrow(() => assertNoLeakedClientStaticBrand(dir));
+
+    for (const leaked of [
+      'export const msg = "Enjoying 小瞳 Work?";\n',
+      'export const msg = "Give us a star on GitHub to let us know!";\n',
+      'export const msg = "喜欢 小瞳 Work 吗？";\n',
+      'export const repo = "https://github.com/pingdotgg/t3code";\n',
+    ]) {
+      writeFileSync(join(dir, "assets", "main.js"), leaked);
+      assert.throws(() => assertNoLeakedClientStaticBrand(dir));
+    }
+
+    writeFileSync(join(dir, "assets", "main.js"), 'export const ok = true;\n');
+    writeFileSync(
+      join(dir, "assets", "chunk.js.gz"),
+      gzipSync(Buffer.from('export const url = "https://github.com/pingdotgg/t3code/releases";\n', "utf8")),
+    );
+    assert.throws(() => assertNoLeakedClientStaticBrand(dir));
+    rmSync(join(dir, "assets", "chunk.js.gz"));
+    assert.doesNotThrow(() => assertNoLeakedClientStaticBrand(dir));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

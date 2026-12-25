@@ -1,0 +1,578 @@
+diff --git a/apps/web/src/components/GitHubStarPrompt.test.ts b/apps/web/src/components/GitHubStarPrompt.test.ts
+index f748ec8b..b359035d 100644
+--- a/apps/web/src/components/GitHubStarPrompt.test.ts
++++ b/apps/web/src/components/GitHubStarPrompt.test.ts
+@@ -3,197 +3,94 @@ import { describe, expect, it, vi } from "vite-plus/test";
+ 
+ import type { toastManager } from "./ui/toast";
+ 
+-const { add, update, openExternal, commands, starred, page } = vi.hoisted(() => ({
++const { add, update, openExternal, runAtomCommand, commands } = vi.hoisted(() => ({
+   add: vi.fn<typeof toastManager.add>(),
+   update: vi.fn<typeof toastManager.update>(),
+   openExternal: vi.fn(async (_url: string) => {}),
+-  commands: { checkStarred: {}, star: {} },
+-  starred: { value: false, failed: false, starWorks: true, duringCheck: () => {} },
+-  page: {
+-    focused: true,
+-    activeElement: null as { matches: (selector: string) => boolean } | null,
+-    events: new EventTarget(),
+-  },
++  runAtomCommand: vi.fn(async () => ({ _tag: "Success" as const, value: false })),
++  commands: { checkStarred: { name: "checkStarred" }, star: { name: "starRepository" } },
+ }));
+ vi.mock("./ui/toast", () => ({ toastManager: { add, update, close: vi.fn() } }));
+ vi.mock("../localApi", () => ({ readLocalApi: () => ({ shell: { openExternal } }) }));
+ vi.mock("../rpc/atomRegistry", () => ({ appAtomRegistry: {} }));
+ vi.mock("../state/sourceControl", () => ({ sourceControlEnvironment: commands }));
+-vi.mock("@t3tools/client-runtime/state/runtime", () => ({
+-  runAtomCommand: async (_registry: unknown, command: unknown) => {
+-    if (command === commands.star) return { _tag: "Success", value: starred.starWorks };
+-    starred.duringCheck();
+-    return starred.failed ? { _tag: "Failure" } : { _tag: "Success", value: starred.value };
+-  },
+-}));
++vi.mock("@t3tools/client-runtime/state/runtime", () => ({ runAtomCommand }));
+ 
+ const environmentId = EnvironmentId.make("environment-1");
+ const IDLE_MS = 30_000;
+ 
+-function setup({ sent = 0, writable = true, alreadyStarred = false } = {}) {
++function setup() {
+   add.mockReset();
+   update.mockReset();
+   openExternal.mockClear();
+-  starred.value = alreadyStarred;
+-  starred.failed = false;
+-  starred.starWorks = true;
+-  starred.duringCheck = () => {};
+-  page.focused = true;
+-  page.activeElement = null;
+-  page.events = new EventTarget();
+-  const store = new Map([["t3code:github-star-prompt:sent", String(sent)]]);
++  runAtomCommand.mockClear();
++  const store = new Map<string, string>();
++  const getItem = vi.fn((key: string) => store.get(key) ?? null);
++  const setItem = vi.fn((key: string, value: string) => {
++    store.set(key, value);
++  });
++  const addEventListener = vi.fn();
++  const removeEventListener = vi.fn();
+   vi.stubGlobal("document", {
+-    hasFocus: () => page.focused,
+-    get activeElement() {
+-      return page.activeElement;
+-    },
++    hasFocus: () => true,
++    activeElement: null,
+   });
+   vi.stubGlobal("window", {
+-    addEventListener: page.events.addEventListener.bind(page.events),
+-    removeEventListener: page.events.removeEventListener.bind(page.events),
+-    localStorage: {
+-      getItem: (key: string) => store.get(key) ?? null,
+-      setItem: (key: string, value: string) => {
+-        if (!writable) throw new Error("QuotaExceededError");
+-        store.set(key, value);
+-      },
+-    },
++    addEventListener,
++    removeEventListener,
++    localStorage: { getItem, setItem },
+   });
+-  return store;
+-}
+-
+-// A fresh module import stands in for an app reload; storage survives it.
+-async function startSession() {
+-  vi.resetModules();
+-  const session = await import("./GitHubStarPrompt");
+-  return {
+-    // Sends a prompt, then leaves the page idle long enough to ask.
+-    send: async () => {
+-      const sent = session.recordPromptSent(environmentId);
+-      await vi.advanceTimersByTimeAsync(IDLE_MS);
+-      await sent;
+-    },
+-    sendWithoutWaiting: () => void session.recordPromptSent(environmentId),
+-  };
++  return { store, getItem, setItem, addEventListener };
+ }
+ 
+-// The toast's handlers ignore their click event.
+-const click = (props: unknown) => (props as { onClick: () => unknown }).onClick();
+-
+ describe("recordPromptSent", () => {
+   vi.useFakeTimers();
+ 
+-  it("asks only after the focused page is idle", async () => {
+-    setup({ sent: 5 });
+-    (await startSession()).sendWithoutWaiting();
+-    await vi.advanceTimersByTimeAsync(IDLE_MS - 1);
+-    page.events.dispatchEvent(new Event("keydown"));
+-    await vi.advanceTimersByTimeAsync(IDLE_MS - 1);
+-    expect(add).not.toHaveBeenCalled();
+-
+-    page.focused = false;
+-    await vi.advanceTimersByTimeAsync(IDLE_MS);
+-    expect(add).not.toHaveBeenCalled();
+-
+-    page.focused = true;
+-    page.activeElement = { matches: (selector) => selector.includes("iframe") };
+-    page.events.dispatchEvent(new Event("focus"));
+-    await vi.advanceTimersByTimeAsync(IDLE_MS);
+-    expect(add).not.toHaveBeenCalled();
+-
+-    page.activeElement = null;
+-    page.events.dispatchEvent(new Event("pointerdown"));
+-    await vi.advanceTimersByTimeAsync(IDLE_MS);
+-    expect(add).toHaveBeenCalledOnce();
+-    vi.unstubAllGlobals();
+-  });
+-
+-  it("asks after five prompts, once per session, and never again once closed", async () => {
+-    setup();
+-    let session = await startSession();
+-    for (let sent = 0; sent < 5; sent++) await session.send();
+-    expect(add).not.toHaveBeenCalled();
+-
+-    await session.send();
+-    await session.send();
+-    expect(add).toHaveBeenCalledOnce();
+-
+-    session = await startSession();
+-    await session.send();
+-    expect(add).toHaveBeenCalledTimes(2);
+-
+-    add.mock.lastCall?.[0].onClose?.();
+-    session = await startSession();
+-    for (let sent = 0; sent < 10; sent++) await session.send();
+-    expect(add).toHaveBeenCalledTimes(2);
+-    vi.unstubAllGlobals();
+-  });
+-
+-  it("never asks when a dismissal could not be saved", async () => {
+-    setup({ sent: 5, writable: false });
+-    await (await startSession()).send();
+-    expect(add).not.toHaveBeenCalled();
+-    vi.unstubAllGlobals();
+-  });
+-
+-  it("never asks once the environment's GitHub account starred the repo", async () => {
+-    setup({ sent: 5, alreadyStarred: true });
+-    await (await startSession()).send();
+-    starred.value = false;
+-    await (await startSession()).send();
+-    expect(add).not.toHaveBeenCalled();
+-    vi.unstubAllGlobals();
++  it("never shows a star toast, never writes github-star-prompt storage, and never calls starRepository after 5+ prompts and >30s idle", async () => {
++    const { store, getItem, setItem, addEventListener } = setup();
++    try {
++      vi.resetModules();
++      const session = await import("./GitHubStarPrompt");
++      for (let sent = 0; sent < 8; sent += 1) {
++        await session.recordPromptSent(environmentId);
++      }
++      await vi.advanceTimersByTimeAsync(IDLE_MS * 2);
++
++      expect(add).not.toHaveBeenCalled();
++      expect(update).not.toHaveBeenCalled();
++      expect(runAtomCommand).not.toHaveBeenCalled();
++      expect(openExternal).not.toHaveBeenCalled();
++      expect(getItem).not.toHaveBeenCalled();
++      expect(setItem).not.toHaveBeenCalled();
++      expect(addEventListener).not.toHaveBeenCalled();
++      expect(
++        [...store.keys()].filter((key) => key.startsWith("t3code:github-star-prompt:")),
++      ).toEqual([]);
++    } finally {
++      vi.unstubAllGlobals();
++    }
+   });
+ 
+-  it("skips an unavailable server check without permanently dismissing", async () => {
+-    const store = setup({ sent: 5 });
+-    starred.failed = true;
+-    await (await startSession()).send();
+-    expect(add).not.toHaveBeenCalled();
+-    expect(store.has("t3code:github-star-prompt:dismissed")).toBe(false);
+-    starred.failed = false;
+-    await (await startSession()).send();
+-    expect(add).toHaveBeenCalledOnce();
+-    vi.unstubAllGlobals();
+-  });
+-
+-  it("never asks when another tab dismisses it during the star check", async () => {
+-    const store = setup({ sent: 5 });
+-    starred.duringCheck = () => store.set("t3code:github-star-prompt:dismissed", "true");
+-    await (await startSession()).send();
+-    expect(add).not.toHaveBeenCalled();
+-    vi.unstubAllGlobals();
+-  });
+-  it("stars on click, opens GitHub when starring fails, and asks for a click once the click expired", async () => {
+-    const store = setup({ sent: 5 });
+-    await (await startSession()).send();
+-    click(add.mock.lastCall?.[0].actionProps);
+-    await vi.advanceTimersByTimeAsync(0);
+-    expect(update.mock.lastCall?.[1]).toMatchObject({ title: "Thanks for the star!" });
+-    expect(store.get("t3code:github-star-prompt:dismissed")).toBe("true");
+-    expect(openExternal).not.toHaveBeenCalled();
+-
+-    setup({ sent: 5 });
+-    starred.starWorks = false;
+-    await (await startSession()).send();
+-    click(add.mock.lastCall?.[0].actionProps);
+-    await vi.advanceTimersByTimeAsync(0);
+-    expect(openExternal).toHaveBeenCalledWith("https://github.com/pingdotgg/t3code");
+-    expect(update.mock.lastCall?.[1]).not.toMatchObject({
+-      actionProps: { children: "Open GitHub" },
+-    });
+-
+-    setup({ sent: 5 });
+-    starred.starWorks = false;
+-    vi.stubGlobal("navigator", { userActivation: { isActive: false } });
+-    await (await startSession()).send();
+-    click(add.mock.lastCall?.[0].actionProps);
+-    await vi.advanceTimersByTimeAsync(0);
+-    const fallback = update.mock.lastCall?.[1];
+-    expect(fallback).toMatchObject({ actionProps: { children: "Open GitHub" } });
+-    expect(openExternal).not.toHaveBeenCalled();
+-    click(typeof fallback === "object" ? fallback.actionProps : undefined);
+-    expect(openExternal).toHaveBeenCalledOnce();
+-    vi.unstubAllGlobals();
++  it("remains a no-op across reloads even when legacy github-star-prompt keys exist", async () => {
++    const { store, setItem } = setup();
++    store.set("t3code:github-star-prompt:sent", "99");
++    try {
++      vi.resetModules();
++      const session = await import("./GitHubStarPrompt");
++      for (let sent = 0; sent < 6; sent += 1) {
++        await session.recordPromptSent(environmentId);
++      }
++      await vi.advanceTimersByTimeAsync(IDLE_MS + 5_000);
++
++      expect(add).not.toHaveBeenCalled();
++      expect(update).not.toHaveBeenCalled();
++      expect(runAtomCommand).not.toHaveBeenCalled();
++      expect(openExternal).not.toHaveBeenCalled();
++      expect(setItem).not.toHaveBeenCalled();
++      expect(store.get("t3code:github-star-prompt:sent")).toBe("99");
++      expect(store.has("t3code:github-star-prompt:dismissed")).toBe(false);
++    } finally {
++      vi.unstubAllGlobals();
++    }
+   });
+ });
+diff --git a/apps/web/src/components/GitHubStarPrompt.tsx b/apps/web/src/components/GitHubStarPrompt.tsx
+index 097289d9..7ee4b8a7 100644
+--- a/apps/web/src/components/GitHubStarPrompt.tsx
++++ b/apps/web/src/components/GitHubStarPrompt.tsx
+@@ -1,172 +1,3 @@
+-import { type EnvironmentId, SourceControlProviderKind } from "@t3tools/contracts";
+-import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+-import * as Schema from "effect/Schema";
+-import { msg } from "gt-react";
+-import { StarIcon } from "lucide-react";
++import type { EnvironmentId } from "@t3tools/contracts";
+ 
+-import { m } from "../i18n/messages";
+-import { getLocalStorageItem, setLocalStorageItem } from "../hooks/useLocalStorage";
+-import { readLocalApi } from "../localApi";
+-import { appAtomRegistry } from "../rpc/atomRegistry";
+-import { sourceControlEnvironment } from "../state/sourceControl";
+-import { toastManager } from "./ui/toast";
+-
+-// Separate keys so a count written by another tab can never undo a dismissal.
+-const SENT_KEY = "t3code:github-star-prompt:sent";
+-const DISMISSED_KEY = "t3code:github-star-prompt:dismissed";
+-const REPOSITORY = "pingdotgg/t3code";
+-const PROMPTS_BEFORE_ASKING = 5;
+-const IDLE_MS = 30_000;
+-// User-driven actions (send, navigate, type, scroll) start with one of these; touch fires pointerdown.
+-const ACTIVITY_EVENTS = ["pointerdown", "keydown", "wheel", "focus"] as const;
+-
+-let shownThisSession = false;
+-
+-function dismiss() {
+-  try {
+-    setLocalStorageItem(DISMISSED_KEY, true, Schema.Boolean);
+-  } catch {}
+-}
+-
+-// Every close path, including both buttons, runs `onClose`, which saves the dismissal.
+-function showStarPrompt(environmentId: EnvironmentId) {
+-  const close = () => toastManager.close(id);
+-  const openInBrowser = () => {
+-    close();
+-    void readLocalApi()
+-      ?.shell.openExternal(`https://github.com/${REPOSITORY}`)
+-      .catch(() => undefined);
+-  };
+-  const starInPlace = async () => {
+-    toastManager.update(id, { actionProps: { children: m(msg("Starring…")), disabled: true } });
+-    if (await starRepository(environmentId)) {
+-      // Thank them in place: a closing and opening toast would slide under the confetti.
+-      dismiss();
+-      toastManager.update(id, {
+-        type: "success",
+-        title: m(msg("Thanks for the star!")),
+-        description: m(msg("It really helps T3 Code grow.")),
+-        timeout: 5_000,
+-        actionProps: undefined,
+-        data: {},
+-      });
+-      celebrate();
+-      return;
+-    }
+-    // Browsers block new tabs once the click's activation expires; desktop opens through its bridge.
+-    if (window.desktopBridge || navigator.userActivation?.isActive !== false)
+-      return openInBrowser();
+-    toastManager.update(id, {
+-      actionProps: { children: m(msg("Open GitHub")), onClick: openInBrowser },
+-    });
+-  };
+-  const id = toastManager.add({
+-    title: m(msg("Enjoying T3 Code?")),
+-    description: m(msg("Give us a star on GitHub to let us know!")),
+-    timeout: 0,
+-    onClose: dismiss,
+-    actionProps: { children: m(msg("Star on GitHub")), onClick: () => void starInPlace() },
+-    data: {
+-      actionLayout: "stacked-end",
+-      leadingIcon: <StarIcon aria-hidden className="size-4 text-warning-foreground" />,
+-      secondaryActionProps: { children: m(msg("Dismiss")), onClick: close },
+-      secondaryActionVariant: "ghost",
+-    },
+-  });
+-}
+-
+-// One burst out of the toast. The library loads only here, and its canvas stops when done.
+-function celebrate() {
+-  void import("canvas-confetti")
+-    .then(({ default: confetti }) =>
+-      confetti({
+-        particleCount: 160,
+-        spread: 360,
+-        startVelocity: 38,
+-        gravity: 1.6,
+-        ticks: 140,
+-        origin: { x: 0.83, y: 0.15 },
+-        disableForReducedMotion: true,
+-      }),
+-    )
+-    .catch(() => undefined);
+-}
+-
+-// Resolves after IDLE_MS without input while this window has focus.
+-function waitForIdle() {
+-  return new Promise<void>((resolve) => {
+-    let timer: ReturnType<typeof setTimeout> | undefined;
+-    const restart = () => {
+-      clearTimeout(timer);
+-      timer = setTimeout(() => {
+-        // Input inside another app or an embedded frame never reaches us; the next focus restarts.
+-        if (!document.hasFocus() || document.activeElement?.matches("iframe, webview")) return;
+-        for (const type of ACTIVITY_EVENTS) window.removeEventListener(type, restart, true);
+-        resolve();
+-      }, IDLE_MS);
+-    };
+-    for (const type of ACTIVITY_EVENTS) {
+-      window.addEventListener(type, restart, { capture: true, passive: true });
+-    }
+-    restart();
+-  });
+-}
+-
+-// The server's GitHub account stands in for the user's; it may not be theirs on a shared server.
+-const starInput = (environmentId: EnvironmentId) => ({
+-  environmentId,
+-  input: {
+-    provider: SourceControlProviderKind.make("github"),
+-    host: "github.com",
+-    repository: REPOSITORY,
+-  },
+-});
+-
+-async function alreadyStarred(environmentId: EnvironmentId) {
+-  const result = await runAtomCommand(
+-    appAtomRegistry,
+-    sourceControlEnvironment.checkStarred,
+-    starInput(environmentId),
+-    { label: "check GitHub star", reportFailure: false, reportDefect: false },
+-  );
+-  return result._tag === "Success" ? result.value : undefined;
+-}
+-
+-async function starRepository(environmentId: EnvironmentId) {
+-  const result = await runAtomCommand(
+-    appAtomRegistry,
+-    sourceControlEnvironment.star,
+-    starInput(environmentId),
+-    { label: "star on GitHub", reportFailure: false, reportDefect: false },
+-  );
+-  return result._tag === "Success" && result.value;
+-}
+-
+-/**
+- * Counts a sent prompt. After more than five, asks once per session for a star until dismissed,
+- * unless the environment's GitHub account already starred the repo. Waits until the user is idle.
+- */
+-export async function recordPromptSent(environmentId: EnvironmentId): Promise<void> {
+-  if (shownThisSession) return;
+-  try {
+-    if (getLocalStorageItem(DISMISSED_KEY, Schema.Boolean)) return;
+-    const sent = (getLocalStorageItem(SENT_KEY, Schema.Number) ?? 0) + 1;
+-    setLocalStorageItem(SENT_KEY, sent, Schema.Number);
+-    if (sent <= PROMPTS_BEFORE_ASKING) return;
+-  } catch {
+-    // Storage that cannot be read or written could not keep a dismissal, so never ask.
+-    return;
+-  }
+-  shownThisSession = true;
+-  const starred = await alreadyStarred(environmentId);
+-  if (starred === undefined) return;
+-  if (starred) return dismiss();
+-  await waitForIdle();
+-  try {
+-    // Another tab can dismiss while the check or the idle wait runs.
+-    if (getLocalStorageItem(DISMISSED_KEY, Schema.Boolean)) return;
+-  } catch {
+-    return;
+-  }
+-  showStarPrompt(environmentId);
+-}
++export async function recordPromptSent(_environmentId: EnvironmentId): Promise<void> {}
+diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
+index a2c9cfb2..9e1974ec 100644
+--- a/apps/web/src/components/chat/useComposerSend.ts
++++ b/apps/web/src/components/chat/useComposerSend.ts
+@@ -88,7 +88,6 @@ import {
+   collapseExpandedComposerCursor,
+ } from "../../composer-logic";
+ import { type ChatMessage, DEFAULT_INTERACTION_MODE } from "../../types";
+-import { recordPromptSent } from "../GitHubStarPrompt";
+ import { stackedThreadToast, toastManager } from "../ui/toast";
+ import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
+ import { newMessageId, newThreadId } from "~/lib/utils";
+@@ -2039,7 +2038,6 @@ export function useComposerSend(input: ComposerSendInput) {
+           ) {
+             handleNewThreadInActiveProject();
+           }
+-          void recordPromptSent(environmentId);
+         }
+       }
+     } catch (unexpectedError) {
+diff --git a/apps/web/src/components/desktopUpdate.logic.test.ts b/apps/web/src/components/desktopUpdate.logic.test.ts
+index eb5bacd3..e3ca0c13 100644
+--- a/apps/web/src/components/desktopUpdate.logic.test.ts
++++ b/apps/web/src/components/desktopUpdate.logic.test.ts
+@@ -81,14 +81,14 @@ describe("desktop update button state", () => {
+ });
+ 
+ describe("desktop update UI helpers", () => {
+-  it.each(["owner/repo/extra", "owner#notes/repo", "owner/repo?tab=notes"])(
+-    "falls back to upstream for an invalid configured repository: %s",
++  it.each(["owner/repo/extra", "owner#notes/repo", "owner/repo?tab=notes", undefined])(
++    "falls back to the 小瞳 Work releases repository for an invalid or missing repository: %s",
+     (repository) => {
+       expect(getDesktopUpdateReleaseHistoryUrl(repository)).toBe(
+-        "https://github.com/pingdotgg/t3code/releases",
++        "https://github.com/oulkurt/xiaotong-work-releases/releases",
+       );
+       expect(getDesktopUpdateReleaseUrl("1.2.3", repository)).toBe(
+-        "https://github.com/pingdotgg/t3code/releases/tag/v1.2.3",
++        "https://github.com/oulkurt/xiaotong-work-releases/releases/tag/v1.2.3",
+       );
+     },
+   );
+diff --git a/apps/web/src/components/desktopUpdate.logic.ts b/apps/web/src/components/desktopUpdate.logic.ts
+index b6018a59..a767a144 100644
+--- a/apps/web/src/components/desktopUpdate.logic.ts
++++ b/apps/web/src/components/desktopUpdate.logic.ts
+@@ -5,7 +5,7 @@ import { m, type MessageResolver } from "../i18n/messages";
+ 
+ export type DesktopUpdateButtonAction = "download" | "install" | "none";
+ 
+-const DEFAULT_DESKTOP_RELEASE_REPOSITORY = "pingdotgg/t3code";
++const DEFAULT_DESKTOP_RELEASE_REPOSITORY = "oulkurt/xiaotong-work-releases";
+ const GITHUB_REPOSITORY_SEGMENT = /^[A-Za-z0-9._-]+$/u;
+ 
+ function isValidRepositorySegment(value: string | undefined): value is string {
+diff --git a/apps/web/src/components/settings/MultipleAccountsNote.tsx b/apps/web/src/components/settings/MultipleAccountsNote.tsx
+index aad09156..e66920d4 100644
+--- a/apps/web/src/components/settings/MultipleAccountsNote.tsx
++++ b/apps/web/src/components/settings/MultipleAccountsNote.tsx
+@@ -6,9 +6,6 @@ import { InfoIcon } from "lucide-react";
+ import { serverEnvironment } from "../../state/server";
+ import { Alert, AlertDescription } from "../ui/alert";
+ 
+-const MULTIPLE_ACCOUNTS_FAQ_URL =
+-  "https://github.com/pingdotgg/t3code/blob/main/docs/user/faq.md#can-i-add-a-bunch-of-accounts-for-one-provider";
+-
+ const PROVIDER_NAMES = new Map<string, string>([
+   ["codex", "Codex"],
+   ["claudeAgent", "Claude"],
+@@ -36,15 +33,7 @@ export function MultipleAccountsNote({
+       <AlertDescription>
+         <p>
+           <T>
+-            We do not recommend managing multiple <Var>{providerName}</Var> accounts in T3 Code.{" "}
+-            <a
+-              href={MULTIPLE_ACCOUNTS_FAQ_URL}
+-              target="_blank"
+-              rel="noreferrer"
+-              className="underline underline-offset-2 hover:text-foreground"
+-            >
+-              More info
+-            </a>
++            We do not recommend managing multiple <Var>{providerName}</Var> accounts in T3 Code.
+           </T>
+         </p>
+       </AlertDescription>
+diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
+index 5e453df7..21993a46 100644
+--- a/apps/web/src/i18n/translations/zh.json
++++ b/apps/web/src/i18n/translations/zh.json
+@@ -2093,13 +2093,6 @@
+   "0bafdf01b3799538": "提交",
+   "2d786f6466f42ba1": "中止",
+   "809d74fd98dd8b0f": "检出功能分支并继续",
+-  "88b4d905ceab8dd2": "正在加星…",
+-  "a3b65ac8567c151f": "感谢你的加星！",
+-  "eaaab38a83bf32cf": "这对 T3 Code 的发展很有帮助。",
+-  "627b9319f42ac2d5": "打开 GitHub",
+-  "a76da92cec318964": "喜欢 T3 Code 吗？",
+-  "7ffe3705e7b0ed0b": "在 GitHub 上给我们一颗星，让我们知道！",
+-  "4c58cf06d9a4496c": "在 GitHub 上加星",
+   "5bbf199afe39d5e1": "忽略",
+   "6df5a5badc04a75a": "此电脑已停用",
+   "ae659281075cedc6": "尚未连接电脑",
+@@ -8706,6 +8699,15 @@
+       "c": "了解详情"
+     }
+   ],
++  "a78edd733629b7b6": [
++    "我们不建议在 小瞳 Work 中管理多个 ",
++    {
++      "i": 1,
++      "k": "_gt_value_1",
++      "v": "v"
++    },
++    " 账户。"
++  ],
+   "78196d04f05923d0": "对话完成、失败或需要输入或批准时发送系统提醒。仅在此设备上打开 T3 Code 时生效。",
+   "24a0ac9e7e55975c": "通知功能需要通过 HTTPS 访问的受支持浏览器，或使用桌面应用。仍可选择“仅声音”。",
+   "6b0b1dd4d399d3c6": "此浏览器不支持通知。仍可选择“仅声音”。",
+diff --git a/packages/contracts/src/environmentHttp.ts b/packages/contracts/src/environmentHttp.ts
+index 8b8cc6b9..20f68f9e 100644
+--- a/packages/contracts/src/environmentHttp.ts
++++ b/packages/contracts/src/environmentHttp.ts
+@@ -523,7 +523,7 @@ export type T3ConnectTroubleshootingSection = (typeof T3_CONNECT_TROUBLESHOOTING
+ 
+ /** Clients, the CLI, and server logs link here as "More info". */
+ export function t3ConnectTroubleshootingUrl(section: T3ConnectTroubleshootingSection): string {
+-  return `https://github.com/pingdotgg/t3code/blob/main/docs/user/t3-connect-troubleshooting.md#${section}`;
++  return `https://github.com/oulkurt/Xtwork-v2-feedback/issues#${section}`;
+ }
+ 
+ const REACHABILITY_SECTION = {

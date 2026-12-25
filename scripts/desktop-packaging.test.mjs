@@ -89,6 +89,32 @@ test("precompressStaticClient gzips text assets, brotli-compresses heavy binarie
   }
 });
 
+test("precompressStaticClient blocks upstream star prompt strings and pingdotgg/t3code while ignoring third-party license manifests and sourcemaps", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "xtwork-precompress-brand-"));
+  try {
+    mkdirSync(join(dir, "assets"), { recursive: true });
+    writeFileSync(join(dir, "third-party-licenses.json"), '{"homepage":"https://github.com/pingdotgg/t3code"}\n');
+    writeFileSync(join(dir, "assets", "main.js"), 'export const ok = "小瞳 Work";\n');
+    writeFileSync(join(dir, "assets", "main.js.map"), '{"sourcesContent":["pingdotgg/t3code"]}');
+
+    await assert.doesNotReject(() => precompressStaticClient(dir, { brotliQuality: 6, concurrency: 2 }));
+
+    for (const leaked of [
+      'export const title = "Enjoying 小瞳 Work?";\n',
+      'export const desc = "Give us a star on GitHub to let us know!";\n',
+      'export const url = "https://github.com/pingdotgg/t3code";\n',
+    ]) {
+      writeFileSync(join(dir, "assets", "main.js"), leaked);
+      await assert.rejects(
+        () => precompressStaticClient(dir, { brotliQuality: 6, concurrency: 2 }),
+        /leaked upstream brand strings/i,
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("pruneBundledPiRuntime preserves pi bundle, themes, export-html, and runtime externals while removing unbundled bloat", () => {
   const dir = mkdtempSync(join(tmpdir(), "xtwork-pi-prune-"));
   try {
