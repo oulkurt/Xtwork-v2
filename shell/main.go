@@ -61,6 +61,7 @@ func run() error {
 	desktop := &Desktop{
 		server: server, dataDir: cfg.dataDir, brand: cfg.brand,
 		clientDir: filepath.Join(filepath.Dir(cfg.serverEntry), "client"), starting: true,
+		trayLifecycle: newTrayLifecycle(runtime.GOOS),
 	}
 	desktop.updates = initialUpdateState(cfg.brand.Version)
 	mygo.Bind(desktop)
@@ -68,6 +69,7 @@ func run() error {
 	defer desktop.waitNotifications()
 	defer stopNotifications()
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
+		desktop.trayLifecycle.beginQuit()
 		if desktop.starting || desktop.opening || e.SessionEnding || (shutdown.Err() != nil && desktop.exitGuard.isRunning()) {
 			desktop.exitGuard.markQuitApproved()
 			ctx, cancel := context.WithTimeout(context.Background(), sessionEndingWriteTimeout)
@@ -99,11 +101,18 @@ func run() error {
 		ekBridge.stop()
 		server.stop()
 	})
+	mygo.App.OnQuitCanceled(func() {
+		desktop.trayLifecycle.cancelQuit()
+	})
+	mygo.App.OnQuit(func() {
+		desktop.destroySystemTray()
+	})
 	mygo.App.OnSecondInstance(func([]string, string) { desktop.RevealWindow() })
 	mygo.App.OnActivate(func(bool) { desktop.RevealWindow() })
 	mygo.App.OnNotificationClick(func(string) { desktop.RevealWindow() })
 
 	mygo.App.WhenReady(func() {
+		desktop.initSystemTray(cfg.brand)
 		if desktop.currentWindow() == nil {
 			desktop.openWindow(cfg.brand)
 		}
@@ -173,7 +182,12 @@ func (d *Desktop) openWindow(brand branding) {
 		}
 	})
 	win.OnClose(func(e *mygo.CloseEvent) {
-		if d.starting || d.opening {
+		switch d.trayLifecycle.closeDecision(d.starting, d.opening) {
+		case closeAllow:
+			return
+		case closeHideToTray:
+			e.PreventDefault()
+			win.Hide()
 			return
 		}
 		if !d.exitGuard.handle(

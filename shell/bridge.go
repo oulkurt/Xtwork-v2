@@ -25,6 +25,9 @@ type Desktop struct {
 	opening   bool
 
 	windowMu          sync.Mutex
+	trayMu            sync.Mutex
+	tray              *systemTrayHandle
+	trayLifecycle     trayLifecycle
 	clientStateMu     sync.Mutex
 	clientStateWrites writeTracker
 	exitGuard         exitFlushCoordinator
@@ -66,13 +69,28 @@ func (d *Desktop) GetLocalEnvironmentBearerToken(ctx context.Context) (string, e
 	return d.server.bearerToken(ctx)
 }
 
+func (d *Desktop) initSystemTray(brand branding) {
+	handle := setupSystemTray(d, brand)
+	d.trayMu.Lock()
+	d.tray = handle
+	d.trayMu.Unlock()
+}
+
+func (d *Desktop) destroySystemTray() {
+	d.trayMu.Lock()
+	handle := d.tray
+	d.tray = nil
+	d.trayMu.Unlock()
+	d.trayLifecycle.setTrayActive(false)
+	handle.destroy()
+}
+
 func (d *Desktop) RevealWindow() {
 	if d.server != nil && mygo.App.IsReady() {
 		mygo.RunOnMain(func() {
 			if win := d.currentWindow(); win != nil {
 				if !d.opening {
-					win.Show()
-					win.Focus()
+					revealWindow(win)
 				}
 				return
 			}
@@ -416,6 +434,9 @@ func dialogConfirmedDiscard(res mygo.MessageResult, err error) bool {
 func (d *Desktop) confirmDiscardUnsavedDrafts(win *mygo.Window, action, confirmButton string) bool {
 	if !mygo.App.IsReady() {
 		return false
+	}
+	if win != nil && !win.IsDestroyed() {
+		prepareWindowForDialog(win)
 	}
 	res, err := mygo.Dialog.Message(mygo.MessageOptions{
 		Parent:             win,
