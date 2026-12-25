@@ -1,0 +1,36 @@
+diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
+--- a/apps/web/src/components/chat/ChatComposer.tsx
++++ b/apps/web/src/components/chat/ChatComposer.tsx
+@@ -4,6 +4,7 @@
+ import { useNavigatorLang } from "../leader/leaderTypes";
+ import { useModelChannelsState } from "../xtwork/modelChannelsStore";
+ import { CompanyBadgeControl, XtworkCompanyBadge } from "./XtworkCompanyBadge";
++import { ComposerFloatLane } from "./ComposerFloatNotice";
+ import {
+   hasAssignedModel,
+   hasCompanyAccess,
+@@ -4050,7 +4051,7 @@
+         if (isInsideRestingComposerControlScope(event.target)) return;
+         composerMentionDragHandlers.onDrop(event);
+       }}
+-      className="mx-auto w-full min-w-0 max-w-(--chat-content-max-width)"
++      className="relative mx-auto w-full min-w-0 max-w-(--chat-content-max-width)"
+       data-chat-composer-form="true"
+       {...threadContextDropTargetProps()}
+     >
+@@ -4089,6 +4090,7 @@
+           onToggleMenu={toggleStashMenuStable}
+         />
+       </ComposerBanner.Dock>
++      <ComposerFloatLane>
+       {badge ? (
+         <XtworkCompanyBadge
+           key={composerDraftTargetKey}
+@@ -4171,6 +4173,7 @@
+           onDismiss={() => invitationClaim.dismissError({ restoreFocus: true })}
+         />
+       ) : null}
++      </ComposerFloatLane>
+       <div
+         className="relative"
+         onKeyDownCapture={(event) => {

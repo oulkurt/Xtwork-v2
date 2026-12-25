@@ -1,0 +1,173 @@
+.xt-composer-float-lane {
+  position: absolute;
+  bottom: 100%;
+  left: 0;
+  right: 0;
+  z-index: 24;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 10px;
+  pointer-events: none;
+}
+
+.xt-composer-float-lane[data-placement="below"] {
+  top: 100%;
+  bottom: auto;
+  padding-top: 10px;
+  padding-bottom: 0;
+}
+
+.xt-composer-float-lane:empty {
+  display: none;
+}
+
+.xt-composer-float,
+.xt-composer-float-lane .xt-badge-tray {
+  pointer-events: auto;
+}
+
+[data-chat-composer-stack]:has(.xt-badge-dock) > .bottom-full {
+  opacity: 0;
+  pointer-events: none;
+}
+
+@media (min-height: 34.01rem) {
+  [data-chat-composer-stack]:has(> .bottom-full) .xt-composer-float-lane:not(:has(.xt-badge-dock)) {
+    top: 100%;
+    bottom: auto;
+    padding-top: 10px;
+    padding-bottom: 0;
+  }
+}
+
+@media (max-height: 34rem) {
+  [data-chat-composer-stack]:has(.xt-composer-float) > .bottom-full {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+.xt-composer-float {
+  --xt-float-border: var(--border);
+  --xt-float-surface: var(--popover);
+  --xt-float-ink: var(--popover-foreground);
+  --xt-float-icon: var(--muted-foreground);
+  border: 1px solid var(--xt-float-border);
+  border-radius: 12px;
+  background: var(--xt-float-surface);
+  color: var(--xt-float-ink);
+  font-size: 12px;
+  line-height: 1.45;
+  box-shadow:
+    0 2px 6px rgb(29 39 52 / 0.06),
+    0 10px 26px -10px rgb(29 39 52 / 0.18);
+}
+
+.dark .xt-composer-float {
+  box-shadow:
+    0 2px 8px rgb(0 0 0 / 0.3),
+    0 12px 28px -10px rgb(0 0 0 / 0.46);
+}
+
+.xt-composer-float[data-tone="amber"] {
+  --xt-float-border: color-mix(in oklab, var(--warning) 40%, var(--border));
+  --xt-float-surface: color-mix(in oklab, var(--warning) 10%, var(--popover));
+  --xt-float-icon: var(--warning-foreground);
+}
+
+.xt-composer-float[data-tone="error"] {
+  --xt-float-border: color-mix(in oklab, var(--error) 36%, var(--border));
+  --xt-float-surface: color-mix(in oklab, var(--error) 8%, var(--popover));
+  --xt-float-ink: var(--error-foreground);
+  --xt-float-icon: var(--error);
+}
+
+.xt-composer-float[data-tone="info"] {
+  --xt-float-border: color-mix(in oklab, var(--info) 34%, var(--border));
+  --xt-float-surface: color-mix(in oklab, var(--info) 8%, var(--popover));
+  --xt-float-icon: var(--info-foreground);
+}
+
+.xt-composer-float[data-tone="success"] {
+  --xt-float-border: color-mix(in oklab, var(--success) 34%, var(--border));
+  --xt-float-surface: color-mix(in oklab, var(--success) 8%, var(--popover));
+  --xt-float-icon: var(--success-foreground);
+}
+
+.xt-composer-float[data-tone="primary"] {
+  --xt-float-border: color-mix(in oklab, var(--primary) 34%, var(--border));
+  --xt-float-surface: color-mix(in oklab, var(--primary) 7%, var(--popover));
+  --xt-float-icon: var(--primary);
+}
+
+.xt-composer-float-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 9px 12px;
+}
+
+.xt-composer-float-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1 1 11rem;
+  min-width: 0;
+}
+
+.xt-composer-float-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--xt-float-icon);
+}
+
+.xt-composer-float-icon > svg {
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+}
+
+.xt-composer-float-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.xt-composer-float-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-inline-start: auto;
+  max-width: 100%;
+}
+
+.xt-composer-float-detail {
+  border-top: 1px solid color-mix(in oklab, var(--xt-float-border) 70%, transparent);
+  padding: 8px 12px;
+  color: var(--muted-foreground);
+  font-size: 11.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.xt-composer-float-detail .xt-composer-float-actions {
+  margin-inline-start: 0;
+  justify-content: flex-start;
+  margin-top: 6px;
+}
+
+@media (forced-colors: active) {
+  .xt-composer-float {
+    border-color: CanvasText;
+  }
+
+  .xt-composer-float-detail {
+    border-top-color: CanvasText;
+  }
+}
