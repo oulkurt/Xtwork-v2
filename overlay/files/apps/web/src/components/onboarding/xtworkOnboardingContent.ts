@@ -259,11 +259,11 @@ export function resolveOnboardingModelOptions(input: {
     if (isBuiltInAssistantSnapshot(entry.snapshot) || entry.instanceId === BUILT_IN_ASSISTANT_ID) {
       continue;
     }
-    if (!entry.enabled || !entry.isAvailable || !entry.installed || entry.status !== "ready") {
-      continue;
-    }
     const sourceLabel = entry.displayName.trim() || entry.instanceId;
     for (const model of entry.models) {
+      if (!model.slug.trim()) {
+        continue;
+      }
       if (entry.driverKind === "pi" && model.slug === "default") {
         continue;
       }
@@ -317,7 +317,7 @@ export function resolveOnboardingModelSelection(input: {
   const isEn = input.isEn === true;
   const builtInPiEntry = findBuiltInAssistantEntry(providerEntries);
 
-  const verifyReadyOption = (
+  const selectOption = (
     matched: OnboardingModelOption,
     optionsPayload?: ModelSelection["options"],
   ): OnboardingResolvedModels => {
@@ -395,7 +395,7 @@ export function resolveOnboardingModelSelection(input: {
           item.instanceId === draftSelection.instanceId && item.model === draftSelection.model,
       );
       if (matched) {
-        return verifyReadyOption(matched, draftSelection.options);
+        return selectOption(matched, draftSelection.options);
       }
       return {
         options,
@@ -438,7 +438,7 @@ export function resolveOnboardingModelSelection(input: {
           canSend: false,
         };
       }
-      return verifyReadyOption(defaultMatched);
+      return selectOption(defaultMatched);
     }
     return {
       options,
@@ -479,7 +479,7 @@ export function resolveOnboardingModelSelection(input: {
     };
   }
 
-  return verifyReadyOption(onlyOption);
+  return selectOption(onlyOption);
 }
 
 function resolveReadyChannelLabel(state: ModelChannelsStateView, isEn: boolean): string {

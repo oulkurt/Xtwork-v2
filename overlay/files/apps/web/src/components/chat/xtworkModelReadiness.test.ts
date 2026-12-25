@@ -6,7 +6,10 @@ import {
   resetModelChannelsStoreForTests,
   setModelChannelsStoreForTests,
 } from "../xtwork/modelChannelsStore";
-import { resolveOnboardingModelSelection } from "../onboarding/xtworkOnboardingContent";
+import {
+  resolveOnboardingModelOptions,
+  resolveOnboardingModelSelection,
+} from "../onboarding/xtworkOnboardingContent";
 import { isAllowedOnboardingHandoffModelSelection } from "../onboarding/xtworkOnboardingStore";
 import { resolveMultipleModelTargets } from "./chatViewSend";
 import { getLegacyBoundaryBlockReason } from "./XtworkLegacyContinuationBar";
@@ -1580,5 +1583,255 @@ describe("evaluateModelReadiness", () => {
     expect(discoveryFailed.ready).toBe(false);
     expect(discoveryFailed.kind).toBe("provider-unavailable");
     expect(discoveryFailed.shortReason).toContain("模型列表检测失败");
+  });
+
+  it("filters 12 static catalog models across unready, pending, unauthenticated, unknown-auth, incompatible, and unprobed ACP states while keeping real ready personal, company, third-party, and external default options", () => {
+    const twelveStaticClaudeModels: ServerProvider["models"] = [
+      makeModel("claude-opus-5-5", "Claude Opus 5.5"),
+      makeModel("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+      makeModel("claude-fable-5-2", "Claude Fable 5.2"),
+      makeModel("claude-fable-5-1", "Claude Fable 5.1"),
+      makeModel("claude-fable-5", "Claude Fable 5"),
+      makeModel("claude-opus-5", "Claude Opus 5"),
+      makeModel("claude-opus-4-8", "Claude Opus 4.8"),
+      makeModel("claude-opus-4-7", "Claude Opus 4.7"),
+      makeModel("claude-opus-4-6", "Claude Opus 4.6"),
+      makeModel("claude-opus-4-5", "Claude Opus 4.5"),
+      makeModel("claude-sonnet-5", "Claude Sonnet 5"),
+      makeModel("claude-haiku-4-5", "Claude Haiku 4.5"),
+    ];
+    const zeroBuiltInPi = makeProviderEntry({
+      instanceId: "xtworkPi",
+      driverKind: ProviderDriverKind.make("pi"),
+      isBuiltInAssistant: true,
+      status: "warning",
+      authStatus: "unknown",
+      authType: "builtIn",
+      models: [],
+    });
+    const unreadyExternalEntries: ProviderInstanceEntry[] = [
+      makeProviderEntry({
+        instanceId: "claude_pending",
+        driverKind: ProviderDriverKind.make("claudeAgent"),
+        isBuiltInAssistant: false,
+        probePending: true,
+        installed: true,
+        status: "ready",
+        authStatus: "authenticated",
+        models: twelveStaticClaudeModels,
+      }),
+      makeProviderEntry({
+        instanceId: "claude_uninstalled",
+        driverKind: ProviderDriverKind.make("claudeAgent"),
+        isBuiltInAssistant: false,
+        installed: false,
+        status: "error",
+        authStatus: "unknown",
+        models: twelveStaticClaudeModels,
+      }),
+      makeProviderEntry({
+        instanceId: "claude_unauth_ready_stale",
+        driverKind: ProviderDriverKind.make("claudeAgent"),
+        isBuiltInAssistant: false,
+        installed: true,
+        status: "ready",
+        authStatus: "unauthenticated",
+        models: twelveStaticClaudeModels,
+      }),
+      makeProviderEntry({
+        instanceId: "claude_unknown_auth",
+        driverKind: ProviderDriverKind.make("claudeAgent"),
+        isBuiltInAssistant: false,
+        installed: true,
+        status: "ready",
+        authStatus: "unknown",
+        models: twelveStaticClaudeModels,
+      }),
+      makeProviderEntry({
+        instanceId: "claude_unavailable",
+        driverKind: ProviderDriverKind.make("claudeAgent"),
+        isBuiltInAssistant: false,
+        installed: true,
+        isAvailable: false,
+        status: "ready",
+        authStatus: "authenticated",
+        models: twelveStaticClaudeModels,
+      }),
+      (() => {
+        const base = makeProviderEntry({
+          instanceId: "cursor_broken",
+          driverKind: ProviderDriverKind.make("cursor"),
+          isBuiltInAssistant: false,
+          installed: true,
+          status: "ready",
+          authStatus: "authenticated",
+          models: [makeModel("cursor-fast", "Cursor Fast")],
+        });
+        return {
+          ...base,
+          snapshot: {
+            ...base.snapshot,
+            compatibilityAdvisory: {
+              status: "broken" as const,
+              message: "Update required",
+              recommendedVersion: null,
+              recommendedRange: ">=2026.05.09",
+            },
+          },
+        };
+      })(),
+      makeProviderEntry({
+        instanceId: "acp_pre_enrichment",
+        driverKind: ProviderDriverKind.make("acpRegistry"),
+        isBuiltInAssistant: false,
+        installed: true,
+        status: "ready",
+        authStatus: "unknown",
+        models: [makeModel("default", "Default")],
+      }),
+    ];
+
+    const emptyOptions = resolveOnboardingModelOptions({
+      channelsState: makeChannelsState(),
+      providerEntries: [zeroBuiltInPi, ...unreadyExternalEntries],
+      isPrimaryDesktop: true,
+      isEn: false,
+    });
+    expect(emptyOptions).toEqual([]);
+
+    const readyChannels = makeChannelsState({
+      channels: [
+        {
+          id: "personal-a",
+          name: "个人渠道",
+          provider: "openai-compatible",
+          baseUrl: "https://api.example.invalid/v1",
+          enabled: true,
+          hasCredentials: true,
+          isTeamChannel: false,
+          mixEnabled: false,
+          immutableFields: [],
+          models: [{ id: "gpt-4o", name: "GPT-4o", enabled: true }],
+          createdAt: 1,
+          updatedAt: 1,
+        },
+        {
+          id: "xiaotong-work-team",
+          name: "公司团队",
+          provider: "company-team",
+          baseUrl: "",
+          enabled: true,
+          hasCredentials: true,
+          isTeamChannel: true,
+          mixEnabled: false,
+          immutableFields: [],
+          models: [{ id: "pro", name: "Pro", enabled: true }],
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      companyAccess: { eligible: true, revision: 1 },
+      companyAuth: {
+        phase: "signed-in",
+        revision: 1,
+        member: { subject: "u1", userId: 1, name: "Mizu", username: "mizu" },
+      },
+      defaultModelSlug: null,
+      enabledModelCount: 2,
+      zeroChannelState: false,
+    });
+    const readyBuiltInPi = makeProviderEntry({
+      instanceId: "xtworkPi",
+      driverKind: ProviderDriverKind.make("pi"),
+      isBuiltInAssistant: true,
+      status: "ready",
+      authStatus: "authenticated",
+      authType: "builtIn",
+      models: [
+        makeModel("default", "小瞳 默认"),
+        makeModel("personal-a/gpt-4o", "GPT-4o", "personal-a"),
+        makeModel("xiaotong-work-team/pro", "Pro", "xiaotong-work-team"),
+      ],
+    });
+    const readyReportedClaude = makeProviderEntry({
+      instanceId: "claudeAgent",
+      driverKind: ProviderDriverKind.make("claudeAgent"),
+      isBuiltInAssistant: false,
+      status: "ready",
+      authStatus: "authenticated",
+      models: [
+        makeModel("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+        makeModel("claude-haiku-4-5", "Claude Haiku 4.5"),
+      ],
+    });
+    const readyAcpBase = makeProviderEntry({
+      instanceId: "acp_ready",
+      driverKind: ProviderDriverKind.make("acpRegistry"),
+      isBuiltInAssistant: false,
+      status: "ready",
+      authStatus: "unknown",
+      models: [makeModel("default", "Agent Default")],
+    });
+    const readyAcp: ProviderInstanceEntry = {
+      ...readyAcpBase,
+      displayName: "Codebuddy",
+      snapshot: {
+        ...readyAcpBase.snapshot,
+        displayName: "Codebuddy",
+        nativeSessions: {
+          canList: false,
+          canLoad: false,
+          canResume: false,
+          canDelete: false,
+        },
+      },
+    };
+    const readyCodexCustomEndpoint = makeProviderEntry({
+      instanceId: "codex_local",
+      driverKind: ProviderDriverKind.make("codex"),
+      isBuiltInAssistant: false,
+      status: "ready",
+      authStatus: "unknown",
+      models: [makeModel("local-codex", "Local Codex")],
+    });
+
+    const visibleOptions = resolveOnboardingModelOptions({
+      channelsState: readyChannels,
+      providerEntries: [
+        readyBuiltInPi,
+        ...unreadyExternalEntries,
+        readyReportedClaude,
+        readyAcp,
+        readyCodexCustomEndpoint,
+      ],
+      isPrimaryDesktop: true,
+      isEn: false,
+    });
+    expect(visibleOptions.map((item) => item.key)).toEqual([
+      "xtworkPi::personal-a/gpt-4o",
+      "xtworkPi::xiaotong-work-team/pro",
+      "claudeAgent::claude-sonnet-5-5",
+      "claudeAgent::claude-haiku-4-5",
+      "acp_ready::default",
+      "codex_local::local-codex",
+    ]);
+
+    const resolvedSelection = resolveOnboardingModelSelection({
+      options: visibleOptions,
+      channelsState: readyChannels,
+      providerEntries: [
+        readyBuiltInPi,
+        ...unreadyExternalEntries,
+        readyReportedClaude,
+        readyAcp,
+        readyCodexCustomEndpoint,
+      ],
+      draftSelection: null,
+      isPrimaryDesktop: true,
+      isEn: false,
+    });
+    expect(resolvedSelection.canSend).toBe(false);
+    expect(resolvedSelection.modelSelectionRequired).toBe(true);
+    expect(resolvedSelection.selectedModelSelection).toBeNull();
   });
 });

@@ -511,11 +511,12 @@
 }
 
 .xt-onb-tools-left {
-  flex: 1 1 auto;
+  flex: 0 0 auto;
 }
 
 .xt-onb-tools-right {
-  flex: 0 1 auto;
+  flex: 1 1 auto;
+  justify-content: flex-end;
 }
 
 .xt-onb-tools .xt-onb-btn {
@@ -553,8 +554,16 @@
 
 .xt-onb-connect-choice {
   min-width: 0;
+  flex: 0 1 auto;
   padding: 0 10px;
   max-width: 100%;
+  overflow: hidden;
+}
+
+.xt-onb-connect-choice-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .xt-onb-connect-choice[data-elevated="true"] {

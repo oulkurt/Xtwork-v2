@@ -838,9 +838,6 @@ export function XtworkOnboardingScreen({
     focusEnd();
     window.requestAnimationFrame(focusEnd);
   };
-  const needsModelSelection =
-    resolvedModels.options.length > 0 &&
-    (resolvedModels.selectedModelUnavailable || resolvedModels.modelSelectionRequired);
   const pickerLabel = resolvedModels.selectedOption
     ? resolvedModels.selectedOption.displayLabel
     : resolvedModels.selectedModelUnavailable
@@ -885,7 +882,7 @@ export function XtworkOnboardingScreen({
     );
   };
 
-  const renderModelMenu = (elevated: boolean) => (
+  const renderModelMenu = (attention: boolean) => (
     <Menu
       open={modelMenuOpen}
       onOpenChange={(nextOpen) => {
@@ -901,14 +898,14 @@ export function XtworkOnboardingScreen({
         type="button"
         disabled={submitting}
         data-testid="onboarding-model-picker-btn"
-        data-unavailable={elevated ? "true" : "false"}
+        data-unavailable={attention ? "true" : "false"}
         className="xt-onb-btn xt-onb-model-trigger"
       >
         <span className="xt-onb-model-trigger-label">{pickerLabel}</span>
         <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden="true" />
       </MenuTrigger>
       <MenuPopup
-        align={elevated ? "end" : "start"}
+        align="end"
         side="top"
         sideOffset={8}
         onKeyDownCapture={(event) => {
@@ -1218,10 +1215,12 @@ export function XtworkOnboardingScreen({
                   <PlusIcon className="size-5" aria-hidden="true" />
                 </button>
 
-                {resolvedModels.canSend ? renderModelMenu(false) : null}
               </div>
 
-              <div className="xt-onb-tools-right">
+              <div className="xt-onb-tools-right" data-testid="onboarding-tools-right">
+                {resolvedModels.options.length > 0
+                  ? renderModelMenu(!resolvedModels.canSend)
+                  : null}
                 {resolvedModels.canSend ? (
                   <button
                     type="button"
@@ -1241,9 +1240,7 @@ export function XtworkOnboardingScreen({
                       <ArrowUpIcon className="size-4" aria-hidden="true" />
                     )}
                   </button>
-                ) : needsModelSelection ? (
-                  renderModelMenu(true)
-                ) : (
+                ) : resolvedModels.options.length > 0 ? null : (
                   <button
                     ref={connectButtonRef}
                     type="button"
@@ -1273,7 +1270,7 @@ export function XtworkOnboardingScreen({
                       handleOpenModelSetup(connectButtonRef.current);
                     }}
                   >
-                    <span>{connectButtonLabel}</span>
+                    <span className="xt-onb-connect-choice-label">{connectButtonLabel}</span>
                     <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden="true" />
                   </button>
                 )}
