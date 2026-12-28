@@ -64,6 +64,24 @@ async function allocateClosedPort(): Promise<number> {
   return port;
 }
 
+function makeSearchHost(dir: string, name: string) {
+  const store = new TeamStore(join(dir, name));
+  const host = new TeamHost({ store, filesDir: join(dir, name, "team-files"), bindHost: "127.0.0.1", port: 0 });
+  return {
+    host,
+    async start() {
+      const { lanUrls } = await host.start();
+      store.renameChannel("general", name);
+      host.submitAsOrganizer("general", { text: "sample from " + name });
+      return buildTeamInviteLink({ code: store.createInvite().code, lanUrls, relayUrl: null });
+    },
+    async close() {
+      await host.stop();
+      store.close();
+    },
+  };
+}
+
 describe("teamStore", () => {
   it("migrates old databases, persists per-channel drafts and paginates host and cached messages", () => {
     const dir = makeTempDir("xtwork-team-migrate-");
@@ -612,6 +630,94 @@ describe("teamHost + teamWs + teamClient live loopback", () => {
       await host.stop();
       cache.close();
       store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("isolates delayed reads and transport failures from a replacement membership's cache", { timeout: 5000 }, async (context) => {
+    const dir = makeTempDir("xtwork-team-switch-");
+    const first = makeSearchHost(dir, "First");
+    const second = makeSearchHost(dir, "Second");
+    const cache = new TeamStore(join(dir, "member"));
+    const release = Promise.withResolvers<void>();
+    let delaying = false;
+    let waiting = 0;
+    const pause = async () => {
+      waiting++;
+      await release.promise;
+    };
+    const client = new TeamClient({
+      store: cache,
+      fetchFn: async (input, init) => {
+        if (!delaying) return fetch(input, init);
+        const url = new URL(String(input));
+        if (url.searchParams.has("limit")) {
+          await pause();
+          throw new TypeError("Network request failed");
+        }
+        const response = await fetch(input, init);
+        if (url.pathname === "/api/team/channels") {
+          await pause();
+          return response;
+        }
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        return new Response(new ReadableStream({
+          async start(controller) {
+            await pause();
+            controller.enqueue(bytes);
+            controller.close();
+          },
+        }), { status: response.status, headers: response.headers });
+      },
+    });
+    try {
+      const invite = await first.start();
+      const { message } = first.host.submitAsOrganizer("general", {
+        files: [{ mimeType: "image/png", dataUrl: "data:image/png;base64,AQID" }],
+      });
+      await client.join(invite, "Alice");
+      delaying = true;
+      const pending = [
+        client.searchMessages("sample"), client.searchMessages("sample", { limit: 1 }),
+        client.getMessages("general"), client.getChannels(), client.getMembers(), client.getPolicy(),
+        client.fetchFile(message.attachments[0]!.url.split("/").at(-1)!),
+      ];
+      const results = Promise.allSettled(pending);
+      await waitFor(() => waiting === pending.length);
+      delaying = false;
+      client.leave();
+      await client.join(await second.start(), "Bob");
+      assert.equal(cache.searchCachedMessages("sample")[0]?.text, "sample from Second");
+      assert.equal(cache.getCachedMembers()?.members[0]?.name, "Bob");
+      assert.ok(cache.getCachedPolicy());
+      const cacheReads = [
+        context.mock.method(cache, "searchCachedMessages"), context.mock.method(cache, "listCachedChannels"),
+        context.mock.method(cache, "listCachedMessagesPage"), context.mock.method(cache, "getCachedMembers"),
+        context.mock.method(cache, "getCachedPolicy"),
+      ];
+      release.resolve();
+      const [search, failed, history, channels, ...other] = await results;
+      const empty = { status: "fulfilled", value: { query: "sample", messages: [], offlineCached: false } };
+      assert.deepEqual(search, empty);
+      assert.deepEqual(failed, empty);
+      assert.deepEqual(history, { status: "fulfilled", value: {
+        channelId: "general", messages: [], hasMore: false, oldestSeq: null, newestSeq: null, offlineCached: false,
+      } });
+      assert.deepEqual(channels, { status: "fulfilled", value: { channels: [], offlineCached: false } });
+      for (const result of other) {
+        assert.equal(result.status, "rejected");
+        assert.equal(result.reason.status, 409);
+        assert.equal(result.reason.code, "TEAM_SESSION_CHANGED");
+      }
+      for (const read of cacheReads) assert.equal(read.mock.callCount(), 0);
+      assert.equal(client.getStatus().state, "connected");
+      assert.equal((await client.searchMessages("sample")).messages[0]?.text, "sample from Second");
+    } finally {
+      release.resolve();
+      client.close();
+      await first.close();
+      await second.close();
+      cache.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -1265,6 +1371,71 @@ describe("teamWs RFC 6455 framing", () => {
 });
 
 describe("team desktop routes", () => {
+  it("discards member reads when teams switch during channel lookup or its fallback", { timeout: 6000 }, async (context) => {
+    const { makeTeamService } = await import("./teamService.ts");
+    const dir = makeTempDir("xtwork-team-service-switch-");
+    const first = makeSearchHost(dir, "First");
+    const second = makeSearchHost(dir, "Second");
+    const member = makeTeamService({ stateDir: join(dir, "member") });
+    const release = Promise.withResolvers<void>();
+    try {
+      await member.joinTeam({ inviteLink: await first.start(), name: "Alice" });
+      const getChannels = TeamClient.prototype.getChannels;
+      const getMessages = TeamClient.prototype.getMessages;
+      const searchMessages = TeamClient.prototype.searchMessages;
+      let lookups = 0;
+      let waiting = 0;
+      context.mock.method(TeamClient.prototype, "getChannels", async function (this: TeamClient) {
+        const fail = ++lookups === 3;
+        const data = await getChannels.call(this);
+        waiting++;
+        await release.promise;
+        if (fail) throw new Error("Channel lookup failed");
+        return data;
+      }, { times: 3 });
+      context.mock.method(TeamClient.prototype, "getMessages", async function (this: TeamClient, id: string) {
+        const data = await getMessages.call(this, id);
+        waiting++;
+        await release.promise;
+        return data;
+      }, { times: 1 });
+      context.mock.method(TeamClient.prototype, "searchMessages", async function (this: TeamClient, query: string) {
+        const data = await searchMessages.call(this, query);
+        waiting++;
+        await release.promise;
+        return data;
+      }, { times: 1 });
+      const pending = Promise.all([
+        member.listChannels(), member.getMessages("general"),
+        member.searchMessages("sample"), member.searchMessages("sample"), member.searchMessages("sample"),
+      ]);
+      await waitFor(() => waiting === 5);
+      await member.joinTeam({ inviteLink: await second.start(), name: "Bob" });
+      const channelReads = context.mock.method(TeamClient.prototype, "getChannels");
+      const cacheReads = context.mock.method(TeamStore.prototype, "listCachedChannels");
+      release.resolve();
+      const [channels, page, ...searches] = await pending;
+      const empty = { query: "sample", results: [], messages: [], offlineCached: false };
+      for (const result of searches) assert.deepEqual(result, empty);
+      assert.equal(channelReads.mock.callCount(), 0);
+      assert.equal(cacheReads.mock.callCount(), 0);
+      assert.deepEqual(channels, { channels: [], offlineCached: false });
+      assert.deepEqual(page, {
+        channelId: "general", messages: [], hasMore: false, oldestSeq: null, newestSeq: null, offlineCached: false,
+      });
+      const current = await member.searchMessages("sample");
+      assert.equal(current.results.length, 1);
+      assert.equal(current.results[0]?.channelName, "Second");
+      assert.equal(current.results[0]?.text, "sample from Second");
+    } finally {
+      release.resolve();
+      await member.close();
+      await first.close();
+      await second.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("drops search results unshared while the member service is loading channel names", { timeout: 5000 }, async () => {
     const { makeTeamService } = await import("./teamService.ts");
     const dir = makeTempDir("xtwork-team-search-");

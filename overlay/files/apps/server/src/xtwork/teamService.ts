@@ -65,7 +65,7 @@ import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
 import { ProjectService } from "../project/ProjectService.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
-import { TeamClient, TeamClientError } from "./teamClient.ts";
+import { emptyTeamMessagePage, TeamClient, TeamClientError } from "./teamClient.ts";
 import {
   TeamHost,
   TeamHostHttpError,
@@ -589,6 +589,11 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     return "none";
   };
 
+  const captureMemberSession = () => {
+    const token = store.getMembership()?.token ?? null;
+    return (error?: unknown) => !client.sessionChanged(token, error) && resolveMode() === "member";
+  };
+
   const buildHostStatus = (): TeamHostStatus => {
     const config = store.getHostConfig();
     const connectedMemberIds = host.getConnectedMemberIds();
@@ -960,10 +965,12 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
       };
     }
     if (mode === "member") {
+      const isCurrent = captureMemberSession();
       try {
-        return await client.getChannels();
+        const result = await client.getChannels();
+        if (isCurrent()) return result;
       } catch (error) {
-        throw wrapServiceError(error, 503);
+        if (isCurrent(error)) throw wrapServiceError(error, 503);
       }
     }
     return { channels: [], offlineCached: false };
@@ -1128,13 +1135,16 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
       };
     }
     if (mode === "member") {
+      const isCurrent = captureMemberSession();
       try {
         const res = await client.getMessages(channelId, queryOptions);
+        if (!isCurrent()) return emptyTeamMessagePage(channelId);
         return {
           ...res,
           messages: res.messages.map(rewriteMessageFileUrlsForDesktop),
         };
       } catch (error) {
+        if (!isCurrent(error)) return emptyTeamMessagePage(channelId);
         throw wrapServiceError(error, 503);
       }
     }
@@ -1198,13 +1208,16 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
         offlineCached: false,
       };
     }
+    const empty = { query, results: [], messages: [], offlineCached: false };
     if (mode === "member") {
+      const isCurrent = captureMemberSession();
       try {
         const res = await client.searchMessages(query, searchOptions);
-        const channelsRes = await client.getChannels().catch(() => ({
-          channels: store.listCachedChannels(),
-          offlineCached: true,
-        }));
+        if (!isCurrent()) return empty;
+        const channelsRes = await client.getChannels().catch(() =>
+          isCurrent() ? { channels: store.listCachedChannels() } : null,
+        );
+        if (!channelsRes || !isCurrent()) return empty;
         const results = attachChannelNames(res.messages, channelsRes.channels);
         return {
           query: res.query,
@@ -1213,10 +1226,10 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
           offlineCached: res.offlineCached,
         };
       } catch (error) {
-        throw wrapServiceError(error, 503);
+        if (isCurrent(error)) throw wrapServiceError(error, 503);
       }
     }
-    return { query, results: [], messages: [], offlineCached: false };
+    return empty;
   };
 
   const readFile = async (
