@@ -7,7 +7,16 @@ import type {
   TeamSubmitResult,
 } from "@t3tools/shared/xtworkTeam";
 import {
+  addTeamChannelMessage,
+  applyTeamChannelList,
+  nextTeamGeneration,
+  removeTeamChannel,
+  type TeamChannelState,
+} from "./teamChannelState.ts";
+import { assignTeamEcho, settleTeamDelivery, type PendingMessage } from "./teamDelivery.ts";
+import {
   applyMentionSelection,
+  teamStatusUpdates,
   detectActiveMention,
   formatTeamMessageTimeTooltip,
   loadTeamNicknames,
@@ -445,19 +454,21 @@ test("latest pages reset the backward cursor even when live updates overlap a mi
   assert.deepEqual(older.messages, [message(1), message(2), ...refreshed.messages]);
 });
 
+const generalChannel: TeamChannel = {
+  id: "ch_general",
+  kind: "channel",
+  name: "通用",
+  linkedThreadId: null,
+  archivedAt: null,
+  messageCount: 1,
+  lastMessageSeq: 1,
+  lastMessageAt: null,
+  createdAt: "",
+  generating: false,
+};
+
 test("message counts advance once for a new channel event regardless of global sequence gaps", () => {
-  const channel: TeamChannel = {
-    id: "ch_general",
-    kind: "channel",
-    name: "通用",
-    linkedThreadId: null,
-    archivedAt: null,
-    messageCount: 2,
-    lastMessageSeq: 10,
-    lastMessageAt: null,
-    createdAt: "",
-    generating: false,
-  };
+  const channel = { ...generalChannel, messageCount: 2, lastMessageSeq: 10 };
   const message = makeMessage({ seq: 1000, id: "new" });
   const updated = recordTeamMessage(channel, message, []);
   assert.equal(updated.messageCount, 3);
@@ -571,4 +582,190 @@ test("time tooltip includes the sender zone only for a different location", () =
   assert.equal(formatTeamMessageTimeTooltip(time, here), formatTeamMessageTimeTooltip(time, null));
   assert.ok(formatTeamMessageTimeTooltip(time, there).includes(there));
   assert.equal(formatTeamMessageTimeTooltip("bad", null), "");
+});
+
+const emptyChannels: TeamChannelState = { channels: [], histories: {}, deltas: {} };
+
+test("channel snapshots keep their count baseline across reordered deliveries and duplicates", () => {
+  const second = makeMessage({ id: "second", seq: 2 });
+  const third = makeMessage({ id: "third", seq: 3 });
+  let state = applyTeamChannelList(emptyChannels, [generalChannel]);
+  for (const message of [
+    third,
+    second,
+    third,
+    { ...second, id: "canonical" },
+    makeMessage({ id: "first", seq: 1 }),
+  ]) {
+    state = addTeamChannelMessage(state, message);
+  }
+  assert.deepEqual(state.channels[0], {
+    ...generalChannel,
+    baselineSeq: 1,
+    messageCount: 3,
+    lastMessageSeq: 3,
+    lastMessageAt: third.createdAt,
+  });
+  assert.deepEqual(
+    state.histories[generalChannel.id]?.messages.map(({ seq }) => seq),
+    [1, 2, 3],
+  );
+});
+
+test("a list response and a history 404 both evict a missing channel and only its cached data", () => {
+  const thread = { ...generalChannel, id: "unshared", kind: "thread" as const };
+  const secret = makeMessage({ channelId: thread.id, seq: 1, id: "private" });
+  const publicPost = makeMessage({ id: "public", seq: 42 });
+  let state = applyTeamChannelList(emptyChannels, [generalChannel, thread]);
+  state = addTeamChannelMessage(addTeamChannelMessage(state, secret), publicPost);
+  for (const message of [secret, publicPost]) {
+    state.deltas = applyTeamMessageDelta(
+      state.deltas,
+      {
+        channelId: message.channelId,
+        messageId: message.id,
+        text: message.text,
+        done: false,
+      },
+      message.createdAt,
+    );
+  }
+  const listed = applyTeamChannelList(
+    state,
+    [generalChannel],
+    new Map([[generalChannel.id, true]]),
+  );
+  for (const next of [listed, removeTeamChannel(state, thread.id)]) {
+    assert.deepEqual(
+      next.channels.map(({ id }) => id),
+      [generalChannel.id],
+    );
+    assert.deepEqual(Object.keys(next.histories), [generalChannel.id]);
+    assert.deepEqual(Object.keys(next.deltas), [publicPost.id]);
+    assert.equal(next.channels[0]?.messageCount, 2);
+  }
+});
+
+test("the first GET merges live activity but an authoritative channels event replaces it", () => {
+  const live = makeMessage({ id: "live", seq: 9 });
+  const early = addTeamChannelMessage(emptyChannels, live);
+  const deltas = applyTeamMessageDelta(
+    {},
+    {
+      channelId: generalChannel.id,
+      messageId: "turn",
+      text: "实时",
+      done: false,
+    },
+    live.createdAt,
+  );
+  const state = applyTeamChannelList(
+    { ...early, deltas },
+    [generalChannel],
+    new Map([[generalChannel.id, true]]),
+  );
+  assert.deepEqual(state.channels[0], {
+    ...generalChannel,
+    baselineSeq: 1,
+    lastMessageSeq: 9,
+    lastMessageAt: live.createdAt,
+    messageCount: 2,
+    generating: true,
+  });
+  assert.deepEqual(state.deltas, deltas);
+  const snapshot = { ...generalChannel, messageCount: 5, lastMessageSeq: 20 };
+  const authoritative = applyTeamChannelList(state, [snapshot]);
+  assert.deepEqual(authoritative.channels[0], { ...snapshot, baselineSeq: 20 });
+  assert.deepEqual(authoritative.deltas, {});
+  assert.equal(
+    addTeamChannelMessage(authoritative, makeMessage({ seq: 15, id: "older" })).channels[0]
+      ?.messageCount,
+    5,
+  );
+});
+
+test("delayed status updates apply only the policy and draft that have not changed locally", () => {
+  const draft = { channelId: generalChannel.id, text: "旧草稿", replyToId: null, createdAt: "" };
+  const status: TeamStatusResponse = {
+    protocolVersion: 1,
+    mode: "host",
+    host: null,
+    client: null,
+    policy: DEFAULT_TEAM_POLICY,
+    draft,
+  };
+  const captured = { policy: 1, draft: 2 };
+  assert.deepEqual(teamStatusUpdates(status, captured, captured), status);
+  const newerPolicy = teamStatusUpdates(status, captured, { policy: 2, draft: 2 });
+  assert.equal(newerPolicy.policy, undefined);
+  assert.equal(newerPolicy.draft, draft);
+  const discarded = teamStatusUpdates(status, captured, { policy: 1, draft: 3 });
+  assert.equal(discarded.policy, status.policy);
+  assert.equal(discarded.draft, undefined);
+  const updates = teamStatusUpdates(status, captured, { policy: 2, draft: 3 });
+  assert.deepEqual(updates, { protocolVersion: 1, mode: "host", host: null, client: null });
+  assert.equal(teamStatusUpdates({ ...status, draft: null }, captured, captured).draft, null);
+});
+
+test("stop tokens survive more chunks for one reply and change for a new turn", () => {
+  const started = nextTeamGeneration(undefined);
+  const first = nextTeamGeneration(started, "first");
+  assert.equal(nextTeamGeneration(first, "first"), first);
+  assert.ok(nextTeamGeneration(first, "second").epoch > first.epoch);
+  const restarted = nextTeamGeneration(first);
+  assert.ok(restarted.epoch > first.epoch);
+  assert.ok(nextTeamGeneration(restarted, "second").epoch > restarted.epoch);
+});
+
+function pendingPost(id: string): PendingMessage {
+  return {
+    id,
+    channelId: generalChannel.id,
+    afterSeq: 1,
+    input: { text: "同一条消息" },
+    draft: { channelId: generalChannel.id, text: id, replyToId: null, createdAt: id },
+    error: null,
+    echo: null,
+  };
+}
+
+test("matching echoes are tentative until identical HTTP sends settle in either order", () => {
+  const first = pendingPost("one");
+  const second = pendingPost("two");
+  const post = makeMessage({ id: "two", text: second.input.text, seq: 2 });
+  const echoed = assignTeamEcho([first, second], post);
+  assert.equal(echoed[0]?.echo, post);
+  assert.equal(echoed[1]?.echo, null);
+  assert.equal(assignTeamEcho(echoed, post), echoed);
+  for (const failedFirst of [false, true]) {
+    const initial = failedFirst
+      ? settleTeamDelivery(echoed, first, "timeout")
+      : settleTeamDelivery(echoed, second, post);
+    const last = failedFirst
+      ? settleTeamDelivery(initial.entries, second, post)
+      : settleTeamDelivery(initial.entries, first, "timeout");
+    assert.deepEqual(
+      [...initial.delivered, ...last.delivered],
+      [{ message: post, draft: second.draft }],
+    );
+    assert.deepEqual(last.entries, [{ ...first, error: "timeout" }]);
+  }
+  const single = settleTeamDelivery(assignTeamEcho([first], post), first, "timeout");
+  assert.deepEqual(single, { entries: [], delivered: [{ message: post, draft: first.draft }] });
+});
+
+test("swapped live echoes reconcile to the right drafts when one HTTP request times out", () => {
+  const first = pendingPost("one");
+  const second = pendingPost("two");
+  const one = makeMessage({ id: "one", text: first.input.text, seq: 2 });
+  const two = makeMessage({ id: "two", text: second.input.text, seq: 3 });
+  const echoed = assignTeamEcho(assignTeamEcho([first, second], two), one);
+  const timedOut = settleTeamDelivery(echoed, first, "timeout");
+  assert.deepEqual(timedOut.delivered, []);
+  const result = settleTeamDelivery(timedOut.entries, second, two);
+  assert.deepEqual(result.entries, []);
+  assert.deepEqual(result.delivered, [
+    { message: two, draft: second.draft },
+    { message: one, draft: first.draft },
+  ]);
 });

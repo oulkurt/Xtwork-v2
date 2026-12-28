@@ -1718,3 +1718,244 @@ it.each(["join", "host/enable"])(
     await expect.element(button("发送")).toBeEnabled();
   },
 );
+
+it("removes an unshared cached thread on reconnect despite live traffic in another channel", async () => {
+  const listing = Promise.withResolvers<Response>();
+  let requests = 0;
+  const secret = { ...greeting, id: "old-thread-post", channelId: thread.id, text: "共享过的内容" };
+  const update = { ...greeting, id: "during-reconnect", seq: 9, text: "重连期间收到" };
+  mockTeam({
+    status: clientStatus("connected"),
+    channels: [general, thread],
+    messages: [greeting, secret],
+    handle: ({ path }) => {
+      if (path === "channels" && ++requests > 1) return listing.promise;
+      if (path === "search")
+        return jsonResponse({ results: [{ ...secret, channelName: thread.name }] });
+    },
+  });
+  await using _screen = await renderTeam();
+  await button(thread.name).click();
+  await expect.element(page.getByText(secret.text)).toBeVisible();
+  await page.getByPlaceholder("搜索频道消息...").fill("共享过");
+  await expect.element(button(/共享过的内容/)).toBeVisible();
+  emitTeamEvent({
+    type: "team_status",
+    timestamp: greeting.createdAt,
+    data: clientStatus("connecting"),
+  });
+  await expect.element(page.getByText(/重连中… 连接恢复后/)).toBeVisible();
+  emitTeamEvent({
+    type: "team_status",
+    timestamp: greeting.createdAt,
+    data: clientStatus("connected"),
+  });
+  await expect.poll(() => requests).toBe(2);
+  await act(async () => {
+    emitMessage(update);
+    startStream();
+  });
+  await act(async () => listing.resolve(jsonResponse({ channels: [general] })));
+  expect(messageRows().some((row) => row.textContent?.includes(secret.text))).toBe(false);
+  await expect.element(button(/共享过的内容/)).not.toBeInTheDocument();
+  await button("清除搜索").click();
+  await expect.element(button(thread.name)).not.toBeInTheDocument();
+  await expect.element(page.getByText(update.text)).toBeVisible();
+  await expect.element(page.getByText("2 条消息")).toBeVisible();
+  await expect.element(button("停止回复")).toBeVisible();
+});
+
+it("evicts a previously readable thread as soon as its history returns 404", async () => {
+  const secret = { ...greeting, id: "gone", channelId: thread.id, text: "已撤回共享的消息" };
+  let requests = 0;
+  mockTeam({
+    channels: [general, thread],
+    messages: [greeting, secret],
+    handle: ({ path }) => {
+      if (path === "channels/shared/messages" && ++requests > 1)
+        return jsonResponse({ error: "Channel not found" }, 404);
+    },
+  });
+  await using _screen = await renderTeam();
+  await button(thread.name).click();
+  await expect.element(page.getByText(secret.text)).toBeVisible();
+  await button(general.name).click();
+  await button(thread.name).click();
+  await expect.poll(() => requests).toBe(2);
+  await expect.element(page.getByText(greeting.text)).toBeVisible();
+  await expect.element(page.getByText(secret.text)).not.toBeInTheDocument();
+  await expect.element(button(thread.name)).not.toBeInTheDocument();
+});
+
+it("retains the correct failed entry when a concurrent identical send owns the first live echo", async () => {
+  const first = Promise.withResolvers<Response>();
+  const second = Promise.withResolvers<Response>();
+  const message = { ...greeting, id: "second-only", seq: 2, text: "两次相同提交" };
+  let requests = 0;
+  mockTeam({
+    handle: ({ path }) => {
+      if (path.endsWith("/submit")) return ++requests === 1 ? first.promise : second.promise;
+    },
+  });
+  await using _screen = await renderTeam();
+  for (let i = 0; i < 2; i++) {
+    await composer().fill(message.text);
+    await button("发送").click();
+  }
+  await expect.poll(() => requests).toBe(2);
+  await act(async () => emitMessage(message));
+  expect(messageRows()).toHaveLength(2);
+  expect(document.querySelectorAll('[data-testid^="team-optimistic-message-"]')).toHaveLength(1);
+  await act(async () =>
+    second.resolve(jsonResponse({ message, reason: "not_addressed", queued: false })),
+  );
+  await act(async () => first.reject(new Error("HTTP timeout")));
+  const failed = page.getByTestId("team-optimistic-message-1");
+  await expect.element(failed.getByText("发送失败")).toBeVisible();
+  await expect.element(failed.getByRole("button", { name: "重试" })).toBeVisible();
+  await expect.element(page.getByTestId("team-optimistic-message-2")).not.toBeInTheDocument();
+  expect(messageRows().filter((row) => row.textContent?.includes(message.text))).toHaveLength(1);
+});
+
+it("counts out-of-order concurrent deliveries once and keeps the newest sequence", async () => {
+  const pending = Promise.withResolvers<Response>();
+  const first = { ...greeting, id: "first", seq: 2, text: "第一条先发后到" };
+  const second = { ...greeting, id: "second", seq: 3, text: "第二条先到" };
+  mockTeam({
+    handle: ({ path, body }) => {
+      if (path.endsWith("/submit"))
+        return body.text === first.text
+          ? pending.promise
+          : jsonResponse({ message: second, reason: "not_addressed", queued: false });
+    },
+  });
+  await using _screen = await renderTeam();
+  for (const item of [first, second]) {
+    await composer().fill(item.text);
+    await button("发送").click();
+  }
+  await expect.element(page.getByText("2 条消息")).toBeVisible();
+  await act(async () => {
+    emitMessage(first);
+    emitMessage(second);
+    emitMessage(first);
+  });
+  await act(async () =>
+    pending.resolve(jsonResponse({ message: first, reason: "not_addressed", queued: false })),
+  );
+  expect(messageRows().map((row) => row.dataset.teamMessageId)).toEqual([
+    greeting.id,
+    first.id,
+    second.id,
+  ]);
+  await expect.element(page.getByText("3 条消息")).toBeVisible();
+  const mark = loadTeamReadMarks(teamStorageKey(makeHostStatus()))[general.id];
+  expect(mark).toEqual({ lastReadSeq: 3, messageCount: 3 });
+});
+
+it("ignores stale policy and draft fields on refresh while applying unrelated changes", async () => {
+  const draft = {
+    channelId: general.id,
+    text: "即将放弃的草稿",
+    replyToId: null,
+    createdAt: greeting.createdAt,
+  };
+  const status = makeHostStatus({ draft });
+  const stale = Promise.withResolvers<Response>();
+  let requests = 0;
+  mockTeam({
+    status,
+    handle: ({ path }) => {
+      if (path === "status" && ++requests > 1) return stale.promise;
+    },
+  });
+  await using _screen = await renderTeam();
+  await expect.element(composer()).toHaveValue(draft.text);
+  await button("刷新团队状态").click();
+  await expect.poll(() => requests).toBe(2);
+  emitTeamEvent({
+    type: "team_policy_changed",
+    data: { ...DEFAULT_TEAM_POLICY, mode: "silent" },
+    timestamp: greeting.createdAt,
+  });
+  const ask = page.getByRole("checkbox", { name: "问 @小瞳" });
+  await expect.element(ask).not.toBeInTheDocument();
+  await button("放弃草稿").click();
+  await expect.element(composer()).toHaveValue("");
+  await act(async () =>
+    stale.resolve(
+      jsonResponse({
+        ...status,
+        host: { ...status.host!, hostError: "新状态已同步" },
+      }),
+    ),
+  );
+  await expect.element(page.getByRole("alert")).toHaveTextContent("宿主启动失败，新状态已同步");
+  await expect.element(ask).not.toBeInTheDocument();
+  await expect.element(button("放弃草稿")).not.toBeInTheDocument();
+  await expect.element(page.getByPlaceholder(/只读模式/)).toHaveValue("");
+});
+
+it("keeps live messages and generation started before the first channel list arrives", async () => {
+  const initial = Promise.withResolvers<Response>();
+  const calls = mockTeam({
+    handle: ({ path }) => (path === "channels" ? initial.promise : undefined),
+  });
+  await using _screen = await renderTeam();
+  await expect
+    .poll(() => calls.map((call) => call.path))
+    .toEqual(expect.arrayContaining(["events", "channels"]));
+  const post = { ...greeting, seq: 2, id: "early", text: "提前到达的消息" };
+  await act(async () => {
+    emitMessage(post);
+    startStream();
+  });
+  initial.resolve(jsonResponse({ channels: [general] }));
+  await expect.element(page.getByText(post.text)).toBeVisible();
+  await expect.element(page.getByText("2 条消息")).toBeVisible();
+  await expect.element(page.getByText("尚未结束的片段")).toBeVisible();
+  await expect.element(button("停止回复")).toBeEnabled();
+  await act(async () => emitMessage(post));
+  await expect.element(page.getByText("2 条消息")).toBeVisible();
+  emitChannels([{ ...general, messageCount: 6, lastMessageSeq: 20 }]);
+  await expect.element(page.getByText("6 条消息")).toBeVisible();
+  await expect.element(button("停止回复")).not.toBeInTheDocument();
+});
+
+it.each([false, true])(
+  "ignores an old stop response (%s) after a new turn begins",
+  async (stopped) => {
+    const stop = Promise.withResolvers<Response>();
+    const calls = mockTeam({
+      handle: ({ path }) => (path.endsWith("/stop") ? stop.promise : undefined),
+    });
+    await using _screen = await renderTeam();
+    await expect.element(page.getByText(greeting.text)).toBeVisible();
+    startStream();
+    await expect.element(page.getByText("尚未结束的片段")).toBeVisible();
+    await button("停止回复").click();
+    await expect.poll(() => calls.filter((call) => call.path.endsWith("/stop")).length).toBe(1);
+    await act(async () => {
+      emitTeamEvent({
+        type: "team_channel_generating",
+        data: { channelId: general.id, generating: false },
+        timestamp: greeting.createdAt,
+      });
+      emitTeamEvent({
+        type: "team_channel_generating",
+        data: { channelId: general.id, generating: true },
+        timestamp: greeting.createdAt,
+      });
+      emitTeamEvent({
+        type: "team_message_delta",
+        data: { channelId: general.id, messageId: "turn-two", text: "第二轮仍在回复", done: false },
+        timestamp: greeting.createdAt,
+      });
+    });
+    await expect.element(page.getByText("第二轮仍在回复")).toBeVisible();
+    await act(async () => stop.resolve(jsonResponse({ stopped })));
+    await expect.element(button("停止回复")).toBeEnabled();
+    await expect.element(page.getByText("第二轮仍在回复")).toBeVisible();
+    await expect.element(page.getByText("尚未结束的片段")).not.toBeInTheDocument();
+  },
+);
