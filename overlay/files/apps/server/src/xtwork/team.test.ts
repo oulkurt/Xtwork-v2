@@ -82,6 +82,15 @@ function makeSearchHost(dir: string, name: string) {
   };
 }
 
+function interruptedResponse(pause: () => Promise<void>, status = 200): Response {
+  return new Response(new ReadableStream({
+    async pull(controller) {
+      await pause();
+      controller.error(new TypeError("terminated"));
+    },
+  }, { highWaterMark: 0 }), { status });
+}
+
 describe("teamStore", () => {
   it("migrates old databases, persists per-channel drafts and paginates host and cached messages", () => {
     const dir = makeTempDir("xtwork-team-migrate-");
@@ -655,6 +664,10 @@ describe("teamHost + teamWs + teamClient live loopback", () => {
           await pause();
           throw new TypeError("Network request failed");
         }
+        if (url.pathname === "/api/team/files/interrupted" || url.pathname === "/api/team/me") {
+          return interruptedResponse(pause);
+        }
+        if (url.pathname === "/api/team/files/missing") return interruptedResponse(pause, 404);
         const response = await fetch(input, init);
         if (url.pathname === "/api/team/channels") {
           await pause();
@@ -681,6 +694,7 @@ describe("teamHost + teamWs + teamClient live loopback", () => {
         client.searchMessages("sample"), client.searchMessages("sample", { limit: 1 }),
         client.getMessages("general"), client.getChannels(), client.getMembers(), client.getPolicy(),
         client.fetchFile(message.attachments[0]!.url.split("/").at(-1)!),
+        client.fetchFile("interrupted"), client.fetchFile("missing"), client.updateProfile({ name: "Alice Updated" }),
       ];
       const results = Promise.allSettled(pending);
       await waitFor(() => waiting === pending.length);
@@ -1371,6 +1385,84 @@ describe("teamWs RFC 6455 framing", () => {
 });
 
 describe("team desktop routes", () => {
+  it("rejects pending offline member and policy reads when leaving as soon as channels load", { timeout: 6000 }, async () => {
+    const { makeTeamService } = await import("./teamService.ts");
+    const dir = makeTempDir("xtwork-team-leave-offline-");
+    const first = makeSearchHost(dir, "First");
+    const member = makeTeamService({ stateDir: join(dir, "member") });
+    try {
+      await member.joinTeam({ inviteLink: await first.start(), name: "Offline Reader" });
+      await first.host.stop();
+      await waitFor(() => member.getStatus().client?.state === "connecting");
+      assert.equal((await member.getMembers()).members[0]?.name, "Offline Reader");
+      assert.equal((await member.getPolicy()).mode, DEFAULT_TEAM_POLICY.mode);
+      const reads = Promise.allSettled([member.getMembers(), member.getPolicy()]);
+      const channels = await member.listChannels();
+      assert.equal(channels.offlineCached, true);
+      await member.leaveTeam();
+      for (const result of await reads) {
+        assert.equal(result.status, "rejected");
+        assert.equal(result.reason.status, 409);
+        assert.equal(result.reason.code, "TEAM_SESSION_CHANGED");
+      }
+    } finally {
+      await member.close();
+      await first.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects completed and interrupted file reads after switching teams and preserves revocation errors", { timeout: 6000 }, async (context) => {
+    const { makeTeamService } = await import("./teamService.ts");
+    const dir = makeTempDir("xtwork-team-file-switch-");
+    const first = makeSearchHost(dir, "First");
+    const second = makeSearchHost(dir, "Second");
+    const reading = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const member = makeTeamService({
+      stateDir: join(dir, "member"),
+      clientFetchFn: async (input, init) => {
+        if (new URL(String(input)).pathname !== "/api/team/files/interrupted") return fetch(input, init);
+        return interruptedResponse(() => {
+          reading.resolve();
+          return release.promise;
+        });
+      },
+    });
+    try {
+      await member.joinTeam({ inviteLink: await first.start(), name: "Alice" });
+      context.mock.method(TeamClient.prototype, "fetchFile", async () => {
+        await release.promise;
+        return { bytes: Buffer.from("first"), mimeType: "image/png" };
+      }, { times: 1 });
+      const changed = { status: 409, code: "TEAM_SESSION_CHANGED" };
+      const denied = Promise.all([
+        assert.rejects(member.readFile("completed"), changed),
+        assert.rejects(member.readFile("interrupted"), changed),
+      ]);
+      await reading.promise;
+      await member.joinTeam({ inviteLink: await second.start(), name: "Bob" });
+      release.resolve();
+      await denied;
+      const current = member.getStatus().client;
+      assert.ok(current?.memberId);
+      assert.equal(current.state, "connected");
+      await assert.rejects(member.readFile("missing"), { status: 404 });
+      second.host.disconnectMember(current.memberId, 4001, "Membership revoked");
+      await waitFor(() => member.getStatus().client?.state === "error");
+      const revoked = { status: 401, code: "REVOKED" };
+      await assert.rejects(member.getMembers(), revoked);
+      await assert.rejects(member.getPolicy(), revoked);
+      await assert.rejects(member.readFile("missing"), revoked);
+    } finally {
+      release.resolve();
+      await member.close();
+      await first.close();
+      await second.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("discards member reads when teams switch during channel lookup or its fallback", { timeout: 6000 }, async (context) => {
     const { makeTeamService } = await import("./teamService.ts");
     const dir = makeTempDir("xtwork-team-service-switch-");

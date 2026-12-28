@@ -253,6 +253,10 @@ export function buildTeamAiPromptEnvelope(input: {
   return lines.join("\n");
 }
 
+function teamSessionChangedError(): TeamServiceError {
+  return new TeamServiceError({ status: 409, message: "Team session changed", code: "TEAM_SESSION_CHANGED" });
+}
+
 function wrapServiceError(error: unknown, fallbackStatus = 500): TeamServiceError {
   if (Schema.is(TeamServiceError)(error)) return error;
   if (error instanceof TeamHostHttpError) {
@@ -815,11 +819,14 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
       return host.getMembersView();
     }
     if (mode === "member") {
+      const isCurrent = captureMemberSession();
       try {
-        return await client.getMembers();
+        const members = await client.getMembers();
+        if (isCurrent()) return members;
       } catch (error) {
-        throw wrapServiceError(error, 503);
+        if (isCurrent(error)) throw wrapServiceError(error, 503);
       }
+      throw teamSessionChangedError();
     }
     throw new TeamServiceError({
       status: 409,
@@ -855,11 +862,14 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
       return store.getPolicy();
     }
     if (mode === "member") {
+      const isCurrent = captureMemberSession();
       try {
-        return await client.getPolicy();
+        const policy = await client.getPolicy();
+        if (isCurrent()) return policy;
       } catch (error) {
-        throw wrapServiceError(error, 503);
+        if (isCurrent(error)) throw wrapServiceError(error, 503);
       }
+      throw teamSessionChangedError();
     }
     throw new TeamServiceError({
       status: 409,
@@ -1248,11 +1258,14 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
       return file;
     }
     if (mode === "member") {
+      const isCurrent = captureMemberSession();
       try {
-        return await client.fetchFile(name);
+        const file = await client.fetchFile(name);
+        if (isCurrent()) return file;
       } catch (error) {
-        throw wrapServiceError(error, 404);
+        if (isCurrent(error)) throw wrapServiceError(error, 404);
       }
+      throw teamSessionChangedError();
     }
     throw new TeamServiceError({
       status: 404,

@@ -607,11 +607,14 @@ export class TeamClient {
   private async authorizedJsonFetch<T>(path: string, init: RequestInit, token = this.memberToken()): Promise<T> {
     const socket = this.ws;
     const response = await this.authorizedRawFetch(path, init);
-    const data: unknown = await response.json().catch((error: unknown) => {
-      this.requireSession(token);
+    let data: unknown;
+    try {
+      data = await response.json();
+    } catch (error) {
+      this.requireSession(token, error);
       if (response.ok) throw error;
-      return null;
-    });
+      data = null;
+    }
     this.requireSession(token);
     if (socket !== this.ws) throw new TeamClientError(503, "Team connection changed");
     if (!response.ok) {
@@ -860,12 +863,16 @@ export class TeamClient {
     const response = await this.authorizedRawFetch(`/api/team/files/${encodeURIComponent(name)}`, {
       method: "GET",
     });
-    if (!response.ok) {
-      const msg = await readErrorMessage(response, "File not found");
-      this.requireSession(token);
-      throw new TeamClientError(response.status, msg);
+    let ab: ArrayBuffer;
+    try {
+      if (!response.ok) {
+        throw new TeamClientError(response.status, await readErrorMessage(response, "File not found"));
+      }
+      ab = await response.arrayBuffer();
+    } catch (error) {
+      this.requireSession(token, error);
+      throw error;
     }
-    const ab = await response.arrayBuffer();
     this.requireSession(token);
     const mimeType = response.headers.get("content-type") ?? "application/octet-stream";
     return { bytes: Buffer.from(ab), mimeType };
