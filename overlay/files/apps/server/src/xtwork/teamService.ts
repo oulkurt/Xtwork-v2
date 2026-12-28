@@ -215,6 +215,16 @@ export interface TeamService {
   readonly close: () => Promise<void>;
 }
 
+let activeTeamService: TeamService | null = null;
+
+export function getActiveTeamService(): TeamService | null {
+  return activeTeamService;
+}
+
+export function setActiveTeamService(service: TeamService | null): void {
+  activeTeamService = service;
+}
+
 export class XtworkTeam extends Context.Service<XtworkTeam, TeamService>()(
   "t3/xtwork/teamService/XtworkTeam",
 ) {}
@@ -1280,6 +1290,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
   };
 
   const close = async (): Promise<void> => {
+    if (getActiveTeamService() === service) setActiveTeamService(null);
     stopRelayClient();
     client.close();
     await host.stop();
@@ -1287,7 +1298,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     store.close();
   };
 
-  return {
+  const service: TeamService = {
     getStatus,
     enableHost,
     disableHost,
@@ -1322,6 +1333,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     startFromPersistedState,
     close,
   };
+  return service;
 }
 
 export const layer = Layer.effect(
@@ -1351,6 +1363,7 @@ export const layer = Layer.effect(
     );
 
     yield* Effect.promise(() => service.startFromPersistedState());
+    setActiveTeamService(service);
     return service;
   }),
 );

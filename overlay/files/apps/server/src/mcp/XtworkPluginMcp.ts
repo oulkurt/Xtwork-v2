@@ -23,6 +23,7 @@ import {
   isFirstPartyPlanningVaultTool,
 } from "../xtwork/planningVaultMcp.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import { isTeamTool } from "../im/XtworkImMcp.ts";
 import { isPluginToolName, isRecord, type PluginTool } from "./XtworkPluginHost.ts";
 import {
   pluginHostError,
@@ -148,6 +149,7 @@ export const visibilityLayer = McpServer.visibility(
         target !== "app__current_time" &&
         target !== "app__prepare_feedback" &&
         !target.startsWith("im__") &&
+        !isTeamTool(target) &&
         !isExternalMcpToolName(target)
           ? activeTools.has(target)
           : true,
@@ -285,10 +287,9 @@ export const layer = Layer.effectDiscard(
               catch: pluginHostError,
             })
           : [];
-      const hostTools =
-        planningVault !== undefined
-          ? hostToolsRaw.filter((tool) => !isFirstPartyPlanningVaultTool(tool.name))
-          : hostToolsRaw;
+      const hostTools = hostToolsRaw.filter((tool) =>
+        !isTeamTool(tool.name) && (planningVault === undefined || !isFirstPartyPlanningVaultTool(tool.name)),
+      );
       const enabledFirstPartyTools =
         planningVault !== undefined
           ? FIRST_PARTY_PLANNING_VAULT_TOOLS.filter((spec) =>
