@@ -1,12 +1,13 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off cryptoRandomUUID:off
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdirSync, rmSync } from "node:fs";
+import fs from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import {
   DEFAULT_TEAM_HOST_PORT,
   DEFAULT_TEAM_POLICY,
   DEFAULT_TEAM_RELAY_URL,
+  isLegacyRelayCode,
   isValidAvatarHash,
   matchesTeamMention,
   matchPolicyTopic,
@@ -393,26 +394,13 @@ function mapHostConfigRow(row: HostConfigRow): TeamHostConfig {
   };
 }
 
-function slugifyChannelId(name: string): string {
-  const cleaned = name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9\u4e00-\u9fff_-]+/gu, "-")
-    .replace(/^-+|-+$/gu, "")
-    .slice(0, 32);
-  if (cleaned.length > 0 && /^[a-z0-9_-]+$/u.test(cleaned)) {
-    return cleaned;
-  }
-  return `ch_${randomBytes(6).toString("hex")}`;
-}
-
 export class TeamStore {
   private readonly db: DatabaseSync;
   readonly dbPath: string;
 
   constructor(stateDir: string) {
     this.dbPath = join(stateDir, "team.sqlite");
-    mkdirSync(dirname(this.dbPath), { recursive: true });
+    fs.mkdirSync(dirname(this.dbPath), { recursive: true });
     this.db = new DatabaseSync(this.dbPath);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
@@ -587,9 +575,9 @@ export class TeamStore {
         ) VALUES (1, 0, ?, 'Organizer', 'My Team', 0, ?)`,
       )
       .run(DEFAULT_TEAM_HOST_PORT, DEFAULT_TEAM_RELAY_URL);
-    this.db.prepare("UPDATE team_host_config SET host_secret = ?, relay_code = NULL WHERE host_secret IS NULL OR host_secret = ''")
+    this.db.prepare("UPDATE team_host_config SET host_secret = ? WHERE host_secret IS NULL OR host_secret = ''")
       .run(randomBytes(32).toString("hex"));
-    if (!this.getHostConfig().relayCode) this.ensureRelayCode();
+    this.ensureRelayCode();
 
     this.db
       .prepare(
@@ -639,9 +627,8 @@ export class TeamStore {
     const normalizedRelay =
       patch.relayUrl !== undefined ? normalizeRelayServerUrl(patch.relayUrl) : null;
     const nextRelayUrl = normalizedRelay ?? current.relayUrl;
-    const nextRelayCode = patch.relayEnabled === true
-      ? relayCodeForSecret(current.hostSecret)
-      : patch.relayCode !== undefined ? patch.relayCode : current.relayCode;
+    const nextRelayCode = (patch.relayCode === undefined ? current.relayCode : patch.relayCode)?.trim()
+      || relayCodeForSecret(current.hostSecret);
     const nextRelayToken = patch.relayToken !== undefined ? patch.relayToken : current.relayToken;
 
     this.db
@@ -670,7 +657,8 @@ export class TeamStore {
 
   ensureRelayCode(): string {
     const current = this.getHostConfig();
-    const relayCode = relayCodeForSecret(current.hostSecret);
+    const existing = current.relayCode?.trim();
+    const relayCode = existing && isLegacyRelayCode(existing) ? existing : relayCodeForSecret(current.hostSecret);
     if (current.relayCode !== relayCode) this.updateHostConfig({ relayCode });
     return relayCode;
   }
@@ -888,26 +876,23 @@ export class TeamStore {
   }
 
   ensureDefaultChannel(): TeamChannel {
-    const existing = this.getChannel("general");
-    if (existing) return existing;
-    return this.createChannel({ id: "general", name: "general", kind: "channel" });
+    return this.getChannel("general") ?? this.insertChannel("general", "general", "channel", null);
   }
 
   createChannel(input: {
     readonly name: string;
     readonly kind?: TeamChannelKind | undefined;
-    readonly id?: string | undefined;
     readonly linkedThreadId?: string | null | undefined;
   }): TeamChannel {
-    const trimmedName = input.name.trim().slice(0, 64);
+    const kind = input.kind === "thread" ? "thread" : "channel";
+    const id = (kind === "thread" ? "thr_" : "ch_") + randomBytes(12).toString("hex");
+    return this.insertChannel(id, input.name, kind, input.linkedThreadId ?? null);
+  }
+
+  private insertChannel(id: string, name: string, kind: TeamChannelKind, linkedThreadId: string | null): TeamChannel {
+    const trimmedName = name.trim().slice(0, 64);
     if (trimmedName.length === 0) {
       throw new Error("Channel name is required");
-    }
-    const kind: TeamChannelKind = input.kind === "thread" ? "thread" : "channel";
-    let id = input.id?.trim() || slugifyChannelId(trimmedName);
-    const conflict = this.db.prepare("SELECT id FROM team_channels WHERE id = ?").get(id);
-    if (conflict) {
-      id = `${id.slice(0, 20)}_${randomBytes(4).toString("hex")}`;
     }
     const createdAt = new Date().toISOString();
     this.db
@@ -915,13 +900,13 @@ export class TeamStore {
         `INSERT INTO team_channels (id, name, kind, linked_thread_id, created_at, archived_at)
          VALUES (?, ?, ?, ?, ?, NULL)`,
       )
-      .run(id, trimmedName, kind, input.linkedThreadId ?? null, createdAt);
+      .run(id, trimmedName, kind, linkedThreadId, createdAt);
     this.recordAudit(TEAM_ORGANIZER_ID, "channel_created", { channelId: id, name: trimmedName, kind });
     return {
       id,
       name: trimmedName,
       kind,
-      linkedThreadId: input.linkedThreadId ?? null,
+      linkedThreadId,
       messageCount: 0,
       lastMessageSeq: 0,
       lastMessageAt: null,
@@ -991,7 +976,6 @@ export class TeamStore {
         .get(input.threadId) as { id: string } | undefined;
       if (shared) return this.getChannel(shared.id)!;
       const channel = this.createChannel({
-        id: `shared_${randomBytes(8).toString("hex")}`,
         name: input.name,
         kind: "thread",
         linkedThreadId: input.threadId,
@@ -1038,7 +1022,9 @@ export class TeamStore {
     if (!files) return false;
     for (const name of files) {
       if (!this.isActiveTeamAttachmentFile(name)) {
-        rmSync(join(dirname(this.dbPath), "team-files", name), { force: true });
+        try {
+          fs.unlinkSync(join(dirname(this.dbPath), "team-files", name));
+        } catch {}
       }
     }
     return true;
@@ -1382,8 +1368,13 @@ export class TeamStore {
     this.db.exec("DELETE FROM team_cached_messages WHERE channel_id NOT IN (SELECT id FROM team_cached_channels)");
   }
 
+  getCachedChannelCreatedAt(channelId: string): string | null {
+    const row = this.db.prepare("SELECT created_at FROM team_cached_channels WHERE id = ?").get(channelId);
+    return row ? String(row.created_at) : null;
+  }
+
   hasCachedChannel(channelId: string): boolean {
-    return Boolean(this.db.prepare("SELECT 1 FROM team_cached_channels WHERE id = ?").get(channelId));
+    return this.getCachedChannelCreatedAt(channelId) !== null;
   }
 
   upsertCachedChannels(channels: ReadonlyArray<TeamChannel>): void {
@@ -1402,11 +1393,13 @@ export class TeamStore {
         archived_at = excluded.archived_at`,
     );
     this.transaction(() => {
-      const removed = this.db.prepare("DELETE FROM team_cached_channels WHERE id NOT IN (SELECT value FROM json_each(?)) RETURNING id")
-        .all(JSON.stringify(channels.map((channel) => channel.id))) as Array<{ id: string }>;
-      for (const channel of removed) {
-        this.clearDraft(channel.id);
-      }
+      const removed = this.db.prepare(
+        `DELETE FROM team_cached_channels WHERE (id, created_at) NOT IN (
+           SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+         ) RETURNING id`,
+      ).all(JSON.stringify(channels.map(({ id, createdAt }) => [id, createdAt]))) as Array<{ id: string }>;
+      for (const channel of removed) this.clearDraft(channel.id);
+      this.purgeOrphanMessages();
       for (const ch of channels) {
         stmt.run(
           ch.id,
@@ -1420,7 +1413,6 @@ export class TeamStore {
           ch.archivedAt,
         );
       }
-      this.purgeOrphanMessages();
     });
   }
 

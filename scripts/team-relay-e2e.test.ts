@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import {
   buildTeamInviteLink,
@@ -299,6 +300,54 @@ describe("Real cross-boundary E2E: TeamHost <-> TeamRelayClient <-> relay-worker
     }
   });
 
+  it("keeps an existing member's original relay URL working through the host secret migration", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "xtwork-legacy-room-"));
+    const relay = await startRealRelayWorkerServer();
+    const original = new TeamStore(dir);
+    const legacy = "priorRoomCode123";
+    original.updateHostConfig({ enabled: true, relayEnabled: true, relayUrl: relay.origin, relayCode: legacy });
+    const member = original.redeemInvite({ code: original.createInvite().code, name: "Alice" });
+    assert.ok(member.ok);
+    original.close();
+    const db = new DatabaseSync(join(dir, "team.sqlite"));
+    db.exec("ALTER TABLE team_host_config DROP COLUMN host_secret");
+    db.close();
+    const store = new TeamStore(dir);
+    const host = new TeamHost({ store, filesDir: join(dir, "team-files"), bindHost: "127.0.0.1", port: 0 });
+    let agent: TeamRelayClient | undefined;
+    try {
+      const config = store.getHostConfig();
+      assert.equal(config.relayCode, legacy);
+      assert.match(config.hostSecret, /^[a-f0-9]{64}$/u);
+      const { port } = await host.start();
+      agent = new TeamRelayClient({
+        relayServerUrl: config.relayUrl, relayCode: store.ensureRelayCode(), localPort: port,
+        teamName: config.teamName, hostKey: config.hostSecret,
+      });
+      agent.start();
+      await waitFor(() => agent?.getStatus().state === "connected");
+      assert.equal(agent.getStatus().legacyRelayCode, true);
+      const response = await fetch(`${relay.origin}/c/${legacy}/api/team/channels`, {
+        headers: { Authorization: "Bearer " + member.token },
+      });
+      assert.equal(response.status, 200);
+      const { channels } = await response.json() as { channels: Array<{ id: string }> };
+      assert.equal(channels[0]?.id, "general");
+      agent.stop();
+      const rotated = store.regenerateRelayCode();
+      const current = store.getHostConfig();
+      assert.notEqual(current.hostSecret, config.hostSecret);
+      assert.equal(rotated, "r2_" + sha256Hex("xtwork-relay-v2:" + current.hostSecret).slice(0, 32));
+      assert.equal(store.ensureRelayCode(), rotated);
+    } finally {
+      agent?.stop();
+      await host.stop();
+      store.close();
+      await relay.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("runs full lifecycle over real relay-worker DO with zero cloud storage", async () => {
     const hostDir = mkdtempSync(join(tmpdir(), "xtwork-e2e-host-"));
     const aliceDir = mkdtempSync(join(tmpdir(), "xtwork-e2e-alice-"));
@@ -381,6 +430,7 @@ describe("Real cross-boundary E2E: TeamHost <-> TeamRelayClient <-> relay-worker
       await waitFor(() => relayClient!.getStatus().state === "connected");
       const publicUrl = relayClient.getPublicUrl();
       assert.equal(publicUrl, `${relay.origin}/c/${relayCode}`);
+      assert.equal(relayClient.getStatus().legacyRelayCode, false);
 
       const invite1 = hostStore.createInvite("Alice");
       const inviteLink1 = buildTeamInviteLink({

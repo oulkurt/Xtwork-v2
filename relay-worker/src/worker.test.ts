@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MAX_HTTP_REQUEST_BODY_BYTES,
+  MAX_LEGACY_REQUEST_BODY_BYTES,
   HTTP_CHUNK_BYTES,
   RELAY_PROTOCOL_VERSION,
   RELAY_SERVICE_NAME,
@@ -298,7 +299,7 @@ class RelayTestHarness {
     await entry.room.webSocketError(serverSocket as unknown as WebSocket, new Error("socket crashed"));
   }
 
-  async connectHost(code: string, options: { readonly hostKey?: string; readonly key?: string; readonly name?: string; readonly proto?: number; readonly register?: boolean } = {}): Promise<{
+  async connectHost(code: string, options: { readonly capabilities?: ReadonlyArray<string>; readonly hostKey?: string; readonly key?: string; readonly name?: string; readonly proto?: number; readonly register?: boolean } = {}): Promise<{
     readonly tokenHash: string;
     readonly hostClient: FakeWebSocket;
     readonly response: Response;
@@ -318,6 +319,7 @@ class RelayTestHarness {
         t: "register",
         tokenHash,
         name: options.name ?? "Test Team",
+        ...(options.capabilities !== undefined ? { capabilities: options.capabilities } : {}),
         ...(options.hostKey !== undefined ? { hostKey: options.hostKey } : {}),
         ...(options.key !== undefined ? { key: options.key } : {}),
         proto: options.proto ?? RELAY_PROTOCOL_VERSION,
@@ -345,6 +347,7 @@ describe("protocol helpers", () => {
       { t: "register", tokenHash: hash, name: "Alpha", proto: 1 },
       { t: "register", tokenHash: hash, name: "Alpha", key: "secret", proto: 1 },
       { t: "register", tokenHash: hash, name: "Keyed", hostKey: "host", proto: 1 },
+      { t: "register", tokenHash: hash, name: "Stream", capabilities: ["hreq_stream"], proto: 1 },
       { t: "hreq", id: "2", method: "POST", path: "/api/team/messages", headers: {}, streamed: true },
       { t: "hreq_chunk", id: "2", b: "e30=" },
       { t: "hreq_end", id: "2" },
@@ -370,6 +373,9 @@ describe("protocol helpers", () => {
 
     expect(parseRelayControlFrame("not json")).toBeNull();
     expect(parseRelayControlFrame({ t: "unknown" })).toBeNull();
+    for (const capabilities of ["hreq_stream", ["hreq_stream", 1], null]) {
+      expect(parseRelayControlFrame({ t: "register", tokenHash: hash, name: "bad", capabilities, proto: 1 })).toBeNull();
+    }
     expect(parseRelayControlFrame({ t: "register", tokenHash: "short", name: "x", proto: 1 })).toBeNull();
     expect(parseRelayControlFrame({ t: "wmsg", id: "w1" })).toBeNull();
     expect(parseRelayControlFrame({ t: "wmsg", id: "w1", s: "a", b: "Yg==" })).toBeNull();
@@ -1002,9 +1008,38 @@ describe("HTTP forwarding and streaming", () => {
     harness.assertZeroStorageWrites();
   });
 
+  it("buffers unknown lengths for v1 hosts without streaming and refuses oversized classic frames", async () => {
+    const harness = new RelayTestHarness();
+    const { tokenHash, hostClient } = await harness.connectHost("classic");
+    harness.simulateHibernation(tokenHash);
+    hostClient.clearReceived();
+    const url = "https://relay.test/c/classic/upload";
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const length of [4, 30, 7]) controller.enqueue(new Uint8Array(length).fill(65));
+        controller.close();
+      },
+    });
+    const first = harness.fetch(new Request(url, { method: "POST", body, duplex: "half" } as RequestInit));
+    await vi.waitFor(() => expect(hostClient.received).toHaveLength(1));
+    const [frame] = hostClient.parseFrames();
+    if (frame?.t !== "hreq") throw new Error("Missing legacy request");
+    expect(frame.streamed).toBeUndefined();
+    expect(frame.b).toBe(btoa("A".repeat(41)));
+    await harness.sendFromClient(tokenHash, hostClient, JSON.stringify({ t: "hres", id: frame.id, status: 204, headers: {} }));
+    expect((await first).status).toBe(204);
+    hostClient.clearReceived();
+    const large = new Uint8Array(MAX_LEGACY_REQUEST_BODY_BYTES + 1);
+    for (const headers of [new Headers(), new Headers({ "Content-Length": String(large.length) })]) {
+      expect((await harness.fetch(new Request(url, { method: "POST", headers, body: large }))).status).toBe(413);
+    }
+    expect(hostClient.parseFrames().some((part) => part.t === "hreq")).toBe(false);
+  });
+
   it("sends multi-megabyte uploads in ordered bounded frames and leaves small requests intact", async () => {
     const harness = new RelayTestHarness();
-    const { tokenHash, hostClient } = await harness.connectHost("uploads");
+    const { tokenHash, hostClient } = await harness.connectHost("uploads", { capabilities: ["hreq_stream"] });
+    harness.simulateHibernation(tokenHash);
     for (const size of [48 * 1024, 2 * 1024 * 1024 + 1]) {
       hostClient.clearReceived();
       const bytes = new Uint8Array(size).map((_, i) => i % 253);
@@ -1035,7 +1070,7 @@ describe("HTTP forwarding and streaming", () => {
 
   it("forwards bounded chunks before an unknown-length body ends and cancels stalled readers", async () => {
     const harness = new RelayTestHarness({ RELAY_HTTP_TIMEOUT_MS: "350" });
-    const { hostClient } = await harness.connectHost("stream");
+    const { hostClient } = await harness.connectHost("stream", { capabilities: ["hreq_stream"] });
     hostClient.clearReceived();
     const cancel = vi.fn();
     const body = new ReadableStream<Uint8Array>({
@@ -1057,7 +1092,7 @@ describe("HTTP forwarding and streaming", () => {
 
   it("reserves room upload bytes until completion or cancellation", async () => {
     const harness = new RelayTestHarness();
-    const { hostClient, tokenHash } = await harness.connectHost("busy");
+    const { hostClient, tokenHash } = await harness.connectHost("busy", { capabilities: ["hreq_stream"] });
     hostClient.clearReceived();
     const abort = new AbortController();
     const url = "https://relay.test/c/busy/upload";
@@ -1082,9 +1117,44 @@ describe("HTTP forwarding and streaming", () => {
     expect((await next).status).toBe(204);
   });
 
+  it("retains upload reservations after hreq_end until the host response finishes", async () => {
+    const harness = new RelayTestHarness();
+    const { hostClient, tokenHash } = await harness.connectHost("slow", { capabilities: ["hreq_stream"] });
+    hostClient.clearReceived();
+    const url = "https://relay.test/c/slow/upload";
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const chunk = new Uint8Array(HTTP_CHUNK_BYTES);
+        for (let size = 0; size < MAX_HTTP_REQUEST_BODY_BYTES; size += chunk.length) controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+    const first = harness.fetch(new Request(url, { method: "POST", body, duplex: "half" } as RequestInit));
+    await vi.waitFor(() => expect(hostClient.received.at(-1)).toContain("hreq_end"), { timeout: 5000 });
+    const frame = parseRelayControlFrame(hostClient.received[0]);
+    if (frame?.t !== "hreq") throw new Error("Missing upload");
+    hostClient.clearReceived();
+    const small = () => harness.fetch(new Request(url, {
+      method: "POST", body: "x", headers: { "Content-Length": "1" },
+    }));
+    expect((await small()).status).toBe(429);
+    await harness.sendFromClient(tokenHash, hostClient, JSON.stringify({ t: "hres", id: frame.id, status: 200, headers: {} }));
+    const response = await first;
+    expect((await small()).status).toBe(429);
+    await harness.sendFromClient(tokenHash, hostClient, JSON.stringify({ t: "hend", id: frame.id }));
+    expect(await response.text()).toBe("");
+    hostClient.clearReceived();
+    const next = small();
+    await vi.waitFor(() => expect(hostClient.parseFrames()[0]).toMatchObject({ t: "hreq", b: "eA==" }));
+    const req = hostClient.parseFrames()[0];
+    if (req?.t !== "hreq") throw new Error("Missing follow-up");
+    await harness.sendFromClient(tokenHash, hostClient, JSON.stringify({ t: "hres", id: req.id, status: 204, headers: {} }));
+    expect((await next).status).toBe(204);
+  });
+
   it("rejects HTTP bodies over 24MiB with 413 and enforces per-room sliding-window rate limits", async () => {
     const harness = new RelayTestHarness({ RELAY_RATE_LIMIT_PER_MINUTE: "3" });
-    const { tokenHash, hostClient } = await harness.connectHost("limits-team");
+    const { tokenHash, hostClient } = await harness.connectHost("limits-team", { capabilities: ["hreq_stream"] });
     hostClient.clearReceived();
 
     const oversized = await harness.fetch(

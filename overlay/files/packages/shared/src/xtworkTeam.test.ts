@@ -87,6 +87,18 @@ test("pasted invites prefer team URLs over document anchors and stop at chat pun
   }
 });
 
+test("prefers a LAN invitation over a public root anchor and strips CJK brackets", () => {
+  const base = "http://192.168.1.5:23111";
+  assert.deepEqual(parseTeamInviteInput("看下 https://docs.example.com/#welcome 然后加入 " + base + "/#abc123456789"), {
+    code: "abc123456789", urls: [base],
+  });
+  for (const end of "《》〈〉『』「」【】（）〔〕“”‘’、，。！？；：") {
+    for (const invite of [base + " join_42", base + "/#join_42", "https://relay.skykale.cn/c/abc/invite?code=join_42"]) {
+      assert.equal(parseTeamInviteInput(invite + end + "欢迎")?.code, "join_42");
+    }
+  }
+});
+
 test("orderTeamCandidateUrls deduplicates and prioritizes LAN over relay", () => {
   assert.deepEqual(
     orderTeamCandidateUrls([

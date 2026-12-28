@@ -181,6 +181,7 @@ export interface TeamRelayStatus {
   readonly lastError: string | null;
   readonly connectedAt: string | null;
   readonly hasToken: boolean;
+  readonly legacyRelayCode?: boolean;
 }
 
 export interface TeamHostStatus {
@@ -247,7 +248,7 @@ export type TeamWireEvent =
   | { readonly type: "team_status"; readonly data: TeamStatusResponse; readonly timestamp: string };
 
 export type RelayControlFrame =
-  | { readonly t: "register"; readonly tokenHash: string; readonly name: string; readonly key?: string; readonly hostKey?: string; readonly proto: number }
+  | { readonly t: "register"; readonly tokenHash: string; readonly name: string; readonly key?: string; readonly hostKey?: string; readonly capabilities?: ReadonlyArray<string>; readonly proto: number }
   | { readonly t: "registered"; readonly proto: number }
   | { readonly t: "error"; readonly code: string; readonly message: string }
   | { readonly t: "hreq"; readonly id: string; readonly method: string; readonly path: string; readonly headers: Record<string, string>; readonly b?: string; readonly streamed?: boolean }
@@ -309,6 +310,10 @@ export function matchPolicyTopic(text: string, topics: ReadonlyArray<string>): s
     }
   }
   return null;
+}
+
+export function isLegacyRelayCode(code: string | null): boolean {
+  return Boolean(code && !/^r2_[0-9a-f]{32}$/u.test(code));
 }
 
 export function normalizeRelayServerUrl(raw: string): string | null {
@@ -383,9 +388,9 @@ export function buildTeamInviteLink(input: {
 export function parseTeamInviteInput(raw: string): ParsedTeamInvite | null {
   const normalized = raw.replace(/[＃．／＝＆]|：(?=[／/\d])|？(?=(?:code|host|urls|lan)[＝=])/giu, (ch) =>
     String.fromCharCode(ch.charCodeAt(0) - 0xfee0),
-  );
+  ).replace(/[《》〈〉『』「」【】（）〔〕“”‘’、。！？；："'<>]/gu, " ");
   let fallback: ParsedTeamInvite | null = null;
-  for (const match of normalized.matchAll(/(?:https?|xtwork-team):\/\/[^\s，。！？；：（）【】「」“”‘’"'<>、]+/giu)) {
+  for (const match of normalized.matchAll(/(?:https?|xtwork-team):\/\/[^\s，]+/giu)) {
     const link = match[0].replace(/[.,!;)\]}]+$/u, "");
     let url: URL;
     try {
@@ -416,16 +421,16 @@ export function parseTeamInviteInput(raw: string): ParsedTeamInvite | null {
       const lan = /^(?:\s*[,，]\s*(?:[\w.-]+|\[[\da-f:]+\]):\d{1,5})*/iu.exec(tail)![0];
       const hints = lan.split(/[,，]/u).slice(1).map((item) => "http://" + item.trim());
       const result = { code: fragment, urls: orderTeamCandidateUrls([base, ...hints]) };
-      if (explicit) return result;
+      if (explicit || isLanAddressUrl(base)) return result;
       fallback ??= result;
       continue;
     }
-    const manual = /^\s+([\w-]{6,})(?=$|[\s，。！？；：（）【】「」“”‘’"'<>、.,!;)\]}])/u.exec(
+    const manual = /^\s+([\w-]{6,})(?=$|[\s，.,!;)\]}])/u.exec(
       normalized.slice(match.index + match[0].length),
     );
     if (manual) {
       const result = { code: manual[1]!, urls: orderTeamCandidateUrls([base]) };
-      if (explicit) return result;
+      if (explicit || isLanAddressUrl(base)) return result;
       fallback ??= result;
     }
   }

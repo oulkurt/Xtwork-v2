@@ -24,6 +24,7 @@ import {
   buildTeamInviteLink,
   DEFAULT_TEAM_RELAY_URL,
   normalizeRelayServerUrl,
+  isLegacyRelayCode,
   isTeamPolicyMode,
   isTeamThreadId,
   TEAM_MAX_MESSAGE_LENGTH,
@@ -573,6 +574,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
       lastError: null,
       connectedAt: null,
       hasToken: Boolean(config.relayToken),
+      legacyRelayCode: isLegacyRelayCode(config.relayCode),
     };
   };
 

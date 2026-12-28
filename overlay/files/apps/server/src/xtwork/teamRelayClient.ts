@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off globalTimers:off globalRandom:off
 import { request as httpRequest, type ClientRequest } from "node:http";
 import {
+  isLegacyRelayCode,
   normalizeRelayServerUrl,
   TEAM_HEARTBEAT_INTERVAL_MS,
   TEAM_PROTOCOL_VERSION,
@@ -184,6 +185,7 @@ export class TeamRelayClient {
       lastError: this.lastError,
       connectedAt: this.connectedAt,
       hasToken: this.relayToken !== null,
+      legacyRelayCode: isLegacyRelayCode(this.relayCode),
     };
   }
 
@@ -264,7 +266,7 @@ export class TeamRelayClient {
     this.setState("connecting", this.lastError);
 
     const wsBase = toWebSocketBase(this.normalizedServerUrl);
-    const route = /^r2_[0-9a-f]{32}$/u.test(this.relayCode) ? this.relayCode : this.tokenHash;
+    const route = isLegacyRelayCode(this.relayCode) ? this.tokenHash : this.relayCode;
     const agentUrl = `${wsBase}/agent?th=${encodeURIComponent(route)}`;
 
     let socket: TeamWebSocketLike;
@@ -288,6 +290,7 @@ export class TeamRelayClient {
         ...(this.hostKey ? { hostKey: this.hostKey } : {}),
         ...(this.relayToken !== null ? { key: this.relayToken } : {}),
         proto: TEAM_PROTOCOL_VERSION,
+        capabilities: ["hreq_stream"],
       });
       this.heartbeatTimer = setInterval(() => {
         if (this.ws === socket && socket.readyState === 1) {

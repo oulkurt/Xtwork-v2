@@ -4,6 +4,7 @@ import {
   HTTP_CHUNK_BYTES,
   MAX_HTTP_REQUEST_BODY_BYTES,
   MAX_INFLIGHT_REQUEST_BYTES,
+  MAX_LEGACY_REQUEST_BODY_BYTES,
   RATE_LIMIT_WINDOW_MS,
   RELAY_PROTOCOL_VERSION,
   WS_CLOSE_FORBIDDEN,
@@ -54,6 +55,7 @@ type HostAttachment = {
   readonly registered: boolean;
   readonly hostKeyHash?: string;
   readonly roomProof?: string;
+  readonly supportsRequestStreaming?: boolean;
   readonly replaced: boolean;
   readonly name?: string;
   readonly proto?: number;
@@ -75,6 +77,7 @@ interface PendingHttpRequest {
   readonly signal?: AbortSignal;
   onAbort?: () => void;
   cancelUpload?: () => void;
+  bytesReserved: number;
   headersSent: boolean;
   settled: boolean;
   timer: ReturnType<typeof setTimeout> | null;
@@ -269,6 +272,7 @@ function parseSocketAttachment(value: unknown): SocketAttachment | null {
       role: "host",
       tokenHash: record.tokenHash,
       registered: record.registered,
+      supportsRequestStreaming: record.supportsRequestStreaming === true,
       ...(typeof record.roomProof === "string" ? { roomProof: record.roomProof } : {}),
       ...(typeof record.hostKeyHash === "string" ? { hostKeyHash: record.hostKeyHash } : {}),
       replaced: record.replaced,
@@ -601,6 +605,7 @@ export class TeamRelayRoom implements DurableObject {
       tokenHash: attachment.tokenHash,
       ...(attachment.roomProof ? { roomProof: attachment.roomProof } : {}),
       registered: true,
+      supportsRequestStreaming: frame.capabilities?.includes("hreq_stream") === true,
       replaced: false,
       name: frame.name,
       proto: frame.proto,
@@ -657,7 +662,10 @@ export class TeamRelayRoom implements DurableObject {
     if (length !== null && (!Number.isSafeInteger(length) || length < 0)) {
       return jsonResponse({ error: "Invalid Content-Length" }, 400);
     }
-    if (length !== null && length > MAX_HTTP_REQUEST_BODY_BYTES) {
+    const attachment = this.getAttachment(hostWs);
+    const canStream = attachment?.role === "host" && attachment.supportsRequestStreaming === true;
+    const maxBytes = canStream ? MAX_HTTP_REQUEST_BODY_BYTES : MAX_LEGACY_REQUEST_BODY_BYTES;
+    if (length !== null && length > maxBytes) {
       return jsonResponse({ error: "Request body exceeds maximum allowed size" }, 413);
     }
 
@@ -676,6 +684,7 @@ export class TeamRelayRoom implements DurableObject {
         hostWs,
         timeoutMs,
         signal: request.signal,
+        bytesReserved: 0,
         headersSent: false,
         settled: false,
         timer: null,
@@ -701,7 +710,8 @@ export class TeamRelayRoom implements DurableObject {
         path: `${url.pathname}${url.search}`,
         headers,
       } as const;
-      void this.forwardRequestBody(entry, frame, request.body, length).catch(() => {
+      const streamed = canStream && (length === null || length > HTTP_CHUNK_BYTES);
+      void this.forwardRequestBody(entry, frame, request.body, length, maxBytes, streamed).catch(() => {
         if (entry.settled) return;
         this.trySendFrame(hostWs, { t: "hcancel", id: reqId });
         this.failPendingHttp(reqId, 400, "Request body could not be read");
@@ -714,6 +724,8 @@ export class TeamRelayRoom implements DurableObject {
     frame: Extract<RelayControlFrame, { t: "hreq" }>,
     body: ReadableStream<Uint8Array> | null,
     length: number | null,
+    maxBytes: number,
+    streamed: boolean,
   ): Promise<void> {
     const { id, hostWs } = entry;
     const fail = (status: number, message: string) => {
@@ -732,35 +744,40 @@ export class TeamRelayRoom implements DurableObject {
 
     const reader = body.getReader();
     entry.cancelUpload = () => { void reader.cancel().catch(() => {}); };
-    let reserved = 0;
     const reserve = (bytes: number) => {
       if (this.inflightRequestBytes + bytes > MAX_INFLIGHT_REQUEST_BYTES) {
         fail(429, "Too many simultaneous upload bytes");
         return false;
       }
       this.inflightRequestBytes += bytes;
-      reserved += bytes;
+      entry.bytesReserved += bytes;
       return true;
     };
     try {
       if (length !== null && !reserve(length)) return;
-      const small = length !== null && length <= HTTP_CHUNK_BYTES ? new Uint8Array(length) : null;
-      if (!small && !send({ ...frame, streamed: true })) return;
+      let buffer = streamed ? null : new Uint8Array(length ?? 0);
+      if (streamed && !send({ ...frame, streamed: true })) return;
       let size = 0;
       for (;;) {
         const step = await reader.read();
         if (entry.settled) return;
         if (step.done) break;
         const bytes = step.value;
-        if (size + bytes.byteLength > MAX_HTTP_REQUEST_BODY_BYTES) {
+        if (size + bytes.byteLength > maxBytes) {
           return fail(413, "Request body exceeds maximum allowed size");
         }
         if (length !== null && size + bytes.byteLength > length) {
           return fail(400, "Content-Length mismatch");
         }
         if (length === null && !reserve(bytes.byteLength)) return;
-        if (small) {
-          small.set(bytes, size);
+        if (buffer) {
+          if (size + bytes.byteLength > buffer.length) {
+            const capacity = Math.min(maxBytes, Math.max(buffer.length * 2, size + bytes.byteLength));
+            const expanded = new Uint8Array(capacity);
+            expanded.set(buffer);
+            buffer = expanded;
+          }
+          buffer.set(bytes, size);
         } else {
           for (let offset = 0; offset < bytes.byteLength; offset += HTTP_CHUNK_BYTES) {
             const b = bytesToBase64(bytes.subarray(offset, offset + HTTP_CHUNK_BYTES));
@@ -770,10 +787,9 @@ export class TeamRelayRoom implements DurableObject {
         size += bytes.byteLength;
       }
       if (length !== null && size !== length) return fail(400, "Content-Length mismatch");
-      if (small) send(size ? { ...frame, b: bytesToBase64(small) } : frame);
+      if (buffer) send(size ? { ...frame, b: bytesToBase64(buffer.subarray(0, size)) } : frame);
       else send({ t: "hreq_end", id });
     } finally {
-      this.inflightRequestBytes -= reserved;
       entry.cancelUpload = undefined;
       reader.releaseLock();
     }
@@ -1052,8 +1068,14 @@ export class TeamRelayRoom implements DurableObject {
     }, entry.timeoutMs);
   }
 
+  private releaseBudget(entry: PendingHttpRequest): void {
+    this.inflightRequestBytes -= entry.bytesReserved;
+    entry.bytesReserved = 0;
+  }
+
   private cleanupPendingEntry(entry: PendingHttpRequest): void {
     entry.settled = true;
+    this.releaseBudget(entry);
     entry.cancelUpload?.();
     if (entry.timer !== null) {
       clearTimeout(entry.timer);

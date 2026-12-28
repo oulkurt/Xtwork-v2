@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off globalTimers:off globalFetch:off globalJsonInEffect:off cryptoRandomUUID:off
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { registerHooks } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -134,8 +134,10 @@ describe("teamStore", () => {
       const code = "r2_" + sha256Hex("xtwork-relay-v2:" + secret).slice(0, 32);
       assert.equal(store.getHostConfig().relayCode, code);
       assert.equal(store.ensureRelayCode(), code);
-      store.updateHostConfig({ relayCode: "legacy-123456789" });
       assert.equal(store.updateHostConfig({ relayEnabled: true }).relayCode, code);
+      store.updateHostConfig({ relayCode: "legacy-123456789" });
+      assert.equal(store.updateHostConfig({ relayEnabled: true }).relayCode, "legacy-123456789");
+      assert.equal(store.ensureRelayCode(), "legacy-123456789");
       const next = store.regenerateRelayCode();
       const nextSecret = store.getHostConfig().hostSecret;
       assert.notEqual(nextSecret, secret);
@@ -556,6 +558,64 @@ describe("teamHost + teamWs + teamClient live loopback", () => {
     }
   });
 
+  it("persists a delayed 401 for the current token even after losing the WebSocket", { timeout: 5000 }, async () => {
+    const dir = makeTempDir("xtwork-team-delayed-revoke-");
+    const store = new TeamStore(join(dir, "host"));
+    const cache = new TeamStore(join(dir, "member"));
+    const host = new TeamHost({ store, filesDir: join(dir, "team-files"), bindHost: "127.0.0.1", port: 0 });
+    const release = Promise.withResolvers<void>();
+    const received = Promise.withResolvers<void>();
+    const client = new TeamClient({
+      store: cache, reconnectInitialMs: 10_000,
+      fetchFn: async (input, init) => {
+        const response = await fetch(input, init);
+        if (response.status === 401) {
+          received.resolve();
+          await release.promise;
+        }
+        return response;
+      },
+    });
+    try {
+      const { lanUrls } = await host.start();
+      host.submitAsOrganizer("general", { text: "old team history" });
+      const joined = await client.join(buildTeamInviteLink({ code: store.createInvite().code, lanUrls, relayUrl: null }), "Alice");
+      assert.equal(cache.listCachedMessages("general").length, 1);
+      assert.ok(cache.getCachedPolicy());
+      store.revokeMember(joined.member.id);
+      const denied = assert.rejects(client.getPolicy(), { status: 401, code: "REVOKED" });
+      await received.promise;
+      host.disconnectMember(joined.member.id, 1012, "Reconnect");
+      await waitFor(() => client.getStatus().state === "connecting");
+      assert.equal(cache.getMembership()?.revokedAt, null);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      release.resolve();
+      await denied;
+      assert.equal(client.getStatus().state, "error");
+      assert.ok(cache.getMembership()?.revokedAt);
+      assert.deepEqual(cache.listCachedChannels(), []);
+      assert.deepEqual(cache.searchCachedMessages("old"), []);
+      assert.equal(cache.getCachedMembers(), null);
+      assert.equal(cache.getCachedPolicy(), null);
+      const reopened = new TeamStore(join(dir, "member"));
+      const offline = new TeamClient({ store: reopened });
+      try {
+        assert.equal(offline.getStatus().state, "error");
+        await assert.rejects(offline.getMessages("general"), { status: 401 });
+      } finally {
+        offline.close();
+        reopened.close();
+      }
+    } finally {
+      release.resolve();
+      client.close();
+      await host.stop();
+      cache.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("discards history and catch-up responses delayed until after unsharing", { timeout: 5000 }, async () => {
     const dir = makeTempDir("xtwork-team-stale-");
     const store = new TeamStore(join(dir, "host"));
@@ -602,6 +662,64 @@ describe("teamHost + teamWs + teamClient live loopback", () => {
       assert.deepEqual(search.messages, []);
     } finally {
       pause.resolve();
+      client.close();
+      await host.stop();
+      cache.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the history of a removed channel out of a new channel reusing its ID", { timeout: 5000 }, async () => {
+    const dir = makeTempDir("xtwork-team-reused-id-");
+    const store = new TeamStore(join(dir, "host"));
+    const cache = new TeamStore(join(dir, "member"));
+    const host = new TeamHost({ store, filesDir: join(dir, "team-files"), bindHost: "127.0.0.1", port: 0 });
+    const ready = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let target = "";
+    const client = new TeamClient({
+      store: cache,
+      fetchFn: async (input, init) => {
+        const response = await fetch(input, init);
+        if (target && String(input).includes(target)) {
+          const data = await response.json();
+          ready.resolve();
+          await release.promise;
+          return Response.json(data);
+        }
+        return response;
+      },
+    });
+    try {
+      const { lanUrls } = await host.start();
+      const share = () => store.shareThreadAsChannel({ threadId: "private", name: "Discussion", initialMessages: [] });
+      const channel = share();
+      host.submitAsOrganizer(channel.id, { text: "old channel content" });
+      await client.join(buildTeamInviteLink({ code: store.createInvite().code, lanUrls, relayUrl: null }), "Alice");
+      assert.ok(cache.getSyncedSeq(channel.id) > 0);
+      target = "/" + channel.id + "/messages?";
+      const pending = client.getMessages(channel.id);
+      await ready.promise;
+      assert.equal(store.unshareThreadChannel(channel.id), true);
+      host.notifyChannelsChanged();
+      await waitFor(() => !cache.hasCachedChannel(channel.id));
+      assert.notEqual(store.createChannel({ name: channel.id }).id, channel.id);
+      const next = share();
+      assert.notEqual(next.id, channel.id);
+      const createdAt = new Date(Date.parse(channel.createdAt) + 1000).toISOString();
+      host.broadcast({
+        type: "team_channels_changed", timestamp: createdAt,
+        data: { channels: [store.ensureDefaultChannel(), { ...next, id: channel.id, createdAt }] },
+      });
+      await waitFor(() => cache.getCachedChannelCreatedAt(channel.id) === createdAt);
+      release.resolve();
+      assert.deepEqual((await pending).messages, []);
+      assert.deepEqual(cache.listCachedMessages(channel.id), []);
+      assert.deepEqual(cache.searchCachedMessages("old channel"), []);
+      assert.equal(cache.getSyncedSeq(channel.id), 0);
+    } finally {
+      release.resolve();
       client.close();
       await host.stop();
       cache.close();
@@ -893,6 +1011,8 @@ describe("teamRelayClient live loopback against mock relay server", () => {
       relayClient.start();
       await waitFor(() => relayClient!.getStatus().state === "connected");
       assert.equal(agentReqPath, `/agent?th=${sha256Hex(relayCode)}`);
+      assert.equal(relayClient.getStatus().legacyRelayCode, true);
+      assert.ok(relayFrames.some((frame) => frame.t === "register" && frame.capabilities?.includes("hreq_stream")));
       assert.ok(
         relayFrames.some(
           (f) => f.t === "register" && f.tokenHash === sha256Hex(relayCode) && f.key === "secret-key",
@@ -1229,6 +1349,57 @@ describe("team desktop routes", () => {
     } finally {
       store.close();
       await service.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("stops AI and notifies members even when unlinking an unshared image fails with EACCES", async (context) => {
+    const { makeTeamService } = await import("./teamService.ts");
+    const dir = makeTempDir("xtwork-team-denied-unlink-");
+    const store = new TeamStore(dir);
+    const cache = new TeamStore(join(dir, "member"));
+    const client = new TeamClient({ store: cache });
+    const started = Promise.withResolvers<AbortSignal>();
+    const service = makeTeamService({
+      stateDir: dir, defaultPort: 0, bindHost: "127.0.0.1",
+      onAskAi: ({ signal }) => new Promise<void>((resolve) => {
+        started.resolve(signal);
+        signal.addEventListener("abort", () => resolve());
+      }),
+    });
+    try {
+      const { host } = await service.enableHost();
+      assert.equal(host?.relay.legacyRelayCode, false);
+      const channel = store.shareThreadAsChannel({ threadId: "desktop", name: "Shared", initialMessages: [] });
+      await client.join(buildTeamInviteLink({
+        code: store.createInvite().code, lanUrls: host!.lanUrls, relayUrl: null,
+      }), "Alice");
+      assert.ok(cache.hasCachedChannel(channel.id));
+      const image = { mimeType: "image/png", dataUrl: "data:image/png;base64,AQID" };
+      const { message, asked } = await service.submitMessage(channel.id, { text: "@小瞳 help", files: [image, image] });
+      assert.ok(asked);
+      const signal = await started.promise;
+      const [first, second] = message.attachments.map((attachment) => attachment.url.split("/").at(-1)!);
+      assert.equal(signal.aborted, false);
+      assert.equal((await client.fetchFile(first!)).bytes.length, 3);
+      const denied = context.mock.method(fs, "unlinkSync", () => {
+        throw Object.assign(new Error("Permission denied"), { code: "EACCES" });
+      }, { times: 1 });
+      assert.equal(service.unshareThreadChannel(channel.id), true);
+      assert.equal(denied.mock.callCount(), 1);
+      assert.equal(signal.aborted, true);
+      assert.equal(store.getChannel(channel.id), null);
+      assert.deepEqual(store.listMessages(channel.id), []);
+      await waitFor(() => !cache.hasCachedChannel(channel.id));
+      assert.equal(existsSync(join(dir, "team-files", first!)), true);
+      assert.equal(existsSync(join(dir, "team-files", second!)), false);
+      await assert.rejects(client.fetchFile(first!), { status: 404 });
+      await assert.rejects(service.readFile(first!), { status: 404 });
+    } finally {
+      client.close();
+      await service.close();
+      store.close();
+      cache.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });
