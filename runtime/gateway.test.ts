@@ -2779,6 +2779,43 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
     assert.equal("shellPath" in windowsConfig, false);
   });
 
+  it("keeps only explicit compaction settings across startup, channel changes and rollback", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "xtwork-gw-compaction-"));
+    const path = join(dir, "runtime", "pi", "settings.json");
+    const compaction = { enabled: false, reserveTokens: 0, modelOverrides: { "a/b": { keepRecentTokens: 400 } } };
+    let failModels = false;
+    try {
+      mkdirSync(join(dir, "runtime", "pi"), { recursive: true });
+      writeFileSync(path, JSON.stringify({ compaction, apiKey: "discard", transport: "old" }));
+      const runtime = await startBundledPi("/bin/true", dir, {}, {
+        skipBinaryAccessCheck: true,
+        onBeforeCommitFile(file) {
+          if (failModels && file === "models.json") throw new Error("catalog failed");
+        },
+      });
+      try {
+        const initial = JSON.parse(readFileSync(path, "utf8"));
+        assert.deepEqual(initial.compaction, compaction);
+        assert.equal(initial.apiKey, undefined);
+        assert.equal(initial.transport, "sse");
+        const edited = { reserveTokens: 11111, keepRecentTokens: 0 };
+        writeFileSync(path, JSON.stringify({ compaction: edited }));
+        await runtime.updateChannels([]);
+        assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).compaction, edited);
+        failModels = true;
+        await assert.rejects(runtime.updateChannels([]), /catalog failed/);
+        assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).compaction, edited);
+        writeFileSync(path, '{"compaction":');
+        await assert.rejects(runtime.updateChannels([]), SyntaxError);
+        assert.equal(readFileSync(path, "utf8"), '{"compaction":');
+      } finally {
+        await runtime.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("compiles settings.json with the powershell and read-only dir tools and no shellPath on windows", async () => {
     const dir = mkdtempSync(join(tmpdir(), "xtwork-gw-winsettings-"));
     try {
