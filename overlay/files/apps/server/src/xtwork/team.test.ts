@@ -678,7 +678,7 @@ describe("teamHost + teamWs + teamClient live loopback", () => {
     }
   });
 
-  it("discards history and catch-up responses delayed until after unsharing", { timeout: 5000 }, async () => {
+  it("discards history, catch-up and search results delayed until after unsharing", { timeout: 5000 }, async () => {
     const dir = makeTempDir("xtwork-team-stale-");
     const store = new TeamStore(join(dir, "host"));
     const cache = new TeamStore(join(dir, "member"));
@@ -691,9 +691,9 @@ describe("teamHost + teamWs + teamClient live loopback", () => {
       store: cache,
       fetchFn: async (input, init) => {
         const response = await fetch(input, init);
-        if (target && String(input).includes(target)) {
+        if (target && (String(input).includes(target) || String(input).includes("/api/team/search?"))) {
           const data = await response.json();
-          if (++blocked === 2) ready.resolve();
+          if (++blocked === 3) ready.resolve();
           await pause.promise;
           return Response.json(data);
         }
@@ -705,8 +705,10 @@ describe("teamHost + teamWs + teamClient live loopback", () => {
       const channel = store.shareThreadAsChannel({ threadId: "original", name: "Shared", initialMessages: [] });
       await client.join(buildTeamInviteLink({ code: store.createInvite().code, lanUrls, relayUrl: null }), "Alice");
       target = "/" + channel.id + "/messages?";
-      const message = host.submitAsOrganizer(channel.id, { text: "confidential" }).message;
+      const visible = host.submitAsOrganizer("general", { text: "visible sample" }).message;
+      const message = host.submitAsOrganizer(channel.id, { text: "confidential sample" }).message;
       const pending = client.getMessages(channel.id);
+      const searching = client.searchMessages("sample");
       await client.submit(channel.id, { text: "also confidential" });
       await ready.promise;
       assert.ok(cache.searchCachedMessages("confidential").length > 0);
@@ -715,6 +717,7 @@ describe("teamHost + teamWs + teamClient live loopback", () => {
       await waitFor(() => !cache.hasCachedChannel(channel.id));
       pause.resolve();
       assert.deepEqual((await pending).messages, []);
+      assert.deepEqual((await searching).messages, [visible]);
       assert.deepEqual(cache.upsertCachedMessages([message]), []);
       assert.deepEqual(cache.listCachedMessages(channel.id), []);
       await host.stop();
@@ -732,21 +735,22 @@ describe("teamHost + teamWs + teamClient live loopback", () => {
     }
   });
 
-  it("keeps the history of a removed channel out of a new channel reusing its ID", { timeout: 5000 }, async () => {
+  it("keeps history and search results out of a new channel reusing the removed channel's ID", { timeout: 5000 }, async () => {
     const dir = makeTempDir("xtwork-team-reused-id-");
     const store = new TeamStore(join(dir, "host"));
     const cache = new TeamStore(join(dir, "member"));
     const host = new TeamHost({ store, filesDir: join(dir, "team-files"), bindHost: "127.0.0.1", port: 0 });
     const ready = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
+    let blocked = 0;
     let target = "";
     const client = new TeamClient({
       store: cache,
       fetchFn: async (input, init) => {
         const response = await fetch(input, init);
-        if (target && String(input).includes(target)) {
+        if (target && (String(input).includes(target) || String(input).includes("/api/team/search?"))) {
           const data = await response.json();
-          ready.resolve();
+          if (++blocked === 2) ready.resolve();
           await release.promise;
           return Response.json(data);
         }
@@ -762,6 +766,7 @@ describe("teamHost + teamWs + teamClient live loopback", () => {
       assert.ok(cache.getSyncedSeq(channel.id) > 0);
       target = "/" + channel.id + "/messages?";
       const pending = client.getMessages(channel.id);
+      const searching = client.searchMessages("old channel", { channelId: channel.id });
       await ready.promise;
       assert.equal(store.unshareThreadChannel(channel.id), true);
       host.notifyChannelsChanged();
@@ -777,6 +782,7 @@ describe("teamHost + teamWs + teamClient live loopback", () => {
       await waitFor(() => cache.getCachedChannelCreatedAt(channel.id) === createdAt);
       release.resolve();
       assert.deepEqual((await pending).messages, []);
+      assert.deepEqual((await searching).messages, []);
       assert.deepEqual(cache.listCachedMessages(channel.id), []);
       assert.deepEqual(cache.searchCachedMessages("old channel"), []);
       assert.equal(cache.getSyncedSeq(channel.id), 0);
@@ -1259,6 +1265,59 @@ describe("teamWs RFC 6455 framing", () => {
 });
 
 describe("team desktop routes", () => {
+  it("drops search results unshared while the member service is loading channel names", { timeout: 5000 }, async () => {
+    const { makeTeamService } = await import("./teamService.ts");
+    const dir = makeTempDir("xtwork-team-search-");
+    const store = new TeamStore(join(dir, "host"));
+    const host = new TeamHost({ store, filesDir: join(dir, "team-files"), bindHost: "127.0.0.1", port: 0 });
+    const ready = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const changed = Promise.withResolvers<void>();
+    let searching = false;
+    const member = makeTeamService({
+      stateDir: join(dir, "member"),
+      clientFetchFn: async (input, init) => {
+        const response = await fetch(input, init);
+        if (searching && new URL(String(input)).pathname === "/api/team/channels") {
+          ready.resolve();
+          await release.promise;
+        }
+        return response;
+      },
+    });
+    try {
+      const { lanUrls } = await host.start();
+      const channel = store.shareThreadAsChannel({ threadId: "private", name: "Discussion", initialMessages: [] });
+      host.submitAsOrganizer(channel.id, { text: "secret sample" });
+      const visible = host.submitAsOrganizer("general", { text: "visible sample" }).message;
+      await member.joinTeam({
+        inviteLink: buildTeamInviteLink({ code: store.createInvite().code, lanUrls, relayUrl: null }),
+        name: "Alice",
+      });
+      member.subscribe((event) => {
+        if (event.type === "team_channels_changed" && !event.data.channels.some((ch) => ch.id === channel.id)) {
+          changed.resolve();
+        }
+      });
+      searching = true;
+      const pending = member.searchMessages("sample");
+      await ready.promise;
+      assert.equal(store.unshareThreadChannel(channel.id), true);
+      host.notifyChannelsChanged();
+      await changed.promise;
+      release.resolve();
+      const response = await pending;
+      assert.deepEqual(response.results, [{ ...visible, channelName: store.ensureDefaultChannel().name }]);
+      assert.deepEqual(response.messages, response.results);
+    } finally {
+      release.resolve();
+      await member.close();
+      await host.stop();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("validates host settings, shares a snapshot once and never alters the source thread", async () => {
     const { makeTeamService, serveTeam } = await import("./teamRoutes.ts");
     const { EnvironmentAuth } = await import("../auth/EnvironmentAuth.ts");
@@ -1348,6 +1407,7 @@ describe("team desktop routes", () => {
       assert.equal(forward.newestSeq, older.oldestSeq);
       assert.equal((await call("PATCH", endpoint, { name: "Renamed" })).data.channel.name, "Renamed");
       assert.ok((await call("POST", endpoint + "/archive")).data.channel.archivedAt);
+      assert.equal((await service.searchMessages("two")).results[0]?.channelName, "Renamed");
       assert.equal((await call("POST", endpoint + "/submit", { text: "blocked" })).status, 409);
       assert.equal((await call("POST", endpoint + "/unarchive")).data.channel.archivedAt, null);
       assert.equal((await call("POST", endpoint + "/unshare")).data.unshared, true);

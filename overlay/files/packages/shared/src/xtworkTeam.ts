@@ -385,11 +385,20 @@ export function buildTeamInviteLink(input: {
   return primary + "#" + [input.code, ...hints].join(",");
 }
 
+const TEAM_INVITE_CODE_PATTERN = /^[A-Za-z0-9_-]{4,64}$/u;
+const TEAM_INVITE_HOST = String.raw`(?:[\p{L}\p{N}._-]+|\[[\da-f:.]+\])`;
+const TEAM_INVITE_FULLWIDTH_PORT = new RegExp(
+  String.raw`((?:https?://|[,，]\s*)${TEAM_INVITE_HOST})：(\d{1,5})(?=$|[\s\p{P}<>])`,
+  "giu",
+);
+const TEAM_INVITE_LAN_HINTS = new RegExp(String.raw`^(?:\s*[,，]\s*${TEAM_INVITE_HOST}:\d{1,5})*`, "iu");
+
 export function parseTeamInviteInput(raw: string): ParsedTeamInvite | null {
   const normalized = raw
     .replace(/[＃．／＝＆]|？(?=(?:code|host|urls|lan)[＝=])/giu, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
     .replace(/(https?|xtwork-team)：(?=\/\/)/giu, "$1:")
-    .replace(/((?:https?:\/\/|[,，]\s*)(?:[\w.-]+|\[[\da-f:.]+\]))：(\d{1,5})(?=$|[\s\p{P}<>])/giu, "$1:$2")
+    .replace(/[［\[]([\da-f:：.]+)[］\]]/giu, (_, ip: string) => "[" + ip.replaceAll("：", ":") + "]")
+    .replace(TEAM_INVITE_FULLWIDTH_PORT, "$1:$2")
     .replace(/[《》〈〉『』「」【】（）〔〕“”‘’、。！？；："'<>]/gu, " ");
   let lanFallback: ParsedTeamInvite | null = null;
   let publicFallback: ParsedTeamInvite | null = null;
@@ -401,7 +410,8 @@ export function parseTeamInviteInput(raw: string): ParsedTeamInvite | null {
     } catch {
       continue;
     }
-    const code = url.searchParams.get("code")?.split(",")[0]?.trim();
+    const code = url.searchParams.get("code");
+    if (code !== null && !TEAM_INVITE_CODE_PATTERN.test(code)) continue;
     if (url.protocol === "xtwork-team:") {
       const urls = orderTeamCandidateUrls([
         ...(url.searchParams.get("urls") ?? "").split(","),
@@ -411,18 +421,19 @@ export function parseTeamInviteInput(raw: string): ParsedTeamInvite | null {
       continue;
     }
     const base = url.origin + url.pathname.replace(/\/(?:invite)?\/?$/u, "");
-    if (code) {
-      const hints = (url.searchParams.get("lan") ?? "").split(",");
-      return { code, urls: orderTeamCandidateUrls([base, ...hints]) };
-    }
     const explicit = /\/(?:invite|c\/[^/]+(?:\/invite)?)\/?$/u.test(url.pathname);
     let result: ParsedTeamInvite;
-    if (url.hash) {
+    if (code) {
+      const lan = url.searchParams.get("lan");
+      if (!explicit && url.pathname !== "/" && lan === null) continue;
+      result = { code, urls: orderTeamCandidateUrls([base, ...(lan ?? "").split(",")]) };
+      if (lan !== null) return result;
+    } else if (url.hash) {
       if (!explicit && url.pathname !== "/") continue;
       const fragment = url.hash.slice(1).split(",")[0]!;
-      if (!/^[A-Za-z0-9_-]{4,64}$/u.test(fragment)) continue;
+      if (!TEAM_INVITE_CODE_PATTERN.test(fragment)) continue;
       const tail = normalized.slice(match.index + link.indexOf("#") + fragment.length + 1);
-      const lan = /^(?:\s*[,，]\s*(?:[\w.-]+|\[[\da-f:]+\]):\d{1,5})*/iu.exec(tail)![0];
+      const lan = TEAM_INVITE_LAN_HINTS.exec(tail)![0];
       const hints = lan.split(/[,，]/u).slice(1).map((item) => "http://" + item.trim());
       result = { code: fragment, urls: orderTeamCandidateUrls([base, ...hints]) };
     } else {

@@ -119,6 +119,47 @@ test("explicit team invites outrank earlier LAN and public anchors and manual co
   });
 });
 
+test("checks query invite codes and gives team paths and LAN invitations priority over generic URLs", () => {
+  const lan = "http://192.168.1.5:23111";
+  const relay = "https://relay.skykale.cn/c/abc";
+  for (const code of ["faq", "longcode123"]) {
+    const doc = "https://docs.example.com/guide?code=" + code;
+    assert.equal(parseTeamInviteInput(doc), null);
+    assert.deepEqual(parseTeamInviteInput(lan + "#join_42 " + doc), { code: "join_42", urls: [lan] });
+  }
+  for (const code of ["faq", "with!symbol", "a".repeat(65)]) {
+    assert.equal(parseTeamInviteInput(relay + "/invite?code=" + code), null);
+    assert.equal(parseTeamInviteInput("xtwork-team://join?code=" + code + "&urls=" + relay), null);
+  }
+  const root = "https://docs.example.com/?code=longcode123";
+  assert.deepEqual(parseTeamInviteInput(root), { code: "longcode123", urls: ["https://docs.example.com"] });
+  assert.deepEqual(parseTeamInviteInput(root + " " + lan + "/?code=join_42"), { code: "join_42", urls: [lan] });
+  assert.deepEqual(parseTeamInviteInput(lan + "/?code=welcome " + relay + "#join_42"), {
+    code: "join_42", urls: [relay],
+  });
+  assert.deepEqual(parseTeamInviteInput(lan + "#welcome https://relay.test/team?code=join_42&lan=" + lan), {
+    code: "join_42", urls: [lan, "https://relay.test/team"],
+  });
+});
+
+test("recognizes Unicode hosts and full-width IPv6 literals in primary addresses and LAN hints", () => {
+  const relay = "https://relay.test/c/abc";
+  for (const [host, normalized] of [
+    ["小瞳.local", new URL("http://小瞳.local:23111").origin],
+    ["［：：1］", "http://[::1]:23111"],
+    ["[：:1]", "http://[::1]:23111"],
+  ] as const) {
+    for (const suffix of ["／invite？code＝join_42", "＃join_42", "＃join_42：12月30日失效"]) {
+      assert.deepEqual(parseTeamInviteInput("http：／／" + host + "：23111" + suffix), {
+        code: "join_42", urls: [normalized],
+      });
+    }
+    assert.deepEqual(parseTeamInviteInput("https：／／relay．test／c／abc＃join_42，" + host + "：23111。"), {
+      code: "join_42", urls: [normalized, relay],
+    });
+  }
+});
+
 test("keeps full-width scheme and port colons separate from invite expiry text", () => {
   const relay = "https://relay.test/c/abc";
   for (const suffix of ["：12月30日失效", "：2026-12-30", "：2026"]) {

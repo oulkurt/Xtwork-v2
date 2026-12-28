@@ -1183,14 +1183,14 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
       channels: ReadonlyArray<TeamChannel>,
     ): ReadonlyArray<TeamSearchMessageResult> => {
       const names = new Map(channels.map((ch) => [ch.id, ch.name]));
-      return msgs.map((msg) => ({
-        ...rewriteMessageFileUrlsForDesktop(msg),
-        channelName: names.get(msg.channelId) ?? msg.channelId,
-      }));
+      return msgs.flatMap((msg) => {
+        const channelName = names.get(msg.channelId);
+        return channelName === undefined ? [] : [{ ...rewriteMessageFileUrlsForDesktop(msg), channelName }];
+      });
     };
     if (mode === "host") {
       const raw = store.searchMessages(query, searchOptions);
-      const results = attachChannelNames(raw, store.listChannels(host.getGeneratingChannelIds()));
+      const results = attachChannelNames(raw, store.listChannels(host.getGeneratingChannelIds(), true));
       return {
         query,
         results,

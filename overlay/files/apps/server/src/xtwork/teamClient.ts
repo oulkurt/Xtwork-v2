@@ -733,11 +733,20 @@ export class TeamClient {
     if (options?.channelId) params.set("channelId", options.channelId);
     if (options?.limit !== undefined) params.set("limit", String(options.limit));
     try {
+      const channelsEpoch = this.channelsEpoch;
+      const beforeChannels = new Map(this.store.listCachedChannels().map((ch) => [ch.id, ch.createdAt]));
       const data = await this.authorizedJsonFetch<{
         readonly query: string;
         readonly messages: ReadonlyArray<TeamMessage>;
       }>(`/api/team/search?${params.toString()}`, { method: "GET" });
-      return { query: data.query, messages: data.messages, offlineCached: false };
+      const messages = channelsEpoch === this.channelsEpoch
+        ? data.messages
+        : data.messages.filter(({ channelId }) => {
+            const before = beforeChannels.get(channelId);
+            const after = this.store.getCachedChannelCreatedAt(channelId);
+            return after !== null && (before === undefined || before === after);
+          });
+      return { query: data.query, messages, offlineCached: false };
     } catch (err) {
       if (err instanceof TeamClientError && err.status === 503) {
         return {
