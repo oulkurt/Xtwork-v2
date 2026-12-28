@@ -616,6 +616,68 @@ describe("teamHost + teamWs + teamClient live loopback", () => {
     }
   });
 
+  it("discards history and submit writes when unsharing precedes the initial channel sync", { timeout: 5000 }, async (context) => {
+    const dir = makeTempDir("xtwork-team-before-sync-");
+    const store = new TeamStore(join(dir, "host"));
+    const cache = new TeamStore(join(dir, "member"));
+    const host = new TeamHost({ store, filesDir: join(dir, "team-files"), bindHost: "127.0.0.1", port: 0 });
+    const channel = store.shareThreadAsChannel({ threadId: "source", name: "Shared", initialMessages: [] });
+    const initial = Promise.withResolvers<void>();
+    const history = Promise.withResolvers<void>();
+    const submission = Promise.withResolvers<void>();
+    const changed = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const client = new TeamClient({
+      store: cache,
+      onEvent: (event) => {
+        if (event.type === "team_channels_changed") changed.resolve();
+      },
+      fetchFn: async (input, init) => {
+        const response = await fetch(input, init);
+        const path = new URL(String(input)).pathname;
+        const pending = path === "/api/team/channels" ? initial
+          : path.endsWith("/" + channel.id + "/messages") ? history
+          : path.endsWith("/" + channel.id + "/submit") ? submission : null;
+        if (pending) {
+          pending.resolve();
+          await release.promise;
+        }
+        return response;
+      },
+    });
+    try {
+      const { lanUrls } = await host.start();
+      host.submitAsOrganizer(channel.id, { text: "confidential" });
+      const joining = client.join(buildTeamInviteLink({ code: store.createInvite().code, lanUrls, relayUrl: null }), "Alice");
+      await initial.promise;
+      const found = await client.searchMessages("confidential");
+      assert.equal(found.messages[0]?.channelId, channel.id);
+      assert.equal(cache.hasCachedChannel(channel.id), false);
+      const page = client.getMessages(channel.id);
+      const sent = client.submit(channel.id, { text: "also confidential" });
+      await Promise.all([history.promise, submission.promise]);
+      assert.equal(store.unshareThreadChannel(channel.id), true);
+      host.notifyChannelsChanged();
+      await changed.promise;
+      assert.equal(cache.hasCachedChannel(channel.id), false);
+      const writes = context.mock.method(cache, "upsertCachedMessages");
+      release.resolve();
+      const [result] = await Promise.all([page, sent, joining]);
+      assert.deepEqual(result, {
+        channelId: channel.id, messages: [], hasMore: false, oldestSeq: null, newestSeq: null, offlineCached: false,
+      });
+      assert.equal(writes.mock.callCount(), 0);
+      assert.deepEqual(cache.searchCachedMessages("confidential"), []);
+    } finally {
+      release.resolve();
+      client.close();
+      await host.stop();
+      cache.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("discards history and catch-up responses delayed until after unsharing", { timeout: 5000 }, async () => {
     const dir = makeTempDir("xtwork-team-stale-");
     const store = new TeamStore(join(dir, "host"));

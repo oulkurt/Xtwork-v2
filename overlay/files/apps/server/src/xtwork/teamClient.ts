@@ -444,6 +444,14 @@ export class TeamClient {
     this.channelsEpoch++;
   }
 
+  private captureChannelIdentity(channelId: string): () => boolean {
+    const channelsEpoch = this.channelsEpoch;
+    const createdAt = this.store.getCachedChannelCreatedAt(channelId);
+    return () =>
+      (createdAt !== null || this.channelsEpoch === channelsEpoch) &&
+      this.store.getCachedChannelCreatedAt(channelId) === createdAt;
+  }
+
   private handleWsMessage(raw: unknown): void {
     if (typeof raw !== "string") return;
     if (raw === "pong" || raw === "ping") {
@@ -650,12 +658,12 @@ export class TeamClient {
     if (options.beforeSeq !== undefined) params.set("beforeSeq", String(options.beforeSeq));
     if (options.limit !== undefined) params.set("limit", String(options.limit));
     try {
-      const createdAt = this.store.getCachedChannelCreatedAt(channelId);
+      const isCurrent = this.captureChannelIdentity(channelId);
       const data = await this.authorizedJsonFetch<TeamMessagesResponse>(
         `/api/team/channels/${encodeURIComponent(channelId)}/messages?${params}`,
         { method: "GET" },
       );
-      if (this.store.getCachedChannelCreatedAt(channelId) !== createdAt) {
+      if (!isCurrent()) {
         return { channelId, messages: [], hasMore: false, oldestSeq: null, newestSeq: null, offlineCached: false };
       }
       this.store.upsertCachedMessages(data.messages);
@@ -687,7 +695,7 @@ export class TeamClient {
     if (this.state !== "connected" || !this.activeUrl) {
       throw new TeamClientError(503, "Host is offline; messages cannot be sent while offline", "HOST_OFFLINE");
     }
-    const createdAt = this.store.getCachedChannelCreatedAt(channelId);
+    const isCurrent = this.captureChannelIdentity(channelId);
     const result = await this.authorizedJsonFetch<TeamSubmitResult>(
       `/api/team/channels/${encodeURIComponent(channelId)}/submit`,
       {
@@ -696,7 +704,7 @@ export class TeamClient {
         body: JSON.stringify(input),
       },
     );
-    if (this.store.getCachedChannelCreatedAt(channelId) === createdAt) {
+    if (isCurrent()) {
       this.store.upsertCachedMessages([result.message]);
       void this.sync(channelId);
     }

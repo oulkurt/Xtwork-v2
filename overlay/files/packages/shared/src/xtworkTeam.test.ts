@@ -99,6 +99,51 @@ test("prefers a LAN invitation over a public root anchor and strips CJK brackets
   }
 });
 
+test("explicit team invites outrank earlier LAN and public anchors and manual codes", () => {
+  const relay = "https://relay.skykale.cn/c/r2_abc";
+  for (const earlier of ["http://wiki.local/#welcome", "http://wiki.local manualCode"]) {
+    for (const invite of [
+      relay + "#inviteCode123",
+      relay + " inviteCode123",
+      relay + "/invite#inviteCode123",
+      relay + "?code=inviteCode123",
+      "xtwork-team：／／join?code=inviteCode123&urls=" + relay,
+    ]) {
+      assert.deepEqual(parseTeamInviteInput(earlier + " 然后加入 " + invite), {
+        code: "inviteCode123", urls: [relay],
+      });
+    }
+  }
+  assert.deepEqual(parseTeamInviteInput("https://docs.example.com/#welcome http://192.168.1.5 join_42"), {
+    code: "join_42", urls: ["http://192.168.1.5"],
+  });
+});
+
+test("keeps full-width scheme and port colons separate from invite expiry text", () => {
+  const relay = "https://relay.test/c/abc";
+  for (const suffix of ["：12月30日失效", "：2026-12-30", "：2026"]) {
+    for (const invite of [relay + "#join_42", relay + "/invite?code=join_42", relay + " join_42"]) {
+      assert.deepEqual(parseTeamInviteInput(invite + suffix), { code: "join_42", urls: [relay] });
+    }
+  }
+  assert.deepEqual(parseTeamInviteInput("http://192.168.1.5：23111/#join_42"), {
+    code: "join_42", urls: ["http://192.168.1.5:23111"],
+  });
+  assert.deepEqual(parseTeamInviteInput("http：／／[::1]：23111＃join_42：12月30日失效"), {
+    code: "join_42", urls: ["http://[::1]:23111"],
+  });
+  for (const tail of [",10.0.0.2：23111：12月30日失效", "，\n10．0．0．2：23111。谢谢！"]) {
+    assert.deepEqual(parseTeamInviteInput(relay + "#join_42" + tail), {
+      code: "join_42", urls: ["http://10.0.0.2:23111", relay],
+    });
+  }
+  for (const invalid of ["12月", "12abc", "123456"]) {
+    assert.deepEqual(parseTeamInviteInput(relay + "#join_42,10.0.0.2：" + invalid), {
+      code: "join_42", urls: [relay],
+    });
+  }
+});
+
 test("orderTeamCandidateUrls deduplicates and prioritizes LAN over relay", () => {
   assert.deepEqual(
     orderTeamCandidateUrls([
