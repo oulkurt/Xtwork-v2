@@ -4,7 +4,7 @@ import type {
   TeamMembersView,
 } from "@t3tools/shared/xtworkTeam";
 import { PencilIcon, UserPlusIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { toastManager } from "../ui/toast";
@@ -23,7 +23,7 @@ import {
   type TeamNicknames,
 } from "./teamViewHelpers";
 
-function Invitations({ disabled }: { disabled: boolean }) {
+function Invitations({ disabled, roster }: { disabled: boolean; roster: TeamMembersView | null }) {
   const [invites, setInvites] = useState<readonly TeamInviteRecord[]>([]);
   const [latest, setLatest] = useState<TeamInviteCreated | null>(null);
   const [error, setError] = useState("");
@@ -31,18 +31,21 @@ function Invitations({ disabled }: { disabled: boolean }) {
   const [ttl, setTtl] = useState(168);
   const [refresh, setRefresh] = useState(0);
   const { pending, run } = useTeamAction();
+  const invitesEpoch = useRef(0);
   useEffect(() => {
     const controller = new AbortController();
+    const epoch = ++invitesEpoch.current;
     setError("");
     void fetchTeamHostInvites(controller.signal)
       .then(({ invites }) => {
-        if (!controller.signal.aborted) setInvites(invites);
+        if (!controller.signal.aborted && epoch === invitesEpoch.current) setInvites(invites);
       })
       .catch((cause) => {
-        if (!controller.signal.aborted) setError(getTeamErrorMessage(cause, "无法读取邀请。"));
+        if (!controller.signal.aborted && epoch === invitesEpoch.current)
+          setError(getTeamErrorMessage(cause, "无法读取邀请。"));
       });
     return () => controller.abort();
-  }, [refresh]);
+  }, [refresh, roster]);
   return (
     <section className="space-y-3">
       <h3 className="text-sm font-semibold">邀请成员</h3>
@@ -55,6 +58,7 @@ function Invitations({ disabled }: { disabled: boolean }) {
               ...(note.trim() ? { name: note.trim() } : {}),
               ttlHours: ttl,
             });
+            invitesEpoch.current++;
             setLatest(created);
             setNote("");
             setRefresh((n) => n + 1);
@@ -111,6 +115,7 @@ function Invitations({ disabled }: { disabled: boolean }) {
               label="撤销"
               onConfirm={async () => {
                 await revokeTeamHostInvite(invite.id);
+                invitesEpoch.current++;
                 setInvites((current) => current.filter((item) => item.id !== invite.id));
                 setLatest((active) => (active?.id === invite.id ? null : active));
                 toastManager.add({ type: "success", title: "已撤销邀请链接" });
@@ -159,7 +164,7 @@ export function TeamMembers({
   const revoked = people.filter((person) => person.status === "revoked");
   return (
     <div className="space-y-6 text-xs">
-      {host && <Invitations disabled={!connected} />}
+      {host && <Invitations disabled={!connected} roster={roster} />}
       <section className="space-y-3">
         <h3 className="text-sm font-semibold">
           团队成员{" "}

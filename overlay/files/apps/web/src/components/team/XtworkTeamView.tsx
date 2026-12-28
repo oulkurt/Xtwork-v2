@@ -1,9 +1,9 @@
 import {
   DEFAULT_TEAM_POLICY,
   TEAM_ORGANIZER_ID,
-  type TeamDraft,
   type TeamMembersView,
   type TeamMessage,
+  type TeamPolicy,
   type TeamStatusResponse,
   type TeamWireEvent,
 } from "@t3tools/shared/xtworkTeam";
@@ -18,7 +18,16 @@ import {
   RefreshCwIcon,
   UsersIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type RefObject,
+  type SetStateAction,
+} from "react";
 import { cn } from "~/lib/utils";
 import { isElectron } from "../../env";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
@@ -26,14 +35,13 @@ import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import { useDelayedBusy } from "../xtwork/useDelayedBusy";
 import {
-  clearTeamDraft,
+  disableTeamHost,
   dispatchTeamStatusChanged,
   fetchTeamMembers,
   fetchTeamPolicy,
   fetchTeamStatus,
   getTeamErrorMessage,
   leaveTeam,
-  saveTeamDraft,
   stopTeamChannelGeneration,
   subscribeTeamEvents,
   unarchiveTeamChannel,
@@ -44,16 +52,19 @@ import { ArmedButton, TeamStatusBadge, useTeamAction } from "./TeamControls";
 import type { TeamReply } from "./TeamMessageRow";
 import { TeamOnboardingView } from "./TeamOnboardingView";
 import { TeamSideDrawer, type TeamDrawerMode } from "./TeamSideDrawer";
+import { useTeamThreads } from "./TeamThreadPicker";
 import { TeamTimeline } from "./TeamTimeline";
 import {
   computeChannelUnreadCount,
   deriveTeamConnectionSummary,
   getStreamingDeltasForChannel,
+  isTeamClientRevoked,
   loadTeamNicknames,
   saveTeamNicknames,
   teamStorageKey,
 } from "./teamViewHelpers";
 import { useTeamChannels } from "./useTeamChannels";
+import { useTeamDrafts } from "./useTeamDrafts";
 import { useTeamOutbox } from "./useTeamOutbox";
 import "./teamStyles.css";
 
@@ -92,6 +103,7 @@ function TeamLoadingSkeleton() {
 
 export function XtworkTeamView({ initialChannelId, initialInviteLink }: XtworkTeamViewProps) {
   const [status, setStatus] = useState<TeamStatusResponse | null>(null);
+  const statusEpochRef = useRef(0);
   const [loadError, setLoadError] = useState("");
   const [attempt, setAttempt] = useState(0);
   const [rejoining, setRejoining] = useState(false);
@@ -100,17 +112,23 @@ export function XtworkTeamView({ initialChannelId, initialInviteLink }: XtworkTe
   const skeleton = useDelayedBusy(loading && !status);
 
   function updateStatus(next: TeamStatusResponse) {
-    setStatus(next);
-    dispatchTeamStatusChanged(next);
+    statusEpochRef.current++;
+    const safe =
+      isTeamClientRevoked(next.client) || next.mode === "none"
+        ? { ...next, policy: null, draft: null }
+        : next;
+    setStatus(safe);
+    dispatchTeamStatusChanged(safe);
   }
   useEffect(() => {
     const controller = new AbortController();
+    const epoch = ++statusEpochRef.current;
     void fetchTeamStatus(controller.signal)
       .then((next) => {
-        if (!controller.signal.aborted) updateStatus(next);
+        if (!controller.signal.aborted && statusEpochRef.current === epoch) updateStatus(next);
       })
       .catch((error) => {
-        if (!controller.signal.aborted)
+        if (!controller.signal.aborted && statusEpochRef.current === epoch)
           setLoadError(getTeamErrorMessage(error, "无法读取团队状态。"));
       });
     return () => controller.abort();
@@ -145,19 +163,30 @@ export function XtworkTeamView({ initialChannelId, initialInviteLink }: XtworkTe
         key={initialInviteLink}
         initialInviteLink={initialInviteLink}
         joinInitially={rejoining}
-        onStatus={(next) => {
+        onConnect={async (connect) => {
+          const epoch = ++statusEpochRef.current;
+          const next = await connect();
+          if (epoch !== statusEpochRef.current) return;
           setRejoining(false);
           setShowInvites(next.mode === "host");
           updateStatus(next);
         }}
-        onCancel={rejoining ? () => setRejoining(false) : undefined}
+        onCancel={
+          rejoining
+            ? () => {
+                statusEpochRef.current++;
+                setRejoining(false);
+              }
+            : undefined
+        }
       />
     );
   }
   const teamKey = teamStorageKey(status);
   return (
     <TeamWorkspace
-      key={teamKey}
+      key={`${teamKey}:${isTeamClientRevoked(status.client)}`}
+      statusEpochRef={statusEpochRef}
       teamKey={teamKey}
       status={status}
       initialChannelId={initialChannelId}
@@ -168,11 +197,8 @@ export function XtworkTeamView({ initialChannelId, initialInviteLink }: XtworkTe
   );
 }
 
-function draftId(draft: TeamDraft | null) {
-  return draft ? `${draft.channelId}:${draft.createdAt}` : null;
-}
-
 function TeamWorkspace({
+  statusEpochRef,
   teamKey,
   status,
   initialChannelId,
@@ -180,6 +206,7 @@ function TeamWorkspace({
   onRejoin,
   onStatus,
 }: {
+  statusEpochRef: RefObject<number>;
   teamKey: string;
   status: TeamStatusResponse;
   initialChannelId: string | undefined;
@@ -192,6 +219,8 @@ function TeamWorkspace({
   const teamName = host?.teamName || client?.teamName || "团队";
   const name = host?.hostName || client?.name || (host ? "托管者" : "成员");
   const selfId = host ? TEAM_ORGANIZER_ID : (client?.memberId ?? null);
+  const membersEpoch = useRef(0);
+  const policyEpoch = useRef(0);
   const [members, setMembers] = useState<TeamMembersView | null>(null);
   const [policy, setPolicy] = useState(status.policy ?? DEFAULT_TEAM_POLICY);
   const [aliases, setAliases] = useState(() => loadTeamNicknames(teamKey));
@@ -199,13 +228,10 @@ function TeamWorkspace({
   const [connected, setConnected] = useState(false);
   const [selected, setSelected] = useState(initialChannelId ?? status.draft?.channelId);
   const [jump, setJump] = useState<TeamMessage | null>(null);
-  const [drawer, setDrawer] = useState<TeamDrawerMode | null>(showInvites ? "members" : null);
+  const [drawer, setDrawer] = useState<TeamDrawerMode | null>(
+    showInvites && host ? "members" : null,
+  );
   const [narrow, setNarrow] = useState(false);
-  const [draft, setDraft] = useState(status.draft);
-  const [liveDraftId, setLiveDraftId] = useState<string | null>(null);
-  const draftRef = useRef(status.draft);
-  const undoing = useRef<TeamDraft | null>(null);
-  const previousDraftId = useRef(draftId(status.draft));
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLElement | null>(null);
   const reply = useRef<TeamReply>(null);
@@ -217,6 +243,8 @@ function TeamWorkspace({
     data.channels.find((item) => item.id === selected) ??
     data.channels.find((item) => !item.archivedAt) ??
     data.channels[0];
+  const drafts = useTeamDrafts(active?.id, status.draft);
+  const threads = useTeamThreads(data.channels);
   const history = active ? data.histories[active.id] : undefined;
   const deltas = active ? getStreamingDeltasForChannel(data.deltas, active.id) : [];
   const overlay = Boolean(drawer && narrow);
@@ -230,7 +258,6 @@ function TeamWorkspace({
   function select(id: string, message?: TeamMessage) {
     setSelected(id);
     setJump(message ?? null);
-    setLiveDraftId(null);
   }
   useEffect(() => {
     if (active && active.id !== selected) setSelected(active.id);
@@ -239,43 +266,11 @@ function TeamWorkspace({
     if (initialChannelId) select(initialChannelId);
   }, [initialChannelId]);
 
-  function receiveDraft(next: TeamDraft | null, live: boolean) {
-    const id = draftId(next);
-    if (id === draftId(draftRef.current)) return;
-    const undo = undoing.current;
-    const restored = next && undo && next.channelId === undo.channelId && next.text === undo.text;
-    const reveal = live && next && id !== previousDraftId.current && !restored;
-    draftRef.current = next;
-    if (next) previousDraftId.current = id;
-    setDraft(next);
-    if (next && (reveal || restored)) select(next.channelId);
-    setLiveDraftId(reveal ? id : null);
-  }
-
-  async function clearDraft(snapshot: TeamDraft) {
-    if (draftId(draftRef.current) !== draftId(snapshot)) return;
-    await clearTeamDraft(snapshot.channelId);
-    if (draftId(draftRef.current) === draftId(snapshot)) receiveDraft(null, false);
-  }
-
-  async function restoreDraft(snapshot: TeamDraft) {
-    undoing.current = snapshot;
-    try {
-      const saved = await saveTeamDraft({
-        channelId: snapshot.channelId,
-        text: snapshot.text,
-        ...(snapshot.replyToId ? { replyToId: snapshot.replyToId } : {}),
-      });
-      receiveDraft(saved.draft, false);
-    } finally {
-      undoing.current = null;
-    }
-  }
-
-  const outbox = useTeamOutbox(active?.id, (message, snapshot) => {
-    data.addMessage(message, false);
+  const outbox = useTeamOutbox(active, selfId, (message, snapshot) => {
+    if (!root.current) return;
+    data.addMessage(message);
     if (snapshot)
-      void clearDraft(snapshot).catch((error) => {
+      void drafts.clear(snapshot).catch((error) => {
         toastManager.add({
           type: "error",
           title: getTeamErrorMessage(error, "消息已发送，未能清除草稿。"),
@@ -283,12 +278,41 @@ function TeamWorkspace({
       });
   });
 
+  function updateMembers(next: SetStateAction<TeamMembersView | null>) {
+    membersEpoch.current++;
+    setMembers(next);
+  }
+
+  function updatePolicy(next: TeamPolicy) {
+    policyEpoch.current++;
+    setPolicy(next);
+  }
+
   function syncStatus(next: TeamStatusResponse) {
-    if (next.policy) setPolicy(next.policy);
-    receiveDraft(next.draft, false);
+    if (!root.current) return;
+    if (next.policy) updatePolicy(next.policy);
+    drafts.receive(next.draft, false);
     if (next.client?.state === "connected" && client?.state !== "connected")
       setRefresh((n) => n + 1);
     onStatus(next);
+  }
+
+  async function refreshStatus() {
+    const epoch = ++statusEpochRef.current;
+    try {
+      const next = await fetchTeamStatus();
+      if (!root.current || epoch !== statusEpochRef.current) return;
+      syncStatus(next);
+      setRefresh((n) => n + 1);
+    } catch (cause) {
+      if (root.current && epoch === statusEpochRef.current) throw cause;
+    }
+  }
+
+  async function exitTeam() {
+    statusEpochRef.current++;
+    const next = await (host ? disableTeamHost() : leaveTeam());
+    if (root.current) onStatus(next);
   }
 
   const receive = useEffectEvent((event: TeamWireEvent) => {
@@ -302,13 +326,16 @@ function TeamWorkspace({
         setConnected(true);
         break;
       case "team_members_changed":
-        setMembers(event.data);
+        updateMembers(event.data);
         break;
       case "team_policy_changed":
-        setPolicy(event.data);
+        updatePolicy(event.data);
         break;
       case "team_draft":
-        receiveDraft(event.data, true);
+        drafts.receive(event.data, true);
+        break;
+      case "team_message_added":
+        if (!outbox.reconcile(event.data)) data.addMessage(event.data);
         break;
       default:
         data.accept(event);
@@ -325,13 +352,18 @@ function TeamWorkspace({
         if (next) established = true;
       },
     });
-    return () => subscription.close();
-  }, []);
+    return () => {
+      statusEpochRef.current++;
+      subscription.close();
+    };
+  }, [statusEpochRef]);
 
   useEffect(() => {
     if (summary.revoked) return;
     const controller = new AbortController();
     const { signal } = controller;
+    const membersRequest = ++membersEpoch.current;
+    const policyRequest = ++policyEpoch.current;
     const failed = (cause: unknown) => {
       if (!signal.aborted && !summary.readOnly)
         toastManager.add({
@@ -341,15 +373,19 @@ function TeamWorkspace({
     };
     void fetchTeamMembers(signal)
       .then((result) => {
-        if (!signal.aborted) setMembers(result);
+        if (!signal.aborted && membersRequest === membersEpoch.current) setMembers(result);
       })
-      .catch(failed);
+      .catch((cause) => {
+        if (membersRequest === membersEpoch.current) failed(cause);
+      });
     if (!status.policy)
       void fetchTeamPolicy(signal)
         .then((result) => {
-          if (!signal.aborted) setPolicy(result.policy);
+          if (!signal.aborted && policyRequest === policyEpoch.current) setPolicy(result.policy);
         })
-        .catch(failed);
+        .catch((cause) => {
+          if (policyRequest === policyEpoch.current) failed(cause);
+        });
     return () => controller.abort();
   }, [refresh, summary.revoked, summary.readOnly]);
 
@@ -379,8 +415,8 @@ function TeamWorkspace({
     stop: () =>
       void stopping.run(async () => {
         if (!active || readOnly) return;
-        const { stopped } = await stopTeamChannelGeneration(active.id);
-        if (stopped) data.generating(active.id, false);
+        await stopTeamChannelGeneration(active.id);
+        data.generating(active.id, false);
       }),
   };
 
@@ -422,12 +458,7 @@ function TeamWorkspace({
               aria-label="刷新团队状态"
               disabled={refreshing.pending}
               aria-busy={refreshing.pending}
-              onClick={() =>
-                void refreshing.run(async () => {
-                  syncStatus(await fetchTeamStatus());
-                  setRefresh((n) => n + 1);
-                })
-              }
+              onClick={() => void refreshing.run(refreshStatus)}
             >
               <RefreshCwIcon
                 className={cn("size-3.5", refreshing.pending && "motion-safe:animate-spin")}
@@ -436,6 +467,7 @@ function TeamWorkspace({
             <Button
               size="icon-sm"
               variant={drawer === "private" ? "secondary" : "ghost"}
+              disabled={summary.revoked}
               aria-label="私密侧栏"
               title="私密侧栏 · 仅自己可见"
               aria-expanded={drawer === "private"}
@@ -447,6 +479,7 @@ function TeamWorkspace({
               className="shrink-0 whitespace-nowrap"
               size="sm"
               variant={isInfoOpen ? "secondary" : "outline"}
+              disabled={summary.revoked}
               aria-expanded={isInfoOpen}
               onClick={(event) => toggleDrawer("members", event.currentTarget)}
             >
@@ -470,18 +503,21 @@ function TeamWorkspace({
           className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden @[720px]:flex-row"
           inert={overlay}
         >
-          <TeamChannelRail
-            channels={data.channels}
-            active={active}
-            marks={data.marks}
-            host={Boolean(host)}
-            name={name}
-            avatar={host?.hostAvatar ?? client?.avatar ?? null}
-            onSelect={select}
-            onChannel={data.upsert}
-            onUnshare={data.remove}
-            onProfile={(button) => toggleDrawer("settings", button)}
-          />
+          {!summary.revoked && (
+            <TeamChannelRail
+              threads={threads}
+              channels={data.channels}
+              active={active}
+              marks={data.marks}
+              host={Boolean(host)}
+              name={name}
+              avatar={host?.hostAvatar ?? client?.avatar ?? null}
+              onSelect={select}
+              onChannel={data.upsert}
+              onUnshare={data.remove}
+              onProfile={(button) => toggleDrawer("settings", button)}
+            />
+          )}
           <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
             {active && (
               <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border/60 px-3 @[720px]:h-12 @[720px]:px-6">
@@ -505,7 +541,7 @@ function TeamWorkspace({
                 <Button variant="outline" size="xs" onClick={onRejoin}>
                   重新加入
                 </Button>
-                <ArmedButton label="退出团队" onConfirm={async () => onStatus(await leaveTeam())} />
+                <ArmedButton label="退出团队" onConfirm={exitTeam} />
               </div>
             ) : host?.hostError ? (
               <div
@@ -535,6 +571,7 @@ function TeamWorkspace({
                   key={active.id}
                   teamKey={teamKey}
                   channel={active}
+                  obscured={overlay}
                   unread={computeChannelUnreadCount(active, data.marks[active.id])}
                   history={history}
                   deltas={deltas}
@@ -545,7 +582,7 @@ function TeamWorkspace({
                   generation={generation}
                   onReply={onReply}
                   onRead={() => data.read(active)}
-                  onPage={(page) => data.page(active.id, page)}
+                  onPage={(page, beforeSeq) => data.page(active.id, page, beforeSeq)}
                   refresh={refresh}
                   jump={jump}
                   onJumped={() => setJump(null)}
@@ -565,10 +602,10 @@ function TeamWorkspace({
                   onRestore={async () =>
                     data.upsert((await unarchiveTeamChannel(active.id)).channel)
                   }
-                  draft={draft?.channelId === active.id ? draft : null}
-                  liveDraftId={liveDraftId}
-                  clearDraft={clearDraft}
-                  restoreDraft={restoreDraft}
+                  draft={drafts.draft}
+                  liveDraftId={drafts.liveDraftId}
+                  clearDraft={drafts.clear}
+                  restoreDraft={drafts.restore}
                 />
               </>
             ) : (
@@ -594,8 +631,10 @@ function TeamWorkspace({
             channels={data.channels}
             aliases={aliases}
             selfId={selfId}
+            threads={threads}
+            onExit={exitTeam}
             onStatus={syncStatus}
-            onPolicy={setPolicy}
+            onPolicy={updatePolicy}
             onAlias={(id, alias) => {
               const next = { ...aliases };
               if (alias) next[id] = alias;
@@ -608,7 +647,7 @@ function TeamWorkspace({
                 });
             }}
             onRevoke={(id) =>
-              setMembers(
+              updateMembers(
                 (current) =>
                   current && {
                     ...current,

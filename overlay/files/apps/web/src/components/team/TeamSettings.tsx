@@ -6,8 +6,6 @@ import { Input } from "../ui/input";
 import { Switch } from "../ui/switch";
 import { toastManager } from "../ui/toast";
 import {
-  disableTeamHost,
-  leaveTeam,
   updateTeamHostRelay,
   updateTeamPolicy,
   updateTeamProfile,
@@ -293,11 +291,13 @@ export function TeamSettings({
   status,
   policy,
   onStatus,
+  onExit,
   onPolicy,
 }: {
   status: TeamStatusResponse;
   policy: TeamPolicy;
   onStatus: StatusChange;
+  onExit: () => Promise<void>;
   onPolicy: (policy: TeamPolicy) => void;
 }) {
   const { host, client } = status;
@@ -333,10 +333,7 @@ export function TeamSettings({
         disabled={!host && connection.readOnly}
       />
       <div className="border-t pt-3">
-        <ArmedButton
-          label={host ? "停止托管" : "退出团队"}
-          onConfirm={async () => onStatus(await (host ? disableTeamHost() : leaveTeam()))}
-        />
+        <ArmedButton label={host ? "停止托管" : "退出团队"} onConfirm={onExit} />
       </div>
     </div>
   );

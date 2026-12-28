@@ -380,7 +380,7 @@ test("formatting, topics, initials, avatar, unread count, and submit notice help
   assert.equal(describeTeamSubmitNotice(queuedResult), null);
 });
 
-test("older pages prepend without duplicating overlaps or moving the cursor on refresh", () => {
+test("older pages prepend without duplicate overlaps and refresh uses the new server cursor", () => {
   const page = (oldestSeq: number, newestSeq: number, hasMore: boolean) => ({
     oldestSeq,
     newestSeq,
@@ -388,14 +388,20 @@ test("older pages prepend without duplicating overlaps or moving the cursor on r
     messages: [oldestSeq, newestSeq].map((seq) => makeMessage({ seq, id: String(seq) })),
   });
   const latest = mergeTeamPage(undefined, page(150, 200, true));
-  const older = mergeTeamPage(latest, page(1, 150, false));
+  const older = mergeTeamPage(latest, page(1, 150, false), 150);
+  assert.deepEqual(
+    older.messages.map((message) => message.seq),
+    [1, 150, 200],
+  );
+  assert.equal(older.oldestSeq, 1);
+  assert.equal(older.hasMore, false);
   const refreshed = mergeTeamPage(older, page(200, 300, true));
   assert.deepEqual(
     refreshed.messages.map((message) => message.seq),
-    [1, 150, 200, 300],
+    [200, 300],
   );
-  assert.equal(refreshed.oldestSeq, 1);
-  assert.equal(refreshed.hasMore, false);
+  assert.equal(refreshed.oldestSeq, 200);
+  assert.equal(refreshed.hasMore, true);
   const afterLongDisconnect = mergeTeamPage(refreshed, page(800, 999, true));
   assert.equal(afterLongDisconnect.hasMore, true);
   assert.equal(afterLongDisconnect.oldestSeq, 800);
@@ -403,6 +409,40 @@ test("older pages prepend without duplicating overlaps or moving the cursor on r
     afterLongDisconnect.messages.map((item) => item.seq),
     [800, 999],
   );
+});
+
+test("latest pages reset the backward cursor even when live updates overlap a missed message", () => {
+  const message = (seq: number) => makeMessage({ seq, id: String(seq) });
+  const latest = {
+    messages: Array.from({ length: 100 }, (_, index) => message(index + 3)),
+    hasMore: true,
+    oldestSeq: 3,
+    newestSeq: 102,
+  };
+  const cached = {
+    messages: [message(1), ...latest.messages, message(104)],
+    hasMore: false,
+    oldestSeq: 1,
+    offlineCached: true,
+  };
+  const refreshed = mergeTeamPage(cached, latest);
+  assert.equal(refreshed.hasMore, true);
+  assert.equal(refreshed.oldestSeq, 3);
+  assert.equal(refreshed.offlineCached, false);
+  assert.deepEqual(refreshed.messages, [...latest.messages, message(104)]);
+  const older = mergeTeamPage(
+    refreshed,
+    {
+      messages: [message(1), message(2), message(3)],
+      oldestSeq: 1,
+      newestSeq: 3,
+      hasMore: false,
+    },
+    3,
+  );
+  assert.equal(older.oldestSeq, 1);
+  assert.equal(older.hasMore, false);
+  assert.deepEqual(older.messages, [message(1), message(2), ...refreshed.messages]);
 });
 
 test("message counts advance once for a new channel event regardless of global sequence gaps", () => {
@@ -500,6 +540,15 @@ test("local marks, scroll, aliases and notes are scoped and tolerate inaccessibl
   saveTeamNicknames("one", { x: "陈" });
   assert.equal(resolveTeammateDisplayName("x", "Chen", loadTeamNicknames("one")), "陈");
   assert.equal(resolveTeammateDisplayName("x", "Chen", loadTeamNicknames("two")), "Chen");
+  const unsafe = ["__proto__", "constructor", "prototype"];
+  saveTeamReadMarks("one", Object.fromEntries(unsafe.map((key) => [key, marks.a])));
+  const parsed = loadTeamReadMarks("one");
+  assert.deepEqual(parsed, {});
+  assert.equal(Object.getPrototypeOf(parsed), Object.prototype);
+  saveTeamNicknames("one", Object.fromEntries(unsafe.map((key) => [key, "错误备注"])));
+  const names = loadTeamNicknames("one");
+  assert.deepEqual(names, {});
+  for (const key of unsafe) assert.equal(resolveTeammateDisplayName(key, "原名", names), "原名");
   saveTeamNotes("one", "自用");
   assert.equal(loadTeamNotes("one"), "自用");
   assert.equal(loadTeamNotes("two"), "");

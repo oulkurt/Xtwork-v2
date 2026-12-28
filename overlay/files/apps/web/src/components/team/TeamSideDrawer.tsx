@@ -14,7 +14,7 @@ import { handleRovingKeyDown } from "../xtwork/useRovingTabIndex";
 import { fetchTeamAuditEntries, getTeamErrorMessage } from "./teamApiClient";
 import { TeamMembers } from "./TeamMembers";
 import { TeamSettings } from "./TeamSettings";
-import { TeamThreadPicker } from "./TeamThreadPicker";
+import { TeamThreadPicker, type TeamThreads } from "./TeamThreadPicker";
 import {
   formatTeamMessageTimeTooltip,
   loadTeamNotes,
@@ -120,10 +120,12 @@ function AuditLog({
 function PrivatePane({
   teamKey,
   host,
+  threads,
   onShare,
 }: {
   teamKey: string;
   host: boolean;
+  threads: TeamThreads;
   onShare: (channel: TeamChannel) => void;
 }) {
   const [text, setText] = useState(() => loadTeamNotes(teamKey));
@@ -157,7 +159,7 @@ function PrivatePane({
       {host && (
         <section className="space-y-3">
           <h3 className="text-sm font-semibold">本地对话</h3>
-          <TeamThreadPicker onShare={onShare} />
+          <TeamThreadPicker source={threads} onShare={onShare} />
         </section>
       )}
     </div>
@@ -177,9 +179,11 @@ export function TeamSideDrawer({
   aliases,
   selfId,
   onStatus,
+  onExit,
   onPolicy,
   onAlias,
   onRevoke,
+  threads,
   onShare,
   onClose,
 }: {
@@ -193,9 +197,11 @@ export function TeamSideDrawer({
   aliases: TeamNicknames;
   selfId: string | null;
   onStatus: (status: TeamStatusResponse) => void;
+  onExit: () => Promise<void>;
   onPolicy: (policy: TeamPolicy) => void;
   onAlias: (id: string, alias: string) => void;
   onRevoke: (id: string) => void;
+  threads: TeamThreads;
   onShare: (channel: TeamChannel) => void;
   onClose: () => void;
 }) {
@@ -292,7 +298,7 @@ export function TeamSideDrawer({
           aria-labelledby={privateMode ? undefined : `team-tab-${tab}`}
         >
           {privateMode ? (
-            <PrivatePane teamKey={teamKey} host={host} onShare={onShare} />
+            <PrivatePane teamKey={teamKey} host={host} threads={threads} onShare={onShare} />
           ) : (
             <>
               <div hidden={tab !== 0}>
@@ -311,6 +317,7 @@ export function TeamSideDrawer({
                   status={status}
                   policy={policy}
                   onStatus={onStatus}
+                  onExit={onExit}
                   onPolicy={onPolicy}
                 />
               </div>

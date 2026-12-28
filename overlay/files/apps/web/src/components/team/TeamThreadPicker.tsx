@@ -1,18 +1,19 @@
 import type { TeamChannel, TeamShareableThread } from "@t3tools/shared/xtworkTeam";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { fetchShareableThreads, getTeamErrorMessage, shareTeamThread } from "./teamApiClient";
 import { useTeamAction } from "./TeamControls";
 
-export function TeamThreadPicker({ onShare }: { onShare: (channel: TeamChannel) => void }) {
+export function useTeamThreads(channels: readonly TeamChannel[]) {
   const [threads, setThreads] = useState<readonly TeamShareableThread[] | null>(null);
   const [error, setError] = useState("");
-  const [filter, setFilter] = useState("");
-  const [refresh, setRefresh] = useState(0);
   const { run, pending } = useTeamAction();
-  useEffect(() => {
+  const request = useRef<AbortController | null>(null);
+  const load = useCallback(() => {
+    if (request.current) return;
     const controller = new AbortController();
+    request.current = controller;
     setError("");
     void fetchShareableThreads(controller.signal)
       .then(({ threads }) => {
@@ -20,15 +21,43 @@ export function TeamThreadPicker({ onShare }: { onShare: (channel: TeamChannel) 
       })
       .catch((cause) => {
         if (!controller.signal.aborted) setError(getTeamErrorMessage(cause, "无法读取本地对话。"));
+      })
+      .finally(() => {
+        if (request.current === controller) request.current = null;
       });
-    return () => controller.abort();
-  }, [refresh]);
-  const matches = threads?.filter(
+  }, []);
+  useEffect(
+    () => () => {
+      request.current?.abort();
+      request.current = null;
+    },
+    [],
+  );
+  const available = threads?.filter(
     (thread) =>
-      !thread.alreadyShared &&
-      [thread.title, thread.projectTitle].some((value) =>
-        value?.toLowerCase().includes(filter.trim().toLowerCase()),
+      !channels.some(
+        (channel) => channel.kind === "thread" && channel.linkedThreadId === thread.id,
       ),
+  );
+  return { available, load, error, run, pending };
+}
+
+export type TeamThreads = ReturnType<typeof useTeamThreads>;
+
+export function TeamThreadPicker({
+  source,
+  onShare,
+}: {
+  source: TeamThreads;
+  onShare: (channel: TeamChannel) => void;
+}) {
+  const { available, load, error, run, pending } = source;
+  const [filter, setFilter] = useState("");
+  useEffect(load, [load]);
+  const matches = available?.filter((thread) =>
+    [thread.title, thread.projectTitle].some((value) =>
+      value?.toLowerCase().includes(filter.trim().toLowerCase()),
+    ),
   );
   return (
     <div className="space-y-2 text-xs">
@@ -44,7 +73,7 @@ export function TeamThreadPicker({ onShare }: { onShare: (channel: TeamChannel) 
       {error ? (
         <p role="alert" className="text-destructive">
           {error}
-          <Button variant="ghost" size="xs" onClick={() => setRefresh((n) => n + 1)}>
+          <Button variant="ghost" size="xs" onClick={load}>
             重试
           </Button>
         </p>

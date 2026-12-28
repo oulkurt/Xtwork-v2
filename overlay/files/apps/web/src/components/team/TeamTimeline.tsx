@@ -39,6 +39,7 @@ export function TeamTimeline({
   teamKey,
   channel,
   unread,
+  obscured,
   history,
   deltas,
   outbox,
@@ -55,6 +56,7 @@ export function TeamTimeline({
 }: {
   teamKey: string;
   unread: number;
+  obscured: boolean;
   channel: TeamChannel;
   history: TeamHistory | undefined;
   deltas: readonly TeamStreamingDelta[];
@@ -64,7 +66,7 @@ export function TeamTimeline({
   readOnly: boolean;
   onReply: TeamReply;
   generation: GenerationControl;
-  onPage: (page: TeamMessagesResponse & { offlineCached?: boolean }) => void;
+  onPage: (page: TeamMessagesResponse & { offlineCached?: boolean }, beforeSeq?: number) => void;
   jump: TeamMessage | null;
   onJumped: () => void;
   refresh: number;
@@ -95,7 +97,7 @@ export function TeamTimeline({
         const node = messageListRef.current?.querySelector<HTMLElement>("[data-team-message-id]");
         if (node) anchor.current = { node, top: node.getBoundingClientRect().top };
       }
-      onPage(page);
+      onPage(page, beforeSeq);
     } catch (cause) {
       if (!signal.aborted) {
         setError(getTeamErrorMessage(cause, "无法加载消息，请重试。"));
@@ -136,8 +138,14 @@ export function TeamTimeline({
 
   const read = useEffectEvent(onRead);
   useEffect(() => {
-    if (pinned && history && !loading && !jump) read();
-  }, [pinned, loading, history, channel.lastMessageSeq, channel.messageCount, jump]);
+    if (!pinned || !history || loading || jump || obscured) return;
+    function readWhenVisible() {
+      if (!document.hidden) read();
+    }
+    readWhenVisible();
+    document.addEventListener("visibilitychange", readWhenVisible);
+    return () => document.removeEventListener("visibilitychange", readWhenVisible);
+  }, [pinned, loading, history, channel.lastMessageSeq, channel.messageCount, jump, obscured]);
 
   useLayoutEffect(() => {
     const list = messageListRef.current;

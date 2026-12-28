@@ -650,21 +650,17 @@ export interface TeamHistory {
 export function mergeTeamPage(
   history: TeamHistory | undefined,
   page: TeamMessagesResponse & { readonly offlineCached?: boolean },
+  beforeSeq?: number,
 ): TeamHistory {
-  const older =
-    history?.oldestSeq != null && page.oldestSeq != null && history.oldestSeq < page.oldestSeq;
-  const gap =
-    older && page.hasMore && !history.messages.some((message) => message.seq === page.oldestSeq);
-  const keepOldest = older && !gap;
+  const cached = history?.messages ?? [];
+  const retained =
+    beforeSeq === undefined
+      ? cached.filter((message) => message.seq > (page.newestSeq ?? 0))
+      : cached;
   return {
-    messages: mergeTeamMessages(
-      gap
-        ? history.messages.filter((item) => item.seq > page.oldestSeq!)
-        : (history?.messages ?? []),
-      page.messages,
-    ),
-    oldestSeq: keepOldest ? history.oldestSeq : page.oldestSeq,
-    hasMore: keepOldest ? history.hasMore : page.hasMore,
+    messages: mergeTeamMessages(retained, page.messages),
+    oldestSeq: page.oldestSeq,
+    hasMore: page.hasMore,
     offlineCached: Boolean(page.offlineCached),
   };
 }
@@ -719,7 +715,7 @@ export interface TeamMention {
 export type TeamNicknames = Readonly<Record<string, string>>;
 
 export function resolveTeammateDisplayName(memberId: string, name: string, aliases: TeamNicknames) {
-  return aliases[memberId] || name;
+  return Object.hasOwn(aliases, memberId) ? aliases[memberId]! : name;
 }
 
 export function teamMentionCandidates(
@@ -799,6 +795,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isLocalId(key: string) {
+  return key !== "__proto__" && key !== "constructor" && key !== "prototype";
+}
+
 function isCount(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
@@ -810,7 +810,12 @@ export function loadTeamReadMarks(team: string): TeamReadMarks {
   const marks: Record<string, TeamReadMark> = {};
   if (isRecord(raw)) {
     for (const [key, value] of Object.entries(raw)) {
-      if (isRecord(value) && isCount(value.lastReadSeq) && isCount(value.messageCount)) {
+      if (
+        isLocalId(key) &&
+        isRecord(value) &&
+        isCount(value.lastReadSeq) &&
+        isCount(value.messageCount)
+      ) {
         marks[key] = { lastReadSeq: value.lastReadSeq, messageCount: value.messageCount };
       }
     }
@@ -827,7 +832,7 @@ export function loadTeamNicknames(team: string): TeamNicknames {
   const names: Record<string, string> = {};
   if (isRecord(raw)) {
     for (const [id, value] of Object.entries(raw)) {
-      if (typeof value === "string" && value.trim()) names[id] = value.trim();
+      if (isLocalId(id) && typeof value === "string" && value.trim()) names[id] = value.trim();
     }
   }
   return names;

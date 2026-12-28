@@ -111,9 +111,10 @@ export function TeamComposer({
   const discard = useTeamAction();
   const restore = useTeamAction();
   const undoToast = useRef<string | null>(null);
-  const targetId = reply?.id ?? draft?.replyToId;
+  const targetId = reply?.id;
   const target = targetId ? messages.find((message) => message.id === targetId) : null;
-  const ask = !silent && (reply ? (reply.ask ?? target?.role === "assistant") : askTeamAi);
+  const defaultAsk = target ? target.role === "assistant" : askTeamAi;
+  const ask = !silent && (reply?.ask ?? defaultAsk);
   const activeDraft = draft && draft.createdAt === editor.appliedDraft ? draft : null;
 
   function update(changes: Partial<Editor>) {

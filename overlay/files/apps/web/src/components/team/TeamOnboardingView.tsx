@@ -28,13 +28,13 @@ type OnboardingTab = "host" | "join";
 export function TeamOnboardingView({
   initialInviteLink,
   joinInitially,
-  onStatus,
+  onConnect,
   onCancel,
 }: {
   initialInviteLink: string | undefined;
   joinInitially: boolean;
   onCancel: (() => void) | undefined;
-  onStatus: (status: TeamStatusResponse) => void;
+  onConnect: (connect: () => Promise<TeamStatusResponse>) => Promise<void>;
 }) {
   const [bannerNotice, setBannerNotice] = useState<string | null>(null);
 
@@ -81,16 +81,17 @@ export function TeamOnboardingView({
     setEnablingHost(true);
     setBannerNotice(null);
     try {
-      const nextStatus = await enableTeamHost({
-        port: validPort,
-        hostName,
-        ...(teamNameInput.trim() ? { teamName: teamNameInput.trim() } : {}),
-        ...(hostEmailInput.trim() ? { email: hostEmailInput.trim() } : {}),
-        relayEnabled: hostRelayEnabled,
-        ...(hostRelayUrlInput.trim() ? { relayUrl: hostRelayUrlInput.trim() } : {}),
-        ...(hostRelayTokenInput.trim() ? { relayToken: hostRelayTokenInput.trim() } : {}),
-      });
-      onStatus(nextStatus);
+      await onConnect(() =>
+        enableTeamHost({
+          port: validPort,
+          hostName,
+          ...(teamNameInput.trim() ? { teamName: teamNameInput.trim() } : {}),
+          ...(hostEmailInput.trim() ? { email: hostEmailInput.trim() } : {}),
+          relayEnabled: hostRelayEnabled,
+          ...(hostRelayUrlInput.trim() ? { relayUrl: hostRelayUrlInput.trim() } : {}),
+          ...(hostRelayTokenInput.trim() ? { relayToken: hostRelayTokenInput.trim() } : {}),
+        }),
+      );
     } catch (error: unknown) {
       setBannerNotice(getTeamErrorMessage(error, "启动团队托管失败，请检查端口或中继配置。"));
     } finally {
@@ -112,12 +113,13 @@ export function TeamOnboardingView({
     setJoiningTeam(true);
     setBannerNotice(null);
     try {
-      const nextStatus = await joinTeam({
-        inviteLink,
-        name,
-        ...(joinEmailInput.trim() ? { email: joinEmailInput.trim() } : {}),
-      });
-      onStatus(nextStatus);
+      await onConnect(() =>
+        joinTeam({
+          inviteLink,
+          name,
+          ...(joinEmailInput.trim() ? { email: joinEmailInput.trim() } : {}),
+        }),
+      );
     } catch (error: unknown) {
       setBannerNotice(
         getTeamErrorMessage(error, "加入团队失败，请检查邀请链接是否有效或宿主是否在线。"),

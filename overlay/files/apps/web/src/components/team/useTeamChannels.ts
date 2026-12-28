@@ -9,6 +9,7 @@ import { fetchTeamChannels, getTeamErrorMessage } from "./teamApiClient";
 import {
   applyTeamMessageDelta,
   clearStreamingDeltasForChannel,
+  getStreamingDeltasForChannel,
   loadTeamReadMarks,
   mergeTeamPage,
   pruneStreamingDeltasForMessage,
@@ -26,6 +27,16 @@ interface ChannelsState {
   deltas: TeamStreamingDeltaMap;
 }
 
+function withGeneration(current: ChannelsState, id: string, active: boolean): ChannelsState {
+  return {
+    ...current,
+    channels: current.channels.map((item) =>
+      item.id === id ? { ...item, generating: active } : item,
+    ),
+    deltas: active ? current.deltas : clearStreamingDeltasForChannel(current.deltas, id),
+  };
+}
+
 function markFor(channel: TeamChannel): TeamReadMark {
   return { lastReadSeq: channel.lastMessageSeq, messageCount: channel.messageCount };
 }
@@ -35,19 +46,23 @@ export function useTeamChannels(teamKey: string, refresh: number, revoked: boole
   const [marks, setMarks] = useState(() => loadTeamReadMarks(teamKey));
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
-  const pending = useRef<AbortController | null>(null);
+  const channelsEpoch = useRef(0);
+
+  function invalidateChannels() {
+    channelsEpoch.current++;
+    setLoading(false);
+  }
 
   function replaceChannels(channels: readonly TeamChannel[]) {
-    pending.current?.abort();
-    setLoading(false);
+    invalidateChannels();
     setError("");
     setState((current) => {
-      const ids = new Set(channels.map((channel) => channel.id));
+      const byId = new Map(channels.map((channel) => [channel.id, channel]));
       const histories = Object.fromEntries(
-        Object.entries(current.histories).filter(([id]) => ids.has(id)),
+        Object.entries(current.histories).filter(([id]) => byId.has(id)),
       );
       const deltas = Object.fromEntries(
-        Object.entries(current.deltas).filter(([, delta]) => ids.has(delta.channelId)),
+        Object.entries(current.deltas).filter(([, delta]) => byId.get(delta.channelId)?.generating),
       );
       return { channels, histories, deltas };
     });
@@ -60,14 +75,15 @@ export function useTeamChannels(teamKey: string, refresh: number, revoked: boole
       return;
     }
     const controller = new AbortController();
-    pending.current = controller;
+    const epoch = ++channelsEpoch.current;
     setLoading(true);
     void fetchTeamChannels(controller.signal)
       .then(({ channels }) => {
-        if (!controller.signal.aborted) replaceChannels(channels);
+        if (!controller.signal.aborted && epoch === channelsEpoch.current)
+          replaceChannels(channels);
       })
       .catch((cause) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || epoch !== channelsEpoch.current) return;
         setLoading(false);
         setError(getTeamErrorMessage(cause, "频道读取失败，请刷新重试。"));
       });
@@ -103,6 +119,7 @@ export function useTeamChannels(teamKey: string, refresh: number, revoked: boole
   }
 
   function upsert(channel: TeamChannel) {
+    invalidateChannels();
     setState((current) => ({
       ...current,
       channels: current.channels.some((item) => item.id === channel.id)
@@ -112,6 +129,7 @@ export function useTeamChannels(teamKey: string, refresh: number, revoked: boole
   }
 
   function remove(id: string) {
+    invalidateChannels();
     setState((current) => {
       const histories = { ...current.histories };
       delete histories[id];
@@ -123,14 +141,33 @@ export function useTeamChannels(teamKey: string, refresh: number, revoked: boole
     });
   }
 
-  function page(id: string, result: TeamMessagesResponse & { offlineCached?: boolean }) {
-    setState((current) => ({
-      ...current,
-      histories: { ...current.histories, [id]: mergeTeamPage(current.histories[id], result) },
-    }));
+  function page(
+    id: string,
+    result: TeamMessagesResponse & { offlineCached?: boolean },
+    beforeSeq?: number,
+  ) {
+    setState((current) => {
+      const channel = current.channels.find((item) => item.id === id);
+      const history = current.histories[id];
+      if (!channel || (beforeSeq !== undefined && beforeSeq !== history?.oldestSeq)) return current;
+      const assistant = result.messages.findLast((message) => message.role === "assistant");
+      const completed =
+        assistant &&
+        (assistant.seq > (history?.messages.at(-1)?.seq ?? channel.lastMessageSeq) ||
+          getStreamingDeltasForChannel(current.deltas, id).some(
+            (delta) =>
+              assistant.id === delta.messageId ||
+              Date.parse(assistant.createdAt) > Date.parse(delta.updatedAt),
+          ));
+      return {
+        ...(completed ? withGeneration(current, id, false) : current),
+        histories: { ...current.histories, [id]: mergeTeamPage(history, result, beforeSeq) },
+      };
+    });
   }
 
-  function addMessage(message: TeamMessage, live: boolean) {
+  function addMessage(message: TeamMessage) {
+    if (state.channels.length) invalidateChannels();
     setState((current) => {
       const id = message.channelId;
       const history = current.histories[id] ?? {
@@ -140,9 +177,12 @@ export function useTeamChannels(teamKey: string, refresh: number, revoked: boole
         offlineCached: false,
       };
       return {
-        channels: live
-          ? current.channels.map((channel) => recordTeamMessage(channel, message, history.messages))
-          : current.channels,
+        channels: current.channels.map((channel) => {
+          const updated = recordTeamMessage(channel, message, history.messages);
+          return updated !== channel && message.role === "assistant"
+            ? { ...updated, generating: false }
+            : updated;
+        }),
         histories: {
           ...current.histories,
           [id]: { ...history, messages: upsertTeamMessage(history.messages, message) },
@@ -153,22 +193,14 @@ export function useTeamChannels(teamKey: string, refresh: number, revoked: boole
   }
 
   function generating(id: string, active: boolean) {
-    setState((current) => ({
-      ...current,
-      channels: current.channels.map((item) =>
-        item.id === id ? { ...item, generating: active } : item,
-      ),
-      deltas: active ? current.deltas : clearStreamingDeltasForChannel(current.deltas, id),
-    }));
+    if (state.channels.length) invalidateChannels();
+    setState((current) => withGeneration(current, id, active));
   }
 
   function accept(event: TeamWireEvent) {
     switch (event.type) {
       case "team_channels_changed":
         replaceChannels(event.data.channels);
-        break;
-      case "team_message_added":
-        addMessage(event.data, true);
         break;
       case "team_message_delta":
         setState((current) => ({

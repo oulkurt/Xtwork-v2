@@ -351,6 +351,13 @@ export function submitTeamChannelMessage(
   });
 }
 
+export function fetchTeamDraft(channelId: string, signal: AbortSignal) {
+  return teamRequest<{ readonly draft: TeamDraft | null }>(
+    `drafts?channelId=${encodeURIComponent(channelId)}`,
+    { signal },
+  );
+}
+
 export function saveTeamDraft(input: {
   readonly channelId: string;
   readonly text: string;
@@ -449,7 +456,7 @@ export function subscribeTeamEvents(
 
         while (!closed) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (closed || done) break;
           buffer += decoder.decode(value, { stream: true });
           const parsed = parseSseChunk(buffer);
           buffer = parsed.remainder;

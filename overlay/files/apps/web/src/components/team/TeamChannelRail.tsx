@@ -29,13 +29,15 @@ import {
   type TeamSearchResult,
 } from "./teamApiClient";
 import { ArmedButton, TeamAvatar, useTeamAction } from "./TeamControls";
-import { TeamThreadPicker } from "./TeamThreadPicker";
+import { TeamThreadPicker, type TeamThreads } from "./TeamThreadPicker";
 import { computeChannelUnreadCount, type TeamReadMarks } from "./teamViewHelpers";
 
 function SearchResults({
+  channels,
   query,
   onPick,
 }: {
+  channels: readonly TeamChannel[];
   query: string;
   onPick: (message: TeamMessage) => void;
 }) {
@@ -66,13 +68,16 @@ function SearchResults({
         {error}
       </p>
     );
-  if (!results?.length)
+  const visible = results?.filter((result) =>
+    channels.some((channel) => channel.id === result.channelId),
+  );
+  if (!visible?.length)
     return (
       <p className="p-2 text-xs text-muted-foreground">
         {results ? "没有匹配的消息" : "正在搜索…"}
       </p>
     );
-  return results.map((message) => (
+  return visible.map((message) => (
     <button
       key={message.id}
       type="button"
@@ -139,6 +144,7 @@ export function TeamChannelRail({
   channels,
   active,
   marks,
+  threads,
   host,
   name,
   avatar,
@@ -150,6 +156,7 @@ export function TeamChannelRail({
   channels: readonly TeamChannel[];
   active: TeamChannel | undefined;
   marks: TeamReadMarks;
+  threads: TeamThreads;
   host: boolean;
   name: string;
   avatar: string | null;
@@ -399,6 +406,7 @@ export function TeamChannelRail({
           </div>
           {query.trim() ? (
             <SearchResults
+              channels={channels}
               query={query.trim()}
               onPick={(message) => select(message.channelId, message)}
             />
@@ -429,7 +437,7 @@ export function TeamChannelRail({
                 </div>
                 {editing === "share" && (
                   <div className="rounded-lg bg-muted/50 p-2">
-                    <TeamThreadPicker onShare={created} />
+                    <TeamThreadPicker source={threads} onShare={created} />
                   </div>
                 )}
                 {live.filter((channel) => channel.kind === "thread").map(row)}
