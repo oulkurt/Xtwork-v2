@@ -13,11 +13,12 @@ import {
 } from "@t3tools/shared/xtworkTeam";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
-import { render } from "../../../test/render";
+import { act, render } from "../../../test/render";
 import { SidebarProvider } from "../ui/sidebar";
 import { ToastProvider } from "../ui/toast";
 import { TeamSidebarSlot } from "./TeamSidebarSlot";
 import { XtworkTeamView } from "./XtworkTeamView";
+import { loadTeamReadMarks, teamStorageKey } from "./teamViewHelpers";
 import { dispatchTeamStatusChanged } from "./teamApiClient";
 
 vi.mock("../../environments/primary/desktopAuth", () => ({
@@ -535,7 +536,7 @@ function mockTeam(
       method: string;
       query: URLSearchParams;
       body: Record<string, unknown>;
-    }) => Response | undefined;
+    }) => Response | Promise<Response> | undefined;
   } = {},
 ) {
   const calls: { path: string; method: string; body: Record<string, unknown> }[] = [];
@@ -563,6 +564,10 @@ function mockTeam(
         return jsonResponse({ policy: status.policy });
       case "host/invites":
         return jsonResponse({ invites: [] });
+      case "drafts":
+        return method === "DELETE"
+          ? jsonResponse({ cleared: true })
+          : jsonResponse({ draft: null });
       case "shareable-threads":
         return jsonResponse({
           threads: [
@@ -1126,3 +1131,590 @@ it("reveals only a new live draft, preserves the textarea on streaming, and supp
   await expect.element(page.getByRole("option", { name: /陈同学/ })).toBeVisible();
   await expect.element(page.getByRole("option", { name: /小瞳/ })).not.toBeInTheDocument();
 });
+
+function emitChannels(channels: readonly TeamChannel[]) {
+  emitTeamEvent({
+    type: "team_channels_changed",
+    timestamp: greeting.createdAt,
+    data: { channels },
+  });
+}
+
+function emitMessage(message: TeamMessage) {
+  emitTeamEvent({ type: "team_message_added", timestamp: message.createdAt, data: message });
+}
+
+function historyResponse(messages: readonly TeamMessage[], hasMore = false) {
+  return jsonResponse({
+    messages,
+    hasMore,
+    oldestSeq: messages[0]?.seq ?? null,
+    newestSeq: messages.at(-1)?.seq ?? null,
+  });
+}
+
+it.each(["revoked", "left", "disabled"])(
+  "ignores a delayed status refresh after the session is %s",
+  async (transition) => {
+    const status = transition === "disabled" ? makeHostStatus() : clientStatus("connected");
+    const stale = Promise.withResolvers<Response>();
+    let requests = 0;
+    const calls = mockTeam({
+      status,
+      handle: ({ path }) => {
+        if (path === "status" && ++requests > 1) return stale.promise;
+        if (path === "leave" || path === "host/disable")
+          return jsonResponse({ ...status, mode: "none", host: null, client: null, policy: null });
+      },
+    });
+    await using _screen = await renderTeam();
+    await composer().fill("还没有发送");
+    await expect.element(button("发送")).toBeEnabled();
+    await button("刷新团队状态").click();
+    await expect.poll(() => requests).toBe(2);
+    if (transition === "revoked") {
+      emitTeamEvent({
+        type: "team_status",
+        data: clientStatus("error"),
+        timestamp: greeting.createdAt,
+      });
+      await expect.element(button("重新加入")).toBeVisible();
+    } else {
+      await button(/管理与成员|团队信息/).click();
+      await page.getByRole("tab", { name: "策略与连接" }).click();
+      const label = transition === "left" ? "退出团队" : "停止托管";
+      await button(label).click();
+      await button(`确认${label}`).click();
+      await expect.element(page.getByTestId("xtwork-team-onboarding")).toBeVisible();
+    }
+    await act(async () => stale.resolve(jsonResponse(status)));
+    await expect.element(button("发送")).not.toBeInTheDocument();
+    if (transition === "revoked") await expect.element(button("重新加入")).toBeVisible();
+    else await expect.element(page.getByTestId("xtwork-team-onboarding")).toBeVisible();
+    expect(calls.filter((call) => call.path === "channels")).toHaveLength(1);
+  },
+);
+
+it("removes unshared hits from an open search and clears the roster and search on revocation", async () => {
+  const sharedHit = {
+    ...greeting,
+    channelId: thread.id,
+    channelName: thread.name,
+    id: "hit",
+    text: "限定内容",
+  };
+  const generalHit = { ...greeting, channelName: general.name, text: "公开内容" };
+  mockTeam({
+    status: clientStatus("connected"),
+    channels: [general, thread],
+    handle: ({ path }) =>
+      path === "search" ? jsonResponse({ results: [sharedHit, generalHit] }) : undefined,
+  });
+  await using _screen = await renderTeam();
+  await page.getByPlaceholder("搜索频道消息...").fill("内容");
+  await expect.element(button(/限定内容/)).toBeVisible();
+  await button(/团队信息/).click();
+  await expect.element(page.getByText("陈同学（我）")).toBeVisible();
+  emitChannels([general]);
+  await expect.element(button(/限定内容/)).not.toBeInTheDocument();
+  await expect.element(button(/公开内容/)).toBeVisible();
+  emitTeamEvent({
+    type: "team_status",
+    timestamp: greeting.createdAt,
+    data: clientStatus("error"),
+  });
+  await expect.element(button("重新加入")).toBeVisible();
+  await expect.element(page.getByText("陈同学（我）")).not.toBeInTheDocument();
+  await expect.element(button(/公开内容/)).not.toBeInTheDocument();
+  await expect.element(page.getByPlaceholder("搜索频道消息...")).not.toBeInTheDocument();
+  expect(messageRows()).toHaveLength(0);
+});
+
+it("filters a delayed search response against the channels that still exist", async () => {
+  const search = Promise.withResolvers<Response>();
+  const calls = mockTeam({
+    channels: [general, thread],
+    handle: ({ path }) => (path === "search" ? search.promise : undefined),
+  });
+  await using _screen = await renderTeam();
+  await page.getByPlaceholder("搜索频道消息...").fill("结果");
+  await expect.poll(() => calls.some((call) => call.path === "search")).toBe(true);
+  await act(async () => emitChannels([general]));
+  search.resolve(
+    jsonResponse({
+      results: [
+        {
+          ...greeting,
+          channelId: thread.id,
+          channelName: thread.name,
+          id: "old",
+          text: "过时结果",
+        },
+        { ...greeting, channelName: general.name, text: "保留结果" },
+      ],
+    }),
+  );
+  await expect.element(button(/保留结果/)).toBeVisible();
+  await expect.element(button(/过时结果/)).not.toBeInTheDocument();
+});
+
+it("fills a missed sequence below a full live tail after returning to the channel", async () => {
+  const tail = Array.from({ length: 100 }, (_, index) => ({
+    ...greeting,
+    seq: index + 3,
+    id: `m-${index + 3}`,
+    text: `消息 ${index + 3}`,
+  }));
+  const missed = { ...greeting, id: "missed", seq: 2, text: "断线期间的消息" };
+  let fetches = 0;
+  let cursor: string | null = null;
+  mockTeam({
+    status: clientStatus("connected"),
+    channels: [general, thread],
+    handle: ({ path, query }) => {
+      if (path !== "channels/ch-general/messages") return;
+      if (++fetches === 1) return historyResponse([greeting]);
+      cursor = query.get("beforeSeq");
+      return cursor ? historyResponse([greeting, missed]) : historyResponse(tail, true);
+    },
+  });
+  await using _screen = await renderTeam();
+  await expect.element(page.getByText(greeting.text)).toBeVisible();
+  await button(thread.name).click();
+  await expect.element(page.getByRole("heading", { name: thread.name })).toBeVisible();
+  await act(async () => tail.forEach(emitMessage));
+  await button(/^general.*99\+/).click();
+  await expect.element(button("加载更早消息")).toBeVisible();
+  expect(messageRows()).toHaveLength(100);
+  expect(messageRows()[0]?.dataset.teamMessageId).toBe("m-3");
+  await button("加载更早消息").click();
+  await expect.element(page.getByText(missed.text)).toBeVisible();
+  expect(cursor).toBe("3");
+  expect(
+    messageRows()
+      .slice(0, 2)
+      .map((row) => row.dataset.teamMessageId),
+  ).toEqual([greeting.id, missed.id]);
+  expect(messageRows()).toHaveLength(102);
+});
+
+it("increments the count on HTTP submit and counts the matching live echo only once", async () => {
+  const sent = { ...greeting, seq: 875, id: "http-first", text: "已提交" };
+  mockTeam({
+    handle: ({ path }) =>
+      path.endsWith("/submit")
+        ? jsonResponse({ message: sent, queued: false, reason: "not_addressed" })
+        : undefined,
+  });
+  await using _screen = await renderTeam();
+  await composer().fill(sent.text);
+  await button("发送").click();
+  await expect.element(page.getByText("2 条消息")).toBeVisible();
+  await act(async () => emitMessage(sent));
+  expect(messageRows()).toHaveLength(2);
+  await expect.element(page.getByText("2 条消息")).toBeVisible();
+});
+
+it("reconciles the matching live post before a late HTTP failure without losing another author's post", async () => {
+  const submit = Promise.withResolvers<Response>();
+  const sent = { ...greeting, seq: 12, id: "saved", text: "同名回复", replyToId: greeting.id };
+  mockTeam({ handle: ({ path }) => (path.endsWith("/submit") ? submit.promise : undefined) });
+  await using _screen = await renderTeam();
+  await button("引用回复").click();
+  await composer().fill(sent.text);
+  await button("发送").click();
+  await expect.element(page.getByText("发送中")).toBeVisible();
+  await act(async () => {
+    emitMessage({ ...sent, seq: 2, id: "other", author: { ...sent.author, memberId: "other" } });
+    emitMessage({ ...sent, seq: 3, id: "no-quote", replyToId: null });
+  });
+  await expect.element(page.getByText("3 条消息")).toBeVisible();
+  await expect.element(page.getByText("发送中")).toBeVisible();
+  emitMessage(sent);
+  await expect.element(page.getByText("发送中")).not.toBeInTheDocument();
+  await act(async () => submit.reject(new Error("HTTP timeout")));
+  await expect.element(button("重试")).not.toBeInTheDocument();
+  await expect.element(page.getByText("发送失败")).not.toBeInTheDocument();
+  await expect.element(page.getByText("4 条消息")).toBeVisible();
+  expect(messageRows()).toHaveLength(4);
+});
+
+function startStream() {
+  emitTeamEvent({
+    type: "team_channel_generating",
+    data: { channelId: general.id, generating: true },
+    timestamp: greeting.createdAt,
+  });
+  emitTeamEvent({
+    type: "team_message_delta",
+    data: { channelId: general.id, messageId: "partial", text: "尚未结束的片段", done: false },
+    timestamp: greeting.createdAt,
+  });
+}
+
+it.each(["channels event", "refresh", "already stopped"])(
+  "clears stale streaming text and both stop controls after %s",
+  async (reason) => {
+    mockTeam({
+      handle: ({ path }) => (path.endsWith("/stop") ? jsonResponse({ stopped: false }) : undefined),
+    });
+    await using _screen = await renderTeam();
+    await expect.element(page.getByText(greeting.text)).toBeVisible();
+    startStream();
+    await expect.element(page.getByText("尚未结束的片段")).toBeVisible();
+    await expect.element(button("停止回复")).toBeVisible();
+    if (reason === "channels event") emitChannels([general]);
+    if (reason === "refresh") await button("刷新团队状态").click();
+    if (reason === "already stopped") await button("停止回复").click();
+    await expect.element(page.getByText("尚未结束的片段")).not.toBeInTheDocument();
+    await expect.element(button("停止回复")).not.toBeInTheDocument();
+    await expect.element(button("停止生成")).not.toBeInTheDocument();
+  },
+);
+
+it("retires the interrupted stream when a later assistant reply appears on the newest page", async () => {
+  const final = {
+    ...greeting,
+    role: "assistant" as const,
+    id: "final",
+    seq: 40,
+    text: "最终答复",
+    createdAt: "2026-04-12T09:05:00.000Z",
+  };
+  let completed = false;
+  mockTeam({
+    channels: [general, thread],
+    handle: ({ path }) => {
+      if (path === "channels/ch-general/messages" && completed)
+        return historyResponse([greeting, final]);
+    },
+  });
+  await using _screen = await renderTeam();
+  await expect.element(page.getByText(greeting.text)).toBeVisible();
+  startStream();
+  await expect.element(page.getByText("尚未结束的片段")).toBeVisible();
+  await button(thread.name).click();
+  completed = true;
+  await button(/^general/).click();
+  await expect.element(page.getByText(final.text)).toBeVisible();
+  await expect.element(page.getByText("尚未结束的片段")).not.toBeInTheDocument();
+  await expect.element(button("停止回复")).not.toBeInTheDocument();
+});
+
+it("fetches older channel drafts and never jumps or replays a reveal on a cross-channel clear", async () => {
+  const a = {
+    channelId: general.id,
+    text: "一般频道的草稿",
+    replyToId: null,
+    createdAt: greeting.createdAt,
+  };
+  const b = {
+    ...a,
+    channelId: thread.id,
+    text: "共享对话的草稿",
+    createdAt: "2026-04-12T10:00:00.000Z",
+  };
+  const cleared: string[] = [];
+  const loaded: string[] = [];
+  mockTeam({
+    status: makeHostStatus({ draft: b }),
+    channels: [general, thread],
+    handle: ({ path, method, query }) => {
+      if (path !== "drafts") return;
+      const id = query.get("channelId")!;
+      if (method === "GET") {
+        loaded.push(id);
+        return jsonResponse({ draft: id === general.id ? a : b });
+      }
+      if (method === "DELETE") {
+        cleared.push(id);
+        emitTeamEvent({
+          type: "team_draft",
+          data: id === thread.id ? a : null,
+          timestamp: b.createdAt,
+        });
+        return jsonResponse({ cleared: true });
+      }
+    },
+  });
+  await using _screen = await renderTeam();
+  await expect.element(composer()).toHaveValue(b.text);
+  await button(general.name).click();
+  await expect.element(composer()).toHaveValue(a.text);
+  expect(loaded).toEqual([general.id]);
+  await button(thread.name).click();
+  await expect.element(composer()).toHaveValue(b.text);
+  await button("放弃草稿").click();
+  await expect.element(composer()).toHaveValue("");
+  await expect.element(page.getByRole("heading", { name: thread.name })).toBeVisible();
+  expect(document.querySelector(".xtwork-ai-reveal")).toBeNull();
+  await button(general.name).click();
+  await expect.element(composer()).toHaveValue(a.text);
+  await expect.element(button("放弃草稿")).toBeVisible();
+  expect(document.querySelector(".xtwork-ai-reveal")).toBeNull();
+  await button("发送").click();
+  await expect.poll(() => cleared).toEqual([thread.id, general.id]);
+  await expect.element(button("放弃草稿")).not.toBeInTheDocument();
+});
+
+it("keeps both channel drafts associated and reveals only a new draft for the visible channel", async () => {
+  const a = {
+    channelId: general.id,
+    text: "本频道草稿",
+    replyToId: null,
+    createdAt: greeting.createdAt,
+  };
+  const b = {
+    ...a,
+    channelId: thread.id,
+    text: "另一频道草稿",
+    createdAt: "2026-04-12T10:10:00.000Z",
+  };
+  const cleared: string[] = [];
+  mockTeam({
+    channels: [general, thread],
+    handle: ({ path, method, query }) => {
+      if (path === "drafts" && method === "DELETE") cleared.push(query.get("channelId")!);
+    },
+  });
+  await using _screen = await renderTeam();
+  await expect.element(composer()).toBeVisible();
+  emitTeamEvent({ type: "team_draft", data: a, timestamp: a.createdAt });
+  await expect.element(composer()).toHaveValue(a.text);
+  const reveal = document.querySelector(".xtwork-ai-reveal");
+  expect(reveal).not.toBeNull();
+  await act(async () => emitTeamEvent({ type: "team_draft", data: b, timestamp: b.createdAt }));
+  await expect.element(composer()).toHaveValue(a.text);
+  expect(document.querySelector(".xtwork-ai-reveal")).toBe(reveal);
+  await button("发送").click();
+  await expect.poll(() => cleared).toEqual([general.id]);
+  await button(thread.name).click();
+  await expect.element(composer()).toHaveValue(b.text);
+  await expect.element(button("放弃草稿")).toBeVisible();
+  expect(document.querySelector(".xtwork-ai-reveal")).toBeNull();
+});
+
+it.each(["assistant", "user", "manual"])(
+  "defers the draft's Ask override until the reply target loads (%s)",
+  async (target) => {
+    const earlier: TeamMessage = {
+      ...greeting,
+      role: target === "user" ? "user" : "assistant",
+      text: "更早的引用目标",
+    };
+    const recent = { ...greeting, id: "latest", seq: 55 };
+    mockTeam({
+      handle: ({ path, query }) => {
+        if (path.endsWith("/messages"))
+          return query.get("beforeSeq")
+            ? historyResponse([earlier])
+            : historyResponse([recent], true);
+      },
+    });
+    await using _screen = await renderTeam();
+    const ask = page.getByRole("checkbox", { name: "问 @小瞳" });
+    await ask.click();
+    const draft = {
+      channelId: general.id,
+      text: "回复旧消息",
+      replyToId: earlier.id,
+      createdAt: greeting.createdAt,
+    };
+    emitTeamEvent({ type: "team_draft", data: draft, timestamp: draft.createdAt });
+    await expect.element(button("取消引用")).toBeVisible();
+    await expect.element(ask).toBeChecked();
+    if (target === "manual") await ask.click();
+    await button("加载更早消息").click();
+    await expect.poll(() => messageRows().length).toBe(2);
+    if (target === "assistant") await expect.element(ask).toBeChecked();
+    else await expect.element(ask).not.toBeChecked();
+    await button("取消引用").click();
+    await expect.element(ask).toBeChecked();
+  },
+);
+
+it("keeps the rail and private thread pickers in sync through share and unshare in either surface", async () => {
+  const calls = mockTeam();
+  await using _screen = await renderTeam();
+  const rail = page.getByRole("complementary", { name: "团队频道" });
+  const pane = page.getByRole("complementary", { name: "私密侧栏" });
+  const railShare = rail.getByRole("button", { name: "共享到团队" });
+  const paneShare = pane.getByRole("button", { name: "共享到团队" });
+  await button("私密侧栏").click();
+  await expect.element(paneShare).toBeVisible();
+  await button("共享对话").click();
+  await railShare.click();
+  await expect.element(pane.getByText("没有可共享的对话")).toBeVisible();
+  await button("取消共享").click();
+  await button("确认取消共享").click();
+  await expect.element(paneShare).toBeVisible();
+  await button("共享对话").click();
+  await expect.element(railShare).toBeVisible();
+  await paneShare.click();
+  await expect.element(rail.getByText("没有可共享的对话")).toBeVisible();
+  await button("取消共享").click();
+  await button("确认取消共享").click();
+  await expect.element(railShare).toBeVisible();
+  expect(calls.filter(({ path }) => path === "channels/share")).toHaveLength(2);
+});
+
+it("defers read marks while covered by the narrow drawer or a hidden document", async () => {
+  const status = makeHostStatus();
+  const lastRead = () => loadTeamReadMarks(teamStorageKey(status))[general.id]?.lastReadSeq;
+  mockTeam({ status });
+  await using _screen = await renderTeam(390, 600);
+  await expect.poll(lastRead).toBe(1);
+  await button(/管理与成员/).click();
+  await expect.element(page.getByRole("dialog")).toBeVisible();
+  await act(async () => emitMessage({ ...greeting, id: "covered", seq: 100 }));
+  expect(messageRows()).toHaveLength(2);
+  expect(lastRead()).toBe(1);
+  await userEvent.keyboard("{Escape}");
+  await expect.poll(lastRead).toBe(100);
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+    emitMessage({ ...greeting, id: "hidden", seq: 200 });
+  });
+  expect(messageRows()).toHaveLength(3);
+  expect(lastRead()).toBe(100);
+  hidden.mockReturnValue(false);
+  document.dispatchEvent(new Event("visibilitychange"));
+  await expect.poll(lastRead).toBe(200);
+});
+
+it("keeps live members, policy and channels when the initial GETs resolve late", async () => {
+  const members = Promise.withResolvers<Response>();
+  const policy = Promise.withResolvers<Response>();
+  const channels = Promise.withResolvers<Response>();
+  const calls = mockTeam({
+    status: { ...makeHostStatus(), policy: null },
+    handle: ({ path }) => {
+      if (path === "members") return members.promise;
+      if (path === "policy") return policy.promise;
+      if (path === "channels") return channels.promise;
+    },
+  });
+  await using _screen = await renderTeam();
+  await expect
+    .poll(() => calls.map((call) => call.path))
+    .toEqual(expect.arrayContaining(["channels", "members", "policy", "events"]));
+  const roster = {
+    ...SAMPLE_MEMBERS,
+    members: [{ ...SAMPLE_MEMBERS.members[0]!, name: "更新后的成员" }],
+  };
+  await act(async () => {
+    emitChannels([{ ...general, name: "新频道名" }]);
+    emitTeamEvent({ type: "team_members_changed", data: roster, timestamp: greeting.createdAt });
+    emitTeamEvent({
+      type: "team_policy_changed",
+      data: { ...DEFAULT_TEAM_POLICY, mode: "silent" },
+      timestamp: greeting.createdAt,
+    });
+  });
+  await button(/管理与成员/).click();
+  await expect.element(page.getByText("更新后的成员")).toBeVisible();
+  await act(async () => {
+    members.resolve(jsonResponse(SAMPLE_MEMBERS));
+    policy.resolve(jsonResponse({ policy: DEFAULT_TEAM_POLICY }));
+    channels.resolve(jsonResponse({ channels: SAMPLE_CHANNELS }));
+  });
+  await expect.element(page.getByRole("heading", { name: "新频道名" })).toBeVisible();
+  await expect.element(page.getByText("更新后的成员")).toBeVisible();
+  await expect.element(page.getByRole("checkbox", { name: "问 @小瞳" })).not.toBeInTheDocument();
+  await page.getByRole("tab", { name: "策略与连接" }).click();
+  await expect.element(page.getByRole("radio", { name: /静默/ })).toBeChecked();
+});
+
+it("does not revive a revoked invitation when a roster-triggered GET resolves after the mutation", async () => {
+  const pending = Promise.withResolvers<Response>();
+  let requests = 0;
+  mockTeam({
+    handle: ({ path, method }) => {
+      if (path === "host/invites" && method === "GET")
+        return ++requests === 1 ? jsonResponse({ invites: SAMPLE_INVITES }) : pending.promise;
+      if (path === "host/invites/inv-1" && method === "DELETE")
+        return jsonResponse({ revoked: true });
+    },
+  });
+  await using _screen = await renderTeam();
+  await button(/管理与成员/).click();
+  await expect.element(page.getByText("张工程师")).toBeVisible();
+  emitTeamEvent({
+    type: "team_members_changed",
+    data: SAMPLE_MEMBERS,
+    timestamp: greeting.createdAt,
+  });
+  await expect.poll(() => requests).toBe(2);
+  await button("撤销").click();
+  await button("确认撤销").click();
+  await expect.element(page.getByText("已撤销邀请链接")).toBeVisible();
+  await act(async () => pending.resolve(jsonResponse({ invites: SAMPLE_INVITES })));
+  await expect.element(page.getByText("张工程师")).not.toBeInTheDocument();
+});
+
+it("does not use a delayed echo of an earlier identical post to confirm the next send", async () => {
+  const first = { ...greeting, seq: 5, id: "first", text: "进度正常" };
+  const second = Promise.withResolvers<Response>();
+  let submitted = 0;
+  mockTeam({
+    handle: ({ path }) => {
+      if (!path.endsWith("/submit")) return;
+      return ++submitted === 1
+        ? jsonResponse({ message: first, reason: "not_addressed", queued: false })
+        : second.promise;
+    },
+  });
+  await using _screen = await renderTeam();
+  await composer().fill(first.text);
+  await button("发送").click();
+  await expect.element(page.getByText("2 条消息")).toBeVisible();
+  await composer().fill(first.text);
+  await button("发送").click();
+  await expect.element(page.getByText("发送中")).toBeVisible();
+  await act(async () => emitMessage(first));
+  await expect.element(page.getByText("发送中")).toBeVisible();
+  second.resolve(jsonResponse({ error: "未保存" }, 500));
+  await expect.element(button("重试")).toBeVisible();
+  expect(messageRows()).toHaveLength(2);
+});
+
+it.each(["join", "host/enable"])(
+  "keeps the new session after %s even if the old refresh finishes last",
+  async (path) => {
+    const stale = Promise.withResolvers<Response>();
+    let requests = 0;
+    const status = clientStatus("error");
+    const joined = clientStatus("connected");
+    const next =
+      path === "join"
+        ? { ...joined, client: { ...joined.client!, memberId: "new-member", teamName: "新团队" } }
+        : makeHostStatus();
+    mockTeam({
+      status,
+      handle: (request) => {
+        if (request.path === "status" && ++requests > 1) return stale.promise;
+        if (request.path === path) return jsonResponse(next);
+      },
+    });
+    await using _screen = await renderTeam();
+    await button("刷新团队状态").click();
+    await expect.poll(() => requests).toBe(2);
+    await button("重新加入").click();
+    if (path === "join") {
+      await page
+        .getByPlaceholder("粘贴托管者发送的邀请链接")
+        .fill("https://relay.example.org/c/test#code");
+      await page.getByPlaceholder("你在团队频道中显示的名字").fill("新的名字");
+      await button("加入团队").click();
+    } else {
+      await page.getByRole("tab", { name: "托管团队" }).click();
+      await page.getByPlaceholder("你在频道里显示的名字").fill("新托管者");
+      await button("开始托管").click();
+    }
+    await composer().fill("新团队消息");
+    await act(async () => stale.resolve(jsonResponse(status)));
+    await expect.element(composer()).toHaveValue("新团队消息");
+    await expect.element(button("发送")).toBeEnabled();
+  },
+);
