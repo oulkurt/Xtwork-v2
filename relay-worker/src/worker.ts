@@ -146,7 +146,7 @@ const worker: ExportedHandler<RelayEnv> = {
     }
 
     const parsedChannel = parseRelayChannelPath(url.pathname);
-    if (parsedChannel) {
+    if (parsedChannel && parsedChannel.innerPath !== "/agent") {
       const tokenHash = await sha256Hex(parsedChannel.code);
       const roomId = env.TEAM_RELAY_ROOM.idFromName(tokenHash);
       const stub = env.TEAM_RELAY_ROOM.get(roomId);

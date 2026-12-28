@@ -4,6 +4,7 @@ import {
   normalizeRelayServerUrl,
   TEAM_HEARTBEAT_INTERVAL_MS,
   TEAM_PROTOCOL_VERSION,
+  TEAM_MAX_RELAY_BODY_BYTES,
   TEAM_RECONNECT_INITIAL_MS,
   TEAM_RECONNECT_MAX_MS,
   type RelayControlFrame,
@@ -27,6 +28,7 @@ const HOP_BY_HOP_HEADERS = new Set([
 
 export interface TeamWebSocketLike {
   readonly readyState: number;
+  readonly bufferedAmount?: number;
   send(data: string | ArrayBuffer | Uint8Array): void;
   close(code?: number, reason?: string): void;
   addEventListener(type: "open", listener: () => void): void;
@@ -43,6 +45,7 @@ export type TeamWebSocketConstructor = new (url: string) => TeamWebSocketLike;
 export interface TeamRelayClientOptions {
   readonly relayServerUrl: string;
   readonly relayCode: string;
+  readonly hostKey?: string;
   readonly relayToken?: string | null | undefined;
   readonly teamName: string;
   readonly localPort: number;
@@ -103,6 +106,7 @@ async function decodeWsDataToTextOrBase64(
 export class TeamRelayClient {
   private readonly normalizedServerUrl: string;
   private readonly relayCode: string;
+  private readonly hostKey: string | undefined;
   private readonly tokenHash: string;
   private readonly relayToken: string | null;
   private readonly teamName: string;
@@ -124,7 +128,11 @@ export class TeamRelayClient {
   private connectedAt: string | null = null;
 
   private readonly pendingHttp = new Map<string, ClientRequest>();
-  private readonly cancelledHttp = new Set<string>();
+  private readonly uploads = new Map<string, {
+    frame: Extract<RelayControlFrame, { t: "hreq" }>;
+    chunks: Buffer[];
+    size: number;
+  }>();
   private readonly bridgedSockets = new Map<string, TeamWebSocketLike>();
   private readonly remoteClosedBridges = new Set<string>();
 
@@ -135,6 +143,7 @@ export class TeamRelayClient {
     }
     this.normalizedServerUrl = normalized;
     this.relayCode = options.relayCode.trim();
+    this.hostKey = options.hostKey;
     this.tokenHash = sha256Hex(this.relayCode);
     this.relayToken = options.relayToken?.trim() || null;
     this.teamName = options.teamName;
@@ -216,7 +225,7 @@ export class TeamRelayClient {
       } catch {}
     }
     this.pendingHttp.clear();
-    this.cancelledHttp.clear();
+    this.uploads.clear();
 
     for (const [id, localWs] of this.bridgedSockets.entries()) {
       this.remoteClosedBridges.add(id);
@@ -261,6 +270,7 @@ export class TeamRelayClient {
         t: "register",
         tokenHash: this.tokenHash,
         name: this.teamName,
+        ...(this.hostKey ? { hostKey: this.hostKey } : {}),
         ...(this.relayToken !== null ? { key: this.relayToken } : {}),
         proto: TEAM_PROTOCOL_VERSION,
       });
@@ -360,9 +370,39 @@ export class TeamRelayClient {
       case "error":
         this.setState("error", frame.message || frame.code);
         return;
-      case "hreq":
-        this.handleHttpProxyRequest(frame);
+      case "hreq": {
+        if (frame.streamed) {
+          this.uploads.set(frame.id, { frame, chunks: [], size: 0 });
+          return;
+        }
+        const body = frame.b ? Buffer.from(frame.b, "base64") : null;
+        if (body && body.length > TEAM_MAX_RELAY_BODY_BYTES) {
+          this.sendFrame({ t: "herr", id: frame.id, status: 413, message: "Request too large" });
+          return;
+        }
+        this.handleHttpProxyRequest(frame, body);
         return;
+      }
+      case "hreq_chunk": {
+        const upload = this.uploads.get(frame.id);
+        if (!upload) return;
+        const chunk = Buffer.from(frame.b, "base64");
+        upload.size += chunk.length;
+        if (upload.size > TEAM_MAX_RELAY_BODY_BYTES || chunk.length > MAX_CHUNK_BYTES) {
+          this.uploads.delete(frame.id);
+          this.sendFrame({ t: "herr", id: frame.id, status: 413, message: "Request too large" });
+          return;
+        }
+        if (chunk.length) upload.chunks.push(chunk);
+        return;
+      }
+      case "hreq_end": {
+        const upload = this.uploads.get(frame.id);
+        if (!upload) return;
+        this.uploads.delete(frame.id);
+        this.handleHttpProxyRequest(upload.frame, Buffer.concat(upload.chunks, upload.size));
+        return;
+      }
       case "hcancel":
         this.handleHttpCancel(frame.id);
         return;
@@ -381,7 +421,7 @@ export class TeamRelayClient {
   }
 
   private handleHttpCancel(id: string): void {
-    this.cancelledHttp.add(id);
+    this.uploads.delete(id);
     const req = this.pendingHttp.get(id);
     if (req) {
       this.pendingHttp.delete(id);
@@ -393,6 +433,7 @@ export class TeamRelayClient {
 
   private handleHttpProxyRequest(
     frame: Extract<RelayControlFrame, { readonly t: "hreq" }>,
+    bodyBuffer: Buffer | null,
   ): void {
     if (!isValidLocalPath(frame.path)) {
       this.sendFrame({
@@ -411,12 +452,20 @@ export class TeamRelayClient {
       forwardHeaders[lower] = value;
     }
 
-    const bodyBuffer =
-      typeof frame.b === "string" && frame.b.length > 0 ? Buffer.from(frame.b, "base64") : null;
+    delete forwardHeaders["content-length"];
     if (bodyBuffer !== null) {
       forwardHeaders["content-length"] = String(bodyBuffer.length);
     }
 
+    const finish = (error?: unknown) => {
+      if (this.pendingHttp.get(frame.id) !== req) return;
+      this.pendingHttp.delete(frame.id);
+      if (error) {
+        this.sendFrame({ t: "herr", id: frame.id, status: 502, message: error instanceof Error ? error.message : String(error) });
+      } else {
+        this.sendFrame({ t: "hend", id: frame.id });
+      }
+    };
     const req = httpRequest(
       {
         host: this.localHost,
@@ -425,8 +474,8 @@ export class TeamRelayClient {
         path: frame.path,
         headers: forwardHeaders,
       },
-      (res) => {
-        if (this.cancelledHttp.has(frame.id)) {
+      async (res) => {
+        if (this.pendingHttp.get(frame.id) !== req) {
           res.resume();
           return;
         }
@@ -443,58 +492,27 @@ export class TeamRelayClient {
           headers: respHeaders,
         });
 
-        res.on("data", (chunk: Buffer | string) => {
-          if (this.cancelledHttp.has(frame.id)) return;
-          const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-          for (let offset = 0; offset < buf.length; offset += MAX_CHUNK_BYTES) {
-            const slice = buf.subarray(offset, Math.min(offset + MAX_CHUNK_BYTES, buf.length));
-            this.sendFrame({
-              t: "hchunk",
-              id: frame.id,
-              b: slice.toString("base64"),
-            });
+        try {
+          for await (const chunk of res) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            for (let offset = 0; offset < buf.length; offset += MAX_CHUNK_BYTES) {
+              while (this.pendingHttp.get(frame.id) === req && (this.ws?.bufferedAmount ?? 0) > 512 * 1024) {
+                await new Promise((resolve) => setTimeout(resolve, 8));
+              }
+              if (this.pendingHttp.get(frame.id) !== req) return;
+              const slice = buf.subarray(offset, offset + MAX_CHUNK_BYTES);
+              this.sendFrame({ t: "hchunk", id: frame.id, b: slice.toString("base64") });
+            }
           }
-        });
-
-        res.on("end", () => {
-          this.pendingHttp.delete(frame.id);
-          if (!this.cancelledHttp.delete(frame.id)) {
-            this.sendFrame({ t: "hend", id: frame.id });
-          }
-        });
-
-        res.on("error", (err) => {
-          this.pendingHttp.delete(frame.id);
-          if (!this.cancelledHttp.delete(frame.id)) {
-            this.sendFrame({
-              t: "herr",
-              id: frame.id,
-              status: 502,
-              message: err.message,
-            });
-          }
-        });
+          finish();
+        } catch (error) {
+          finish(error);
+        }
       },
     );
-
     this.pendingHttp.set(frame.id, req);
-
-    req.on("error", (err) => {
-      this.pendingHttp.delete(frame.id);
-      if (!this.cancelledHttp.delete(frame.id)) {
-        this.sendFrame({
-          t: "herr",
-          id: frame.id,
-          status: 502,
-          message: err.message,
-        });
-      }
-    });
-
-    if (bodyBuffer !== null) {
-      req.write(bodyBuffer);
-    }
-    req.end();
+    req.on("error", finish);
+    req.end(bodyBuffer);
   }
 
   private handleWsBridgeOpen(

@@ -9,6 +9,7 @@ export const TEAM_INVITE_DEFAULT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const TEAM_MAX_MESSAGE_LENGTH = 20_000;
 export const TEAM_MAX_QUOTE_LENGTH = 2_000;
 export const TEAM_MAX_IMAGES_PER_POST = 6;
+export const TEAM_MAX_RELAY_BODY_BYTES = 24 * 1024 * 1024;
 export const TEAM_MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 export const TEAM_HEARTBEAT_INTERVAL_MS = 20_000;
 export const TEAM_RECONNECT_INITIAL_MS = 500;
@@ -81,7 +82,38 @@ export interface TeamMessage {
   readonly attachments: ReadonlyArray<TeamAttachment>;
   readonly replyToId: string | null;
   readonly quote: string | null;
+  readonly sentAtTimeZone: string | null;
   readonly createdAt: string;
+}
+
+export interface TeamMessageQuery {
+  readonly afterSeq?: number | undefined;
+  readonly beforeSeq?: number | undefined;
+  readonly limit?: number | undefined;
+}
+
+export interface TeamMessagesResponse {
+  readonly messages: ReadonlyArray<TeamMessage>;
+  readonly hasMore: boolean;
+  readonly oldestSeq: number | null;
+  readonly newestSeq: number | null;
+}
+
+export interface TeamAuditEntry {
+  readonly id: number;
+  readonly ts: string;
+  readonly actor: string;
+  readonly action: string;
+  readonly detail: Record<string, unknown>;
+}
+
+export interface TeamShareableThread {
+  readonly id: string;
+  readonly title: string;
+  readonly projectTitle: string | null;
+  readonly updatedAt: string;
+  readonly alreadyShared: boolean;
+  readonly sharedChannelId: string | null;
 }
 
 export interface TeamMember {
@@ -153,6 +185,7 @@ export interface TeamRelayStatus {
 
 export interface TeamHostStatus {
   readonly running: boolean;
+  readonly hostError: string | null;
   readonly port: number;
   readonly teamName: string;
   readonly hostName: string;
@@ -214,10 +247,12 @@ export type TeamWireEvent =
   | { readonly type: "team_status"; readonly data: TeamStatusResponse; readonly timestamp: string };
 
 export type RelayControlFrame =
-  | { readonly t: "register"; readonly tokenHash: string; readonly name: string; readonly key?: string; readonly proto: number }
+  | { readonly t: "register"; readonly tokenHash: string; readonly name: string; readonly key?: string; readonly hostKey?: string; readonly proto: number }
   | { readonly t: "registered"; readonly proto: number }
   | { readonly t: "error"; readonly code: string; readonly message: string }
-  | { readonly t: "hreq"; readonly id: string; readonly method: string; readonly path: string; readonly headers: Record<string, string>; readonly b?: string }
+  | { readonly t: "hreq"; readonly id: string; readonly method: string; readonly path: string; readonly headers: Record<string, string>; readonly b?: string; readonly streamed?: boolean }
+  | { readonly t: "hreq_chunk"; readonly id: string; readonly b: string }
+  | { readonly t: "hreq_end"; readonly id: string }
   | { readonly t: "hres"; readonly id: string; readonly status: number; readonly headers: Record<string, string> }
   | { readonly t: "hchunk"; readonly id: string; readonly b: string }
   | { readonly t: "hend"; readonly id: string }
@@ -234,7 +269,7 @@ export interface ParsedTeamInvite {
   readonly urls: ReadonlyArray<string>;
 }
 
-const TEAM_MENTION_PATTERN = /(?:^|[\s(\uFF08,\uFF0C:\uFF1A])@(?:xiaotong|\u5c0f\u77b3|assistant|alma)(?=$|[\s.,!?;:\u3002\uff0c\uff01\uff1f\uff1b\uff1a)\uff09])/iu;
+const TEAM_MENTION_PATTERN = /(?:^|[^\p{L}\p{N}_]|\p{Script=Han})@(?:小瞳|(?:xiaotong|assistant)(?=$|[^\p{L}\p{N}_]|\p{Script=Han}))/iu;
 const GRAVATAR_HASH_PATTERN = /^[a-f0-9]{64}$/u;
 
 export function isTeamPolicyMode(value: unknown): value is TeamPolicyMode {
@@ -255,6 +290,14 @@ export function teamThreadIdForChannel(channelId: string): string {
 
 export function matchesTeamMention(text: string): boolean {
   return TEAM_MENTION_PATTERN.test(text);
+}
+
+export function matchesTeammateMention(text: string, name: string): boolean {
+  const target = name.trim();
+  if (!target || !text) return false;
+  const escaped = target.replace(/[.*+?^$()|[\]{}\\]/gu, "\\$&");
+  const tail = /\p{Script=Han}$/u.test(target) ? "" : "(?![\\p{L}\\p{N}_])";
+  return new RegExp(`(^|[^\\p{L}\\p{N}_])@${escaped}${tail}`, "iu").test(text);
 }
 
 export function matchPolicyTopic(text: string, topics: ReadonlyArray<string>): string | null {
@@ -330,92 +373,87 @@ export function buildTeamInviteLink(input: {
     ...input.lanUrls,
     ...(input.relayUrl ? [input.relayUrl] : []),
   ]);
-  const primary = input.relayUrl ? normalizeRelayServerUrl(input.relayUrl) : candidates[0];
-  if (primary && !isLanAddressUrl(primary)) {
-    const url = new URL(`${primary}/invite`);
-    url.searchParams.set("code", input.code);
-    const lanOnly = candidates.filter((entry) => isLanAddressUrl(entry));
-    if (lanOnly.length > 0) {
-      url.searchParams.set("lan", lanOnly.join(","));
-    }
-    return url.toString();
-  }
-  const params = new URLSearchParams();
-  params.set("code", input.code);
-  if (candidates.length > 0) {
-    params.set("urls", candidates.join(","));
-  }
-  return `xtwork-team://join?${params.toString()}`;
+  const primary = (input.relayUrl && normalizeRelayServerUrl(input.relayUrl)) || candidates[0];
+  if (!primary) throw new Error("No team address available");
+  const hints = candidates.filter((entry) => entry !== primary && isLanAddressUrl(entry))
+    .map((entry) => new URL(entry).host);
+  return primary + "#" + [input.code, ...hints].join(",");
 }
 
-export function parseTeamInviteLink(raw: string): ParsedTeamInvite | null {
-  const normalized = raw
-    .trim()
-    .replaceAll("\uFF1A", ":")
-    .replaceAll("\uFF0F", "/")
-    .replaceAll("\uFF0C", ",")
-    .replaceAll("\uFF1F", "?")
-    .replaceAll("\uFF1D", "=");
-  if (!normalized) return null;
-
-  const whitespaceParts = normalized.split(/\s+/u).filter(Boolean);
-  if (whitespaceParts.length === 2 && /^https?:\/\//iu.test(whitespaceParts[0] ?? "")) {
-    const base = normalizeRelayServerUrl(whitespaceParts[0] ?? "");
-    const code = whitespaceParts[1] ?? "";
-    if (base && code.length >= 6) {
-      return { code, urls: [base] };
-    }
+export function parseTeamInviteInput(raw: string): ParsedTeamInvite | null {
+  const normalized = raw.replace(/[，：＃．／？＝＆]/gu, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) - 0xfee0),
+  );
+  const fragment = /(https?:\/\/[^\s#，,<>“”]+)#([A-Za-z0-9_-]+)((?:\s*,\s*(?:[\w.-]+|\[[\da-f:]+\]):\d{1,5})*)/iu.exec(normalized);
+  if (fragment) {
+    const primary = normalizeRelayServerUrl(fragment[1]!.replace(/\/invite\/?$/u, ""));
+    if (!primary) return null;
+    const hints = fragment[3]!.split(",").slice(1).map((item) => "http://" + item.trim());
+    return { code: fragment[2]!, urls: orderTeamCandidateUrls([primary, ...hints]) };
   }
 
-  try {
-    const parsed = new URL(normalized);
-    const code = (parsed.searchParams.get("code") ?? "").trim();
-    if (!code) return null;
-    const rawUrls: Array<string> = [];
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-      const strippedPath = parsed.pathname.replace(/\/(?:invite)?\/?$/u, "");
-      const originBase = `${parsed.protocol}//${parsed.host}${strippedPath}`;
-      rawUrls.push(originBase);
-      const lanParam = parsed.searchParams.get("lan") ?? "";
-      for (const item of lanParam.split(",")) {
-        if (item.trim()) rawUrls.push(item.trim());
-      }
-    } else if (parsed.protocol === "xtwork-team:") {
-      const urlsParam = parsed.searchParams.get("urls") ?? "";
-      for (const item of urlsParam.split(",")) {
-        if (item.trim()) rawUrls.push(item.trim());
-      }
-      const hostParam = parsed.searchParams.get("host") ?? "";
-      if (hostParam.trim()) rawUrls.push(hostParam.trim());
-    } else {
-      return null;
+  for (const match of normalized.matchAll(/(?:https?|xtwork-team):\/\/[^\s<>“”「」【】。！？、]+/giu)) {
+    const link = match[0].replace(/[.,!;)\]）]+$/u, "");
+    let url: URL;
+    try {
+      url = new URL(link);
+    } catch {
+      continue;
     }
-    const ordered = orderTeamCandidateUrls(rawUrls);
-    if (ordered.length === 0) return null;
-    return { code, urls: ordered };
-  } catch {
-    return null;
+    const code = url.searchParams.get("code")?.trim();
+    if (url.protocol === "xtwork-team:") {
+      const urls = orderTeamCandidateUrls([
+        ...(url.searchParams.get("urls") ?? "").split(","),
+        url.searchParams.get("host") ?? "",
+      ]);
+      if (code && urls.length) return { code, urls };
+      continue;
+    }
+    const base = url.origin + url.pathname.replace(/\/(?:invite)?\/?$/u, "");
+    if (code) {
+      const hints = (url.searchParams.get("lan") ?? "").split(",");
+      return { code, urls: orderTeamCandidateUrls([base, ...hints]) };
+    }
+    const manual = /^\s+([\w-]{6,})/u.exec(normalized.slice(match.index + match[0].length));
+    if (manual) return { code: manual[1]!, urls: orderTeamCandidateUrls([base]) };
   }
+  return null;
 }
+
+export const parseTeamInviteLink = parseTeamInviteInput;
 
 export function gravatarUrlFromHash(hash: string | null | undefined, size = 64): string | null {
   if (!isValidAvatarHash(hash)) return null;
   return `https://www.gravatar.com/avatar/${hash}?s=${Math.max(16, Math.min(256, Math.round(size)))}&d=identicon`;
 }
 
-export function decodeBase64DataUrlBytes(dataUrl: string): { readonly mimeType: string; readonly byteLength: number; readonly base64: string } | null {
-  if (!dataUrl.startsWith("data:")) return null;
-  const marker = ";base64,";
-  const markerIndex = dataUrl.indexOf(marker);
-  if (markerIndex <= 5) return null;
-  const mimeType = dataUrl.slice(5, markerIndex).trim().toLowerCase();
-  if (!mimeType.startsWith("image/")) return null;
-  const base64 = dataUrl.slice(markerIndex + marker.length).trim();
-  if (base64.length === 0 || !/^[A-Za-z0-9+/=]+$/u.test(base64)) return null;
+interface InlineImage {
+  readonly mimeType: string;
+  readonly byteLength: number;
+  readonly base64: string;
+}
+
+export function parseInlineImageDataUrl(dataUrl: string, maxBytes: number):
+  | ({ readonly ok: true } & InlineImage)
+  | { readonly ok: false; readonly status: 400 | 413; readonly error: string } {
+  const invalid = { ok: false, status: 400, error: "Invalid base64 image data URL" } as const;
+  const header = /^data:(image\/(?:png|jpe?g|webp|gif|avif));base64,/iu.exec(dataUrl);
+  if (!header) return invalid;
+  const base64 = dataUrl.slice(header[0].length);
+  if (!base64.length || base64.length % 4 !== 0) return invalid;
   const padding = base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0;
-  const byteLength = Math.floor((base64.length * 3) / 4) - padding;
-  if (byteLength <= 0) return null;
-  return { mimeType, byteLength, base64 };
+  const byteLength = (base64.length / 4) * 3 - padding;
+  if (byteLength > maxBytes) {
+    return { ok: false, status: 413, error: "Image exceeds maximum size of " + maxBytes + " bytes" };
+  }
+  if (/[^A-Za-z0-9+/]/u.test(base64.slice(0, base64.length - padding))) return invalid;
+  return { ok: true, mimeType: header[1]!.toLowerCase(), byteLength, base64 };
+}
+
+export function decodeBase64DataUrlBytes(dataUrl: string): InlineImage | null {
+  const parsed = parseInlineImageDataUrl(dataUrl, Infinity);
+  if (!parsed.ok) return null;
+  return { mimeType: parsed.mimeType, byteLength: parsed.byteLength, base64: parsed.base64 };
 }
 
 export function sanitizeTeamPolicyInput(
@@ -428,15 +466,15 @@ export function sanitizeTeamPolicyInput(
         new Set(
           input.topics
             .filter((item): item is string => typeof item === "string")
-            .map((item) => item.trim().slice(0, 64))
+            .map((item) => item.trim().slice(0, 200))
             .filter((item) => item.length > 0),
         ),
-      ).slice(0, 32)
+      ).slice(0, 50)
     : fallback.topics;
   const normalizeRate = (value: unknown, prev: number | null): number | null => {
     if (value === undefined) return prev;
     if (value === null || value === 0) return null;
-    if (typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 1000) {
+    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) {
       return value;
     }
     return prev;

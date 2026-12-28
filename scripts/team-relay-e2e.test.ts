@@ -12,7 +12,7 @@ import {
 import { TeamClient, TeamClientError } from "../overlay/files/apps/server/src/xtwork/teamClient.ts";
 import { TeamHost } from "../overlay/files/apps/server/src/xtwork/teamHost.ts";
 import { TeamRelayClient } from "../overlay/files/apps/server/src/xtwork/teamRelayClient.ts";
-import { TeamStore } from "../overlay/files/apps/server/src/xtwork/teamStore.ts";
+import { sha256Hex, TeamStore } from "../overlay/files/apps/server/src/xtwork/teamStore.ts";
 import { acceptTeamWsUpgrade, type TeamWsConnection } from "../overlay/files/apps/server/src/xtwork/teamWs.ts";
 import { TeamRelayRoom, type RelayEnv } from "../relay-worker/src/room.ts";
 import worker from "../relay-worker/src/worker.ts";
@@ -213,6 +213,7 @@ async function startRealRelayWorkerServer(registrationKey?: string) {
       }
       binding.server.onSend = (payload) => {
         if (typeof payload === "string") {
+          if (Buffer.byteLength(payload) >= 1024 * 1024) throw new Error("Oversized WS frame");
           realWs.sendText(payload);
         } else if (payload instanceof ArrayBuffer) {
           realWs.sendBinary(Buffer.from(payload));
@@ -263,6 +264,40 @@ async function waitFor(predicate: () => boolean, timeoutMs = 6000): Promise<void
 }
 
 describe("Real cross-boundary E2E: TeamHost <-> TeamRelayClient <-> relay-worker <-> TeamClient", () => {
+  it("protects an active host without a worker key and accepts its persisted secret on reconnect", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "xtwork-host-key-"));
+    const relay = await startRealRelayWorkerServer();
+    const store = new TeamStore(dir);
+    const hostKey = store.getHostConfig().hostSecret;
+    store.close();
+    const reopened = new TeamStore(dir);
+    const relayCode = reopened.ensureRelayCode();
+    const options = { relayServerUrl: relay.origin, relayCode, localPort: 1, teamName: "Host" };
+    const first = new TeamRelayClient({ ...options, hostKey });
+    const next = new TeamRelayClient({ ...options, hostKey: reopened.getHostConfig().hostSecret });
+    try {
+      assert.match(hostKey, /^[a-f0-9]{64}$/u);
+      first.start();
+      await waitFor(() => first.getStatus().state === "connected");
+      assert.equal(JSON.stringify(first.getStatus()).includes(hostKey), false);
+      const tokenHash = sha256Hex(relayCode);
+      const other = new WebSocket(relay.origin.replace("http:", "ws:") + "/agent?th=" + tokenHash);
+      other.onopen = () => other.send(JSON.stringify({ t: "register", tokenHash, name: "Other", proto: 1 }));
+      const code = await new Promise<number>((resolve) => { other.onclose = (event) => resolve(event.code); });
+      assert.equal(code, 4003);
+      assert.equal(first.getStatus().state, "connected");
+      next.start();
+      await waitFor(() => next.getStatus().state === "connected" && first.getStatus().state === "error");
+      assert.equal(relay.getTotalStorageCalls(), 0);
+    } finally {
+      first.stop();
+      next.stop();
+      reopened.close();
+      await relay.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("runs full lifecycle over real relay-worker DO with zero cloud storage", async () => {
     const hostDir = mkdtempSync(join(tmpdir(), "xtwork-e2e-host-"));
     const aliceDir = mkdtempSync(join(tmpdir(), "xtwork-e2e-alice-"));
@@ -364,7 +399,7 @@ describe("Real cross-boundary E2E: TeamHost <-> TeamRelayClient <-> relay-worker
       assert.equal(JSON.stringify(membersOnHost).includes("Company.com"), false);
       assert.equal(membersOnHost[0]?.avatar?.length, 64);
 
-      const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]);
+      const pngBytes = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(2 * 1024 * 1024, 73)]);
       const submitRes = await aliceClient.submit("general", {
         text: "@小瞳 汇总下今天的发布清单",
         files: [
@@ -373,10 +408,15 @@ describe("Real cross-boundary E2E: TeamHost <-> TeamRelayClient <-> relay-worker
             mimeType: "image/png",
             dataUrl: `data:image/png;base64,${pngBytes.toString("base64")}`,
           },
+          {
+            filename: "second.png",
+            mimeType: "image/png",
+            dataUrl: `data:image/png;base64,${pngBytes.toString("base64")}`,
+          },
         ],
       });
       assert.equal(submitRes.asked, true);
-      assert.equal(submitRes.message.attachments.length, 1);
+      assert.equal(submitRes.message.attachments.length, 2);
 
       await waitFor(() =>
         aliceEvents.some(

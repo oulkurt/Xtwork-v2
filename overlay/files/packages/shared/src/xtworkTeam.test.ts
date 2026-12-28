@@ -7,6 +7,9 @@ import {
   isLanAddressUrl,
   isTeamThreadId,
   matchesTeamMention,
+  matchesTeammateMention,
+  parseInlineImageDataUrl,
+  parseTeamInviteInput,
   matchPolicyTopic,
   normalizeRelayServerUrl,
   orderTeamCandidateUrls,
@@ -21,7 +24,8 @@ test("buildTeamInviteLink and parseTeamInviteLink preserve LAN-first ordering wi
     lanUrls: ["http://192.168.1.42:23111", "http://10.0.0.5:23111"],
     relayUrl: "https://relay.skykale.cn/c/hostcode99",
   });
-  assert.ok(link.startsWith("https://relay.skykale.cn/c/hostcode99/invite?"));
+  assert.equal(new URL(link).search, "");
+  assert.ok(link.startsWith("https://relay.skykale.cn/c/hostcode99#"));
   const parsed = parseTeamInviteLink(link);
   assert.ok(parsed);
   assert.equal(parsed.code, "abc123XYZ");
@@ -38,7 +42,7 @@ test("parseTeamInviteLink supports LAN-only scheme and space-separated host + co
     lanUrls: ["http://192.168.31.10:23111"],
     relayUrl: null,
   });
-  assert.ok(lanLink.startsWith("xtwork-team://join?"));
+  assert.equal(lanLink, "http://192.168.31.10:23111#lanCode42");
   const parsedLan = parseTeamInviteLink(lanLink);
   assert.deepEqual(parsedLan, {
     code: "lanCode42",
@@ -50,6 +54,18 @@ test("parseTeamInviteLink supports LAN-only scheme and space-separated host + co
     code: "manualCode99",
     urls: ["http://192.168.31.10:23111"],
   });
+});
+
+test("extracts chat invites with full-width punctuation, line wraps and legacy queries", () => {
+  const expected = { code: "join_42", urls: ["http://10.0.0.2:23111", "https://relay.test/c/abc"] };
+  for (const message of [
+    "加入：https：／／relay．test／c／abc＃join_42，\n 10．0．0．2：23111。谢谢！",
+    "请点 https://relay.test/c/abc/invite?code=join_42&lan=http%3A%2F%2F10.0.0.2%3A23111。",
+    "xtwork-team://join?code=join_42&urls=https://relay.test/c/abc,http://10.0.0.2:23111",
+  ]) {
+    assert.deepEqual(parseTeamInviteInput(message), expected);
+  }
+  assert.equal(parseTeamInviteInput("只发了 #join_42"), null);
 });
 
 test("orderTeamCandidateUrls deduplicates and prioritizes LAN over relay", () => {
@@ -75,6 +91,15 @@ test("matchesTeamMention and matchPolicyTopic detect triggers cleanly", () => {
   assert.equal(matchesTeamMention("@小瞳 帮我看一下这个报错"), true);
   assert.equal(matchesTeamMention("同事说 (@xiaotong) 确认一下"), true);
   assert.equal(matchesTeamMention("email me at user@xiaotong.cn"), false);
+  assert.equal(matchesTeamMention("请@小瞳帮忙"), true);
+  assert.equal(matchesTeamMention("【@assistant】"), true);
+  assert.equal(matchesTeamMention("@alma hi"), false);
+  assert.equal(matchesTeamMention("@xiaotong123"), false);
+  assert.equal(matchesTeammateMention("【@张三明天见】", "张三"), true);
+  assert.equal(matchesTeammateMention("@Ben Jr.!", "Ben Jr."), true);
+  assert.equal(matchesTeammateMention("@BEN+", "Ben+"), true);
+  assert.equal(matchesTeammateMention("@Bennett", "Ben"), false);
+  assert.equal(matchesTeammateMention("me@Ben", "Ben"), false);
   assert.equal(matchPolicyTopic("今天部署一下 release 分支", ["部署", "告警"]), "部署");
   assert.equal(matchPolicyTopic("午饭吃什么", ["部署", "告警"]), null);
   assert.equal(isTeamThreadId(teamThreadIdForChannel("ch_1")), true);
@@ -90,6 +115,17 @@ test("decodeBase64DataUrlBytes and gravatarUrlFromHash reject invalid inputs", (
   assert.equal(gravatarUrlFromHash("not-a-hash"), null);
   const sha = "a".repeat(64);
   assert.equal(gravatarUrlFromHash(sha, 48), `https://www.gravatar.com/avatar/${sha}?s=48&d=identicon`);
+});
+
+test("image parser distinguishes malformed base64 from size overflow without decoding", () => {
+  for (const payload of ["", "=", "A===", "AA=A", "x".repeat(4 * 1024 * 1024 - 1) + "!"]) {
+    const parsed = parseInlineImageDataUrl("data:image/png;base64," + payload, 8 * 1024 * 1024);
+    assert.ok(!parsed.ok && parsed.status === 400);
+  }
+  const valid = "data:image/jpeg;base64,AQIDBA==";
+  assert.ok(parseInlineImageDataUrl(valid, 4).ok);
+  const oversized = parseInlineImageDataUrl(valid, 3);
+  assert.ok(!oversized.ok && oversized.status === 413);
 });
 
 test("sanitizeTeamPolicyInput normalizes topics and rate caps", () => {

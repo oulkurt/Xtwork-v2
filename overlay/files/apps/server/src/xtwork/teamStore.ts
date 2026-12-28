@@ -39,6 +39,7 @@ export interface TeamHostConfig {
   readonly relayUrl: string;
   readonly relayCode: string | null;
   readonly relayToken: string | null;
+  readonly hostSecret: string;
 }
 
 export interface UpdateTeamHostConfigInput {
@@ -75,6 +76,7 @@ export interface AppendTeamMessageInput {
   readonly attachments?: ReadonlyArray<TeamAttachment> | undefined;
   readonly replyToId?: string | null | undefined;
   readonly quote?: string | null | undefined;
+  readonly sentAtTimeZone?: string | null | undefined;
   readonly createdAt?: string | undefined;
 }
 
@@ -108,6 +110,7 @@ type HostConfigRow = {
   relay_url: string;
   relay_code: string | null;
   relay_token: string | null;
+  host_secret: string;
 };
 
 type MemberRow = {
@@ -157,6 +160,7 @@ type MessageRow = {
   attachments_json: string;
   reply_to_id: string | null;
   quote: string | null;
+  sent_at_time_zone: string | null;
   created_at: string;
 };
 
@@ -364,6 +368,7 @@ function mapMessageRow(row: MessageRow): TeamMessage {
     attachments: parseAttachmentsJson(row.attachments_json),
     replyToId: row.reply_to_id,
     quote: row.quote,
+    sentAtTimeZone: row.sent_at_time_zone,
     createdAt: row.created_at,
   };
 }
@@ -380,6 +385,7 @@ function mapHostConfigRow(row: HostConfigRow): TeamHostConfig {
     relayUrl: row.relay_url || DEFAULT_TEAM_RELAY_URL,
     relayCode: row.relay_code,
     relayToken: row.relay_token,
+    hostSecret: row.host_secret,
   };
 }
 
@@ -537,6 +543,17 @@ export class TeamStore {
         ON team_cached_messages(channel_id, seq);
     `);
 
+    for (const [table, column] of [
+      ["team_host_config", "host_secret"],
+      ["team_messages", "sent_at_time_zone"],
+      ["team_cached_messages", "sent_at_time_zone"],
+    ] as const) {
+      const columns = this.db.prepare(`PRAGMA table_info(${table})`).all();
+      if (!columns.some((row) => row.name === column)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+      }
+    }
+
     this.db
       .prepare(
         `INSERT OR IGNORE INTO team_host_config (
@@ -544,6 +561,8 @@ export class TeamStore {
         ) VALUES (1, 0, ?, 'Organizer', 'My Team', 0, ?)`,
       )
       .run(DEFAULT_TEAM_HOST_PORT, DEFAULT_TEAM_RELAY_URL);
+    this.db.prepare("UPDATE team_host_config SET host_secret = ? WHERE host_secret IS NULL")
+      .run(randomBytes(32).toString("hex"));
 
     this.db
       .prepare(
@@ -560,20 +579,7 @@ export class TeamStore {
     const row = this.db
       .prepare("SELECT * FROM team_host_config WHERE id = 1")
       .get() as HostConfigRow | undefined;
-    if (!row) {
-      return {
-        enabled: false,
-        port: DEFAULT_TEAM_HOST_PORT,
-        hostName: "Organizer",
-        teamName: "My Team",
-        emailLocalOnly: null,
-        avatarHash: null,
-        relayEnabled: false,
-        relayUrl: DEFAULT_TEAM_RELAY_URL,
-        relayCode: null,
-        relayToken: null,
-      };
-    }
+    if (!row) throw new Error("Missing team host configuration");
     return mapHostConfigRow(row);
   }
 
@@ -951,8 +957,8 @@ export class TeamStore {
       .prepare(
         `INSERT INTO team_messages (
           id, channel_id, role, author_id, author_name, author_avatar,
-          text, attachments_json, reply_to_id, quote, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          text, attachments_json, reply_to_id, quote, created_at, sent_at_time_zone
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -966,6 +972,7 @@ export class TeamStore {
         input.replyToId ?? null,
         input.quote ?? null,
         createdAt,
+        input.sentAtTimeZone ?? null,
       );
     return {
       seq: Number(result.lastInsertRowid),
@@ -981,6 +988,7 @@ export class TeamStore {
       attachments,
       replyToId: input.replyToId ?? null,
       quote: input.quote ?? null,
+      sentAtTimeZone: input.sentAtTimeZone ?? null,
       createdAt,
     };
   }
@@ -1268,14 +1276,15 @@ export class TeamStore {
     const stmt = this.db.prepare(
       `INSERT INTO team_cached_messages (
         seq, id, channel_id, role, author_id, author_name, author_avatar,
-        text, attachments_json, reply_to_id, quote, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        text, attachments_json, reply_to_id, quote, created_at, sent_at_time_zone
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         seq = excluded.seq,
         text = excluded.text,
         attachments_json = excluded.attachments_json,
         reply_to_id = excluded.reply_to_id,
-        quote = excluded.quote`,
+        quote = excluded.quote,
+        sent_at_time_zone = excluded.sent_at_time_zone`,
     );
     const updateChannelStmt = this.db.prepare(
       `UPDATE team_cached_channels
@@ -1299,6 +1308,7 @@ export class TeamStore {
           msg.replyToId,
           msg.quote,
           msg.createdAt,
+          msg.sentAtTimeZone ?? null,
         );
         updateChannelStmt.run(msg.seq, msg.createdAt, msg.channelId);
       }

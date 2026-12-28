@@ -1,6 +1,7 @@
 export const RELAY_PROTOCOL_VERSION = 1;
 export const RELAY_SERVICE_NAME = "xtwork-relay-worker";
-export const MAX_HTTP_REQUEST_BODY_BYTES = 12 * 1024 * 1024;
+export const MAX_HTTP_REQUEST_BODY_BYTES = 24 * 1024 * 1024;
+export const HTTP_CHUNK_BYTES = 48 * 1024;
 export const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
 export const DEFAULT_RATE_LIMIT_PER_MINUTE = 240;
 export const RATE_LIMIT_WINDOW_MS = 60_000;
@@ -22,10 +23,12 @@ const MAX_CLOSE_REASON_BYTES = 123;
 const FORBIDDEN_HEADER_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export type RelayControlFrame =
-  | { readonly t: "register"; readonly tokenHash: string; readonly name: string; readonly key?: string; readonly proto: number }
+  | { readonly t: "register"; readonly tokenHash: string; readonly name: string; readonly key?: string; readonly hostKey?: string; readonly proto: number }
   | { readonly t: "registered"; readonly proto: number }
   | { readonly t: "error"; readonly code: string; readonly message: string }
-  | { readonly t: "hreq"; readonly id: string; readonly method: string; readonly path: string; readonly headers: Record<string, string>; readonly b?: string }
+  | { readonly t: "hreq"; readonly id: string; readonly method: string; readonly path: string; readonly headers: Record<string, string>; readonly b?: string; readonly streamed?: boolean }
+  | { readonly t: "hreq_chunk"; readonly id: string; readonly b: string }
+  | { readonly t: "hreq_end"; readonly id: string }
   | { readonly t: "hres"; readonly id: string; readonly status: number; readonly headers: Record<string, string> }
   | { readonly t: "hchunk"; readonly id: string; readonly b: string }
   | { readonly t: "hend"; readonly id: string }
@@ -229,8 +232,10 @@ export function parseRelayControlFrame(raw: unknown): RelayControlFrame | null {
       if (value.key !== undefined && typeof value.key !== "string") {
         return null;
       }
+      if (value.hostKey !== undefined && !isNonEmptyString(value.hostKey)) return null;
       return {
         t: "register",
+        ...(value.hostKey !== undefined ? { hostKey: value.hostKey } : {}),
         tokenHash,
         name: value.name,
         ...(value.key !== undefined ? { key: value.key } : {}),
@@ -256,8 +261,11 @@ export function parseRelayControlFrame(raw: unknown): RelayControlFrame | null {
         return null;
       }
       if (value.b !== undefined && typeof value.b !== "string") return null;
+      if (value.streamed !== undefined && typeof value.streamed !== "boolean") return null;
+      if (value.streamed && value.b !== undefined) return null;
       return {
         t: "hreq",
+        ...(value.streamed !== undefined ? { streamed: value.streamed } : {}),
         id: value.id,
         method: value.method,
         path: value.path,
@@ -277,13 +285,15 @@ export function parseRelayControlFrame(raw: unknown): RelayControlFrame | null {
         headers,
       };
     }
+    case "hreq_chunk":
     case "hchunk": {
       if (!isNonEmptyString(value.id) || typeof value.b !== "string") return null;
-      return { t: "hchunk", id: value.id, b: value.b };
+      return { t: value.t, id: value.id, b: value.b };
     }
+    case "hreq_end":
     case "hend": {
       if (!isNonEmptyString(value.id)) return null;
-      return { t: "hend", id: value.id };
+      return { t: value.t, id: value.id };
     }
     case "herr": {
       if (!isNonEmptyString(value.id) || typeof value.message !== "string") return null;

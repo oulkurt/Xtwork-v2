@@ -7,7 +7,6 @@ import { networkInterfaces } from "node:os";
 import { basename, extname, join } from "node:path";
 import type { Duplex } from "node:stream";
 import {
-  buildTeamInviteLink,
   decodeBase64DataUrlBytes,
   isValidAvatarHash,
   TEAM_HEARTBEAT_INTERVAL_MS,
@@ -241,16 +240,8 @@ async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<Rec
   });
 }
 
-function buildInviteLandingHtml(input: {
-  readonly teamName: string;
-  readonly code: string;
-  readonly inviteLink: string;
-  readonly deepLink: string;
-}): string {
-  const safeTeam = escapeHtml(input.teamName);
-  const safeCode = escapeHtml(input.code);
-  const safeLink = escapeHtml(input.inviteLink);
-  const safeDeepLink = escapeHtml(input.deepLink);
+function buildInviteLandingHtml(teamName: string): string {
+  const safeTeam = escapeHtml(teamName);
   return [
     "<!doctype html>",
     '<html lang="zh-CN">',
@@ -274,15 +265,35 @@ function buildInviteLandingHtml(input: {
     '<main class="card">',
     `<h1>${safeTeam}</h1>`,
     "<p>打开小瞳 Work 桌面端，点击下方按钮或复制邀请链接加入团队。</p>",
-    safeCode ? `<div class="box" id="invite-link">${safeLink}</div>` : '<div class="box">向团队管理员索取单次邀请链接以加入。</div>',
-    '<div class="actions">',
-    safeCode ? `<a class="btn primary" href="${safeDeepLink}">在小瞳 Work 中打开</a>` : "",
-    safeCode ? '<button class="btn secondary" type="button" id="copy-btn">复制邀请链接</button>' : "",
+    '<div class="box" id="invite-link">向团队管理员索取单次邀请链接以加入。</div>',
+    '<div class="actions" id="actions" style="display:none">',
+    '<a class="btn primary" id="open-btn">在小瞳 Work 中打开</a>',
+    '<button class="btn secondary" type="button" id="copy-btn">复制邀请链接</button>',
     "</div>",
-    "</main>",
-    safeCode
-      ? "<script>(function(){var b=document.getElementById('copy-btn');var el=document.getElementById('invite-link');if(!b||!el)return;b.addEventListener('click',function(){if(navigator.clipboard){navigator.clipboard.writeText(el.textContent||'').then(function(){b.textContent='已复制';});}});})();</script>"
-      : "",
+    `<script>
+      const url = new URL(location.href);
+      const [fragment, ...hosts] = url.hash.slice(1).split(",");
+      const code = fragment || url.searchParams.get("code");
+      if (code) {
+        const primary = url.origin + url.pathname.replace(/\\/invite\\/?$/, "");
+        const hints = fragment ? hosts.map(host => "http://" + host) : (url.searchParams.get("lan") || "").split(",");
+        const urls = [primary, ...hints].filter(Boolean).join(",");
+        const link = document.getElementById("invite-link");
+        link.textContent = url.href;
+        document.getElementById("actions").style.display = "flex";
+        document.getElementById("open-btn").href = "xtwork-team://join?" + new URLSearchParams({code, urls});
+        const copy = document.getElementById("copy-btn");
+        copy.onclick = async () => {
+          try {
+            await navigator.clipboard.writeText(link.textContent);
+            copy.textContent = "已复制";
+          } catch {
+            window.getSelection().selectAllChildren(link);
+            copy.textContent = "已选中，请手动复制";
+          }
+        };
+      }
+    </script>`,
     "</body>",
     "</html>",
   ].join("\n");
@@ -601,21 +612,7 @@ export class TeamHost {
 
       if (method === "GET" && (pathname === "/" || pathname === "/invite")) {
         const config = this.store.getHostConfig();
-        const code = (url.searchParams.get("code") ?? "").trim();
-        const lanParam = url.searchParams.get("lan") ?? "";
-        const lanUrls = lanParam
-          ? lanParam.split(",").map((entry) => entry.trim()).filter(Boolean)
-          : this.getLanUrls();
-        const deepLink = buildTeamInviteLink({ code, lanUrls, relayUrl: null });
-        const inviteLink = code
-          ? `${url.origin}${pathname}?${url.searchParams.toString()}`
-          : url.origin;
-        const html = buildInviteLandingHtml({
-          teamName: config.teamName,
-          code,
-          inviteLink,
-          deepLink,
-        });
+        const html = buildInviteLandingHtml(config.teamName);
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store",

@@ -1,6 +1,7 @@
 import {
   DEFAULT_HTTP_TIMEOUT_MS,
   DEFAULT_RATE_LIMIT_PER_MINUTE,
+  HTTP_CHUNK_BYTES,
   MAX_HTTP_REQUEST_BODY_BYTES,
   RATE_LIMIT_WINDOW_MS,
   RELAY_PROTOCOL_VERSION,
@@ -16,6 +17,7 @@ import {
   normalizeCloseCode,
   normalizeTokenHash,
   parseRelayControlFrame,
+  sha256Hex,
   timingSafeStringEqual,
   truncateCloseReason,
   type RelayControlFrame,
@@ -48,6 +50,7 @@ type HostAttachment = {
   readonly role: "host";
   readonly tokenHash: string;
   readonly registered: boolean;
+  readonly hostKeyHash?: string;
   readonly replaced: boolean;
   readonly name?: string;
   readonly proto?: number;
@@ -262,6 +265,7 @@ function parseSocketAttachment(value: unknown): SocketAttachment | null {
       role: "host",
       tokenHash: record.tokenHash,
       registered: record.registered,
+      ...(typeof record.hostKeyHash === "string" ? { hostKeyHash: record.hostKeyHash } : {}),
       replaced: record.replaced,
       ...(typeof record.name === "string" ? { name: record.name } : {}),
       ...(typeof record.proto === "number" ? { proto: record.proto } : {}),
@@ -614,8 +618,13 @@ export class TeamRelayRoom implements DurableObject {
     }
 
     const expectedKey = this.env.RELAY_REGISTRATION_KEY?.trim();
-    if (expectedKey) {
-      if (!frame.key || !(await timingSafeStringEqual(frame.key, expectedKey))) {
+    const authorized = expectedKey && frame.key && await timingSafeStringEqual(frame.key, expectedKey);
+    const hostKeyHash = frame.hostKey ? await sha256Hex(frame.hostKey) : undefined;
+    const active = this.findRegisteredHost();
+    const owner = active && this.getAttachment(active);
+    const ownerHash = owner?.role === "host" ? owner.hostKeyHash : undefined;
+    if (!authorized && (expectedKey || ownerHash)) {
+      if (!ownerHash || !hostKeyHash || !(await timingSafeStringEqual(ownerHash, hostKeyHash))) {
         this.trySendFrame(ws, {
           t: "error",
           code: "unauthorized",
@@ -625,16 +634,18 @@ export class TeamRelayRoom implements DurableObject {
         return;
       }
     }
-
+    if (!isSocketOpen(ws) || attachment !== this.getAttachment(ws) || active !== this.findRegisteredHost()) return;
+    const registered: HostAttachment = {
+      role: "host",
+      tokenHash: attachment.tokenHash,
+      registered: true,
+      replaced: false,
+      name: frame.name,
+      proto: frame.proto,
+      ...(hostKeyHash ? { hostKeyHash } : {}),
+    };
     if (attachment.registered && !attachment.replaced) {
-      this.setAttachment(ws, {
-        role: "host",
-        tokenHash: attachment.tokenHash,
-        registered: true,
-        replaced: false,
-        name: frame.name,
-        proto: frame.proto,
-      });
+      this.setAttachment(ws, registered);
       this.trySendFrame(ws, { t: "registered", proto: RELAY_PROTOCOL_VERSION });
       return;
     }
@@ -660,14 +671,7 @@ export class TeamRelayRoom implements DurableObject {
       this.closeAllMemberSockets(WS_CLOSE_SERVICE_RESTART, "Team host replaced");
     }
 
-    this.setAttachment(ws, {
-      role: "host",
-      tokenHash: attachment.tokenHash,
-      registered: true,
-      replaced: false,
-      name: frame.name,
-      proto: frame.proto,
-    });
+    this.setAttachment(ws, registered);
     this.trySendFrame(ws, { t: "registered", proto: RELAY_PROTOCOL_VERSION });
   }
 
@@ -702,7 +706,8 @@ export class TeamRelayRoom implements DurableObject {
 
     const reqId = this.runtime.generateId();
     const headers = extractForwardedHttpHeaders(request.headers);
-    const bodyBase64 = bodyResult.bytes ? bytesToBase64(bodyResult.bytes) : undefined;
+    const body = bodyResult.bytes;
+    const streamed = body && body.byteLength > HTTP_CHUNK_BYTES;
     const timeoutMs = resolveHttpTimeoutMs(this.env);
 
     return new Promise<Response>((resolveResponse) => {
@@ -736,12 +741,21 @@ export class TeamRelayRoom implements DurableObject {
         method: entry.method,
         path: `${url.pathname}${url.search}`,
         headers,
-        ...(bodyBase64 !== undefined ? { b: bodyBase64 } : {}),
+        ...(streamed ? { streamed: true } : body ? { b: bytesToBase64(body) } : {}),
       };
 
-      if (!this.trySendFrame(activeHost, frame)) {
+      const send = (part: RelayControlFrame) => {
+        if (this.trySendFrame(activeHost, part)) return true;
+        this.trySendFrame(activeHost, { t: "hcancel", id: reqId });
         this.failPendingHttp(reqId, 503, "Team host is offline");
+        return false;
+      };
+      if (!send(frame) || !streamed) return;
+      for (let offset = 0; offset < body.length; offset += HTTP_CHUNK_BYTES) {
+        const b = bytesToBase64(body.subarray(offset, offset + HTTP_CHUNK_BYTES));
+        if (!send({ t: "hreq_chunk", id: reqId, b })) return;
       }
+      send({ t: "hreq_end", id: reqId });
     });
   }
 

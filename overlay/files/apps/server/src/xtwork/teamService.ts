@@ -421,6 +421,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
 
   let draft: TeamDraft | null = null;
   let relayClient: TeamRelayClient | null = null;
+  let hostError: string | null = null;
 
   const emitLocal = (event: TeamWireEvent): void => {
     const desktopEvent = rewriteWireEventForDesktop(event);
@@ -505,6 +506,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     const channels = store.listChannels(host.getGeneratingChannelIds());
     return {
       running: host.isRunning(),
+      hostError,
       port: host.getPort(),
       teamName: config.teamName,
       hostName: config.hostName,
@@ -558,6 +560,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
       relayServerUrl: config.relayUrl || DEFAULT_TEAM_RELAY_URL,
       relayCode,
       relayToken: config.relayToken,
+      hostKey: config.hostSecret,
       teamName: config.teamName,
       localPort: host.getPort(),
       localHost: "127.0.0.1",
@@ -568,6 +571,18 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     });
     relayClient = nextRelay;
     nextRelay.start();
+  };
+
+  const startHost = async (port: number): Promise<void> => {
+    try {
+      await host.start(port);
+      hostError = null;
+      syncRelayClient();
+    } catch (error) {
+      hostError = error instanceof Error ? error.message : String(error);
+      emitStatusEvent();
+      throw error;
+    }
   };
 
   const enableHost = async (input?: EnableTeamHostInput): Promise<TeamStatusResponse> => {
@@ -601,8 +616,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
       }
       store.ensureDefaultChannel();
       const targetPort = input?.port ?? options.defaultPort ?? updated.port;
-      await host.start(targetPort);
-      syncRelayClient();
+      await startHost(targetPort);
       emitStatusEvent();
       return getStatus();
     } catch (error) {
@@ -1069,8 +1083,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     if (config.enabled) {
       try {
         store.ensureDefaultChannel();
-        await host.start(options.defaultPort ?? config.port);
-        syncRelayClient();
+        await startHost(options.defaultPort ?? config.port);
       } catch {}
       return;
     }
