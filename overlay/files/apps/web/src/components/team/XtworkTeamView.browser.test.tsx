@@ -1959,3 +1959,112 @@ it.each([false, true])(
     await expect.element(page.getByText("尚未结束的片段")).not.toBeInTheDocument();
   },
 );
+
+it.each([false, true])(
+  "evicts two unshared threads when a history 404 precedes the reconnect list (stale list includes the first thread: %s)",
+  async (stale) => {
+    const other = { ...thread, id: "second-thread", name: "预算讨论", linkedThreadId: "other" };
+    const one = { ...greeting, id: "a", channelId: thread.id, text: "撤回内容甲" };
+    const two = { ...greeting, id: "b", channelId: other.id, text: "撤回内容乙" };
+    const listing = Promise.withResolvers<Response>();
+    const history = Promise.withResolvers<Response>();
+    const reloaded = Promise.withResolvers<void>();
+    let refreshes = 0;
+    let histories = 0;
+    mockTeam({
+      status: clientStatus("connected"),
+      channels: [general, thread, other],
+      messages: [greeting, one, two],
+      handle: ({ path }) => {
+        if (path === "channels" && ++refreshes === 2) return listing.promise;
+        if (path === "channels/shared/messages" && ++histories === 2) return history.promise;
+        if (refreshes === 3 && [thread, other].some(({ id }) => path === `channels/${id}/messages`))
+          return reloaded.promise.then(() => historyResponse([]));
+        if (path === "search")
+          return jsonResponse({
+            results: [
+              { ...one, channelName: thread.name },
+              { ...two, channelName: other.name },
+            ],
+          });
+      },
+    });
+    await using _screen = await renderTeam();
+    await button(other.name).click();
+    await expect.element(page.getByText(two.text)).toBeVisible();
+    await button(thread.name).click();
+    await expect.element(page.getByText(one.text)).toBeVisible();
+    await page.getByPlaceholder("搜索频道消息...").fill("撤回内容");
+    await expect.element(button(/撤回内容甲/)).toBeVisible();
+    await expect.element(button(/撤回内容乙/)).toBeVisible();
+    emitTeamEvent({
+      type: "team_status",
+      timestamp: greeting.createdAt,
+      data: clientStatus("connecting"),
+    });
+    await expect.element(page.getByText(/重连中… 连接恢复后/)).toBeVisible();
+    emitTeamEvent({
+      type: "team_status",
+      timestamp: greeting.createdAt,
+      data: clientStatus("connected"),
+    });
+    await expect.poll(() => [histories, refreshes]).toEqual([2, 2]);
+    await act(async () => history.resolve(jsonResponse({ error: "Channel not found" }, 404)));
+    await expect.element(page.getByText(greeting.text)).toBeVisible();
+    await expect.element(button(/撤回内容甲/)).not.toBeInTheDocument();
+    await expect.element(button(/撤回内容乙/)).toBeVisible();
+    await act(async () =>
+      listing.resolve(jsonResponse({ channels: stale ? [general, thread] : [general] })),
+    );
+    await expect.element(button(/撤回内容乙/)).not.toBeInTheDocument();
+    await expect.element(button(/撤回内容甲/)).not.toBeInTheDocument();
+    await expect.element(page.getByText("没有匹配的消息")).toBeVisible();
+    await button("清除搜索").click();
+    await expect.element(button(thread.name)).not.toBeInTheDocument();
+    await expect.element(button(other.name)).not.toBeInTheDocument();
+    expect(messageRows().map((row) => row.dataset.teamMessageId)).toEqual([greeting.id]);
+    await button("刷新团队状态").click();
+    for (const channel of [thread, other]) {
+      await button(channel.name).click();
+      await expect.element(page.getByRole("heading", { name: channel.name })).toBeVisible();
+      expect(messageRows()).toHaveLength(0);
+    }
+    await act(async () => reloaded.resolve());
+  },
+);
+
+it("counts a missing post fetched on channel return before its late live echo", async () => {
+  const missed = { ...greeting, id: "missed", seq: 2, text: "切换频道时补回" };
+  const sent = { ...greeting, id: "sent", seq: 3, text: "先到的提交回执" };
+  let requests = 0;
+  mockTeam({
+    channels: [general, thread],
+    handle: ({ path }) => {
+      if (path.endsWith("/submit"))
+        return jsonResponse({ message: sent, reason: "not_addressed", queued: false });
+      if (path === "channels/ch-general/messages" && ++requests === 2)
+        return historyResponse([greeting, missed, sent]);
+    },
+  });
+  const mark = () => loadTeamReadMarks(teamStorageKey(makeHostStatus()))[general.id];
+  await using _screen = await renderTeam();
+  await expect.element(page.getByText(greeting.text)).toBeVisible();
+  await composer().fill(sent.text);
+  await button("发送").click();
+  await expect.element(page.getByText("2 条消息")).toBeVisible();
+  await expect.poll(mark).toEqual({ lastReadSeq: 3, messageCount: 2 });
+  await button(thread.name).click();
+  await expect.element(page.getByRole("heading", { name: thread.name })).toBeVisible();
+  await button(general.name).click();
+  await expect.element(page.getByText(missed.text)).toBeVisible();
+  await expect.element(page.getByText("3 条消息")).toBeVisible();
+  await expect.poll(mark).toEqual({ lastReadSeq: 3, messageCount: 3 });
+  await act(async () => emitMessage(missed));
+  expect(messageRows().map((row) => row.dataset.teamMessageId)).toEqual([
+    greeting.id,
+    missed.id,
+    sent.id,
+  ]);
+  await expect.element(page.getByText("3 条消息")).toBeVisible();
+  expect(mark()).toEqual({ lastReadSeq: 3, messageCount: 3 });
+});
