@@ -1,16 +1,26 @@
 import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  MessageId,
+  NodeId,
+  ProviderInstanceId,
+  RunId,
+  ThreadId,
+  type OrchestrationV2Run,
+} from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { McpProtocol, McpSchema, McpServer } from "effect/ai";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import { HttpRouter } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as XtworkImMcp from "../im/XtworkImMcp.ts";
 import * as Im from "../im/XtworkImService.ts";
+import type { NavigatorTurn } from "../im/XtworkNavigatorContext.ts";
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -22,6 +32,27 @@ import { XtworkPluginApprovals } from "./XtworkPluginApprovals.ts";
 import type { PluginTool, XtworkPluginHost } from "./XtworkPluginHost.ts";
 import * as XtworkPluginMcp from "./XtworkPluginMcp.ts";
 import { makeXtworkPlugins, XtworkPluginEvents, XtworkPlugins } from "./XtworkPluginService.ts";
+
+const navigatorTurn = (threadId: string): NavigatorTurn => {
+  const run: OrchestrationV2Run = {
+    id: RunId.make(`run-${threadId}`),
+    threadId: ThreadId.make(threadId),
+    ordinal: 1,
+    providerInstanceId: ProviderInstanceId.make("pi"),
+    modelSelection: { instanceId: ProviderInstanceId.make("pi"), model: "xtwork/standard" },
+    providerThreadId: null,
+    userMessageId: MessageId.make(`msg-${threadId}`),
+    rootNodeId: NodeId.make(`node-${threadId}`),
+    activeAttemptId: null,
+    status: "starting",
+    requestedAt: DateTime.makeUnsafe(0),
+    startedAt: DateTime.makeUnsafe(0),
+    completedAt: null,
+    checkpointId: null,
+    contextHandoffId: null,
+  };
+  return { run, runs: [run], floor: 0, message: { id: run.userMessageId, createdBy: "user", creationSource: "web" } };
+};
 
 const client = McpSchema.McpServerClient.of({
   clientId: 1,
@@ -115,7 +146,7 @@ it.effect("lists and calls scoped Navigator memory through the MCP and plugin vi
     expect((yield* save).result.structuredContent).toMatchObject({ saved: true, entry: { owner: "bot", text } });
     const list = call("navigator__memory_list", {});
     expect((yield* list).result.structuredContent).toMatchObject({ scope: "private", entries: [{ text }] });
-    const prompt = yield* Im.resolveXtworkNavigatorTurnContext(threadId);
+    const prompt = yield* Im.resolveXtworkNavigatorTurnContext(navigatorTurn(threadId));
     expect(prompt).toContain(text);
     expect(prompt).toContain("mcp__t3-code__navigator__memory_save");
     im.taskQueue!.registerTaskBindings([{
@@ -126,7 +157,7 @@ it.effect("lists and calls scoped Navigator memory through the MCP and plugin vi
       originThreadId: threadId,
       workspaceMode: "read",
     }]);
-    const readOnlyPrompt = yield* Im.resolveXtworkNavigatorTurnContext("audit-thread");
+    const readOnlyPrompt = yield* Im.resolveXtworkNavigatorTurnContext(navigatorTurn("audit-thread"));
     expect(readOnlyPrompt).toContain(text);
     expect(readOnlyPrompt).not.toContain("navigator__memory_save");
     const [receipt] = yield* im.leaderMemories!.listThreadReceipts(threadId);
@@ -136,10 +167,10 @@ it.effect("lists and calls scoped Navigator memory through the MCP and plugin vi
     expect(specialistTools).toEqual(expect.arrayContaining(memoryTools));
     expect(specialistTools).not.toContain("navigator__task_dispatch");
     expect(Im.resolveXtworkProviderPolicy(threadId).policyDigest).not.toBe(chiefPolicy.policyDigest);
-    expect(yield* Im.resolveXtworkNavigatorTurnContext("design-thread")).not.toContain(text);
+    expect(yield* Im.resolveXtworkNavigatorTurnContext(navigatorTurn("design-thread"))).not.toContain(text);
     const updated = "每周四用中文发周报";
     yield* call("navigator__memory_update", { id: receipt!.id, text: updated });
-    expect(yield* Im.resolveXtworkNavigatorTurnContext(threadId)).toContain(updated);
+    expect(yield* Im.resolveXtworkNavigatorTurnContext(navigatorTurn(threadId))).toContain(updated);
     yield* call("navigator__memory_forget", { id: receipt!.id });
     expect((yield* list).result.structuredContent).toMatchObject({ entries: [] });
     yield* leaders.updateLeader(chief.id, { pinnedThreadId: null });
