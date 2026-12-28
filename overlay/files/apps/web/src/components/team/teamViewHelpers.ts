@@ -669,18 +669,20 @@ export function recordTeamMessage(
   channel: TeamChannel,
   message: TeamMessage,
   seen: readonly TeamMessage[],
+  baselineSeq = channel.lastMessageSeq,
 ): TeamChannel {
   if (
     channel.id !== message.channelId ||
-    message.seq <= channel.lastMessageSeq ||
+    message.seq <= baselineSeq ||
     seen.some((item) => item.id === message.id || item.seq === message.seq)
   )
     return channel;
   return {
     ...channel,
     messageCount: channel.messageCount + 1,
-    lastMessageAt: message.createdAt,
-    lastMessageSeq: message.seq,
+    lastMessageAt:
+      message.seq >= channel.lastMessageSeq ? message.createdAt : channel.lastMessageAt,
+    lastMessageSeq: Math.max(channel.lastMessageSeq, message.seq),
   };
 }
 
@@ -761,6 +763,24 @@ export function formatTeamMessageTimeTooltip(createdAt: string, sentAtTimeZone: 
   return sentAtTimeZone && sentAtTimeZone !== viewerTimeZone
     ? `${label} · 发送者时区 ${sentAtTimeZone}`
     : label;
+}
+
+export interface TeamStatusEpochs {
+  readonly policy: number;
+  readonly draft: number;
+}
+
+export function teamStatusUpdates(
+  next: TeamStatusResponse,
+  captured: TeamStatusEpochs,
+  current: TeamStatusEpochs,
+) {
+  const { policy, draft, ...status } = next;
+  return {
+    ...status,
+    ...(captured.policy === current.policy ? { policy } : {}),
+    ...(captured.draft === current.draft ? { draft } : {}),
+  };
 }
 
 export function teamStorageKey(status: TeamStatusResponse) {

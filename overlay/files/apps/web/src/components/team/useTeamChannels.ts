@@ -7,27 +7,24 @@ import type {
 import { useEffect, useRef, useState } from "react";
 import { fetchTeamChannels, getTeamErrorMessage } from "./teamApiClient";
 import {
+  addTeamChannelMessage,
+  applyTeamChannelList,
+  nextTeamGeneration,
+  removeTeamChannel,
+  type TeamChannelState,
+  type TeamGeneration,
+} from "./teamChannelState";
+import {
   applyTeamMessageDelta,
   clearStreamingDeltasForChannel,
   getStreamingDeltasForChannel,
   loadTeamReadMarks,
   mergeTeamPage,
-  pruneStreamingDeltasForMessage,
-  recordTeamMessage,
   saveTeamReadMarks,
-  upsertTeamMessage,
-  type TeamHistory,
   type TeamReadMark,
-  type TeamStreamingDeltaMap,
 } from "./teamViewHelpers";
 
-interface ChannelsState {
-  channels: readonly TeamChannel[];
-  histories: Record<string, TeamHistory>;
-  deltas: TeamStreamingDeltaMap;
-}
-
-function withGeneration(current: ChannelsState, id: string, active: boolean): ChannelsState {
+function withGeneration(current: TeamChannelState, id: string, active: boolean): TeamChannelState {
   return {
     ...current,
     channels: current.channels.map((item) =>
@@ -42,30 +39,28 @@ function markFor(channel: TeamChannel): TeamReadMark {
 }
 
 export function useTeamChannels(teamKey: string, refresh: number, revoked: boolean) {
-  const [state, setState] = useState<ChannelsState>({ channels: [], histories: {}, deltas: {} });
+  const [state, setState] = useState<TeamChannelState>({ channels: [], histories: {}, deltas: {} });
   const [marks, setMarks] = useState(() => loadTeamReadMarks(teamKey));
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const channelsEpoch = useRef(0);
 
+  const duringFetch = useRef<Map<string, boolean> | null>(null);
+  const generations = useRef(new Map<string, TeamGeneration>());
+
   function invalidateChannels() {
     channelsEpoch.current++;
+    duringFetch.current = null;
     setLoading(false);
   }
 
-  function replaceChannels(channels: readonly TeamChannel[]) {
+  function replaceChannels(
+    channels: readonly TeamChannel[],
+    changes?: ReadonlyMap<string, boolean>,
+  ) {
     invalidateChannels();
     setError("");
-    setState((current) => {
-      const byId = new Map(channels.map((channel) => [channel.id, channel]));
-      const histories = Object.fromEntries(
-        Object.entries(current.histories).filter(([id]) => byId.has(id)),
-      );
-      const deltas = Object.fromEntries(
-        Object.entries(current.deltas).filter(([, delta]) => byId.get(delta.channelId)?.generating),
-      );
-      return { channels, histories, deltas };
-    });
+    setState((current) => applyTeamChannelList(current, channels, changes));
   }
 
   useEffect(() => {
@@ -76,14 +71,17 @@ export function useTeamChannels(teamKey: string, refresh: number, revoked: boole
     }
     const controller = new AbortController();
     const epoch = ++channelsEpoch.current;
+    const changes = new Map<string, boolean>();
+    duringFetch.current = changes;
     setLoading(true);
     void fetchTeamChannels(controller.signal)
       .then(({ channels }) => {
         if (!controller.signal.aborted && epoch === channelsEpoch.current)
-          replaceChannels(channels);
+          replaceChannels(channels, changes);
       })
       .catch((cause) => {
         if (controller.signal.aborted || epoch !== channelsEpoch.current) return;
+        duringFetch.current = null;
         setLoading(false);
         setError(getTeamErrorMessage(cause, "频道读取失败，请刷新重试。"));
       });
@@ -118,8 +116,9 @@ export function useTeamChannels(teamKey: string, refresh: number, revoked: boole
     });
   }
 
-  function upsert(channel: TeamChannel) {
+  function upsert(snapshot: TeamChannel) {
     invalidateChannels();
+    const channel = { ...snapshot, baselineSeq: snapshot.lastMessageSeq };
     setState((current) => ({
       ...current,
       channels: current.channels.some((item) => item.id === channel.id)
@@ -130,15 +129,7 @@ export function useTeamChannels(teamKey: string, refresh: number, revoked: boole
 
   function remove(id: string) {
     invalidateChannels();
-    setState((current) => {
-      const histories = { ...current.histories };
-      delete histories[id];
-      return {
-        channels: current.channels.filter((channel) => channel.id !== id),
-        histories,
-        deltas: clearStreamingDeltasForChannel(current.deltas, id),
-      };
-    });
+    setState((current) => removeTeamChannel(current, id));
   }
 
   function page(
@@ -167,33 +158,22 @@ export function useTeamChannels(teamKey: string, refresh: number, revoked: boole
   }
 
   function addMessage(message: TeamMessage) {
-    if (state.channels.length) invalidateChannels();
-    setState((current) => {
-      const id = message.channelId;
-      const history = current.histories[id] ?? {
-        messages: [],
-        oldestSeq: null,
-        hasMore: false,
-        offlineCached: false,
-      };
-      return {
-        channels: current.channels.map((channel) => {
-          const updated = recordTeamMessage(channel, message, history.messages);
-          return updated !== channel && message.role === "assistant"
-            ? { ...updated, generating: false }
-            : updated;
-        }),
-        histories: {
-          ...current.histories,
-          [id]: { ...history, messages: upsertTeamMessage(history.messages, message) },
-        },
-        deltas: pruneStreamingDeltasForMessage(current.deltas, message),
-      };
-    });
+    if (message.role === "assistant") duringFetch.current?.set(message.channelId, false);
+    setState((current) => addTeamChannelMessage(current, message));
+  }
+
+  function getGenerationEpoch(id: string) {
+    return generations.current.get(id)?.epoch ?? 0;
+  }
+
+  function trackGeneration(id: string, active: boolean, messageId?: string) {
+    duringFetch.current?.set(id, active);
+    if (active)
+      generations.current.set(id, nextTeamGeneration(generations.current.get(id), messageId));
   }
 
   function generating(id: string, active: boolean) {
-    if (state.channels.length) invalidateChannels();
+    trackGeneration(id, active);
     setState((current) => withGeneration(current, id, active));
   }
 
@@ -203,6 +183,7 @@ export function useTeamChannels(teamKey: string, refresh: number, revoked: boole
         replaceChannels(event.data.channels);
         break;
       case "team_message_delta":
+        trackGeneration(event.data.channelId, !event.data.done, event.data.messageId);
         setState((current) => ({
           ...current,
           deltas: applyTeamMessageDelta(current.deltas, event.data, event.timestamp),
@@ -224,6 +205,7 @@ export function useTeamChannels(teamKey: string, refresh: number, revoked: boole
     page,
     addMessage,
     generating,
+    getGenerationEpoch,
     remove,
     accept,
   };

@@ -15,11 +15,19 @@ export function useTeamDrafts(channelId: string | undefined, initial: TeamDraft 
     initial ? { [initial.channelId]: initial } : {},
   );
   const current = useRef(drafts);
+  const draftEpochRef = useRef(0);
   const newest = useRef(initial?.createdAt ?? "");
   const undoing = useRef<TeamDraft | null>(null);
   const [revealed, setRevealed] = useState<TeamDraft | null>(null);
   const draft = channelId ? drafts[channelId] : undefined;
   const hasDrafts = Object.values(drafts).some(Boolean);
+
+  function latest() {
+    return Object.values(current.current).reduce<TeamDraft | null>(
+      (last, item) => (item && (!last || item.createdAt > last.createdAt) ? item : last),
+      null,
+    );
+  }
 
   function store(next: Drafts) {
     current.current = next;
@@ -27,6 +35,7 @@ export function useTeamDrafts(channelId: string | undefined, initial: TeamDraft 
   }
 
   function receive(next: TeamDraft | null, live: boolean) {
+    draftEpochRef.current++;
     if (!next) {
       store({});
       setRevealed(null);
@@ -41,6 +50,13 @@ export function useTeamDrafts(channelId: string | undefined, initial: TeamDraft 
     const restored = undo && next.channelId === undo.channelId && next.text === undo.text;
     if (next.channelId === channelId) setRevealed(live && fresh && !restored ? next : null);
   }
+
+  useEffect(
+    () => () => {
+      draftEpochRef.current++;
+    },
+    [],
+  );
 
   useEffect(() => {
     setRevealed(null);
@@ -68,11 +84,14 @@ export function useTeamDrafts(channelId: string | undefined, initial: TeamDraft 
   async function clear(snapshot: TeamDraft) {
     const id = snapshot.channelId;
     if (current.current[id] !== snapshot) return;
+    draftEpochRef.current++;
     await clearTeamDraft(id);
+    draftEpochRef.current++;
     if (current.current[id] === snapshot) store({ ...current.current, [id]: null });
   }
 
   async function restore(snapshot: TeamDraft) {
+    draftEpochRef.current++;
     undoing.current = snapshot;
     try {
       const saved = await saveTeamDraft({
@@ -89,6 +108,8 @@ export function useTeamDrafts(channelId: string | undefined, initial: TeamDraft 
   return {
     draft: draft ?? null,
     liveDraftId: draft && revealed === draft ? draft.createdAt : null,
+    getEpoch: () => draftEpochRef.current,
+    latest,
     receive,
     clear,
     restore,

@@ -5,16 +5,8 @@ import {
   submitTeamChannelMessage,
   type TeamSubmitInput,
 } from "./teamApiClient";
+import { assignTeamEcho, settleTeamDelivery, type PendingMessage } from "./teamDelivery";
 import { describeTeamSubmitNotice } from "./teamViewHelpers";
-
-interface PendingMessage {
-  id: string;
-  channelId: string;
-  afterSeq: number;
-  input: TeamSubmitInput;
-  draft: TeamDraft | null;
-  error: string | null;
-}
 
 export function useTeamOutbox(
   channel: TeamChannel | undefined,
@@ -23,21 +15,19 @@ export function useTeamOutbox(
 ) {
   const channelId = channel?.id;
   const counter = useRef(0);
-  const inFlight = useRef(new Map<string, PendingMessage>());
+  const [pending, setPending] = useState<readonly PendingMessage[]>([]);
+  const queue = useRef(pending);
   const confirmed = useRef(new Set<string>());
-  const [pending, setPending] = useState<PendingMessage[]>([]);
   const [notice, setNotice] = useState<{ channelId: string; text: string } | null>(null);
-  const entries = pending.filter((entry) => entry.channelId === channelId);
+  const entries = pending.filter((entry) => entry.channelId === channelId && !entry.echo);
 
-  function dismiss(id: string) {
-    setPending((current) => current.filter((item) => item.id !== id));
+  function publish(next: readonly PendingMessage[]) {
+    queue.current = next;
+    setPending(next);
   }
 
-  function confirm(entry: PendingMessage, message: TeamMessage) {
-    if (!inFlight.current.delete(entry.id)) return;
-    confirmed.current.add(message.id);
-    dismiss(entry.id);
-    onSent(message, entry.draft);
+  function dismiss(id: string) {
+    publish(queue.current.filter((item) => item.id !== id));
   }
 
   function reconcile(message: TeamMessage) {
@@ -46,37 +36,28 @@ export function useTeamOutbox(
       message.author.memberId !== selfId ||
       confirmed.current.has(message.id)
     )
-      return false;
-    for (const entry of inFlight.current.values()) {
-      const { input } = entry;
-      if (
-        entry.channelId === message.channelId &&
-        message.seq > entry.afterSeq &&
-        input.text === message.text &&
-        (input.replyToId ?? null) === message.replyToId &&
-        (input.files?.length ?? 0) === message.attachments.length
-      ) {
-        confirm(entry, message);
-        return true;
-      }
+      return;
+    publish(assignTeamEcho(queue.current, message));
+  }
+
+  function settle(entry: PendingMessage, result: TeamMessage | string) {
+    const next = settleTeamDelivery(queue.current, entry, result);
+    publish(next.entries);
+    for (const { message, draft } of next.delivered) {
+      confirmed.current.add(message.id);
+      onSent(message, draft);
     }
-    return false;
+    if (!next.entries.some((item) => !item.error)) confirmed.current.clear();
   }
 
   async function submit(entry: PendingMessage) {
-    if (!inFlight.current.size) confirmed.current.clear();
-    inFlight.current.set(entry.id, entry);
     try {
       const result = await submitTeamChannelMessage(entry.channelId, entry.input);
-      confirm(entry, result.message);
+      settle(entry, result.message);
       const text = describeTeamSubmitNotice(result);
       if (text) setNotice({ channelId: entry.channelId, text });
     } catch (error) {
-      if (!inFlight.current.delete(entry.id)) return;
-      const message = getTeamErrorMessage(error, "发送消息失败，请重试。");
-      setPending((current) =>
-        current.map((item) => (item.id === entry.id ? { ...item, error: message } : item)),
-      );
+      settle(entry, getTeamErrorMessage(error, "发送消息失败，请重试。"));
     }
   }
 
@@ -89,17 +70,18 @@ export function useTeamOutbox(
       input,
       draft,
       error: null,
+      echo: null,
     };
     setNotice(null);
-    setPending((current) => [...current, entry]);
+    publish([...queue.current, entry]);
     void submit(entry);
   }
 
   function retry(id: string) {
-    const entry = entries.find((item) => item.id === id);
+    const entry = queue.current.find((item) => item.id === id);
     if (!entry?.error || !channel) return;
     const retrying = { ...entry, afterSeq: channel.lastMessageSeq, error: null };
-    setPending((current) => current.map((item) => (item.id === id ? retrying : item)));
+    publish(queue.current.map((item) => (item.id === id ? retrying : item)));
     void submit(retrying);
   }
 

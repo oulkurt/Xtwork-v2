@@ -9,7 +9,7 @@ import {
   registerScrollProvider,
   type ScrollLandmarkItem,
 } from "../xtwork/xtworkScrollbars";
-import { fetchTeamChannelMessages, getTeamErrorMessage } from "./teamApiClient";
+import { fetchTeamChannelMessages, getTeamErrorMessage, isTeamApiError } from "./teamApiClient";
 import { TeamAvatar } from "./TeamControls";
 import { TeamMessageMarkdown } from "./TeamMessageMarkdown";
 import {
@@ -49,6 +49,7 @@ export function TeamTimeline({
   onReply,
   generation,
   onPage,
+  onMissing,
   jump,
   onJumped,
   refresh,
@@ -67,6 +68,7 @@ export function TeamTimeline({
   onReply: TeamReply;
   generation: GenerationControl;
   onPage: (page: TeamMessagesResponse & { offlineCached?: boolean }, beforeSeq?: number) => void;
+  onMissing: (id: string) => void;
   jump: TeamMessage | null;
   onJumped: () => void;
   refresh: number;
@@ -100,7 +102,8 @@ export function TeamTimeline({
       onPage(page, beforeSeq);
     } catch (cause) {
       if (!signal.aborted) {
-        setError(getTeamErrorMessage(cause, "无法加载消息，请重试。"));
+        if (isTeamApiError(cause) && cause.status === 404) onMissing(channel.id);
+        else setError(getTeamErrorMessage(cause, "无法加载消息，请重试。"));
         if (jump) onJumped();
       }
     } finally {

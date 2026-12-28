@@ -61,7 +61,9 @@ import {
   isTeamClientRevoked,
   loadTeamNicknames,
   saveTeamNicknames,
+  teamStatusUpdates,
   teamStorageKey,
+  type TeamStatusEpochs,
 } from "./teamViewHelpers";
 import { useTeamChannels } from "./useTeamChannels";
 import { useTeamDrafts } from "./useTeamDrafts";
@@ -221,6 +223,7 @@ function TeamWorkspace({
   const selfId = host ? TEAM_ORGANIZER_ID : (client?.memberId ?? null);
   const membersEpoch = useRef(0);
   const policyEpoch = useRef(0);
+  const latestPolicy = useRef(status.policy);
   const [members, setMembers] = useState<TeamMembersView | null>(null);
   const [policy, setPolicy] = useState(status.policy ?? DEFAULT_TEAM_POLICY);
   const [aliases, setAliases] = useState(() => loadTeamNicknames(teamKey));
@@ -285,24 +288,34 @@ function TeamWorkspace({
 
   function updatePolicy(next: TeamPolicy) {
     policyEpoch.current++;
+    latestPolicy.current = next;
     setPolicy(next);
   }
 
-  function syncStatus(next: TeamStatusResponse) {
+  function statusEpochs(): TeamStatusEpochs {
+    return { policy: policyEpoch.current, draft: drafts.getEpoch() };
+  }
+
+  function syncStatus(next: TeamStatusResponse, captured?: TeamStatusEpochs) {
     if (!root.current) return;
-    if (next.policy) updatePolicy(next.policy);
-    drafts.receive(next.draft, false);
+    const updates =
+      captured && teamStorageKey(next) === teamKey
+        ? teamStatusUpdates(next, captured, statusEpochs())
+        : next;
+    if (updates.policy) updatePolicy(updates.policy);
+    if (updates.draft !== undefined) drafts.receive(updates.draft, false);
     if (next.client?.state === "connected" && client?.state !== "connected")
       setRefresh((n) => n + 1);
-    onStatus(next);
+    onStatus({ policy: latestPolicy.current, draft: drafts.latest(), ...updates });
   }
 
   async function refreshStatus() {
     const epoch = ++statusEpochRef.current;
+    const captured = statusEpochs();
     try {
       const next = await fetchTeamStatus();
       if (!root.current || epoch !== statusEpochRef.current) return;
-      syncStatus(next);
+      syncStatus(next, captured);
       setRefresh((n) => n + 1);
     } catch (cause) {
       if (root.current && epoch === statusEpochRef.current) throw cause;
@@ -335,7 +348,8 @@ function TeamWorkspace({
         drafts.receive(event.data, true);
         break;
       case "team_message_added":
-        if (!outbox.reconcile(event.data)) data.addMessage(event.data);
+        outbox.reconcile(event.data);
+        data.addMessage(event.data);
         break;
       default:
         data.accept(event);
@@ -363,7 +377,6 @@ function TeamWorkspace({
     const controller = new AbortController();
     const { signal } = controller;
     const membersRequest = ++membersEpoch.current;
-    const policyRequest = ++policyEpoch.current;
     const failed = (cause: unknown) => {
       if (!signal.aborted && !summary.readOnly)
         toastManager.add({
@@ -378,14 +391,16 @@ function TeamWorkspace({
       .catch((cause) => {
         if (membersRequest === membersEpoch.current) failed(cause);
       });
-    if (!status.policy)
+    if (!status.policy) {
+      const policyRequest = ++policyEpoch.current;
       void fetchTeamPolicy(signal)
         .then((result) => {
-          if (!signal.aborted && policyRequest === policyEpoch.current) setPolicy(result.policy);
+          if (!signal.aborted && policyRequest === policyEpoch.current) updatePolicy(result.policy);
         })
         .catch((cause) => {
           if (policyRequest === policyEpoch.current) failed(cause);
         });
+    }
     return () => controller.abort();
   }, [refresh, summary.revoked, summary.readOnly]);
 
@@ -415,8 +430,9 @@ function TeamWorkspace({
     stop: () =>
       void stopping.run(async () => {
         if (!active || readOnly) return;
+        const epoch = data.getGenerationEpoch(active.id);
         await stopTeamChannelGeneration(active.id);
-        data.generating(active.id, false);
+        if (data.getGenerationEpoch(active.id) === epoch) data.generating(active.id, false);
       }),
   };
 
@@ -583,6 +599,7 @@ function TeamWorkspace({
                   onReply={onReply}
                   onRead={() => data.read(active)}
                   onPage={(page, beforeSeq) => data.page(active.id, page, beforeSeq)}
+                  onMissing={data.remove}
                   refresh={refresh}
                   jump={jump}
                   onJumped={() => setJump(null)}
