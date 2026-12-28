@@ -382,21 +382,41 @@ test("formatting, topics, initials, avatar, unread count, and submit notice help
 
 test("older pages prepend without duplicating overlaps or moving the cursor on refresh", () => {
   const page = (oldestSeq: number, newestSeq: number, hasMore: boolean) => ({
-    oldestSeq, newestSeq, hasMore,
+    oldestSeq,
+    newestSeq,
+    hasMore,
     messages: [oldestSeq, newestSeq].map((seq) => makeMessage({ seq, id: String(seq) })),
   });
   const latest = mergeTeamPage(undefined, page(150, 200, true));
   const older = mergeTeamPage(latest, page(1, 150, false));
   const refreshed = mergeTeamPage(older, page(200, 300, true));
-  assert.deepEqual(refreshed.messages.map((message) => message.seq), [1, 150, 200, 300]);
+  assert.deepEqual(
+    refreshed.messages.map((message) => message.seq),
+    [1, 150, 200, 300],
+  );
   assert.equal(refreshed.oldestSeq, 1);
   assert.equal(refreshed.hasMore, false);
+  const afterLongDisconnect = mergeTeamPage(refreshed, page(800, 999, true));
+  assert.equal(afterLongDisconnect.hasMore, true);
+  assert.equal(afterLongDisconnect.oldestSeq, 800);
+  assert.deepEqual(
+    afterLongDisconnect.messages.map((item) => item.seq),
+    [800, 999],
+  );
 });
 
 test("message counts advance once for a new channel event regardless of global sequence gaps", () => {
   const channel: TeamChannel = {
-    id: "ch_general", kind: "channel", name: "通用", linkedThreadId: null, archivedAt: null,
-    messageCount: 2, lastMessageSeq: 10, lastMessageAt: null, createdAt: "", generating: false,
+    id: "ch_general",
+    kind: "channel",
+    name: "通用",
+    linkedThreadId: null,
+    archivedAt: null,
+    messageCount: 2,
+    lastMessageSeq: 10,
+    lastMessageAt: null,
+    createdAt: "",
+    generating: false,
   };
   const message = makeMessage({ seq: 1000, id: "new" });
   const updated = recordTeamMessage(channel, message, []);
@@ -415,25 +435,45 @@ test("mention completion respects token boundaries, cursor position and surround
   assert.equal(detectActiveMention("hey\n@陈", 6)?.query, "陈");
   const text = "你好，@林！";
   const active = detectActiveMention(text, 5)!;
-  assert.deepEqual(applyMentionSelection(text, active, "林青"), { text: "你好，@林青 ！", cursor: 7 });
+  assert.deepEqual(applyMentionSelection(text, active, "林青"), {
+    text: "你好，@林青 ！",
+    cursor: 7,
+  });
 });
 
 test("mentions filter topics, AI, active teammates and local aliases without inserting the alias", () => {
   const person: TeamMember = {
-    id: "m", role: "member", name: "Chen", status: "active", online: false, avatar: null,
-    invitedAt: "", joinedAt: null, revokedAt: null, lastSeenAt: null,
+    id: "m",
+    role: "member",
+    name: "Chen",
+    status: "active",
+    online: false,
+    avatar: null,
+    invitedAt: "",
+    joinedAt: null,
+    revokedAt: null,
+    lastSeenAt: null,
   };
   const roster = {
-    teamName: "团队", organizer: { memberId: "o", name: "张", avatar: null },
+    teamName: "团队",
+    organizer: { memberId: "o", name: "张", avatar: null },
     members: [person, { ...person, id: "r", status: "revoked" as const }],
   };
   const aliases = { m: "小陈" };
   const policy = { ...DEFAULT_TEAM_POLICY, topics: ["发布"], mode: "topics" as const };
   const matches = (query: string) => teamMentionCandidates(query, policy, roster, "o", aliases);
-  assert.deepEqual(matches("").map((item) => item.name), ["小瞳", "发布", "Chen"]);
+  assert.deepEqual(
+    matches("").map((item) => item.name),
+    ["小瞳", "发布", "Chen"],
+  );
   assert.equal(matches("ch")[0]?.label, "小陈");
   assert.equal(matches("小陈")[0]?.name, "Chen");
-  assert.deepEqual(teamMentionCandidates("", { ...policy, mode: "silent" }, roster, "m", aliases).map((item) => item.name), ["张"]);
+  assert.deepEqual(
+    teamMentionCandidates("", { ...policy, mode: "silent" }, roster, "m", aliases).map(
+      (item) => item.name,
+    ),
+    ["张"],
+  );
 });
 
 test("local marks, scroll, aliases and notes are scoped and tolerate inaccessible storage", (t) => {
@@ -445,7 +485,10 @@ test("local marks, scroll, aliases and notes are scoped and tolerate inaccessibl
   });
   Object.defineProperty(globalThis, "localStorage", {
     configurable: true,
-    value: { getItem: (key: string) => data.get(key) ?? null, setItem: (key: string, value: string) => data.set(key, value) },
+    value: {
+      getItem: (key: string) => data.get(key) ?? null,
+      setItem: (key: string, value: string) => data.set(key, value),
+    },
   });
   const marks = { a: { lastReadSeq: 99, messageCount: 3 } };
   saveTeamReadMarks("one", marks);
@@ -462,7 +505,12 @@ test("local marks, scroll, aliases and notes are scoped and tolerate inaccessibl
   assert.equal(loadTeamNotes("two"), "");
   for (const key of data.keys()) data.set(key, "{");
   assert.deepEqual(loadTeamReadMarks("one"), {});
-  Object.defineProperty(globalThis, "localStorage", { configurable: true, get() { throw new Error("denied"); } });
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    get() {
+      throw new Error("denied");
+    },
+  });
   assert.deepEqual(loadTeamNicknames("one"), {});
   assert.equal(saveTeamNotes("one", "text"), false);
 });

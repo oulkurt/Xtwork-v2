@@ -48,44 +48,29 @@ export function TeamSidebarSlot() {
   const [status, setStatus] = useState<TeamStatusResponse | null>(null);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void fetchTeamStatus(controller.signal)
-      .then((next: TeamStatusResponse) => {
-        if (!controller.signal.aborted) {
-          setStatus(next);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      controller.abort();
-    };
-  }, [pathname]);
-
-  useEffect(() => {
-    let activeController: AbortController | null = null;
-    const onTeamStatusChanged = (event: Event) => {
-      const detail = (event as CustomEvent<TeamStatusResponse | undefined>).detail;
+    let pending: AbortController | null = null;
+    function refresh(event?: Event) {
+      pending?.abort();
+      const detail = (event as CustomEvent<TeamStatusResponse> | undefined)?.detail;
       if (detail) {
         setStatus(detail);
         return;
       }
-      activeController?.abort();
       const controller = new AbortController();
-      activeController = controller;
+      pending = controller;
       void fetchTeamStatus(controller.signal)
-        .then((next: TeamStatusResponse) => {
-          if (!controller.signal.aborted) {
-            setStatus(next);
-          }
+        .then((next) => {
+          if (!controller.signal.aborted) setStatus(next);
         })
         .catch(() => {});
-    };
-    window.addEventListener(TEAM_STATUS_CHANGED_EVENT, onTeamStatusChanged);
+    }
+    refresh();
+    window.addEventListener(TEAM_STATUS_CHANGED_EVENT, refresh);
     return () => {
-      window.removeEventListener(TEAM_STATUS_CHANGED_EVENT, onTeamStatusChanged);
-      activeController?.abort();
+      pending?.abort();
+      window.removeEventListener(TEAM_STATUS_CHANGED_EVENT, refresh);
     };
-  }, []);
+  }, [pathname]);
 
   const isActive = pathname === "/team" || pathname.startsWith("/team/");
   const dotClass = badgeToneClass(status);
@@ -97,7 +82,7 @@ export function TeamSidebarSlot() {
         type="button"
         data-testid="sidebar-team-link"
         aria-current={isActive ? "page" : undefined}
-        className="group/team flex h-10 w-full cursor-pointer items-center gap-2 rounded-[10px] border border-sidebar-border bg-background px-3 text-[13px] font-semibold text-sidebar-foreground shadow-xs hover:border-primary/30 hover:bg-primary/5 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring aria-[current=page]:border-primary/30 aria-[current=page]:bg-primary/12 aria-[current=page]:text-primary motion-safe:transition-transform motion-safe:duration-[130ms] motion-safe:active:not-focus-visible:scale-[.99]"
+        className="group/team flex h-10 w-full cursor-pointer items-center gap-2 rounded-[10px] border border-sidebar-border bg-background px-3 text-[13px] font-semibold text-sidebar-foreground hover:border-primary/30 hover:bg-primary/5 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring aria-[current=page]:border-primary/30 aria-[current=page]:bg-primary/12 aria-[current=page]:text-primary motion-safe:transition-transform motion-safe:duration-[130ms] motion-safe:active:not-focus-visible:scale-[.99]"
         onClick={() => {
           if (isMobile) setOpenMobile(false);
           void router?.navigate({ to: "/team" as never });

@@ -284,7 +284,10 @@ export function fetchTeamChannelMessages(
   const params = new URLSearchParams({ limit: String(options.limit ?? 100) });
   if (options.afterSeq !== undefined) params.set("afterSeq", String(options.afterSeq));
   if (options.beforeSeq !== undefined) params.set("beforeSeq", String(options.beforeSeq));
-  return teamRequest(`channels/${encodeURIComponent(channelId)}/messages?${params}`, signal ? { signal } : {});
+  return teamRequest(
+    `channels/${encodeURIComponent(channelId)}/messages?${params}`,
+    signal ? { signal } : {},
+  );
 }
 
 export function renameTeamChannel(channelId: string, name: string) {
@@ -295,15 +298,24 @@ export function renameTeamChannel(channelId: string, name: string) {
 }
 
 export function archiveTeamChannel(channelId: string) {
-  return teamRequest<{ channel: TeamChannel }>(`channels/${encodeURIComponent(channelId)}/archive`, { method: "POST" });
+  return teamRequest<{ channel: TeamChannel }>(
+    `channels/${encodeURIComponent(channelId)}/archive`,
+    { method: "POST" },
+  );
 }
 
 export function unarchiveTeamChannel(channelId: string) {
-  return teamRequest<{ channel: TeamChannel }>(`channels/${encodeURIComponent(channelId)}/unarchive`, { method: "POST" });
+  return teamRequest<{ channel: TeamChannel }>(
+    `channels/${encodeURIComponent(channelId)}/unarchive`,
+    { method: "POST" },
+  );
 }
 
 export function fetchShareableThreads(signal?: AbortSignal) {
-  return teamRequest<{ threads: readonly TeamShareableThread[] }>("shareable-threads", signal ? { signal } : {});
+  return teamRequest<{ threads: readonly TeamShareableThread[] }>(
+    "shareable-threads",
+    signal ? { signal } : {},
+  );
 }
 
 export function shareTeamThread(input: { threadId: string; name?: string }) {
@@ -311,11 +323,15 @@ export function shareTeamThread(input: { threadId: string; name?: string }) {
 }
 
 export function unshareTeamThread(channelId: string) {
-  return teamRequest<{ unshared: boolean }>(`channels/${encodeURIComponent(channelId)}/unshare`, { method: "POST" });
+  return teamRequest<{ unshared: boolean }>(`channels/${encodeURIComponent(channelId)}/unshare`, {
+    method: "POST",
+  });
 }
 
 export function stopTeamChannelGeneration(channelId: string) {
-  return teamRequest<{ stopped: boolean }>(`channels/${encodeURIComponent(channelId)}/stop`, { method: "POST" });
+  return teamRequest<{ stopped: boolean }>(`channels/${encodeURIComponent(channelId)}/stop`, {
+    method: "POST",
+  });
 }
 
 export function fetchTeamAuditEntries(limit?: number, signal?: AbortSignal) {
@@ -489,11 +505,8 @@ export async function fetchTeamAttachmentObjectUrl(
   url: string,
   signal?: AbortSignal,
 ): Promise<{ readonly src: string; readonly revoke: () => void }> {
-  if (url.startsWith("data:") || url.startsWith("blob:")) {
-    return { src: url, revoke: () => undefined };
-  }
-  if (!url.startsWith("/")) {
-    return { src: url, revoke: () => undefined };
+  if (!/^\/api\/xtwork\/team\/files\/[^/?#\\]+$/u.test(url)) {
+    throw createTeamApiError("无效的团队图片地址。", 400);
   }
   const token = await readDesktopPrimaryBearerToken();
   const headers: Record<string, string> = {};

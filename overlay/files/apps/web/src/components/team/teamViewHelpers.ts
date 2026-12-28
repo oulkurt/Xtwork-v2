@@ -651,9 +651,18 @@ export function mergeTeamPage(
   history: TeamHistory | undefined,
   page: TeamMessagesResponse & { readonly offlineCached?: boolean },
 ): TeamHistory {
-  const keepOldest = history?.oldestSeq != null && page.oldestSeq != null && history.oldestSeq < page.oldestSeq;
+  const older =
+    history?.oldestSeq != null && page.oldestSeq != null && history.oldestSeq < page.oldestSeq;
+  const gap =
+    older && page.hasMore && !history.messages.some((message) => message.seq === page.oldestSeq);
+  const keepOldest = older && !gap;
   return {
-    messages: mergeTeamMessages(history?.messages ?? [], page.messages),
+    messages: mergeTeamMessages(
+      gap
+        ? history.messages.filter((item) => item.seq > page.oldestSeq!)
+        : (history?.messages ?? []),
+      page.messages,
+    ),
     oldestSeq: keepOldest ? history.oldestSeq : page.oldestSeq,
     hasMore: keepOldest ? history.hasMore : page.hasMore,
     offlineCached: Boolean(page.offlineCached),
@@ -669,7 +678,8 @@ export function recordTeamMessage(
     channel.id !== message.channelId ||
     message.seq <= channel.lastMessageSeq ||
     seen.some((item) => item.id === message.id || item.seq === message.seq)
-  ) return channel;
+  )
+    return channel;
   return {
     ...channel,
     messageCount: channel.messageCount + 1,
@@ -685,7 +695,10 @@ export interface ActiveMention {
 }
 
 export function detectActiveMention(text: string, cursor: number): ActiveMention | null {
-  const match = /(?:^|[\s，。！？、；：（）【】《》「」“”])@([^\s@，。！？、；：（）【】《》「」“”]*)$/u.exec(text.slice(0, cursor));
+  const match =
+    /(?:^|[\s，。！？、；：（）【】《》「」“”])@([^\s@，。！？、；：（）【】《》「」“”]*)$/u.exec(
+      text.slice(0, cursor),
+    );
   if (!match) return null;
   const query = match[1]!;
   return { start: cursor - query.length - 1, end: cursor, query };
@@ -729,11 +742,13 @@ export function teamMentionCandidates(
   }
   if (roster) {
     const member = (id: string, name: string) => {
-      if (id !== selfId) add(`member:${id}`, name, "成员", resolveTeammateDisplayName(id, name, aliases));
+      if (id !== selfId)
+        add(`member:${id}`, name, "成员", resolveTeammateDisplayName(id, name, aliases));
     };
     member(roster.organizer.memberId, roster.organizer.name);
     for (const person of roster.members) {
-      if (person.status === "active" && person.id !== roster.organizer.memberId) member(person.id, person.name);
+      if (person.status === "active" && person.id !== roster.organizer.memberId)
+        member(person.id, person.name);
     }
   }
   return result;
@@ -741,11 +756,13 @@ export function teamMentionCandidates(
 
 const fullTimestamp = new Intl.DateTimeFormat(undefined, { dateStyle: "full", timeStyle: "long" });
 
+const viewerTimeZone = fullTimestamp.resolvedOptions().timeZone;
+
 export function formatTeamMessageTimeTooltip(createdAt: string, sentAtTimeZone: string | null) {
   const time = Date.parse(createdAt);
   if (!Number.isFinite(time)) return "";
   const label = fullTimestamp.format(time);
-  return sentAtTimeZone && sentAtTimeZone !== fullTimestamp.resolvedOptions().timeZone
+  return sentAtTimeZone && sentAtTimeZone !== viewerTimeZone
     ? `${label} · 发送者时区 ${sentAtTimeZone}`
     : label;
 }
@@ -827,7 +844,12 @@ export interface TeamScrollPosition {
 
 export function loadTeamScroll(team: string, channel: string): TeamScrollPosition {
   const raw = readLocal(team, `scroll:${channel}`);
-  if (isRecord(raw) && typeof raw.top === "number" && Number.isFinite(raw.top) && typeof raw.pinned === "boolean") {
+  if (
+    isRecord(raw) &&
+    typeof raw.top === "number" &&
+    Number.isFinite(raw.top) &&
+    typeof raw.pinned === "boolean"
+  ) {
     return { top: raw.top, pinned: raw.pinned };
   }
   return { top: 0, pinned: true };
