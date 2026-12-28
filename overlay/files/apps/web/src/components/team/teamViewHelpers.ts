@@ -665,27 +665,6 @@ export function mergeTeamPage(
   };
 }
 
-export function recordTeamMessage(
-  channel: TeamChannel,
-  message: TeamMessage,
-  seen: readonly TeamMessage[],
-  baselineSeq = channel.lastMessageSeq,
-): TeamChannel {
-  if (
-    channel.id !== message.channelId ||
-    message.seq <= baselineSeq ||
-    seen.some((item) => item.id === message.id || item.seq === message.seq)
-  )
-    return channel;
-  return {
-    ...channel,
-    messageCount: channel.messageCount + 1,
-    lastMessageAt:
-      message.seq >= channel.lastMessageSeq ? message.createdAt : channel.lastMessageAt,
-    lastMessageSeq: Math.max(channel.lastMessageSeq, message.seq),
-  };
-}
-
 export interface ActiveMention {
   readonly start: number;
   readonly end: number;

@@ -9,6 +9,7 @@ import type {
 import {
   addTeamChannelMessage,
   applyTeamChannelList,
+  applyTeamChannelPage,
   nextTeamGeneration,
   removeTeamChannel,
   type TeamChannelState,
@@ -24,7 +25,6 @@ import {
   loadTeamReadMarks,
   loadTeamScroll,
   mergeTeamPage,
-  recordTeamMessage,
   resolveTeammateDisplayName,
   saveTeamNicknames,
   saveTeamNotes,
@@ -467,16 +467,26 @@ const generalChannel: TeamChannel = {
   generating: false,
 };
 
+const emptyChannels: TeamChannelState = { channels: [], histories: {}, deltas: {} };
+
 test("message counts advance once for a new channel event regardless of global sequence gaps", () => {
   const channel = { ...generalChannel, messageCount: 2, lastMessageSeq: 10 };
   const message = makeMessage({ seq: 1000, id: "new" });
-  const updated = recordTeamMessage(channel, message, []);
-  assert.equal(updated.messageCount, 3);
-  assert.equal(recordTeamMessage(updated, message, []), updated);
-  assert.equal(recordTeamMessage(channel, message, [message]), channel);
-  assert.equal(recordTeamMessage(channel, { ...message, channelId: "different" }, []), channel);
-  assert.equal(recordTeamMessage(updated, { ...message, seq: 9 }, []), updated);
-  assert.equal(computeChannelUnreadCount(updated, { lastReadSeq: 10, messageCount: 2 }), 1);
+  const initial = applyTeamChannelList(emptyChannels, [channel]);
+  const updated = addTeamChannelMessage(initial, message);
+  const counted = updated.channels[0]!;
+  assert.equal(counted.messageCount, 3);
+  assert.equal(addTeamChannelMessage(updated, message).channels[0], counted);
+  assert.equal(
+    addTeamChannelMessage(updated, { ...message, id: "duplicate" }).channels[0],
+    counted,
+  );
+  assert.equal(
+    addTeamChannelMessage(initial, { ...message, channelId: "different" }).channels[0],
+    initial.channels[0],
+  );
+  assert.equal(addTeamChannelMessage(updated, { ...message, seq: 9 }).channels[0], counted);
+  assert.equal(computeChannelUnreadCount(counted, { lastReadSeq: 10, messageCount: 2 }), 1);
 });
 
 test("mention completion respects token boundaries, cursor position and surrounding text", () => {
@@ -584,8 +594,6 @@ test("time tooltip includes the sender zone only for a different location", () =
   assert.equal(formatTeamMessageTimeTooltip("bad", null), "");
 });
 
-const emptyChannels: TeamChannelState = { channels: [], histories: {}, deltas: {} };
-
 test("channel snapshots keep their count baseline across reordered deliveries and duplicates", () => {
   const second = makeMessage({ id: "second", seq: 2 });
   const third = makeMessage({ id: "third", seq: 3 });
@@ -602,6 +610,8 @@ test("channel snapshots keep their count baseline across reordered deliveries an
   assert.deepEqual(state.channels[0], {
     ...generalChannel,
     baselineSeq: 1,
+    baselineCount: 1,
+    countedSeqsAboveBaseline: new Set([2, 3]),
     messageCount: 3,
     lastMessageSeq: 3,
     lastMessageAt: third.createdAt,
@@ -630,11 +640,10 @@ test("a list response and a history 404 both evict a missing channel and only it
       message.createdAt,
     );
   }
-  const listed = applyTeamChannelList(
-    state,
-    [generalChannel],
-    new Map([[generalChannel.id, true]]),
-  );
+  const listed = applyTeamChannelList(state, [generalChannel], {
+    generating: new Map([[generalChannel.id, true]]),
+    removed: new Set(),
+  });
   for (const next of [listed, removeTeamChannel(state, thread.id)]) {
     assert.deepEqual(
       next.channels.map(({ id }) => id),
@@ -659,14 +668,15 @@ test("the first GET merges live activity but an authoritative channels event rep
     },
     live.createdAt,
   );
-  const state = applyTeamChannelList(
-    { ...early, deltas },
-    [generalChannel],
-    new Map([[generalChannel.id, true]]),
-  );
+  const state = applyTeamChannelList({ ...early, deltas }, [generalChannel], {
+    generating: new Map([[generalChannel.id, true]]),
+    removed: new Set(),
+  });
   assert.deepEqual(state.channels[0], {
     ...generalChannel,
     baselineSeq: 1,
+    baselineCount: 1,
+    countedSeqsAboveBaseline: new Set([9]),
     lastMessageSeq: 9,
     lastMessageAt: live.createdAt,
     messageCount: 2,
@@ -675,7 +685,12 @@ test("the first GET merges live activity but an authoritative channels event rep
   assert.deepEqual(state.deltas, deltas);
   const snapshot = { ...generalChannel, messageCount: 5, lastMessageSeq: 20 };
   const authoritative = applyTeamChannelList(state, [snapshot]);
-  assert.deepEqual(authoritative.channels[0], { ...snapshot, baselineSeq: 20 });
+  assert.deepEqual(authoritative.channels[0], {
+    ...snapshot,
+    baselineSeq: 20,
+    baselineCount: 5,
+    countedSeqsAboveBaseline: new Set(),
+  });
   assert.deepEqual(authoritative.deltas, {});
   assert.equal(
     addTeamChannelMessage(authoritative, makeMessage({ seq: 15, id: "older" })).channels[0]
@@ -768,4 +783,106 @@ test("swapped live echoes reconcile to the right drafts when one HTTP request ti
     { message: two, draft: second.draft },
     { message: one, draft: first.draft },
   ]);
+});
+
+test("a history 404 cannot cancel another eviction or let a stale list restore either cache", () => {
+  const a = { ...generalChannel, id: "a", kind: "thread" as const };
+  const b = { ...a, id: "b" };
+  let state = applyTeamChannelList(emptyChannels, [generalChannel, a, b]);
+  for (const { id } of [a, b]) {
+    const post = makeMessage({ channelId: id, seq: 1, id });
+    state = addTeamChannelMessage(state, post);
+    state.deltas = applyTeamMessageDelta(
+      state.deltas,
+      {
+        channelId: id,
+        messageId: id,
+        text: post.text,
+        done: false,
+      },
+      post.createdAt,
+    );
+  }
+  const removed = removeTeamChannel(state, a.id);
+  assert.deepEqual(Object.keys(removed.histories), [b.id]);
+  assert.deepEqual(Object.keys(removed.deltas), [b.id]);
+  const result = applyTeamChannelList(removed, [generalChannel, a], {
+    removed: new Set([a.id]),
+    generating: new Map([
+      [a.id, true],
+      [b.id, true],
+    ]),
+  });
+  assert.deepEqual(
+    result.channels.map((channel) => channel.id),
+    [generalChannel.id],
+  );
+  assert.deepEqual(result.histories, {});
+  assert.deepEqual(result.deltas, {});
+  const restored = applyTeamChannelList(result, [generalChannel, a, b]);
+  assert.deepEqual(
+    restored.channels.map((channel) => channel.id),
+    [generalChannel.id, a.id, b.id],
+  );
+  assert.deepEqual(restored.histories, {});
+  assert.deepEqual(restored.deltas, {});
+});
+
+function channelPage(messages: TeamMessage[], hasMore = false) {
+  return {
+    messages,
+    hasMore,
+    oldestSeq: messages[0]?.seq ?? null,
+    newestSeq: messages.at(-1)?.seq ?? null,
+  };
+}
+
+test("history fills a missing sequence before its SSE echo without moving the latest timestamp", () => {
+  const id = generalChannel.id;
+  const one = makeMessage({ seq: 1, id: "one" });
+  const two = makeMessage({ seq: 2, id: "two" });
+  const three = makeMessage({ seq: 3, id: "three" });
+  const initial = applyTeamChannelList(emptyChannels, [generalChannel]);
+  const sent = addTeamChannelMessage(applyTeamChannelPage(initial, id, channelPage([one])), three);
+  assert.equal(sent.channels[0]?.messageCount, 2);
+  const loaded = applyTeamChannelPage(sent, id, channelPage([one, two, three]));
+  const echoed = addTeamChannelMessage(loaded, two);
+  for (const state of [loaded, echoed]) {
+    assert.deepEqual(state.histories[id]?.messages, [one, two, three]);
+    assert.equal(state.channels[0]?.messageCount, 3);
+    assert.equal(state.channels[0]?.lastMessageSeq, 3);
+    assert.equal(state.channels[0]?.lastMessageAt, three.createdAt);
+    assert.deepEqual(state.channels[0]?.countedSeqsAboveBaseline, new Set([2, 3]));
+  }
+  assert.deepEqual(sent.channels[0]?.countedSeqsAboveBaseline, new Set([3]));
+});
+
+test("fresh and older pages count only distinct sequences beyond the last server snapshot", () => {
+  const id = generalChannel.id;
+  const message = (seq: number) => makeMessage({ seq, id: String(seq) });
+  const nine = message(9);
+  const initial = applyTeamChannelList(emptyChannels, [generalChannel]);
+  const live = addTeamChannelMessage(initial, message(3));
+  const tail = applyTeamChannelPage(live, id, channelPage([message(6), nine], true));
+  assert.equal(tail.channels[0]?.messageCount, 4);
+  assert.equal(tail.channels[0]?.lastMessageAt, nine.createdAt);
+  const reconciled = applyTeamChannelList(tail, [generalChannel], {
+    generating: new Map(),
+    removed: new Set(),
+  });
+  assert.deepEqual(reconciled.channels[0]?.countedSeqsAboveBaseline, new Set([3, 6, 9]));
+  const older = channelPage([message(1), message(2), message(3)]);
+  const filled = applyTeamChannelPage(reconciled, id, older, 6);
+  assert.equal(filled.channels[0]?.messageCount, 5);
+  assert.equal(filled.channels[0]?.lastMessageSeq, 9);
+  const snapshot = {
+    ...generalChannel,
+    lastMessageSeq: 9,
+    messageCount: 5,
+    lastMessageAt: nine.createdAt,
+  };
+  const rebased = applyTeamChannelList(tail, [snapshot]);
+  const replay = applyTeamChannelPage(rebased, id, older, 6);
+  assert.equal(replay.channels[0]?.messageCount, 5);
+  assert.deepEqual(replay.channels[0]?.countedSeqsAboveBaseline, new Set());
 });
