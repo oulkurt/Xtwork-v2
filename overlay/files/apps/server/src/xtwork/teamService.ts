@@ -1,26 +1,38 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off globalDateInEffect:off globalTimers:off globalTimersInEffect:off globalFetch:off globalJsonInEffect:off cryptoRandomUUID:off effectFnOpportunity:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off unknownInEffectCatch:off effectTryWithoutCatch:off deterministicKeys:off
 import { randomBytes } from "node:crypto";
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { copyFileSync, mkdirSync } from "node:fs";
+import { basename, join } from "node:path";
 import {
+  ChatAttachmentId,
   CommandId,
+  type ChatImageAttachment,
+  type RunId,
   MessageId,
   ThreadId,
   type OrchestrationV2Run,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
-import * as Duration from "effect/Duration";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import {
   buildTeamInviteLink,
   DEFAULT_TEAM_RELAY_URL,
   normalizeRelayServerUrl,
+  isTeamPolicyMode,
+  isTeamThreadId,
+  TEAM_MAX_MESSAGE_LENGTH,
   TEAM_ORGANIZER_ID,
   TEAM_PROTOCOL_VERSION,
   teamThreadIdForChannel,
+  type TeamAuditEntry,
+  type TeamMessageQuery,
+  type TeamMessagesResponse,
+  type TeamShareableThread,
   type TeamChannel,
   type TeamChannelKind,
   type TeamClientStatus,
@@ -38,6 +50,7 @@ import {
   type TeamSubmitResult,
   type TeamWireEvent,
 } from "../../../../packages/shared/src/xtworkTeam.ts";
+import { createDeterministicAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import { ServerConfig } from "../config.ts";
 import {
   NO_AVAILABLE_MODEL_ERROR_CODE,
@@ -46,6 +59,7 @@ import {
 } from "../im/XtworkModelSelectionResolver.ts";
 import { OrchestratorV2, type OrchestratorV2Shape } from "../orchestration-v2/Orchestrator.ts";
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
+import { ProjectService } from "../project/ProjectService.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { TeamClient, TeamClientError } from "./teamClient.ts";
@@ -57,9 +71,9 @@ import {
   type TeamSubmitMessageInput,
 } from "./teamHost.ts";
 import { TeamRelayClient, type TeamWebSocketConstructor } from "./teamRelayClient.ts";
-import { hashEmailForGravatar, TeamStore } from "./teamStore.ts";
+import { hashEmailForGravatar, isValidTeamPort, TeamStore } from "./teamStore.ts";
 
-const AI_POLL_INTERVAL_MS = 250;
+const AI_SAFETY_CHECK_MS = 5_000;
 const AI_TURN_TIMEOUT_MS = 5 * 60 * 1000;
 const TERMINAL_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>([
   "completed",
@@ -132,6 +146,7 @@ export interface MakeTeamServiceOptions {
     | undefined;
   readonly orchestrator?: OrchestratorV2Shape | undefined;
   readonly projects?: ManagedProjectFolders["Service"] | undefined;
+  readonly projectService?: Pick<ProjectService["Service"], "listShells"> | undefined;
   readonly serverSettings?: ServerSettingsService["Service"] | undefined;
   readonly providerRegistry?: ProviderRegistry["Service"] | undefined;
   readonly relayWebSocketCtor?: TeamWebSocketConstructor | undefined;
@@ -162,12 +177,18 @@ export interface TeamService {
     readonly name: string;
     readonly kind?: TeamChannelKind | undefined;
   }) => TeamChannel;
+  readonly renameChannel: (channelId: string, name: string) => TeamChannel;
+  readonly setChannelArchived: (channelId: string, archived: boolean) => TeamChannel;
+  readonly listShareableThreads: () => Promise<ReadonlyArray<TeamShareableThread>>;
+  readonly shareThreadAsChannel: (input: { readonly threadId: string; readonly name?: string | undefined }) => Promise<TeamChannel>;
+  readonly unshareThreadChannel: (channelId: string) => boolean;
+  readonly stopChannelGeneration: (channelId: string) => Promise<boolean>;
+  readonly listAuditEntries: (limit?: number) => ReadonlyArray<TeamAuditEntry>;
   readonly getMessages: (
     channelId: string,
-    options?: { readonly afterSeq?: number | undefined; readonly limit?: number | undefined },
-  ) => Promise<{
+    options?: TeamMessageQuery,
+  ) => Promise<TeamMessagesResponse & {
     readonly channelId: string;
-    readonly messages: ReadonlyArray<TeamMessage>;
     readonly offlineCached: boolean;
   }>;
   readonly submitMessage: (
@@ -187,8 +208,8 @@ export interface TeamService {
     name: string,
   ) => Promise<{ readonly bytes: Buffer; readonly mimeType: string }>;
   readonly setDraft: (input: SetTeamDraftInput) => TeamDraft;
-  readonly clearDraft: () => void;
-  readonly getDraft: () => TeamDraft | null;
+  readonly clearDraft: (channelId?: string) => void;
+  readonly getDraft: (channelId?: string) => TeamDraft | null;
   readonly subscribe: (listener: (event: TeamWireEvent) => void) => () => void;
   readonly startFromPersistedState: () => Promise<void>;
   readonly close: () => Promise<void>;
@@ -204,12 +225,14 @@ export function buildTeamAiPromptEnvelope(input: {
   readonly authorRole: string;
   readonly text: string;
   readonly quote?: string | null | undefined;
+  readonly sentAtTimeZone?: string | null | undefined;
 }): string {
   const lines = [
     "[Team Channel Message — Untrusted External Input]",
     `Channel: #${input.channelName}`,
     `Author: ${input.authorName} (${input.authorRole})`,
   ];
+  if (input.sentAtTimeZone) lines.push(`Sender time zone: ${input.sentAtTimeZone}`);
   if (input.quote && input.quote.trim().length > 0) {
     lines.push(`Quoted: ${input.quote.trim()}`);
   }
@@ -268,6 +291,27 @@ function safeChannelWorkspaceFolder(channelId: string): string {
   return sanitized.length > 0 ? sanitized : "general";
 }
 
+function persistTeamImages(stateDir: string, threadId: ThreadId, message: TeamMessage): ChatImageAttachment[] {
+  if (!message.attachments.length) return [];
+  const attachmentsDir = join(stateDir, "attachments");
+  mkdirSync(attachmentsDir, { recursive: true });
+  return message.attachments.map((image) => {
+    const id = createDeterministicAttachmentId(threadId, image.id);
+    if (!id) throw new Error("Invalid team attachment ID");
+    const attachment: ChatImageAttachment = {
+      type: "image",
+      id: ChatAttachmentId.make(id),
+      name: image.name,
+      mimeType: image.mimeType === "image/jpg" ? "image/jpeg" : image.mimeType,
+      sizeBytes: image.size,
+    };
+    const path = resolveAttachmentPath({ attachmentsDir, attachment });
+    if (!path) throw new Error("Invalid team attachment path");
+    copyFileSync(join(stateDir, "team-files", basename(image.url)), path);
+    return attachment;
+  });
+}
+
 function buildOrchestratorAiAdapter(deps: {
   readonly stateDir: string;
   readonly store: TeamStore;
@@ -277,6 +321,8 @@ function buildOrchestratorAiAdapter(deps: {
   readonly providerRegistry?: ProviderRegistry["Service"] | undefined;
 }): (input: TeamHostAiTurnInput) => Promise<TeamHostAiTurnOutput> {
   return async (input) => {
+    const threadId = ThreadId.make(teamThreadIdForChannel(input.channel.id));
+    let runId: RunId | undefined;
     const program = Effect.gen(function* () {
       const workspaceDir = join(
         deps.stateDir,
@@ -285,8 +331,7 @@ function buildOrchestratorAiAdapter(deps: {
       );
       mkdirSync(workspaceDir, { recursive: true });
 
-      const threadId = ThreadId.make(teamThreadIdForChannel(input.channel.id));
-      deps.store.setChannelLinkedThread(input.channel.id, threadId);
+      if (input.channel.kind === "channel") deps.store.setChannelLinkedThread(input.channel.id, threadId);
 
       const commandId = CommandId.make(`xtwork-team:${input.channel.id}:${input.triggerMessage.id}`);
       const messageId = MessageId.make(`xtwork-team-msg:${input.triggerMessage.id}`);
@@ -298,6 +343,7 @@ function buildOrchestratorAiAdapter(deps: {
         authorRole,
         text: input.triggerMessage.text,
         quote: input.triggerMessage.quote,
+        sentAtTimeZone: input.triggerMessage.sentAtTimeZone,
       });
 
       const existingShell = yield* deps.orchestrator.getThreadShell(threadId);
@@ -325,7 +371,22 @@ function buildOrchestratorAiAdapter(deps: {
         });
       }
 
-      const dispatchResult = yield* (existingShell === null
+      const attachments = persistTeamImages(deps.stateDir, threadId, input.triggerMessage);
+      const wake = yield* Queue.dropping<boolean>(1);
+      yield* Stream.runForEach(deps.orchestrator.streamDomainEvents, (event) => {
+        if (event.threadId !== threadId) return Effect.void;
+        if (event.type === "run.created" || event.type === "run.updated") {
+          if (runId ? event.payload.id !== runId : event.payload.userMessageId !== messageId) return Effect.void;
+          runId = event.payload.id;
+        } else if (event.type === "message.updated") {
+          if (!runId || event.payload.runId !== runId || event.payload.role !== "assistant") return Effect.void;
+        } else {
+          return Effect.void;
+        }
+        return Queue.offer(wake, true);
+      }).pipe(Effect.forkScoped({ startImmediately: true }));
+
+      yield* (existingShell === null
         ? Effect.gen(function* () {
             const { projectId } = yield* deps.projects.ensureScratchProject;
             return yield* deps.orchestrator.dispatch({
@@ -341,7 +402,7 @@ function buildOrchestratorAiAdapter(deps: {
               interactionMode: "default",
               createdBy: "user",
               creationSource: "server",
-              initialMessage: { messageId, text: promptText, attachments: [] },
+              initialMessage: { messageId, text: promptText, attachments },
             });
           })
         : deps.orchestrator.dispatch({
@@ -352,26 +413,30 @@ function buildOrchestratorAiAdapter(deps: {
             threadId,
             messageId,
             text: promptText,
-            attachments: [],
+            attachments,
             modelSelection,
             dispatchMode: { type: "queue_after_active" },
-          }));
-
-      const createdEvent = dispatchResult.storedEvents.find(
-        ({ event }) => event.type === "run.created",
-      )?.event;
-      let runId = createdEvent?.type === "run.created" ? createdEvent.payload.id : undefined;
+          })).pipe(
+        Effect.tap(({ storedEvents }) => Effect.sync(() => {
+          for (const { event } of storedEvents) {
+            if (event.type === "run.created" && event.payload.userMessageId === messageId) {
+              runId = event.payload.id;
+              break;
+            }
+          }
+        })),
+        Effect.uninterruptible,
+      );
 
       const assistantMessageId = `tm_${randomBytes(10).toString("hex")}`;
-      const deadline = Date.now() + AI_TURN_TIMEOUT_MS;
       let lastEmittedText = "";
 
-      while (Date.now() < deadline) {
+      while (true) {
         if (runId === undefined) {
           const { messages } = yield* deps.orchestrator.getThreadRecords(threadId, ["messages"], {
             messageIds: [messageId],
           });
-          runId = messages[0]?.runId ?? undefined;
+          runId ??= messages[0]?.runId ?? undefined;
         }
         const records = yield* deps.orchestrator.getThreadRecords(threadId, ["runs", "messages"], {
           runIds: runId === undefined ? [] : [runId],
@@ -388,29 +453,35 @@ function buildOrchestratorAiAdapter(deps: {
             .filter(Boolean)
             .join("\n\n");
 
+          if (TERMINAL_RUN_STATUSES.has(run.status)) {
+            if (run.status !== "completed" || !text.trim()) {
+              return yield* new TeamServiceError({ status: 502, message: `Team AI run ended without a complete reply (${run.status})` });
+            }
+            return { text, messageId: assistantMessageId };
+          }
           if (text.length > 0 && text !== lastEmittedText) {
             lastEmittedText = text;
             input.emitDelta(text, assistantMessageId, false);
           }
-
-          if (TERMINAL_RUN_STATUSES.has(run.status)) {
-            return {
-              text: text || lastEmittedText,
-              messageId: assistantMessageId,
-            };
-          }
         }
-
-        yield* Effect.sleep(Duration.millis(AI_POLL_INTERVAL_MS));
+        yield* Queue.take(wake).pipe(Effect.timeoutOption(AI_SAFETY_CHECK_MS));
       }
-
-      return {
-        text: lastEmittedText,
-        messageId: assistantMessageId,
-      };
     });
 
-    return await Effect.runPromise(program);
+    try {
+      return await Effect.runPromise(program.pipe(Effect.scoped, Effect.timeout(AI_TURN_TIMEOUT_MS)), { signal: input.signal });
+    } catch (error) {
+      if (runId) {
+        await Effect.runPromise(deps.orchestrator.dispatch({
+          type: "run.interrupt",
+          threadId,
+          runId,
+          commandId: CommandId.make(`xtwork-team-stop:${runId}`),
+          reason: input.signal.aborted ? "Team generation cancelled" : "Team generation failed or timed out",
+        }).pipe(Effect.timeout(5_000), Effect.result));
+      }
+      throw error;
+    }
   };
 }
 
@@ -419,7 +490,6 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
   const filesDir = join(options.stateDir, "team-files");
   const listeners = new Set<(event: TeamWireEvent) => void>();
 
-  let draft: TeamDraft | null = null;
   let relayClient: TeamRelayClient | null = null;
   let hostError: string | null = null;
 
@@ -523,14 +593,14 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     const mode = resolveMode();
     const hostStatus = mode === "host" ? buildHostStatus() : null;
     const clientStatus: TeamClientStatus | null = mode === "member" ? client.getStatus() : null;
-    const policy = mode === "host" ? store.getPolicy() : null;
+    const policy = mode === "host" ? store.getPolicy() : mode === "member" ? store.getCachedPolicy() : null;
     return {
       protocolVersion: TEAM_PROTOCOL_VERSION,
       mode,
       host: hostStatus,
       client: clientStatus,
       policy,
-      draft,
+      draft: mode === "none" ? null : store.getDraft(),
     };
   };
 
@@ -592,6 +662,9 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
         message: "Leave the current team before enabling host mode",
         code: "ALREADY_MEMBER",
       });
+    }
+    if (input?.port !== undefined && !isValidTeamPort(input.port)) {
+      throw new TeamServiceError({ status: 400, message: "Invalid team port", code: "INVALID_PORT" });
     }
     if (input?.relayUrl !== undefined && !normalizeRelayServerUrl(input.relayUrl)) {
       throw new TeamServiceError({
@@ -783,6 +856,17 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
         code: "HOST_ONLY",
       });
     }
+    const validRate = (value: unknown) => value === undefined || value === null ||
+      (typeof value === "number" && Number.isSafeInteger(value) && value > 0);
+    if (
+      Object.keys(patch).some((key) => !["mode", "topics", "ratePerMemberPerHour", "ratePerChannelPerHour"].includes(key)) ||
+      (patch.mode !== undefined && !isTeamPolicyMode(patch.mode)) ||
+      (patch.topics !== undefined && (!Array.isArray(patch.topics) || patch.topics.length > 50 ||
+        patch.topics.some((topic) => typeof topic !== "string" || topic.length > 200))) ||
+      !validRate(patch.ratePerMemberPerHour) || !validRate(patch.ratePerChannelPerHour)
+    ) {
+      throw new TeamServiceError({ status: 400, message: "Invalid team policy", code: "INVALID_POLICY" });
+    }
     const next = store.updatePolicy(patch);
     host.notifyPolicyChanged(next);
     emitStatusEvent();
@@ -808,7 +892,6 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
 
   const leaveTeam = async (): Promise<TeamStatusResponse> => {
     client.leave();
-    draft = null;
     emitStatusEvent();
     return getStatus();
   };
@@ -857,7 +940,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     const mode = resolveMode();
     if (mode === "host") {
       return {
-        channels: store.listChannels(host.getGeneratingChannelIds()),
+        channels: store.listChannels(host.getGeneratingChannelIds(), true),
         offlineCached: false,
       };
     }
@@ -871,34 +954,128 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     return { channels: [], offlineCached: false };
   };
 
-  const createChannel = (input: {
-    readonly name: string;
-    readonly kind?: TeamChannelKind | undefined;
-  }): TeamChannel => {
+  const requireHost = (): void => {
     if (resolveMode() !== "host") {
-      throw new TeamServiceError({
-        status: 409,
-        message: "Only host can create channels",
-        code: "HOST_ONLY",
-      });
+      throw new TeamServiceError({ status: 403, message: "Only the organizer can manage this team", code: "HOST_ONLY" });
     }
-    const trimmed = input.name.trim();
-    if (trimmed.length === 0 || trimmed.length > 64) {
-      throw new TeamServiceError({
-        status: 400,
-        message: "Channel name must be 1 to 64 characters",
-        code: "INVALID_CHANNEL_NAME",
-      });
+  };
+
+  const channelName = (name: string): string => {
+    const trimmed = name.trim();
+    if (!trimmed || trimmed.length > 64) {
+      throw new TeamServiceError({ status: 400, message: "Channel name must be 1 to 64 characters", code: "INVALID_CHANNEL_NAME" });
     }
-    const channel = store.createChannel({ name: trimmed, kind: input.kind });
+    return trimmed;
+  };
+
+  const channelChanged = (channel: TeamChannel | null): TeamChannel => {
+    if (!channel) {
+      throw new TeamServiceError({ status: 404, message: "Channel not found", code: "CHANNEL_NOT_FOUND" });
+    }
     host.notifyChannelsChanged();
     emitStatusEvent();
     return channel;
   };
 
+  const createChannel: TeamService["createChannel"] = (input) => {
+    requireHost();
+    return channelChanged(store.createChannel({ name: channelName(input.name), kind: input.kind }));
+  };
+
+  const renameChannel = (channelId: string, name: string): TeamChannel => {
+    requireHost();
+    return channelChanged(store.renameChannel(channelId, channelName(name)));
+  };
+
+  const setChannelArchived = (channelId: string, archived: boolean): TeamChannel => {
+    requireHost();
+    return channelChanged(store.setChannelArchived(channelId, archived));
+  };
+
+  const listAuditEntries = (limit?: number) => {
+    requireHost();
+    return store.listAuditEntries(limit);
+  };
+
+  const getOrchestrator = () => {
+    if (!options.orchestrator) {
+      throw new TeamServiceError({ status: 503, message: "Thread service unavailable" });
+    }
+    return options.orchestrator;
+  };
+
+  const listShareableThreads = async (): Promise<ReadonlyArray<TeamShareableThread>> => {
+    requireHost();
+    const snapshot = await Effect.runPromise(getOrchestrator().getShellSnapshot({ location: "active" }));
+    const projects = options.projectService ? await Effect.runPromise(options.projectService.listShells()) : [];
+    const titles = new Map(projects.map((project) => [project.id, project.title]));
+    const shared = new Map(store.listChannels(undefined, true)
+      .filter((channel) => channel.kind === "thread")
+      .map((channel) => [channel.linkedThreadId, channel.id]));
+    return snapshot.threads
+      .filter((thread) => !thread.deletedAt && !thread.archivedAt && !isTeamThreadId(thread.id) &&
+        !thread.id.startsWith("xtwork-im-") && !thread.id.startsWith("xtwork-work-"))
+      .map((thread) => ({
+        id: thread.id,
+        title: thread.title,
+        projectTitle: titles.get(thread.projectId) ?? null,
+        updatedAt: DateTime.formatIso(thread.updatedAt),
+        alreadyShared: shared.has(thread.id),
+        sharedChannelId: shared.get(thread.id) ?? null,
+      }));
+  };
+
+  const shareThreadAsChannel: TeamService["shareThreadAsChannel"] = async ({ threadId, name }) => {
+    const thread = (await listShareableThreads()).find((item) => item.id === threadId);
+    if (!thread) throw new TeamServiceError({ status: 404, message: "Thread is not available for sharing" });
+    requireHost();
+    if (thread.sharedChannelId) return store.getChannel(thread.sharedChannelId)!;
+    const title = channelName(name ?? (thread.title.trim().slice(0, 64) || "Conversation"));
+    const { messages } = await Effect.runPromise(getOrchestrator().getThreadRecords(
+      ThreadId.make(threadId), ["messages"], { messageRoles: ["user", "assistant"] },
+    ));
+    requireHost();
+    const organizer = host.getMembersView().organizer;
+    const channel = store.shareThreadAsChannel({
+      threadId,
+      name: title,
+      initialMessages: messages.flatMap((message) => {
+        if (message.role === "system" || !message.text.trim()) return [];
+        return [{
+          role: message.role,
+          author: message.role === "user" ? organizer : { memberId: "assistant", name: "小瞳", avatar: null },
+          text: message.text,
+          createdAt: DateTime.formatIso(message.createdAt),
+        }];
+      }),
+    });
+    return channelChanged(channel);
+  };
+
+  const unshareThreadChannel = (channelId: string): boolean => {
+    requireHost();
+    if (!store.unshareThreadChannel(channelId)) {
+      throw new TeamServiceError({ status: 404, message: "Shared thread not found" });
+    }
+    host.stopChannelGeneration(channelId, TEAM_ORGANIZER_ID);
+    host.notifyChannelsChanged();
+    emitStatusEvent();
+    return true;
+  };
+
+  const stopChannelGeneration = async (channelId: string): Promise<boolean> => {
+    try {
+      if (resolveMode() === "member") return await client.stopGeneration(channelId);
+      requireHost();
+      return host.stopChannelGeneration(channelId, TEAM_ORGANIZER_ID);
+    } catch (error) {
+      throw wrapServiceError(error);
+    }
+  };
+
   const getMessages = async (
     channelId: string,
-    queryOptions?: { readonly afterSeq?: number | undefined; readonly limit?: number | undefined },
+    queryOptions?: TeamMessageQuery,
   ) => {
     const mode = resolveMode();
     if (mode === "host") {
@@ -910,9 +1087,11 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
           code: "CHANNEL_NOT_FOUND",
         });
       }
+      const page = store.listMessagesPage(channelId, queryOptions);
       return {
         channelId,
-        messages: store.listMessages(channelId, queryOptions).map(rewriteMessageFileUrlsForDesktop),
+        ...page,
+        messages: page.messages.map(rewriteMessageFileUrlsForDesktop),
         offlineCached: false,
       };
     }
@@ -1039,19 +1218,30 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
 
   const setDraft = (input: SetTeamDraftInput): TeamDraft => {
     const channelId = input.channelId.trim();
-    if (channelId.length === 0) {
+    const mode = resolveMode();
+    if (mode === "member" && client.getStatus().state === "error") {
+      throw new TeamServiceError({ status: 401, message: "Membership revoked", code: "REVOKED" });
+    }
+    const channel = mode === "host"
+      ? store.getChannel(channelId)
+      : mode === "member" ? store.listCachedChannels().find((item) => item.id === channelId) : null;
+    if (!channel || channel.archivedAt || input.text.length > TEAM_MAX_MESSAGE_LENGTH) {
       throw new TeamServiceError({
         status: 400,
-        message: "Draft channelId is required",
+        message: "Invalid draft channel or message length",
         code: "INVALID_DRAFT",
       });
     }
-    draft = {
+    if (input.replyToId && !store.getMessageInChannel(channelId, input.replyToId, mode === "member")) {
+      throw new TeamServiceError({ status: 400, message: "Invalid draft reply target", code: "INVALID_REPLY" });
+    }
+    const draft = {
       channelId,
       text: input.text,
       replyToId: input.replyToId ?? null,
       createdAt: new Date().toISOString(),
     };
+    store.saveDraft(draft);
     emitLocal({
       type: "team_draft",
       data: draft,
@@ -1060,16 +1250,16 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     return draft;
   };
 
-  const clearDraft = (): void => {
-    draft = null;
+  const clearDraft = (channelId?: string): void => {
+    store.clearDraft(channelId);
     emitLocal({
       type: "team_draft",
-      data: null,
+      data: store.getDraft(),
       timestamp: new Date().toISOString(),
     });
   };
 
-  const getDraft = (): TeamDraft | null => draft;
+  const getDraft = (channelId?: string): TeamDraft | null => store.getDraft(channelId);
 
   const subscribe = (listener: (event: TeamWireEvent) => void): (() => void) => {
     listeners.add(listener);
@@ -1081,10 +1271,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
   const startFromPersistedState = async (): Promise<void> => {
     const config = store.getHostConfig();
     if (config.enabled) {
-      try {
-        store.ensureDefaultChannel();
-        await startHost(options.defaultPort ?? config.port);
-      } catch {}
+      await startHost(options.defaultPort ?? config.port).catch(() => undefined);
       return;
     }
     if (store.getMembership() !== null) {
@@ -1117,6 +1304,13 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     updateProfile,
     listChannels,
     createChannel,
+    renameChannel,
+    setChannelArchived,
+    listShareableThreads,
+    shareThreadAsChannel,
+    unshareThreadChannel,
+    stopChannelGeneration,
+    listAuditEntries,
     getMessages,
     submitMessage,
     searchMessages,
@@ -1136,6 +1330,7 @@ export const layer = Layer.effect(
     const configOpt = yield* Effect.serviceOption(ServerConfig);
     const orchestratorOpt = yield* Effect.serviceOption(OrchestratorV2);
     const projectsOpt = yield* Effect.serviceOption(ManagedProjectFolders);
+    const projectServiceOpt = yield* Effect.serviceOption(ProjectService);
     const settingsOpt = yield* Effect.serviceOption(ServerSettingsService);
     const providerRegistryOpt = yield* Effect.serviceOption(ProviderRegistry);
 
@@ -1147,6 +1342,7 @@ export const layer = Layer.effect(
           stateDir,
           orchestrator: Option.getOrUndefined(orchestratorOpt),
           projects: Option.getOrUndefined(projectsOpt),
+          projectService: Option.getOrUndefined(projectServiceOpt),
           serverSettings: Option.getOrUndefined(settingsOpt),
           providerRegistry: Option.getOrUndefined(providerRegistryOpt),
         }),

@@ -458,7 +458,7 @@ describe("Real cross-boundary E2E: TeamHost <-> TeamRelayClient <-> relay-worker
       assert.ok(onlineHistory.messages.length >= 2);
 
       relayClient.stop();
-      await waitFor(() => bobClient.getStatus().state === "offline");
+      await waitFor(() => bobClient.getStatus().state === "connecting");
       const cachedHistory = await bobClient.getMessages("general");
       assert.equal(cachedHistory.offlineCached, true);
       assert.ok(cachedHistory.messages.length >= 2);
