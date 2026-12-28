@@ -3,7 +3,11 @@ import {
   TEAM_RECONNECT_INITIAL_MS,
   TEAM_RECONNECT_MAX_MS,
   decodeBase64DataUrlBytes,
+  type TeamAuditEntry,
   type TeamChannel,
+  type TeamMessageQuery,
+  type TeamMessagesResponse,
+  type TeamShareableThread,
   type TeamDraft,
   type TeamImageUploadInput,
   type TeamInviteCreated,
@@ -78,6 +82,7 @@ export interface TeamSubmitInput {
   readonly replyToId?: string;
   readonly quote?: string;
   readonly askTeamAi?: boolean;
+  readonly sentAtTimeZone?: string;
 }
 
 export interface TeamEventStreamOptions {
@@ -124,7 +129,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 async function teamRequest<T>(
   path: string,
   options: {
-    readonly method?: "GET" | "POST" | "DELETE";
+    readonly method?: "GET" | "POST" | "PATCH" | "DELETE";
     readonly body?: unknown;
     readonly signal?: AbortSignal;
   } = {},
@@ -273,16 +278,51 @@ export function createTeamChannel(input: {
 
 export function fetchTeamChannelMessages(
   channelId: string,
-  options?: { readonly afterSeq?: number; readonly limit?: number },
+  options: TeamMessageQuery = {},
   signal?: AbortSignal,
-): Promise<{ readonly messages: ReadonlyArray<TeamMessage>; readonly offlineCached?: boolean }> {
-  const params = new URLSearchParams();
-  params.set("afterSeq", String(options?.afterSeq ?? 0));
-  params.set("limit", String(options?.limit ?? 100));
-  return teamRequest<{
-    readonly messages: ReadonlyArray<TeamMessage>;
-    readonly offlineCached?: boolean;
-  }>(`channels/${encodeURIComponent(channelId)}/messages?${params.toString()}`, signal ? { signal } : {});
+): Promise<TeamMessagesResponse & { readonly offlineCached?: boolean }> {
+  const params = new URLSearchParams({ limit: String(options.limit ?? 100) });
+  if (options.afterSeq !== undefined) params.set("afterSeq", String(options.afterSeq));
+  if (options.beforeSeq !== undefined) params.set("beforeSeq", String(options.beforeSeq));
+  return teamRequest(`channels/${encodeURIComponent(channelId)}/messages?${params}`, signal ? { signal } : {});
+}
+
+export function renameTeamChannel(channelId: string, name: string) {
+  return teamRequest<{ channel: TeamChannel }>(`channels/${encodeURIComponent(channelId)}`, {
+    method: "PATCH",
+    body: { name },
+  });
+}
+
+export function archiveTeamChannel(channelId: string) {
+  return teamRequest<{ channel: TeamChannel }>(`channels/${encodeURIComponent(channelId)}/archive`, { method: "POST" });
+}
+
+export function unarchiveTeamChannel(channelId: string) {
+  return teamRequest<{ channel: TeamChannel }>(`channels/${encodeURIComponent(channelId)}/unarchive`, { method: "POST" });
+}
+
+export function fetchShareableThreads(signal?: AbortSignal) {
+  return teamRequest<{ threads: readonly TeamShareableThread[] }>("shareable-threads", signal ? { signal } : {});
+}
+
+export function shareTeamThread(input: { threadId: string; name?: string }) {
+  return teamRequest<{ channel: TeamChannel }>("channels/share", { method: "POST", body: input });
+}
+
+export function unshareTeamThread(channelId: string) {
+  return teamRequest<{ unshared: boolean }>(`channels/${encodeURIComponent(channelId)}/unshare`, { method: "POST" });
+}
+
+export function stopTeamChannelGeneration(channelId: string) {
+  return teamRequest<{ stopped: boolean }>(`channels/${encodeURIComponent(channelId)}/stop`, { method: "POST" });
+}
+
+export function fetchTeamAuditEntries(limit?: number, signal?: AbortSignal) {
+  return teamRequest<{ entries: readonly TeamAuditEntry[] }>(
+    limit === undefined ? "audit" : `audit?limit=${limit}`,
+    signal ? { signal } : {},
+  );
 }
 
 export function submitTeamChannelMessage(
@@ -291,7 +331,7 @@ export function submitTeamChannelMessage(
 ): Promise<TeamSubmitResult> {
   return teamRequest<TeamSubmitResult>(`channels/${encodeURIComponent(channelId)}/submit`, {
     method: "POST",
-    body: input,
+    body: { sentAtTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, ...input },
   });
 }
 
@@ -306,8 +346,9 @@ export function saveTeamDraft(input: {
   });
 }
 
-export function clearTeamDraft(): Promise<{ readonly cleared: true }> {
-  return teamRequest<{ readonly cleared: true }>("drafts", {
+export function clearTeamDraft(channelId?: string): Promise<{ readonly cleared: true }> {
+  const path = channelId ? `drafts?channelId=${encodeURIComponent(channelId)}` : "drafts";
+  return teamRequest<{ readonly cleared: true }>(path, {
     method: "DELETE",
   });
 }

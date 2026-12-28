@@ -3,11 +3,13 @@ import type { TeamStatusResponse } from "@t3tools/shared/xtworkTeam";
 import { ChevronRightIcon, UsersRoundIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useSidebar } from "../ui/sidebar";
+import { isTeamClientRevoked } from "./teamViewHelpers";
 import { TEAM_STATUS_CHANGED_EVENT, fetchTeamStatus } from "./teamApiClient";
 
 function badgeToneClass(status: TeamStatusResponse | null): string | null {
   if (!status || status.mode === "none") return null;
   if (status.mode === "host") {
+    if (status.host?.hostError) return "bg-destructive";
     if (!status.host?.running) return "bg-muted-foreground/45";
     if (status.host.relay.enabled && status.host.relay.state !== "connected") {
       return "bg-amber-500";
@@ -24,12 +26,15 @@ function badgeToneClass(status: TeamStatusResponse | null): string | null {
 function badgeLabel(status: TeamStatusResponse | null): string {
   if (!status || status.mode === "none") return "";
   if (status.mode === "host") {
+    if (status.host?.hostError) return "异常";
     const online = status.host?.connectedMemberIds.length ?? 0;
     return online > 0 ? `${online} 在线` : "托管中";
   }
   if (status.client?.state === "connected") {
     return status.client.route === "lan" ? "局域网" : "中继";
   }
+  if (status.client?.state === "connecting") return "重连中";
+  if (isTeamClientRevoked(status.client)) return "已撤销";
   if (status.client?.state === "offline") return "缓存";
   return "";
 }

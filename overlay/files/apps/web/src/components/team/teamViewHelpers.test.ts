@@ -1,11 +1,27 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { DEFAULT_TEAM_POLICY, type TeamChannel, type TeamMember } from "@t3tools/shared/xtworkTeam";
 import type {
   TeamMessage,
   TeamStatusResponse,
   TeamSubmitResult,
 } from "@t3tools/shared/xtworkTeam";
 import {
+  applyMentionSelection,
+  detectActiveMention,
+  formatTeamMessageTimeTooltip,
+  loadTeamNicknames,
+  loadTeamNotes,
+  loadTeamReadMarks,
+  loadTeamScroll,
+  mergeTeamPage,
+  recordTeamMessage,
+  resolveTeammateDisplayName,
+  saveTeamNicknames,
+  saveTeamNotes,
+  saveTeamReadMarks,
+  saveTeamScroll,
+  teamMentionCandidates,
   applyTeamMessageDelta,
   buildQuoteSnippet,
   calculateImageCompressionParams,
@@ -38,6 +54,7 @@ function makeMessage(overrides: Partial<TeamMessage> & { readonly id: string; re
     attachments: [],
     replyToId: null,
     quote: null,
+    sentAtTimeZone: null,
     createdAt: `2026-12-08T08:0${overrides.seq % 10}:00.000Z`,
     ...overrides,
   };
@@ -119,6 +136,7 @@ test("deriveTeamConnectionSummary maps host and member states to expected labels
     mode: "host",
     host: {
       running: true,
+      hostError: null,
       port: 23111,
       teamName: "设计组",
       hostName: "林青",
@@ -149,6 +167,18 @@ test("deriveTeamConnectionSummary maps host and member states to expected labels
   assert.equal(hostOnlineSummary.secondary?.tone, "success");
   assert.equal(hostOnlineSummary.readOnly, false);
 
+  const failed = deriveTeamConnectionSummary({
+    ...hostOnline,
+    host: { ...hostOnline.host!, running: false, hostError: "端口被占用" },
+  });
+  assert.equal(failed.primary.tone, "danger");
+  assert.equal(failed.primary.detail, "端口被占用");
+  assert.equal(failed.readOnly, true);
+  const legacy = deriveTeamConnectionSummary({
+    ...hostOnline,
+    host: { ...hostOnline.host!, relay: { ...hostOnline.host!.relay, legacyRelayCode: true } },
+  });
+  assert.match(legacy.secondary!.label, /升级/u);
   const hostLanOnly: TeamStatusResponse = {
     ...hostOnline,
     host: {
@@ -217,6 +247,14 @@ test("deriveTeamConnectionSummary maps host and member states to expected labels
   assert.equal(offlineSummary.readOnly, true);
   assert.equal(offlineSummary.revoked, false);
 
+  const reconnecting = deriveTeamConnectionSummary({
+    ...memberRelay,
+    client: { ...memberRelay.client!, state: "connecting", lastError: "401" },
+  });
+  assert.equal(reconnecting.revoked, false);
+  assert.equal(reconnecting.primary.tone, "warning");
+  assert.match(reconnecting.primary.label, /重连/u);
+  assert.equal(reconnecting.readOnly, true);
   const memberRevoked: TeamStatusResponse = {
     ...memberLan,
     client: {
@@ -323,8 +361,8 @@ test("formatting, topics, initials, avatar, unread count, and submit notice help
   assert.ok(resolveTeamAvatarUrl("a".repeat(64), 48)?.includes("gravatar.com"));
   assert.deepEqual(parseTopicsText("部署，告警, 线上故障\n部署；发布"), ["部署", "告警", "线上故障", "发布"]);
   assert.equal(formatTopicsText(["部署", "告警"]), "部署，告警");
-  assert.equal(computeChannelUnreadCount({ lastMessageSeq: 12 }, 8), 4);
-  assert.equal(computeChannelUnreadCount({ lastMessageSeq: 5 }, 9), 0);
+  assert.equal(computeChannelUnreadCount({ lastMessageSeq: 120, messageCount: 12 }, { lastReadSeq: 8, messageCount: 8 }), 4);
+  assert.equal(computeChannelUnreadCount({ lastMessageSeq: 5, messageCount: 5 }, { lastReadSeq: 9, messageCount: 9 }), 0);
 
   const silentResult: TeamSubmitResult = {
     message: makeMessage({ id: "m1", seq: 1 }),
@@ -340,4 +378,100 @@ test("formatting, topics, initials, avatar, unread count, and submit notice help
     reason: "asked",
   };
   assert.equal(describeTeamSubmitNotice(queuedResult), null);
+});
+
+test("older pages prepend without duplicating overlaps or moving the cursor on refresh", () => {
+  const page = (oldestSeq: number, newestSeq: number, hasMore: boolean) => ({
+    oldestSeq, newestSeq, hasMore,
+    messages: [oldestSeq, newestSeq].map((seq) => makeMessage({ seq, id: String(seq) })),
+  });
+  const latest = mergeTeamPage(undefined, page(150, 200, true));
+  const older = mergeTeamPage(latest, page(1, 150, false));
+  const refreshed = mergeTeamPage(older, page(200, 300, true));
+  assert.deepEqual(refreshed.messages.map((message) => message.seq), [1, 150, 200, 300]);
+  assert.equal(refreshed.oldestSeq, 1);
+  assert.equal(refreshed.hasMore, false);
+});
+
+test("message counts advance once for a new channel event regardless of global sequence gaps", () => {
+  const channel: TeamChannel = {
+    id: "ch_general", kind: "channel", name: "通用", linkedThreadId: null, archivedAt: null,
+    messageCount: 2, lastMessageSeq: 10, lastMessageAt: null, createdAt: "", generating: false,
+  };
+  const message = makeMessage({ seq: 1000, id: "new" });
+  const updated = recordTeamMessage(channel, message, []);
+  assert.equal(updated.messageCount, 3);
+  assert.equal(recordTeamMessage(updated, message, []), updated);
+  assert.equal(recordTeamMessage(channel, message, [message]), channel);
+  assert.equal(recordTeamMessage(channel, { ...message, channelId: "different" }, []), channel);
+  assert.equal(recordTeamMessage(updated, { ...message, seq: 9 }, []), updated);
+  assert.equal(computeChannelUnreadCount(updated, { lastReadSeq: 10, messageCount: 2 }), 1);
+});
+
+test("mention completion respects token boundaries, cursor position and surrounding text", () => {
+  assert.deepEqual(detectActiveMention("@", 1), { start: 0, end: 1, query: "" });
+  assert.equal(detectActiveMention("user@domain", 11), null);
+  assert.equal(detectActiveMention(" @a ", 4), null);
+  assert.equal(detectActiveMention("hey\n@陈", 6)?.query, "陈");
+  const text = "你好，@林！";
+  const active = detectActiveMention(text, 5)!;
+  assert.deepEqual(applyMentionSelection(text, active, "林青"), { text: "你好，@林青 ！", cursor: 7 });
+});
+
+test("mentions filter topics, AI, active teammates and local aliases without inserting the alias", () => {
+  const person: TeamMember = {
+    id: "m", role: "member", name: "Chen", status: "active", online: false, avatar: null,
+    invitedAt: "", joinedAt: null, revokedAt: null, lastSeenAt: null,
+  };
+  const roster = {
+    teamName: "团队", organizer: { memberId: "o", name: "张", avatar: null },
+    members: [person, { ...person, id: "r", status: "revoked" as const }],
+  };
+  const aliases = { m: "小陈" };
+  const policy = { ...DEFAULT_TEAM_POLICY, topics: ["发布"], mode: "topics" as const };
+  const matches = (query: string) => teamMentionCandidates(query, policy, roster, "o", aliases);
+  assert.deepEqual(matches("").map((item) => item.name), ["小瞳", "发布", "Chen"]);
+  assert.equal(matches("ch")[0]?.label, "小陈");
+  assert.equal(matches("小陈")[0]?.name, "Chen");
+  assert.deepEqual(teamMentionCandidates("", { ...policy, mode: "silent" }, roster, "m", aliases).map((item) => item.name), ["张"]);
+});
+
+test("local marks, scroll, aliases and notes are scoped and tolerate inaccessible storage", (t) => {
+  const data = new Map<string, string>();
+  const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  t.after(() => {
+    if (storage) Object.defineProperty(globalThis, "localStorage", storage);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  });
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: { getItem: (key: string) => data.get(key) ?? null, setItem: (key: string, value: string) => data.set(key, value) },
+  });
+  const marks = { a: { lastReadSeq: 99, messageCount: 3 } };
+  saveTeamReadMarks("one", marks);
+  assert.deepEqual(loadTeamReadMarks("one"), marks);
+  assert.deepEqual(loadTeamReadMarks("two"), {});
+  saveTeamScroll("one", "a", { top: 44, pinned: false });
+  assert.deepEqual(loadTeamScroll("one", "a"), { top: 44, pinned: false });
+  assert.equal(loadTeamScroll("one", "b").pinned, true);
+  saveTeamNicknames("one", { x: "陈" });
+  assert.equal(resolveTeammateDisplayName("x", "Chen", loadTeamNicknames("one")), "陈");
+  assert.equal(resolveTeammateDisplayName("x", "Chen", loadTeamNicknames("two")), "Chen");
+  saveTeamNotes("one", "自用");
+  assert.equal(loadTeamNotes("one"), "自用");
+  assert.equal(loadTeamNotes("two"), "");
+  for (const key of data.keys()) data.set(key, "{");
+  assert.deepEqual(loadTeamReadMarks("one"), {});
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, get() { throw new Error("denied"); } });
+  assert.deepEqual(loadTeamNicknames("one"), {});
+  assert.equal(saveTeamNotes("one", "text"), false);
+});
+
+test("time tooltip includes the sender zone only for a different location", () => {
+  const time = "2026-08-19T14:00:00Z";
+  const here = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const there = here === "Asia/Tokyo" ? "America/New_York" : "Asia/Tokyo";
+  assert.equal(formatTeamMessageTimeTooltip(time, here), formatTeamMessageTimeTooltip(time, null));
+  assert.ok(formatTeamMessageTimeTooltip(time, there).includes(there));
+  assert.equal(formatTeamMessageTimeTooltip("bad", null), "");
 });

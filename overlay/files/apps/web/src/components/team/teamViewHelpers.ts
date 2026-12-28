@@ -5,7 +5,10 @@ import {
   gravatarUrlFromHash,
   type TeamChannel,
   type TeamClientStatus,
+  type TeamMembersView,
   type TeamMessage,
+  type TeamMessagesResponse,
+  type TeamPolicy,
   type TeamStatusResponse,
   type TeamSubmitResult,
 } from "@t3tools/shared/xtworkTeam";
@@ -265,9 +268,9 @@ export function formatRelayHost(serverUrl: string | null | undefined): string {
 
 export function isTeamClientRevoked(client: TeamClientStatus | null | undefined): boolean {
   if (!client) return false;
-  if (client.state !== "error" && client.joined) return false;
+  if (client.state !== "error") return false;
   const message = client.lastError ?? "";
-  return /(?:revoked|unauthorized|forbidden|401|403|撤销|移除|吊销)/iu.test(message);
+  return /(?:revoked|撤销|移除|吊销)/iu.test(message);
 }
 
 export function deriveTeamConnectionSummary(
@@ -283,7 +286,9 @@ export function deriveTeamConnectionSummary(
 
   if (status.mode === "host" && status.host) {
     const host = status.host;
-    const primary: TeamStatusPill = host.running
+    const primary: TeamStatusPill = host.hostError
+      ? { label: "宿主启动失败", tone: "danger", detail: host.hostError }
+      : host.running
       ? {
           label: `托管中 · 端口 ${host.port}`,
           tone: "success",
@@ -296,7 +301,9 @@ export function deriveTeamConnectionSummary(
 
     const relayHost = formatRelayHost(host.relay.serverUrl);
     let secondary: TeamStatusPill;
-    if (!host.relay.enabled) {
+    if (host.relay.legacyRelayCode) {
+      secondary = { label: "中继地址待升级", tone: "warning" };
+    } else if (!host.relay.enabled) {
       secondary = { label: "仅局域网", tone: "muted" };
     } else if (host.relay.state === "connected") {
       secondary = {
@@ -315,7 +322,7 @@ export function deriveTeamConnectionSummary(
     return {
       primary,
       secondary,
-      readOnly: !host.running,
+      readOnly: !host.running || Boolean(host.hostError),
       revoked: false,
     };
   }
@@ -374,7 +381,7 @@ export function deriveTeamConnectionSummary(
   if (client.state === "connecting") {
     return {
       primary: {
-        label: client.route === "relay" ? "经中继重连中" : "连接宿主中",
+        label: client.route === "relay" ? "重连中…" : "连接宿主中",
         tone: "warning",
       },
       readOnly: true,
@@ -606,12 +613,17 @@ export function formatTopicsText(topics: ReadonlyArray<string>): string {
   return topics.join("，");
 }
 
+export interface TeamReadMark {
+  readonly lastReadSeq: number;
+  readonly messageCount: number;
+}
+
 export function computeChannelUnreadCount(
-  channel: Pick<TeamChannel, "lastMessageSeq">,
-  lastReadSeq: number | undefined,
+  channel: Pick<TeamChannel, "lastMessageSeq" | "messageCount">,
+  mark: TeamReadMark | undefined,
 ): number {
-  if (lastReadSeq === undefined || !Number.isFinite(lastReadSeq)) return 0;
-  return Math.max(0, channel.lastMessageSeq - lastReadSeq);
+  if (!mark || channel.lastMessageSeq <= mark.lastReadSeq) return 0;
+  return Math.max(0, channel.messageCount - mark.messageCount);
 }
 
 export function describeTeamSubmitNotice(result: TeamSubmitResult): string | null {
@@ -626,4 +638,210 @@ export function describeTeamSubmitNotice(result: TeamSubmitResult): string | nul
     default:
       return null;
   }
+}
+
+export interface TeamHistory {
+  readonly messages: readonly TeamMessage[];
+  readonly oldestSeq: number | null;
+  readonly hasMore: boolean;
+  readonly offlineCached: boolean;
+}
+
+export function mergeTeamPage(
+  history: TeamHistory | undefined,
+  page: TeamMessagesResponse & { readonly offlineCached?: boolean },
+): TeamHistory {
+  const keepOldest = history?.oldestSeq != null && page.oldestSeq != null && history.oldestSeq < page.oldestSeq;
+  return {
+    messages: mergeTeamMessages(history?.messages ?? [], page.messages),
+    oldestSeq: keepOldest ? history.oldestSeq : page.oldestSeq,
+    hasMore: keepOldest ? history.hasMore : page.hasMore,
+    offlineCached: Boolean(page.offlineCached),
+  };
+}
+
+export function recordTeamMessage(
+  channel: TeamChannel,
+  message: TeamMessage,
+  seen: readonly TeamMessage[],
+): TeamChannel {
+  if (
+    channel.id !== message.channelId ||
+    message.seq <= channel.lastMessageSeq ||
+    seen.some((item) => item.id === message.id || item.seq === message.seq)
+  ) return channel;
+  return {
+    ...channel,
+    messageCount: channel.messageCount + 1,
+    lastMessageAt: message.createdAt,
+    lastMessageSeq: message.seq,
+  };
+}
+
+export interface ActiveMention {
+  readonly start: number;
+  readonly end: number;
+  readonly query: string;
+}
+
+export function detectActiveMention(text: string, cursor: number): ActiveMention | null {
+  const match = /(?:^|[\s，。！？、；：（）【】《》「」“”])@([^\s@，。！？、；：（）【】《》「」“”]*)$/u.exec(text.slice(0, cursor));
+  if (!match) return null;
+  const query = match[1]!;
+  return { start: cursor - query.length - 1, end: cursor, query };
+}
+
+export function applyMentionSelection(text: string, mention: ActiveMention, name: string) {
+  const prefix = `${text.slice(0, mention.start)}@${name} `;
+  return { text: prefix + text.slice(mention.end), cursor: prefix.length };
+}
+
+export interface TeamMention {
+  readonly id: string;
+  readonly name: string;
+  readonly label: string;
+  readonly type: "成员" | "主题" | "团队 AI";
+}
+
+export type TeamNicknames = Readonly<Record<string, string>>;
+
+export function resolveTeammateDisplayName(memberId: string, name: string, aliases: TeamNicknames) {
+  return aliases[memberId] || name;
+}
+
+export function teamMentionCandidates(
+  query: string,
+  policy: TeamPolicy,
+  roster: TeamMembersView | null,
+  selfId: string | null,
+  aliases: TeamNicknames,
+): TeamMention[] {
+  const result: TeamMention[] = [];
+  const search = query.toLocaleLowerCase();
+  const add = (id: string, name: string, type: TeamMention["type"], label = name) => {
+    if ([name, label].some((word) => word.toLocaleLowerCase().includes(search))) {
+      result.push({ id, name, type, label });
+    }
+  };
+  if (policy.mode !== "silent") add("ai", "小瞳", "团队 AI");
+  if (policy.mode === "topics") {
+    for (const topic of policy.topics) add(`topic:${topic}`, topic, "主题");
+  }
+  if (roster) {
+    const member = (id: string, name: string) => {
+      if (id !== selfId) add(`member:${id}`, name, "成员", resolveTeammateDisplayName(id, name, aliases));
+    };
+    member(roster.organizer.memberId, roster.organizer.name);
+    for (const person of roster.members) {
+      if (person.status === "active" && person.id !== roster.organizer.memberId) member(person.id, person.name);
+    }
+  }
+  return result;
+}
+
+const fullTimestamp = new Intl.DateTimeFormat(undefined, { dateStyle: "full", timeStyle: "long" });
+
+export function formatTeamMessageTimeTooltip(createdAt: string, sentAtTimeZone: string | null) {
+  const time = Date.parse(createdAt);
+  if (!Number.isFinite(time)) return "";
+  const label = fullTimestamp.format(time);
+  return sentAtTimeZone && sentAtTimeZone !== fullTimestamp.resolvedOptions().timeZone
+    ? `${label} · 发送者时区 ${sentAtTimeZone}`
+    : label;
+}
+
+export function teamStorageKey(status: TeamStatusResponse) {
+  return status.mode === "host"
+    ? `host:${status.host?.teamName}`
+    : `member:${status.client?.memberId}`;
+}
+
+function localKey(team: string, name: string) {
+  return `xtwork:team:v1:${encodeURIComponent(team)}:${name}`;
+}
+
+function readLocal(team: string, name: string): unknown {
+  try {
+    const raw = localStorage.getItem(localKey(team, name));
+    return raw === null ? null : JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function saveLocal(team: string, name: string, value: unknown) {
+  try {
+    localStorage.setItem(localKey(team, name), JSON.stringify(value));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+export type TeamReadMarks = Readonly<Record<string, TeamReadMark>>;
+
+export function loadTeamReadMarks(team: string): TeamReadMarks {
+  const raw = readLocal(team, "read");
+  const marks: Record<string, TeamReadMark> = {};
+  if (isRecord(raw)) {
+    for (const [key, value] of Object.entries(raw)) {
+      if (isRecord(value) && isCount(value.lastReadSeq) && isCount(value.messageCount)) {
+        marks[key] = { lastReadSeq: value.lastReadSeq, messageCount: value.messageCount };
+      }
+    }
+  }
+  return marks;
+}
+
+export function saveTeamReadMarks(team: string, marks: TeamReadMarks) {
+  return saveLocal(team, "read", marks);
+}
+
+export function loadTeamNicknames(team: string): TeamNicknames {
+  const raw = readLocal(team, "aliases");
+  const names: Record<string, string> = {};
+  if (isRecord(raw)) {
+    for (const [id, value] of Object.entries(raw)) {
+      if (typeof value === "string" && value.trim()) names[id] = value.trim();
+    }
+  }
+  return names;
+}
+
+export function saveTeamNicknames(team: string, aliases: TeamNicknames) {
+  return saveLocal(team, "aliases", aliases);
+}
+
+export interface TeamScrollPosition {
+  readonly top: number;
+  readonly pinned: boolean;
+}
+
+export function loadTeamScroll(team: string, channel: string): TeamScrollPosition {
+  const raw = readLocal(team, `scroll:${channel}`);
+  if (isRecord(raw) && typeof raw.top === "number" && Number.isFinite(raw.top) && typeof raw.pinned === "boolean") {
+    return { top: raw.top, pinned: raw.pinned };
+  }
+  return { top: 0, pinned: true };
+}
+
+export function saveTeamScroll(team: string, channel: string, position: TeamScrollPosition) {
+  return saveLocal(team, `scroll:${channel}`, position);
+}
+
+export function loadTeamNotes(team: string) {
+  const raw = readLocal(team, "notes");
+  return typeof raw === "string" ? raw : "";
+}
+
+export function saveTeamNotes(team: string, text: string) {
+  return saveLocal(team, "notes", text);
 }
