@@ -381,26 +381,19 @@ export function buildTeamInviteLink(input: {
 }
 
 export function parseTeamInviteInput(raw: string): ParsedTeamInvite | null {
-  const normalized = raw.replace(/[，：＃．／？＝＆]/gu, (ch) =>
+  const normalized = raw.replace(/[＃．／＝＆]|：(?=[／/\d])|？(?=(?:code|host|urls|lan)[＝=])/giu, (ch) =>
     String.fromCharCode(ch.charCodeAt(0) - 0xfee0),
   );
-  const fragment = /(https?:\/\/[^\s#，,<>“”]+)#([A-Za-z0-9_-]+)((?:\s*,\s*(?:[\w.-]+|\[[\da-f:]+\]):\d{1,5})*)/iu.exec(normalized);
-  if (fragment) {
-    const primary = normalizeRelayServerUrl(fragment[1]!.replace(/\/invite\/?$/u, ""));
-    if (!primary) return null;
-    const hints = fragment[3]!.split(",").slice(1).map((item) => "http://" + item.trim());
-    return { code: fragment[2]!, urls: orderTeamCandidateUrls([primary, ...hints]) };
-  }
-
-  for (const match of normalized.matchAll(/(?:https?|xtwork-team):\/\/[^\s<>“”「」【】。！？、]+/giu)) {
-    const link = match[0].replace(/[.,!;)\]）]+$/u, "");
+  let fallback: ParsedTeamInvite | null = null;
+  for (const match of normalized.matchAll(/(?:https?|xtwork-team):\/\/[^\s，。！？；：（）【】「」“”‘’"'<>、]+/giu)) {
+    const link = match[0].replace(/[.,!;)\]}]+$/u, "");
     let url: URL;
     try {
       url = new URL(link);
     } catch {
       continue;
     }
-    const code = url.searchParams.get("code")?.trim();
+    const code = url.searchParams.get("code")?.split(",")[0]?.trim();
     if (url.protocol === "xtwork-team:") {
       const urls = orderTeamCandidateUrls([
         ...(url.searchParams.get("urls") ?? "").split(","),
@@ -414,10 +407,29 @@ export function parseTeamInviteInput(raw: string): ParsedTeamInvite | null {
       const hints = (url.searchParams.get("lan") ?? "").split(",");
       return { code, urls: orderTeamCandidateUrls([base, ...hints]) };
     }
-    const manual = /^\s+([\w-]{6,})/u.exec(normalized.slice(match.index + match[0].length));
-    if (manual) return { code: manual[1]!, urls: orderTeamCandidateUrls([base]) };
+    const explicit = /\/(?:invite|c\/[^/]+(?:\/invite)?)\/?$/u.test(url.pathname);
+    if (url.hash) {
+      if (!explicit && url.pathname !== "/") continue;
+      const fragment = url.hash.slice(1).split(",")[0]!;
+      if (!/^[A-Za-z0-9_-]{4,64}$/u.test(fragment)) continue;
+      const tail = normalized.slice(match.index + link.indexOf("#") + fragment.length + 1);
+      const lan = /^(?:\s*[,，]\s*(?:[\w.-]+|\[[\da-f:]+\]):\d{1,5})*/iu.exec(tail)![0];
+      const hints = lan.split(/[,，]/u).slice(1).map((item) => "http://" + item.trim());
+      const result = { code: fragment, urls: orderTeamCandidateUrls([base, ...hints]) };
+      if (explicit) return result;
+      fallback ??= result;
+      continue;
+    }
+    const manual = /^\s+([\w-]{6,})(?=$|[\s，。！？；：（）【】「」“”‘’"'<>、.,!;)\]}])/u.exec(
+      normalized.slice(match.index + match[0].length),
+    );
+    if (manual) {
+      const result = { code: manual[1]!, urls: orderTeamCandidateUrls([base]) };
+      if (explicit) return result;
+      fallback ??= result;
+    }
   }
-  return null;
+  return fallback;
 }
 
 export const parseTeamInviteLink = parseTeamInviteInput;

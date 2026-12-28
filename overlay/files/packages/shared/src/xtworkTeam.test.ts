@@ -68,6 +68,25 @@ test("extracts chat invites with full-width punctuation, line wraps and legacy q
   assert.equal(parseTeamInviteInput("只发了 #join_42"), null);
 });
 
+test("pasted invites prefer team URLs over document anchors and stop at chat punctuation", () => {
+  const relay = "https://relay.skykale.cn/c/r2_abc";
+  for (const document of ["https://docs.example.com/guide#faq", "https://docs.example.com/#welcome"]) {
+    assert.deepEqual(parseTeamInviteInput(`请看文档 ${document} 再点 ${relay}#inviteCode123`), {
+      code: "inviteCode123", urls: [relay],
+    });
+  }
+  for (const suffix of ["，欢迎加入", "。", "！", "；", "：再见", "）", "】", "」", '"', "'", ">"]) {
+    for (const input of ["https://relay.skykale.cn/c/abc/invite?code=join_42", "http://localhost:1234 join_42", relay + "#join_42"]) {
+      assert.equal(parseTeamInviteInput(input + suffix)?.code, "join_42");
+    }
+  }
+  assert.equal(parseTeamInviteInput("https://docs.example.com/guide#faq"), null);
+  assert.equal(parseTeamInviteInput("https://docs.example.com/guide#inviteCode123"), null);
+  for (const code of ["faq", "with!symbol", "a".repeat(65)]) {
+    assert.equal(parseTeamInviteInput(relay + "#" + code), null);
+  }
+});
+
 test("orderTeamCandidateUrls deduplicates and prioritizes LAN over relay", () => {
   assert.deepEqual(
     orderTeamCandidateUrls([

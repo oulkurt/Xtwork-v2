@@ -14,6 +14,18 @@ import {
 import { sha256Hex } from "./teamStore.ts";
 
 const MAX_CHUNK_BYTES = 48 * 1024;
+const MAX_UPLOADS = 4;
+const MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
+const UPLOAD_TIMEOUT_MS = 30_000;
+
+function decodeRequestBytes(value: unknown): Buffer | null {
+  if (typeof value !== "string" || value.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/u.test(value)) {
+    return null;
+  }
+  const bytes = Buffer.from(value, "base64");
+  return bytes.toString("base64") === value ? bytes : null;
+}
+
 const HOP_BY_HOP_HEADERS = new Set([
   "connection",
   "keep-alive",
@@ -132,7 +144,9 @@ export class TeamRelayClient {
     frame: Extract<RelayControlFrame, { t: "hreq" }>;
     chunks: Buffer[];
     size: number;
+    timer: ReturnType<typeof setTimeout>;
   }>();
+  private uploadBytes = 0;
   private readonly bridgedSockets = new Map<string, TeamWebSocketLike>();
   private readonly remoteClosedBridges = new Set<string>();
 
@@ -225,7 +239,7 @@ export class TeamRelayClient {
       } catch {}
     }
     this.pendingHttp.clear();
-    this.uploads.clear();
+    for (const id of this.uploads.keys()) this.clearUpload(id);
 
     for (const [id, localWs] of this.bridgedSockets.entries()) {
       this.remoteClosedBridges.add(id);
@@ -250,7 +264,8 @@ export class TeamRelayClient {
     this.setState("connecting", this.lastError);
 
     const wsBase = toWebSocketBase(this.normalizedServerUrl);
-    const agentUrl = `${wsBase}/agent?th=${encodeURIComponent(this.tokenHash)}`;
+    const route = /^r2_[0-9a-f]{32}$/u.test(this.relayCode) ? this.relayCode : this.tokenHash;
+    const agentUrl = `${wsBase}/agent?th=${encodeURIComponent(route)}`;
 
     let socket: TeamWebSocketLike;
     try {
@@ -361,6 +376,7 @@ export class TeamRelayClient {
       return;
     }
 
+    if (!frame || typeof frame !== "object") return;
     switch (frame.t) {
       case "registered":
         this.reconnectAttempt = 0;
@@ -370,37 +386,18 @@ export class TeamRelayClient {
       case "error":
         this.setState("error", frame.message || frame.code);
         return;
-      case "hreq": {
-        if (frame.streamed) {
-          this.uploads.set(frame.id, { frame, chunks: [], size: 0 });
-          return;
-        }
-        const body = frame.b ? Buffer.from(frame.b, "base64") : null;
-        if (body && body.length > TEAM_MAX_RELAY_BODY_BYTES) {
-          this.sendFrame({ t: "herr", id: frame.id, status: 413, message: "Request too large" });
-          return;
-        }
-        this.handleHttpProxyRequest(frame, body);
-        return;
-      }
-      case "hreq_chunk": {
-        const upload = this.uploads.get(frame.id);
-        if (!upload) return;
-        const chunk = Buffer.from(frame.b, "base64");
-        upload.size += chunk.length;
-        if (upload.size > TEAM_MAX_RELAY_BODY_BYTES || chunk.length > MAX_CHUNK_BYTES) {
-          this.uploads.delete(frame.id);
-          this.sendFrame({ t: "herr", id: frame.id, status: 413, message: "Request too large" });
-          return;
-        }
-        if (chunk.length) upload.chunks.push(chunk);
-        return;
-      }
+      case "hreq":
+      case "hreq_chunk":
       case "hreq_end": {
-        const upload = this.uploads.get(frame.id);
-        if (!upload) return;
-        this.uploads.delete(frame.id);
-        this.handleHttpProxyRequest(upload.frame, Buffer.concat(upload.chunks, upload.size));
+        if (typeof frame.id !== "string" || !frame.id) {
+          this.rejectUpload("", 400, "Invalid request id");
+          return;
+        }
+        try {
+          this.receiveRequest(frame);
+        } catch {
+          this.rejectUpload(frame.id, 400, "Invalid HTTP request");
+        }
         return;
       }
       case "hcancel":
@@ -420,8 +417,70 @@ export class TeamRelayClient {
     }
   }
 
-  private handleHttpCancel(id: string): void {
+  private clearUpload(id: string): void {
+    const upload = this.uploads.get(id);
+    if (!upload) return;
+    clearTimeout(upload.timer);
+    this.uploadBytes -= upload.size;
     this.uploads.delete(id);
+  }
+
+  private rejectUpload(id: string, status: number, message: string): void {
+    this.clearUpload(id);
+    this.sendFrame({ t: "herr", id, status, message });
+  }
+
+  private receiveRequest(frame: Extract<RelayControlFrame, { t: "hreq" | "hreq_chunk" | "hreq_end" }>): void {
+    const { id } = frame;
+    const upload = this.uploads.get(id);
+    if (frame.t === "hreq") {
+      if (
+        upload || this.pendingHttp.has(id) ||
+        typeof frame.method !== "string" || !/^[A-Z]+$/u.test(frame.method) ||
+        typeof frame.path !== "string" || !isValidLocalPath(frame.path) ||
+        !frame.headers || typeof frame.headers !== "object" || Array.isArray(frame.headers) ||
+        Object.values(frame.headers).some((value) => typeof value !== "string") ||
+        (frame.streamed !== undefined && typeof frame.streamed !== "boolean") ||
+        (frame.streamed && frame.b !== undefined)
+      ) return this.rejectUpload(id, 400, "Invalid request frame");
+      if (frame.streamed) {
+        if (this.uploads.size >= MAX_UPLOADS) return this.rejectUpload(id, 429, "Too many uploads");
+        const timer = setTimeout(() => this.rejectUpload(id, 408, "Upload timed out"), UPLOAD_TIMEOUT_MS);
+        timer.unref();
+        this.uploads.set(id, { frame, chunks: [], size: 0, timer });
+        return;
+      }
+      const body = frame.b === undefined ? null : decodeRequestBytes(frame.b);
+      if (frame.b !== undefined && !body) return this.rejectUpload(id, 400, "Invalid request body");
+      if (body && body.length > TEAM_MAX_RELAY_BODY_BYTES) return this.rejectUpload(id, 413, "Request too large");
+      return this.handleHttpProxyRequest(frame, body);
+    }
+    if (!upload) return this.rejectUpload(id, 400, "Unknown upload");
+    if (frame.t === "hreq_end") {
+      if ("b" in frame) return this.rejectUpload(id, 400, "Unexpected upload body");
+      this.clearUpload(id);
+      return this.handleHttpProxyRequest(upload.frame, Buffer.concat(upload.chunks, upload.size));
+    }
+    const chunk = decodeRequestBytes(frame.b);
+    if (!chunk?.length) return this.rejectUpload(id, 400, "Invalid request chunk");
+    if (chunk.length > MAX_CHUNK_BYTES || upload.size + chunk.length > TEAM_MAX_RELAY_BODY_BYTES) {
+      return this.rejectUpload(id, 413, "Request too large");
+    }
+    if (this.uploadBytes + chunk.length > MAX_UPLOAD_BYTES) {
+      return this.rejectUpload(id, 429, "Upload buffer full");
+    }
+    this.uploadBytes += chunk.length;
+    for (let offset = 0; offset < chunk.length;) {
+      const position = upload.size % MAX_CHUNK_BYTES;
+      if (position === 0) upload.chunks.push(Buffer.allocUnsafe(MAX_CHUNK_BYTES));
+      const written = chunk.copy(upload.chunks.at(-1)!, position, offset);
+      offset += written;
+      upload.size += written;
+    }
+  }
+
+  private handleHttpCancel(id: string): void {
+    this.clearUpload(id);
     const req = this.pendingHttp.get(id);
     if (req) {
       this.pendingHttp.delete(id);
@@ -435,16 +494,6 @@ export class TeamRelayClient {
     frame: Extract<RelayControlFrame, { readonly t: "hreq" }>,
     bodyBuffer: Buffer | null,
   ): void {
-    if (!isValidLocalPath(frame.path)) {
-      this.sendFrame({
-        t: "herr",
-        id: frame.id,
-        status: 400,
-        message: "Invalid proxied request path",
-      });
-      return;
-    }
-
     const forwardHeaders: Record<string, string> = {};
     for (const [key, value] of Object.entries(frame.headers ?? {})) {
       const lower = key.toLowerCase();

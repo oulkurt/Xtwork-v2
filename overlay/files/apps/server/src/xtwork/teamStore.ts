@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off cryptoRandomUUID:off
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import {
@@ -32,6 +32,12 @@ import {
   type TeamPolicy,
   type TeamSubmitResult,
 } from "../../../../packages/shared/src/xtworkTeam.ts";
+
+const TEAM_FILE_PREFIX = "/api/team/files/";
+
+function isTeamFileName(name: string): boolean {
+  return /^[a-zA-Z0-9._-]+$/u.test(name) && !name.includes("..") && name !== ".";
+}
 
 export interface TeamHostConfig {
   readonly enabled: boolean;
@@ -70,6 +76,7 @@ export interface TeamMembershipRecord {
   readonly avatar: string | null;
   readonly teamName: string;
   readonly joinedAt: string;
+  readonly revokedAt: string | null;
 }
 
 export interface AppendTeamMessageInput {
@@ -179,10 +186,15 @@ type MembershipRow = {
   avatar: string | null;
   team_name: string;
   joined_at: string;
+  revoked_at: string | null;
 };
 
 export function isValidTeamPort(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 65535;
+}
+
+function relayCodeForSecret(secret: string): string {
+  return "r2_" + sha256Hex("xtwork-relay-v2:" + secret).slice(0, 32);
 }
 
 export function sha256Hex(value: string): string {
@@ -558,6 +570,7 @@ export class TeamStore {
       ["team_host_config", "host_secret", "TEXT"],
       ["team_messages", "sent_at_time_zone", "TEXT"],
       ["team_cached_messages", "sent_at_time_zone", "TEXT"],
+      ["team_membership", "revoked_at", "TEXT"],
       ["team_cached_channels", "synced_seq", "INTEGER NOT NULL DEFAULT 0"],
     ] as const) {
       const columns = this.db.prepare(`PRAGMA table_info(${table})`).all();
@@ -566,6 +579,7 @@ export class TeamStore {
       }
     }
 
+    this.purgeOrphanMessages();
     this.db
       .prepare(
         `INSERT OR IGNORE INTO team_host_config (
@@ -573,8 +587,9 @@ export class TeamStore {
         ) VALUES (1, 0, ?, 'Organizer', 'My Team', 0, ?)`,
       )
       .run(DEFAULT_TEAM_HOST_PORT, DEFAULT_TEAM_RELAY_URL);
-    this.db.prepare("UPDATE team_host_config SET host_secret = ? WHERE host_secret IS NULL")
+    this.db.prepare("UPDATE team_host_config SET host_secret = ?, relay_code = NULL WHERE host_secret IS NULL OR host_secret = ''")
       .run(randomBytes(32).toString("hex"));
+    if (!this.getHostConfig().relayCode) this.ensureRelayCode();
 
     this.db
       .prepare(
@@ -624,7 +639,9 @@ export class TeamStore {
     const normalizedRelay =
       patch.relayUrl !== undefined ? normalizeRelayServerUrl(patch.relayUrl) : null;
     const nextRelayUrl = normalizedRelay ?? current.relayUrl;
-    const nextRelayCode = patch.relayCode !== undefined ? patch.relayCode : current.relayCode;
+    const nextRelayCode = patch.relayEnabled === true
+      ? relayCodeForSecret(current.hostSecret)
+      : patch.relayCode !== undefined ? patch.relayCode : current.relayCode;
     const nextRelayToken = patch.relayToken !== undefined ? patch.relayToken : current.relayToken;
 
     this.db
@@ -653,15 +670,16 @@ export class TeamStore {
 
   ensureRelayCode(): string {
     const current = this.getHostConfig();
-    if (current.relayCode && current.relayCode.length >= 12) {
-      return current.relayCode;
-    }
-    return this.regenerateRelayCode();
+    const relayCode = relayCodeForSecret(current.hostSecret);
+    if (current.relayCode !== relayCode) this.updateHostConfig({ relayCode });
+    return relayCode;
   }
 
   regenerateRelayCode(): string {
-    const relayCode = randomBytes(12).toString("base64url");
-    this.updateHostConfig({ relayCode });
+    const secret = randomBytes(32).toString("hex");
+    const relayCode = relayCodeForSecret(secret);
+    this.db.prepare("UPDATE team_host_config SET host_secret = ?, relay_code = ? WHERE id = 1")
+      .run(secret, relayCode);
     return relayCode;
   }
 
@@ -986,17 +1004,44 @@ export class TeamStore {
     });
   }
 
+  isActiveTeamAttachmentFile(fileName: string): boolean {
+    if (!isTeamFileName(fileName)) return false;
+    return Boolean(this.db.prepare(
+      `SELECT 1 FROM team_messages m
+       JOIN team_channels c ON c.id = m.channel_id
+       JOIN json_each(m.attachments_json) a
+       WHERE m.attachments_json <> '[]' AND a.type = 'object' AND json_extract(a.value, '$.url') = ?
+       LIMIT 1`,
+    ).get(TEAM_FILE_PREFIX + fileName));
+  }
+
   unshareThreadChannel(channelId: string): boolean {
-    return this.transaction(() => {
+    const files = this.transaction(() => {
       const result = this.db.prepare("DELETE FROM team_channels WHERE id = ? AND kind = 'thread'").run(channelId);
-      if (!result.changes) return false;
-      this.db.prepare("DELETE FROM team_messages WHERE channel_id = ?").run(channelId);
+      if (!result.changes) return null;
+      const rows = this.db.prepare("DELETE FROM team_messages WHERE channel_id = ? RETURNING attachments_json")
+        .all(channelId);
+      const names = new Set<string>();
+      for (const row of rows) {
+        for (const { url } of parseAttachmentsJson(String(row.attachments_json))) {
+          if (!url.startsWith(TEAM_FILE_PREFIX)) continue;
+          const name = url.slice(TEAM_FILE_PREFIX.length);
+          if (isTeamFileName(name)) names.add(name);
+        }
+      }
       this.db.prepare("DELETE FROM team_cached_channels WHERE id = ?").run(channelId);
       this.db.prepare("DELETE FROM team_cached_messages WHERE channel_id = ?").run(channelId);
       this.clearDraft(channelId);
       this.recordAudit(TEAM_ORGANIZER_ID, "thread_unshared", { channelId });
-      return true;
+      return names;
     });
+    if (!files) return false;
+    for (const name of files) {
+      if (!this.isActiveTeamAttachmentFile(name)) {
+        rmSync(join(dirname(this.dbPath), "team-files", name), { force: true });
+      }
+    }
+    return true;
   }
 
   setChannelLinkedThread(channelId: string, linkedThreadId: string | null): void {
@@ -1235,6 +1280,7 @@ export class TeamStore {
       avatar: row.avatar,
       teamName: row.team_name,
       joinedAt: row.joined_at,
+      revokedAt: row.revoked_at,
     };
   }
 
@@ -1243,8 +1289,8 @@ export class TeamStore {
       .prepare(
         `INSERT INTO team_membership (
           id, active_url, candidate_urls_json, token, member_id,
-          name, email_local_only, avatar, team_name, joined_at
-        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          name, email_local_only, avatar, team_name, joined_at, revoked_at
+        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           active_url = excluded.active_url,
           candidate_urls_json = excluded.candidate_urls_json,
@@ -1254,7 +1300,8 @@ export class TeamStore {
           email_local_only = excluded.email_local_only,
           avatar = excluded.avatar,
           team_name = excluded.team_name,
-          joined_at = excluded.joined_at`,
+          joined_at = excluded.joined_at,
+          revoked_at = excluded.revoked_at`,
       )
       .run(
         record.activeUrl,
@@ -1266,6 +1313,7 @@ export class TeamStore {
         record.avatar,
         record.teamName,
         record.joinedAt,
+        record.revokedAt,
       );
     return record;
   }
@@ -1291,6 +1339,7 @@ export class TeamStore {
       avatar: nextAvatar,
       teamName: patch.teamName !== undefined ? patch.teamName : current.teamName,
       joinedAt: patch.joinedAt !== undefined ? patch.joinedAt : current.joinedAt,
+      revokedAt: current.revokedAt,
     };
     return this.saveMembership(next);
   }
@@ -1307,15 +1356,34 @@ export class TeamStore {
     }
   }
 
+  private clearMemberCache(): void {
+    this.db.exec(`DELETE FROM team_cached_channels;
+      DELETE FROM team_cached_messages;
+      DELETE FROM team_cached_members;
+      DELETE FROM team_cached_policy;
+      DELETE FROM team_drafts;`);
+  }
+
   clearMembership(): void {
     this.transaction(() => {
-      this.db.exec(`DELETE FROM team_membership;
-        DELETE FROM team_cached_channels;
-        DELETE FROM team_cached_messages;
-        DELETE FROM team_cached_members;
-        DELETE FROM team_cached_policy;
-        DELETE FROM team_drafts;`);
+      this.db.exec("DELETE FROM team_membership");
+      this.clearMemberCache();
     });
+  }
+
+  revokeMembership(): void {
+    this.transaction(() => {
+      this.db.prepare("UPDATE team_membership SET revoked_at = ? WHERE id = 1").run(new Date().toISOString());
+      this.clearMemberCache();
+    });
+  }
+
+  private purgeOrphanMessages(): void {
+    this.db.exec("DELETE FROM team_cached_messages WHERE channel_id NOT IN (SELECT id FROM team_cached_channels)");
+  }
+
+  hasCachedChannel(channelId: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM team_cached_channels WHERE id = ?").get(channelId));
   }
 
   upsertCachedChannels(channels: ReadonlyArray<TeamChannel>): void {
@@ -1337,7 +1405,6 @@ export class TeamStore {
       const removed = this.db.prepare("DELETE FROM team_cached_channels WHERE id NOT IN (SELECT value FROM json_each(?)) RETURNING id")
         .all(JSON.stringify(channels.map((channel) => channel.id))) as Array<{ id: string }>;
       for (const channel of removed) {
-        this.db.prepare("DELETE FROM team_cached_messages WHERE channel_id = ?").run(channel.id);
         this.clearDraft(channel.id);
       }
       for (const ch of channels) {
@@ -1353,6 +1420,7 @@ export class TeamStore {
           ch.archivedAt,
         );
       }
+      this.purgeOrphanMessages();
     });
   }
 
@@ -1380,7 +1448,8 @@ export class TeamStore {
       `INSERT INTO team_cached_messages (
         seq, id, channel_id, role, author_id, author_name, author_avatar,
         text, attachments_json, reply_to_id, quote, created_at, sent_at_time_zone
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM team_cached_channels WHERE id = ?)
       ON CONFLICT(id) DO NOTHING`,
     );
     const updateChannelStmt = this.db.prepare(
@@ -1405,6 +1474,7 @@ export class TeamStore {
           msg.quote,
           msg.createdAt,
           msg.sentAtTimeZone ?? null,
+          msg.channelId,
         );
         if (!inserted.changes) continue;
         added.push(msg);

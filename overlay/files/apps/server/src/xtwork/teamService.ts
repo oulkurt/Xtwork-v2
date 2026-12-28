@@ -10,6 +10,7 @@ import {
   MessageId,
   ThreadId,
   type OrchestrationV2Run,
+  type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -52,6 +53,7 @@ import {
 } from "../../../../packages/shared/src/xtworkTeam.ts";
 import { createDeterministicAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import { ServerConfig } from "../config.ts";
+import { isProtectedXtworkThread } from "../im/XtworkImService.ts";
 import {
   NO_AVAILABLE_MODEL_ERROR_CODE,
   NO_BUILT_IN_MODEL_ERROR_MESSAGE,
@@ -495,6 +497,12 @@ function buildOrchestratorAiAdapter(deps: {
   };
 }
 
+function hasPrivateTeamSource(record: object): boolean {
+  return ("scheduledTaskId" in record && record.scheduledTaskId != null) ||
+    ("creationSource" in record && (record.creationSource === "scheduled_task" || record.creationSource === "cron")) ||
+    ("protected" in record && record.protected === true);
+}
+
 export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
   const store = new TeamStore(options.stateDir);
   const filesDir = join(options.stateDir, "team-files");
@@ -694,9 +702,6 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
         ...(input?.relayUrl !== undefined ? { relayUrl: input.relayUrl } : {}),
         ...(input?.relayToken !== undefined ? { relayToken: input.relayToken } : {}),
       });
-      if (updated.relayEnabled) {
-        store.ensureRelayCode();
-      }
       store.ensureDefaultChannel();
       const targetPort = input?.port ?? options.defaultPort ?? updated.port;
       await startHost(targetPort);
@@ -730,15 +735,13 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
         code: "INVALID_RELAY_URL",
       });
     }
-    const updated = store.updateHostConfig({
+    store.updateHostConfig({
       ...(input.enabled !== undefined ? { relayEnabled: input.enabled } : {}),
       ...(input.serverUrl !== undefined ? { relayUrl: input.serverUrl } : {}),
       ...(input.relayToken !== undefined ? { relayToken: input.relayToken } : {}),
     });
     if (input.regenerateCode === true) {
       store.regenerateRelayCode();
-    } else if (updated.relayEnabled) {
-      store.ensureRelayCode();
     }
     syncRelayClient();
     emitStatusEvent();
@@ -1014,37 +1017,54 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     return options.orchestrator;
   };
 
-  const listShareableThreads = async (): Promise<ReadonlyArray<TeamShareableThread>> => {
+  const getDesktopThreads = async () => {
     requireHost();
     const snapshot = await Effect.runPromise(getOrchestrator().getShellSnapshot({ location: "active" }));
+    return snapshot.threads.filter((thread) => !thread.deletedAt && !thread.archivedAt && !isTeamThreadId(thread.id) &&
+      !thread.id.startsWith("xtwork-im-") && !thread.id.startsWith("xtwork-work-"));
+  };
+
+  const readShareableThread = async (thread: OrchestrationV2ThreadShell) => {
+    if (hasPrivateTeamSource(thread) || isProtectedXtworkThread(thread.id)) return null;
+    const records = await Effect.runPromise(getOrchestrator().getThreadRecords(thread.id, ["messages", "runs"]));
+    const current = records.thread;
+    if (isProtectedXtworkThread(thread.id) || current.deletedAt || current.archivedAt ||
+      hasPrivateTeamSource(current) || records.messages.some(hasPrivateTeamSource) || records.runs.some(hasPrivateTeamSource)) {
+      return null;
+    }
+    return records.messages;
+  };
+
+  const listShareableThreads = async (): Promise<ReadonlyArray<TeamShareableThread>> => {
+    const threads = await getDesktopThreads();
     const projects = options.projectService ? await Effect.runPromise(options.projectService.listShells()) : [];
     const titles = new Map(projects.map((project) => [project.id, project.title]));
     const shared = new Map(store.listChannels(undefined, true)
       .filter((channel) => channel.kind === "thread")
       .map((channel) => [channel.linkedThreadId, channel.id]));
-    return snapshot.threads
-      .filter((thread) => !thread.deletedAt && !thread.archivedAt && !isTeamThreadId(thread.id) &&
-        !thread.id.startsWith("xtwork-im-") && !thread.id.startsWith("xtwork-work-"))
-      .map((thread) => ({
+    const result: TeamShareableThread[] = [];
+    for (const thread of threads) {
+      if (!await readShareableThread(thread)) continue;
+      result.push({
         id: thread.id,
         title: thread.title,
         projectTitle: titles.get(thread.projectId) ?? null,
         updatedAt: DateTime.formatIso(thread.updatedAt),
         alreadyShared: shared.has(thread.id),
         sharedChannelId: shared.get(thread.id) ?? null,
-      }));
+      });
+    }
+    requireHost();
+    return result;
   };
 
   const shareThreadAsChannel: TeamService["shareThreadAsChannel"] = async ({ threadId, name }) => {
-    const thread = (await listShareableThreads()).find((item) => item.id === threadId);
+    const thread = (await getDesktopThreads()).find((item) => item.id === threadId);
     if (!thread) throw new TeamServiceError({ status: 404, message: "Thread is not available for sharing" });
+    const messages = await readShareableThread(thread);
+    if (!messages) throw new TeamServiceError({ status: 403, message: "Protected or scheduled threads cannot be shared" });
     requireHost();
-    if (thread.sharedChannelId) return store.getChannel(thread.sharedChannelId)!;
     const title = channelName(name ?? (thread.title.trim().slice(0, 64) || "Conversation"));
-    const { messages } = await Effect.runPromise(getOrchestrator().getThreadRecords(
-      ThreadId.make(threadId), ["messages"], { messageRoles: ["user", "assistant"] },
-    ));
-    requireHost();
     const organizer = host.getMembersView().organizer;
     const channel = store.shareThreadAsChannel({
       threadId,

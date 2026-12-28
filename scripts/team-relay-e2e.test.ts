@@ -281,7 +281,8 @@ describe("Real cross-boundary E2E: TeamHost <-> TeamRelayClient <-> relay-worker
       await waitFor(() => first.getStatus().state === "connected");
       assert.equal(JSON.stringify(first.getStatus()).includes(hostKey), false);
       const tokenHash = sha256Hex(relayCode);
-      const other = new WebSocket(relay.origin.replace("http:", "ws:") + "/agent?th=" + tokenHash);
+      assert.equal(relayCode, "r2_" + sha256Hex("xtwork-relay-v2:" + hostKey).slice(0, 32));
+      const other = new WebSocket(relay.origin.replace("http:", "ws:") + "/agent?th=" + relayCode);
       other.onopen = () => other.send(JSON.stringify({ t: "register", tokenHash, name: "Other", proto: 1 }));
       const code = await new Promise<number>((resolve) => { other.onclose = (event) => resolve(event.code); });
       assert.equal(code, 4003);
@@ -303,10 +304,11 @@ describe("Real cross-boundary E2E: TeamHost <-> TeamRelayClient <-> relay-worker
     const aliceDir = mkdtempSync(join(tmpdir(), "xtwork-e2e-alice-"));
     const bobDir = mkdtempSync(join(tmpdir(), "xtwork-e2e-bob-"));
     const relayKey = "e2e-secret-relay-key";
-    const relayCode = "teamRelayCode2026";
     const relay = await startRealRelayWorkerServer(relayKey);
 
     const hostStore = new TeamStore(hostDir);
+    const relayCode = hostStore.ensureRelayCode();
+    const hostKey = hostStore.getHostConfig().hostSecret;
     const aliceStore = new TeamStore(aliceDir);
     const bobStore = new TeamStore(bobDir);
 
@@ -357,6 +359,7 @@ describe("Real cross-boundary E2E: TeamHost <-> TeamRelayClient <-> relay-worker
       const badRelayClient = new TeamRelayClient({
         relayServerUrl: relay.origin,
         relayCode,
+        hostKey,
         localPort: hostPort,
         teamName: "Office Core",
         relayToken: "wrong-key",
@@ -369,6 +372,7 @@ describe("Real cross-boundary E2E: TeamHost <-> TeamRelayClient <-> relay-worker
       relayClient = new TeamRelayClient({
         relayServerUrl: relay.origin,
         relayCode,
+        hostKey,
         localPort: hostPort,
         teamName: "Office Core",
         relayToken: relayKey,

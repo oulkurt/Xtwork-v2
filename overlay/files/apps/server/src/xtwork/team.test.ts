@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off globalTimers:off globalFetch:off globalJsonInEffect:off cryptoRandomUUID:off
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { registerHooks } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -72,10 +72,12 @@ describe("teamStore", () => {
       store.ensureDefaultChannel();
       const author = { memberId: TEAM_ORGANIZER_ID, name: "Owner", avatar: null };
       const message = store.appendMessage({ channelId: "general", author, role: "user", text: "legacy" });
+      store.upsertCachedChannels(store.listChannels());
       store.upsertCachedMessages([message]);
       store.close();
       const db = new DatabaseSync(join(dir, "team.sqlite"));
       db.exec(`ALTER TABLE team_host_config DROP COLUMN host_secret;
+        ALTER TABLE team_membership DROP COLUMN revoked_at;
         ALTER TABLE team_messages DROP COLUMN sent_at_time_zone;
         ALTER TABLE team_cached_messages DROP COLUMN sent_at_time_zone;
         ALTER TABLE team_cached_channels DROP COLUMN synced_seq;`);
@@ -118,6 +120,28 @@ describe("teamStore", () => {
       assert.equal(store.countAiTriggersInWindow("", "a", "other"), 0);
       assert.equal(store.countAiTriggersInWindow("", undefined, "general"), 1);
       assert.equal(store.listAuditEntries(1)[0]?.detail.channelId, "other");
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("derives fresh relay URLs from the durable secret when enabling and rotating a room", () => {
+    const dir = makeTempDir("xtwork-team-room-");
+    const store = new TeamStore(dir);
+    try {
+      const secret = store.getHostConfig().hostSecret;
+      const code = "r2_" + sha256Hex("xtwork-relay-v2:" + secret).slice(0, 32);
+      assert.equal(store.getHostConfig().relayCode, code);
+      assert.equal(store.ensureRelayCode(), code);
+      store.updateHostConfig({ relayCode: "legacy-123456789" });
+      assert.equal(store.updateHostConfig({ relayEnabled: true }).relayCode, code);
+      const next = store.regenerateRelayCode();
+      const nextSecret = store.getHostConfig().hostSecret;
+      assert.notEqual(nextSecret, secret);
+      assert.notEqual(next, code);
+      assert.equal(next, "r2_" + sha256Hex("xtwork-relay-v2:" + nextSecret).slice(0, 32));
+      assert.equal(store.ensureRelayCode(), next);
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });
@@ -420,7 +444,7 @@ describe("teamHost + teamWs + teamClient live loopback", () => {
         headers: { Authorization: `Bearer ${memberStore.getMembership()!.token}` },
       });
       assert.equal(rawAuthFile.status, 200);
-      assert.equal(rawAuthFile.headers.get("cache-control"), "private, max-age=86400");
+      assert.equal(rawAuthFile.headers.get("cache-control"), "private, no-store");
       assert.equal(rawAuthFile.headers.get("x-content-type-options"), "nosniff");
       assert.equal(
         rawAuthFile.headers.get("content-security-policy"),
@@ -494,6 +518,34 @@ describe("teamHost + teamWs + teamClient live loopback", () => {
         headers: { Authorization: `Bearer ${memberStore.getMembership()!.token}` },
       });
       assert.equal(directHttpAfterRevoke.status, 401);
+      assert.ok(memberStore.getMembership()?.revokedAt);
+      const reopened = new TeamStore(memberDir);
+      const restarted = new TeamClient({ store: reopened, fetchFn: async () => assert.fail("Revoked client contacted host") });
+      try {
+        assert.equal(restarted.getStatus().state, "error");
+        assert.equal((await restarted.connect()).state, "error");
+        assert.equal(restarted.getStatus().offlineCacheReady, false);
+        assert.deepEqual(reopened.listCachedChannels(), []);
+        assert.deepEqual(reopened.listCachedMessages("general"), []);
+        assert.equal(reopened.getCachedMembers(), null);
+        assert.equal(reopened.getCachedPolicy(), null);
+        for (const read of [
+          () => restarted.getChannels(), () => restarted.getMessages("general"),
+          () => restarted.getMembers(), () => restarted.getPolicy(), () => restarted.searchMessages("Reply"),
+        ]) {
+          await assert.rejects(async () => read(), (err) => err instanceof TeamClientError && err.status === 401);
+        }
+      } finally {
+        restarted.close();
+        reopened.close();
+      }
+      await client.join(buildTeamInviteLink({ code: hostStore.createInvite().code, lanUrls, relayUrl: null }), "Rejoined");
+      assert.equal(memberStore.getMembership()?.revokedAt, null);
+      assert.equal(client.getStatus().state, "connected");
+      hostStore.revokeMember(memberStore.getMembership()!.memberId);
+      await assert.rejects(client.getPolicy(), (err) => err instanceof TeamClientError && err.status === 401);
+      assert.ok(memberStore.getMembership()?.revokedAt);
+      assert.equal(memberStore.getCachedPolicy(), null);
     } finally {
       client.close();
       await host.stop();
@@ -501,6 +553,106 @@ describe("teamHost + teamWs + teamClient live loopback", () => {
       memberStore.close();
       rmSync(hostDir, { recursive: true, force: true });
       rmSync(memberDir, { recursive: true, force: true });
+    }
+  });
+
+  it("discards history and catch-up responses delayed until after unsharing", { timeout: 5000 }, async () => {
+    const dir = makeTempDir("xtwork-team-stale-");
+    const store = new TeamStore(join(dir, "host"));
+    const cache = new TeamStore(join(dir, "member"));
+    const host = new TeamHost({ store, filesDir: join(dir, "team-files"), bindHost: "127.0.0.1", port: 0 });
+    const pause = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<void>();
+    let blocked = 0;
+    let target = "";
+    const client = new TeamClient({
+      store: cache,
+      fetchFn: async (input, init) => {
+        const response = await fetch(input, init);
+        if (target && String(input).includes(target)) {
+          const data = await response.json();
+          if (++blocked === 2) ready.resolve();
+          await pause.promise;
+          return Response.json(data);
+        }
+        return response;
+      },
+    });
+    try {
+      const { lanUrls } = await host.start();
+      const channel = store.shareThreadAsChannel({ threadId: "original", name: "Shared", initialMessages: [] });
+      await client.join(buildTeamInviteLink({ code: store.createInvite().code, lanUrls, relayUrl: null }), "Alice");
+      target = "/" + channel.id + "/messages?";
+      const message = host.submitAsOrganizer(channel.id, { text: "confidential" }).message;
+      const pending = client.getMessages(channel.id);
+      await client.submit(channel.id, { text: "also confidential" });
+      await ready.promise;
+      assert.ok(cache.searchCachedMessages("confidential").length > 0);
+      assert.equal(store.unshareThreadChannel(channel.id), true);
+      host.notifyChannelsChanged();
+      await waitFor(() => !cache.hasCachedChannel(channel.id));
+      pause.resolve();
+      assert.deepEqual((await pending).messages, []);
+      assert.deepEqual(cache.upsertCachedMessages([message]), []);
+      assert.deepEqual(cache.listCachedMessages(channel.id), []);
+      await host.stop();
+      await waitFor(() => client.getStatus().state === "connecting");
+      const search = await client.searchMessages("confidential");
+      assert.equal(search.offlineCached, true);
+      assert.deepEqual(search.messages, []);
+    } finally {
+      pause.resolve();
+      client.close();
+      await host.stop();
+      cache.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("stops accepting WS reconnects before waiting for AI cancellation", { timeout: 4000 }, async () => {
+    const dir = makeTempDir("xtwork-team-shutdown-");
+    const store = new TeamStore(dir);
+    const aborting = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const host = new TeamHost({
+      store, filesDir: join(dir, "team-files"), bindHost: "127.0.0.1", port: 0,
+      onAskAi: ({ signal }) => {
+        signal.addEventListener("abort", () => aborting.resolve());
+        return release.promise;
+      },
+    });
+    let retry: WebSocket | undefined;
+    try {
+      const { port } = await host.start();
+      const member = store.redeemInvite({ code: store.createInvite().code, name: "Alice" });
+      assert.ok(member.ok);
+      const url = `ws://127.0.0.1:${port}/ws/team?token=${member.token}`;
+      const first = new WebSocket(url);
+      await new Promise<void>((resolve, reject) => { first.onopen = () => resolve(); first.onerror = reject; });
+      const closed = new Promise<number>((resolve) => { first.onclose = (event) => resolve(event.code); });
+      host.submitAsOrganizer("general", { text: "@小瞳 slow" });
+      await waitFor(() => host.isChannelGenerating("general"));
+      const stopping = host.stop();
+      await aborting.promise;
+      retry = new WebSocket(url);
+      const attempted = retry;
+      const accepted = await new Promise<boolean>((resolve) => {
+        attempted.onopen = () => resolve(true);
+        attempted.onerror = () => resolve(false);
+      });
+      assert.equal(accepted, false);
+      release.resolve();
+      await stopping;
+      assert.equal(await closed, 1001);
+      assert.deepEqual(host.getConnectedMemberIds(), []);
+      assert.equal(host.isRunning(), false);
+    } finally {
+      retry?.close();
+      release.resolve();
+      await host.stop();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
@@ -610,6 +762,64 @@ describe("teamHost + teamWs + teamClient live loopback", () => {
 });
 
 describe("teamRelayClient live loopback against mock relay server", () => {
+  it("rejects malformed, excessive and stalled relay uploads and releases their reservations", (context) => {
+    context.mock.timers.enable({ apis: ["setTimeout"] });
+    const errors: Array<{ id: string; status: number }> = [];
+    let wire: RelaySocket;
+    class RelaySocket extends EventTarget {
+      readonly readyState = 1;
+      constructor() { super(); wire = this; }
+      close() {}
+      send(payload: string) {
+        const frame = JSON.parse(payload);
+        if (frame.t === "herr") errors.push(frame);
+      }
+    }
+    const relay = new TeamRelayClient({
+      relayServerUrl: "https://relay.test", relayCode: "test", teamName: "Team", localPort: 1,
+      WebSocketCtor: RelaySocket as unknown as typeof WebSocket,
+    });
+    const send = (frame: unknown) => wire.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(frame) }));
+    const start = (id: string) => send({ t: "hreq", id, method: "POST", path: "/upload", headers: {}, streamed: true });
+    const check = (id: string, status: number) => {
+      const error = errors.shift();
+      assert.equal(error?.id, id);
+      assert.equal(error?.status, status);
+    };
+    relay.start();
+    try {
+      for (const b of ["?!!=", "Zg", "Zg==\n", "Zh==", null, 12, {}]) {
+        start("bad");
+        send({ t: "hreq_chunk", id: "bad", b });
+        check("bad", 400);
+      }
+      for (const extra of [{ headers: { a: 5 } }, { method: 10 }, { path: false }, { b: "abc!" }, { streamed: 1 }]) {
+        send({ t: "hreq", id: "invalid", method: "POST", path: "/", headers: {}, ...extra });
+        check("invalid", 400);
+      }
+      send({ t: "hreq_end", id: 12 });
+      check("", 400);
+      for (const id of ["a", "b", "c", "d", "excess"]) start(id);
+      check("excess", 429);
+      const b = Buffer.alloc(48 * 1024, 1).toString("base64");
+      for (let i = 0; i < 342; i++) {
+        send({ t: "hreq_chunk", id: "a", b });
+        send({ t: "hreq_chunk", id: "b", b });
+      }
+      check("a", 429);
+      for (const id of ["b", "c", "d"]) send({ t: "hcancel", id });
+      start("stalled");
+      context.mock.timers.tick(30_000);
+      check("stalled", 408);
+      for (const id of ["stalled", "b", "c", "d"]) start(id);
+      relay.stop();
+      context.mock.timers.tick(30_000);
+      assert.deepEqual(errors, []);
+    } finally {
+      relay.stop();
+    }
+  });
+
   it("registers on /agent, proxies HTTP hreq/hres/hchunk/hend, bridges WS wopen/wmsg/wclose, and halts on 4009", async () => {
     const hostDir = makeTempDir("xtwork-team-relay-host-");
     const hostStore = new TeamStore(hostDir);
@@ -870,6 +1080,7 @@ describe("team desktop routes", () => {
   it("validates host settings, shares a snapshot once and never alters the source thread", async () => {
     const { makeTeamService, serveTeam } = await import("./teamRoutes.ts");
     const { EnvironmentAuth } = await import("../auth/EnvironmentAuth.ts");
+    const { setActiveXtworkPolicyHook } = await import("../im/XtworkImService.ts");
     const { AuthOrchestrationReadScope, AuthOrchestrationOperateScope } = await import("@t3tools/contracts");
     const { HttpServerRequest } = await import("effect/http");
     const Effect = await import("effect/Effect");
@@ -882,7 +1093,7 @@ describe("team desktop routes", () => {
       { role: "system", text: "private", createdAt: now },
       { role: "assistant", text: "two", createdAt: now },
     ];
-    let reads = 0;
+    const blocked = ["scheduled-message", "scheduled-run", "protected", "scheduled-thread", "scheduled-task", "private"];
     const service = makeTeamService({
       stateDir: dir, bindHost: "127.0.0.1", defaultPort: 0,
       projectService: { listShells: () => Effect.succeed([{ id: "p", title: "Project" }]) } as never,
@@ -892,11 +1103,20 @@ describe("team desktop routes", () => {
           ...["xtwork-team-general", "xtwork-im-dm-a", "xtwork-work-1"].map((id) => ({ ...thread, id })),
           { ...thread, id: "archived", archivedAt: now },
           { ...thread, id: "deleted", deletedAt: now },
+          ...blocked.map((id) => ({
+            ...thread, id,
+            ...(id === "private" ? { protected: true } : {}),
+            ...(id === "scheduled-thread" ? { creationSource: "scheduled_task" } : {}),
+            ...(id === "scheduled-task" ? { scheduledTaskId: "job" } : {}),
+          })),
         ] }),
         getThreadRecords: (id: string) => {
-          assert.equal(id, "source");
-          reads++;
-          return Effect.succeed({ messages: source });
+          assert.ok(["source", "scheduled-message", "scheduled-run"].includes(id));
+          return Effect.succeed({
+            thread: { ...thread, id },
+            messages: id === "scheduled-message" ? [...source, { ...source[1], scheduledTaskId: "job" }] : source,
+            runs: id === "scheduled-run" ? [{ scheduledTaskId: "job" }] : [],
+          });
         },
       } as never,
     });
@@ -916,13 +1136,17 @@ describe("team desktop routes", () => {
       return { status: result.status, data: JSON.parse(new TextDecoder().decode(result.body.body)) };
     };
     try {
+      setActiveXtworkPolicyHook({ isProtectedThread: (id: string) => id === "protected" } as never);
       assert.equal((await call("GET", "audit")).status, 403);
       for (const port of [1.5, -1, 65536, "bad"]) {
         assert.equal((await call("POST", "host/enable", { port })).status, 400);
       }
       assert.equal((await call("POST", "host/enable", {})).status, 200);
       const before = await call("GET", "shareable-threads");
-      assert.equal(before.data.threads.length, 1);
+      assert.deepEqual(before.data.threads.map((item: { id: string }) => item.id), ["source"]);
+      for (const threadId of blocked) {
+        assert.equal((await call("POST", "channels/share", { threadId })).status, 403);
+      }
       assert.equal(before.data.threads[0].projectTitle, "Project");
       assert.equal((await call("POST", "channels/share", { threadId: "xtwork-team-general" })).status, 404);
       const share = () => call("POST", "channels/share", { threadId: "source" });
@@ -930,7 +1154,7 @@ describe("team desktop routes", () => {
       assert.equal(channel.kind, "thread");
       assert.equal(channel.linkedThreadId, "source");
       assert.equal((await share()).data.channel.id, channel.id);
-      assert.equal(reads, 1);
+      assert.equal((await call("GET", "channels/" + channel.id + "/messages")).data.messages.length, 2);
       assert.equal((await call("GET", "shareable-threads")).data.threads[0].sharedChannelId, channel.id);
       const endpoint = "channels/" + channel.id;
       const newest = (await call("GET", endpoint + "/messages?limit=1")).data;
@@ -958,6 +1182,52 @@ describe("team desktop routes", () => {
       assert.deepEqual(policy.data.policy.topics, topics);
       assert.equal(policy.data.policy.ratePerMemberPerHour, null);
     } finally {
+      setActiveXtworkPolicyHook(undefined);
+      await service.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("removes unshared images from disk and denies stale URLs on both download paths", async () => {
+    const { makeTeamService } = await import("./teamService.ts");
+    const dir = makeTempDir("xtwork-team-files-");
+    const service = makeTeamService({ stateDir: dir, defaultPort: 0, bindHost: "127.0.0.1" });
+    const store = new TeamStore(dir);
+    try {
+      const { host } = await service.enableHost();
+      const member = store.redeemInvite({ code: store.createInvite().code, name: "Alice" });
+      assert.ok(member.ok);
+      const download = async (name: string) => {
+        const response = await fetch(host!.lanUrls[0] + "/api/team/files/" + name, {
+          headers: { Authorization: "Bearer " + member.token },
+        });
+        await response.arrayBuffer();
+        return response.status;
+      };
+      const channel = store.shareThreadAsChannel({ threadId: "desktop", name: "Shared", initialMessages: [] });
+      const image = { mimeType: "image/png", dataUrl: "data:image/png;base64,AQID" };
+      await service.submitMessage(channel.id, { files: [image, image] });
+      const [first, second] = store.listMessages(channel.id)[0]!.attachments;
+      const removed = first!.url.split("/").at(-1)!;
+      const kept = second!.url.split("/").at(-1)!;
+      const path = join(dir, "team-files", removed);
+      assert.equal(await download(removed), 200);
+      assert.equal(await download(kept), 200);
+      assert.deepEqual((await service.readFile(removed)).bytes, Buffer.from([1, 2, 3]));
+      store.appendMessage({
+        channelId: "general", role: "user", text: "shared copy", attachments: [{ ...second!, name: removed }],
+        author: { memberId: TEAM_ORGANIZER_ID, name: "Owner", avatar: null },
+      });
+      assert.equal(service.unshareThreadChannel(channel.id), true);
+      assert.equal(existsSync(path), false);
+      assert.equal(existsSync(join(dir, "team-files", kept)), true);
+      assert.equal(await download(removed), 404);
+      writeFileSync(path, Buffer.from([1, 2, 3]));
+      assert.equal(await download(removed), 404);
+      await assert.rejects(service.readFile(removed), { status: 404, code: "FILE_NOT_FOUND" });
+      assert.equal(await download(kept), 200);
+    } finally {
+      store.close();
       await service.close();
       rmSync(dir, { recursive: true, force: true });
     }

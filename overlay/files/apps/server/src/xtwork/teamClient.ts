@@ -102,6 +102,7 @@ export class TeamClient {
   private reconnectAttempt = 0;
   private stopped = false;
   private revoked = false;
+  private channelsEpoch = 0;
   private state: TeamConnectionState = "idle";
   private activeUrl: string | null = null;
   private route: TeamRouteKind = "none";
@@ -123,6 +124,11 @@ export class TeamClient {
 
     const existing = this.store.getMembership();
     if (existing) {
+      if (existing.revokedAt !== null) {
+        this.revoked = true;
+        this.state = "error";
+        this.lastError = "Membership revoked";
+      }
       this.activeUrl = existing.activeUrl;
       this.route = existing.activeUrl ? (isLanAddressUrl(existing.activeUrl) ? "lan" : "relay") : "none";
     }
@@ -219,6 +225,7 @@ export class TeamClient {
 
       const joinedAt = payload.member.joinedAt ?? new Date().toISOString();
       this.store.clearMembership();
+      this.channelsEpoch++;
       this.store.saveMembership({
         activeUrl: candidateUrl,
         candidateUrls: orderedUrls,
@@ -229,6 +236,7 @@ export class TeamClient {
         avatar: payload.member.avatar ?? avatar,
         teamName: payload.teamName,
         joinedAt,
+        revokedAt: null,
       });
 
       this.activeUrl = candidateUrl;
@@ -256,8 +264,12 @@ export class TeamClient {
       return this.getStatus();
     }
 
+    if (membership.revokedAt !== null || this.revoked) {
+      this.revoked = true;
+      this.setState("error", "Membership revoked");
+      return this.getStatus();
+    }
     this.stopped = false;
-    this.revoked = false;
     this.clearTimers();
     this.disconnectSocketOnly();
     this.setState("connecting", null);
@@ -294,7 +306,7 @@ export class TeamClient {
       }
     }
 
-    if (this.stopped || this.store.getMembership()?.token !== membership.token) return this.getStatus();
+    if (this.stopped || this.revoked || this.store.getMembership()?.token !== membership.token) return this.getStatus();
     if (!selectedUrl || !pingData) {
       this.activeUrl = null;
       this.route = "none";
@@ -430,6 +442,15 @@ export class TeamClient {
     return false;
   }
 
+  private replaceCachedChannels(channels: ReadonlyArray<TeamChannel>): void {
+    this.store.upsertCachedChannels(channels);
+    this.channelsEpoch++;
+  }
+
+  private channelRemoved(epoch: number, channelId: string): boolean {
+    return epoch !== this.channelsEpoch && !this.store.hasCachedChannel(channelId);
+  }
+
   private handleWsMessage(raw: unknown): void {
     if (typeof raw !== "string") return;
     if (raw === "pong" || raw === "ping") {
@@ -449,8 +470,9 @@ export class TeamClient {
     if (!isRecord(event) || typeof event.type !== "string") return;
 
     if (event.type === "team_channels_changed") {
-      this.store.upsertCachedChannels(event.data.channels);
+      this.replaceCachedChannels(event.data.channels);
     } else if (event.type === "team_message_added") {
+      if (!this.store.hasCachedChannel(event.data.channelId)) return;
       this.store.upsertCachedMessages([event.data]);
     } else if (event.type === "team_members_changed") {
       this.store.saveCachedMembers(event.data);
@@ -482,12 +504,14 @@ export class TeamClient {
       }
       for (const id of channelIds) {
         let afterSeq = this.store.getSyncedSeq(id);
-        while (this.ws === socket) {
+        while (this.ws === socket && this.store.hasCachedChannel(id)) {
+          const epoch = this.channelsEpoch;
           const page = await this.authorizedJsonFetch<TeamMessagesResponse>(
             `/api/team/channels/${encodeURIComponent(id)}/messages?afterSeq=${afterSeq}&limit=500`,
             { method: "GET" },
           );
           if (socket !== this.ws) return;
+          if (this.channelRemoved(epoch, id)) break;
           const last = page.messages.at(-1);
           if (!last || last.seq <= afterSeq) break;
           const added = this.store.upsertCachedMessages(page.messages);
@@ -583,7 +607,9 @@ export class TeamClient {
   }
 
   private markRevoked(reason: string): void {
+    this.store.revokeMembership();
     this.revoked = true;
+    this.channelsEpoch++;
     this.clearTimers();
     this.disconnectSocketOnly();
     this.setState("error", reason);
@@ -600,11 +626,15 @@ export class TeamClient {
       return { channels: this.store.listCachedChannels(), offlineCached: true };
     }
     try {
+      const epoch = this.channelsEpoch;
       const data = await this.authorizedJsonFetch<{ readonly channels: ReadonlyArray<TeamChannel> }>(
         "/api/team/channels",
         { method: "GET" },
       );
-      this.store.upsertCachedChannels(data.channels);
+      if (epoch !== this.channelsEpoch) {
+        return { channels: this.store.listCachedChannels(), offlineCached: false };
+      }
+      this.replaceCachedChannels(data.channels);
       return { channels: data.channels, offlineCached: false };
     } catch (err) {
       if (err instanceof TeamClientError && err.status === 503) {
@@ -624,10 +654,14 @@ export class TeamClient {
     if (options.beforeSeq !== undefined) params.set("beforeSeq", String(options.beforeSeq));
     if (options.limit !== undefined) params.set("limit", String(options.limit));
     try {
+      const epoch = this.channelsEpoch;
       const data = await this.authorizedJsonFetch<TeamMessagesResponse>(
         `/api/team/channels/${encodeURIComponent(channelId)}/messages?${params}`,
         { method: "GET" },
       );
+      if (this.channelRemoved(epoch, channelId)) {
+        return { channelId, messages: [], hasMore: false, oldestSeq: null, newestSeq: null, offlineCached: false };
+      }
       this.store.upsertCachedMessages(data.messages);
       return {
         channelId,
@@ -794,6 +828,7 @@ export class TeamClient {
     this.clearTimers();
     this.disconnectSocketOnly();
     this.store.clearMembership();
+    this.channelsEpoch++;
     this.activeUrl = null;
     this.route = "none";
     this.hostProtocolVersion = null;

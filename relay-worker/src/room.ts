@@ -3,6 +3,7 @@ import {
   DEFAULT_RATE_LIMIT_PER_MINUTE,
   HTTP_CHUNK_BYTES,
   MAX_HTTP_REQUEST_BODY_BYTES,
+  MAX_INFLIGHT_REQUEST_BYTES,
   RATE_LIMIT_WINDOW_MS,
   RELAY_PROTOCOL_VERSION,
   WS_CLOSE_FORBIDDEN,
@@ -17,6 +18,7 @@ import {
   normalizeCloseCode,
   normalizeTokenHash,
   parseRelayControlFrame,
+  relayRoomProof,
   sha256Hex,
   timingSafeStringEqual,
   truncateCloseReason,
@@ -51,6 +53,7 @@ type HostAttachment = {
   readonly tokenHash: string;
   readonly registered: boolean;
   readonly hostKeyHash?: string;
+  readonly roomProof?: string;
   readonly replaced: boolean;
   readonly name?: string;
   readonly proto?: number;
@@ -71,6 +74,7 @@ interface PendingHttpRequest {
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;
   onAbort?: () => void;
+  cancelUpload?: () => void;
   headersSent: boolean;
   settled: boolean;
   timer: ReturnType<typeof setTimeout> | null;
@@ -265,6 +269,7 @@ function parseSocketAttachment(value: unknown): SocketAttachment | null {
       role: "host",
       tokenHash: record.tokenHash,
       registered: record.registered,
+      ...(typeof record.roomProof === "string" ? { roomProof: record.roomProof } : {}),
       ...(typeof record.hostKeyHash === "string" ? { hostKeyHash: record.hostKeyHash } : {}),
       replaced: record.replaced,
       ...(typeof record.name === "string" ? { name: record.name } : {}),
@@ -287,57 +292,6 @@ function toUint8Array(value: ArrayBuffer | ArrayBufferView): Uint8Array {
   return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
 }
 
-async function readRequestBodyWithLimit(
-  request: Request,
-  maxBytes: number,
-): Promise<
-  | { readonly ok: true; readonly bytes: Uint8Array | null }
-  | { readonly ok: false; readonly status: 413; readonly error: string }
-> {
-  if (request.method === "GET" || request.method === "HEAD" || request.body === null) {
-    return { ok: true, bytes: null };
-  }
-  const contentLengthHeader = request.headers.get("content-length");
-  if (contentLengthHeader) {
-    const declaredLength = Number.parseInt(contentLengthHeader, 10);
-    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
-      return { ok: false, status: 413, error: "Request body exceeds maximum allowed size" };
-    }
-  }
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  try {
-    for (;;) {
-      const step = await reader.read();
-      if (step.done) break;
-      const chunk = step.value;
-      if (!chunk || chunk.byteLength === 0) continue;
-      totalBytes += chunk.byteLength;
-      if (totalBytes > maxBytes) {
-        await reader.cancel().catch(() => {});
-        return { ok: false, status: 413, error: "Request body exceeds maximum allowed size" };
-      }
-      chunks.push(chunk);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  if (totalBytes === 0) {
-    return { ok: true, bytes: null };
-  }
-  if (chunks.length === 1) {
-    return { ok: true, bytes: chunks[0]! };
-  }
-  const combined = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return { ok: true, bytes: combined };
-}
-
 export class TeamRelayRoom implements DurableObject {
   private readonly ctx: DurableObjectState;
   private readonly env: RelayEnv;
@@ -345,6 +299,7 @@ export class TeamRelayRoom implements DurableObject {
   private readonly rateLimiter: SlidingWindowRateLimiter;
   private readonly attachments = new WeakMap<WebSocket, SocketAttachment>();
   private readonly pendingHttp = new Map<string, PendingHttpRequest>();
+  private inflightRequestBytes = 0;
 
   constructor(
     ctx: DurableObjectState,
@@ -498,14 +453,16 @@ export class TeamRelayRoom implements DurableObject {
     }
   }
 
-  private handleHostConnect(request: Request, url: URL): Response {
+  private async handleHostConnect(request: Request, url: URL): Promise<Response> {
     if (request.method !== "GET") {
       return jsonResponse({ error: "Method not allowed" }, 405);
     }
     if (!isWebSocketUpgradeRequest(request)) {
       return jsonResponse({ error: "Expected WebSocket upgrade" }, 426, { Upgrade: "websocket" });
     }
-    const tokenHash = normalizeTokenHash(url.searchParams.get("th"));
+    const route = url.searchParams.get("th");
+    const roomProof = relayRoomProof(route);
+    const tokenHash = roomProof ? await sha256Hex(`r2_${roomProof}`) : normalizeTokenHash(route);
     if (!tokenHash) {
       return jsonResponse({ error: "Invalid or missing th parameter" }, 400);
     }
@@ -516,6 +473,7 @@ export class TeamRelayRoom implements DurableObject {
     this.setAttachment(server, {
       role: "host",
       tokenHash,
+      ...(roomProof ? { roomProof } : {}),
       registered: false,
       replaced: false,
     });
@@ -587,7 +545,7 @@ export class TeamRelayRoom implements DurableObject {
     frame: Extract<RelayControlFrame, { readonly t: "register" }>,
   ): Promise<void> {
     const attachment = this.getAttachment(ws);
-    if (!attachment || attachment.role !== "host") {
+    if (!attachment || attachment.role !== "host" || attachment.replaced) {
       this.trySendFrame(ws, {
         t: "error",
         code: "invalid_host_state",
@@ -617,27 +575,31 @@ export class TeamRelayRoom implements DurableObject {
       return;
     }
 
+    const forbid = () => {
+      this.trySendFrame(ws, { t: "error", code: "unauthorized", message: "Invalid relay registration key" });
+      this.tryCloseSocket(ws, WS_CLOSE_FORBIDDEN, "Invalid registration key");
+    };
     const expectedKey = this.env.RELAY_REGISTRATION_KEY?.trim();
-    const authorized = expectedKey && frame.key && await timingSafeStringEqual(frame.key, expectedKey);
+    if (expectedKey && (!frame.key || !(await timingSafeStringEqual(frame.key, expectedKey)))) {
+      return forbid();
+    }
+    if (attachment.roomProof) {
+      if (!frame.hostKey) return forbid();
+      const proof = (await sha256Hex("xtwork-relay-v2:" + frame.hostKey)).slice(0, 32);
+      if (!(await timingSafeStringEqual(proof, attachment.roomProof))) return forbid();
+    }
     const hostKeyHash = frame.hostKey ? await sha256Hex(frame.hostKey) : undefined;
     const active = this.findRegisteredHost();
     const owner = active && this.getAttachment(active);
     const ownerHash = owner?.role === "host" ? owner.hostKeyHash : undefined;
-    if (!authorized && (expectedKey || ownerHash)) {
-      if (!ownerHash || !hostKeyHash || !(await timingSafeStringEqual(ownerHash, hostKeyHash))) {
-        this.trySendFrame(ws, {
-          t: "error",
-          code: "unauthorized",
-          message: "Invalid relay registration key",
-        });
-        this.tryCloseSocket(ws, WS_CLOSE_FORBIDDEN, "Invalid registration key");
-        return;
-      }
+    if (!expectedKey && ownerHash && (!hostKeyHash || !(await timingSafeStringEqual(ownerHash, hostKeyHash)))) {
+      return forbid();
     }
     if (!isSocketOpen(ws) || attachment !== this.getAttachment(ws) || active !== this.findRegisteredHost()) return;
     const registered: HostAttachment = {
       role: "host",
       tokenHash: attachment.tokenHash,
+      ...(attachment.roomProof ? { roomProof: attachment.roomProof } : {}),
       registered: true,
       replaced: false,
       name: frame.name,
@@ -690,14 +652,13 @@ export class TeamRelayRoom implements DurableObject {
       );
     }
 
-    const bodyResult = await readRequestBodyWithLimit(request, MAX_HTTP_REQUEST_BODY_BYTES);
-    if (!bodyResult.ok) {
-      return jsonResponse({ error: bodyResult.error }, bodyResult.status);
+    const rawLength = request.headers.get("content-length");
+    const length = rawLength === null ? null : Number(rawLength);
+    if (length !== null && (!Number.isSafeInteger(length) || length < 0)) {
+      return jsonResponse({ error: "Invalid Content-Length" }, 400);
     }
-
-    const activeHost = this.findRegisteredHost();
-    if (!activeHost) {
-      return jsonResponse({ error: "Team host is offline" }, 503);
+    if (length !== null && length > MAX_HTTP_REQUEST_BODY_BYTES) {
+      return jsonResponse({ error: "Request body exceeds maximum allowed size" }, 413);
     }
 
     if (request.signal?.aborted) {
@@ -706,15 +667,13 @@ export class TeamRelayRoom implements DurableObject {
 
     const reqId = this.runtime.generateId();
     const headers = extractForwardedHttpHeaders(request.headers);
-    const body = bodyResult.bytes;
-    const streamed = body && body.byteLength > HTTP_CHUNK_BYTES;
     const timeoutMs = resolveHttpTimeoutMs(this.env);
 
     return new Promise<Response>((resolveResponse) => {
       const entry: PendingHttpRequest = {
         id: reqId,
         method: request.method.toUpperCase(),
-        hostWs: activeHost,
+        hostWs,
         timeoutMs,
         signal: request.signal,
         headersSent: false,
@@ -735,28 +694,89 @@ export class TeamRelayRoom implements DurableObject {
       this.pendingHttp.set(reqId, entry);
       this.armPendingTimeout(entry);
 
-      const frame: RelayControlFrame = {
+      const frame = {
         t: "hreq",
         id: reqId,
         method: entry.method,
         path: `${url.pathname}${url.search}`,
         headers,
-        ...(streamed ? { streamed: true } : body ? { b: bytesToBase64(body) } : {}),
-      };
-
-      const send = (part: RelayControlFrame) => {
-        if (this.trySendFrame(activeHost, part)) return true;
-        this.trySendFrame(activeHost, { t: "hcancel", id: reqId });
-        this.failPendingHttp(reqId, 503, "Team host is offline");
-        return false;
-      };
-      if (!send(frame) || !streamed) return;
-      for (let offset = 0; offset < body.length; offset += HTTP_CHUNK_BYTES) {
-        const b = bytesToBase64(body.subarray(offset, offset + HTTP_CHUNK_BYTES));
-        if (!send({ t: "hreq_chunk", id: reqId, b })) return;
-      }
-      send({ t: "hreq_end", id: reqId });
+      } as const;
+      void this.forwardRequestBody(entry, frame, request.body, length).catch(() => {
+        if (entry.settled) return;
+        this.trySendFrame(hostWs, { t: "hcancel", id: reqId });
+        this.failPendingHttp(reqId, 400, "Request body could not be read");
+      });
     });
+  }
+
+  private async forwardRequestBody(
+    entry: PendingHttpRequest,
+    frame: Extract<RelayControlFrame, { t: "hreq" }>,
+    body: ReadableStream<Uint8Array> | null,
+    length: number | null,
+  ): Promise<void> {
+    const { id, hostWs } = entry;
+    const fail = (status: number, message: string) => {
+      this.trySendFrame(hostWs, { t: "hcancel", id });
+      this.failPendingHttp(id, status, message);
+    };
+    const send = (part: RelayControlFrame) => {
+      if (this.trySendFrame(hostWs, part)) return true;
+      fail(503, "Team host is offline");
+      return false;
+    };
+    if (!body) {
+      send(frame);
+      return;
+    }
+
+    const reader = body.getReader();
+    entry.cancelUpload = () => { void reader.cancel().catch(() => {}); };
+    let reserved = 0;
+    const reserve = (bytes: number) => {
+      if (this.inflightRequestBytes + bytes > MAX_INFLIGHT_REQUEST_BYTES) {
+        fail(429, "Too many simultaneous upload bytes");
+        return false;
+      }
+      this.inflightRequestBytes += bytes;
+      reserved += bytes;
+      return true;
+    };
+    try {
+      if (length !== null && !reserve(length)) return;
+      const small = length !== null && length <= HTTP_CHUNK_BYTES ? new Uint8Array(length) : null;
+      if (!small && !send({ ...frame, streamed: true })) return;
+      let size = 0;
+      for (;;) {
+        const step = await reader.read();
+        if (entry.settled) return;
+        if (step.done) break;
+        const bytes = step.value;
+        if (size + bytes.byteLength > MAX_HTTP_REQUEST_BODY_BYTES) {
+          return fail(413, "Request body exceeds maximum allowed size");
+        }
+        if (length !== null && size + bytes.byteLength > length) {
+          return fail(400, "Content-Length mismatch");
+        }
+        if (length === null && !reserve(bytes.byteLength)) return;
+        if (small) {
+          small.set(bytes, size);
+        } else {
+          for (let offset = 0; offset < bytes.byteLength; offset += HTTP_CHUNK_BYTES) {
+            const b = bytesToBase64(bytes.subarray(offset, offset + HTTP_CHUNK_BYTES));
+            if (!send({ t: "hreq_chunk", id, b })) return;
+          }
+        }
+        size += bytes.byteLength;
+      }
+      if (length !== null && size !== length) return fail(400, "Content-Length mismatch");
+      if (small) send(size ? { ...frame, b: bytesToBase64(small) } : frame);
+      else send({ t: "hreq_end", id });
+    } finally {
+      this.inflightRequestBytes -= reserved;
+      entry.cancelUpload = undefined;
+      reader.releaseLock();
+    }
   }
 
   private handleMemberWebSocketUpgrade(request: Request, url: URL): Response {
@@ -1034,6 +1054,7 @@ export class TeamRelayRoom implements DurableObject {
 
   private cleanupPendingEntry(entry: PendingHttpRequest): void {
     entry.settled = true;
+    entry.cancelUpload?.();
     if (entry.timer !== null) {
       clearTimeout(entry.timer);
       entry.timer = null;

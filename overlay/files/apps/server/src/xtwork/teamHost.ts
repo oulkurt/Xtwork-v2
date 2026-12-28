@@ -34,7 +34,6 @@ import { acceptTeamWsUpgrade, rejectWsUpgrade, type TeamWsConnection } from "./t
 const VIRTUAL_BRIDGE_PATTERN =
   /^(?:docker\d*|br-[0-9a-f]+|veth|virbr|vmnet|vboxnet|podman|cni|flannel|kube|bridge\d*|awdl\d*|llw\d*|anpi\d*|lo\d*)/iu;
 const TUNNEL_IFACE_PATTERN = /^(?:utun\d*|tun\d*|tap\d*|tailscale\d*|wg\d*)/iu;
-const SAFE_FILE_NAME_PATTERN = /^[a-zA-Z0-9._-]+$/u;
 const MAX_JSON_BODY_BYTES = 128 * 1024;
 const MAX_SUBMIT_BODY_BYTES = 72 * 1024 * 1024;
 
@@ -311,6 +310,7 @@ export class TeamHost {
   private readonly onEvent: ((event: TeamWireEvent) => void) | undefined;
 
   private server: Server | null = null;
+  private stopping: Promise<void> | null = null;
   private boundPort = 0;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private readonly socketsByMember = new Map<string, Set<TeamWsConnection>>();
@@ -376,6 +376,7 @@ export class TeamHost {
   }
 
   async start(overridePort?: number): Promise<{ readonly port: number; readonly lanUrls: ReadonlyArray<string> }> {
+    if (this.stopping) await this.stopping;
     if (this.server !== null) {
       return { port: this.boundPort, lanUrls: this.getLanUrls() };
     }
@@ -427,28 +428,32 @@ export class TeamHost {
     return { port: this.boundPort, lanUrls: this.getLanUrls() };
   }
 
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    if (this.stopping) return this.stopping;
+    const server = this.server;
+    if (!server) return Promise.resolve();
+    this.server = null;
+    this.boundPort = 0;
     if (this.heartbeatTimer !== null) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
-    for (const sockets of this.socketsByMember.values()) {
-      for (const ws of [...sockets]) {
-        ws.close(1001, "Host shutting down");
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    this.stopping = Promise.resolve().then(async () => {
+      for (const { controller } of this.activeTurns.values()) controller.abort();
+      try {
+        await Promise.all(this.channelQueues.values());
+      } finally {
+        for (const sockets of this.socketsByMember.values()) {
+          for (const ws of [...sockets]) ws.close(1001, "Host shutting down");
+        }
+        this.socketsByMember.clear();
+        server.closeAllConnections();
+        await closed;
+        this.stopping = null;
       }
-    }
-    this.socketsByMember.clear();
-
-    const server = this.server;
-    this.server = null;
-    this.boundPort = 0;
-    for (const { controller } of this.activeTurns.values()) controller.abort();
-    await Promise.all(this.channelQueues.values());
-    if (server) {
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-      });
-    }
+    });
+    return this.stopping;
   }
 
   broadcast(event: TeamWireEvent): void {
@@ -501,18 +506,11 @@ export class TeamHost {
   }
 
   readStoredFile(rawName: string): { readonly bytes: Buffer; readonly mimeType: string } | null {
-    const safeName = basename(rawName);
-    if (
-      safeName !== rawName ||
-      !SAFE_FILE_NAME_PATTERN.test(safeName) ||
-      safeName.includes("..")
-    ) {
-      return null;
-    }
-    const fullPath = join(this.filesDir, safeName);
+    if (!this.store.isActiveTeamAttachmentFile(rawName)) return null;
+    const fullPath = join(this.filesDir, rawName);
     if (!existsSync(fullPath)) return null;
     const bytes = readFileSync(fullPath);
-    return { bytes, mimeType: mimeTypeForFileName(safeName) };
+    return { bytes, mimeType: mimeTypeForFileName(rawName) };
   }
 
   async waitForChannelIdle(channelId: string): Promise<void> {
@@ -533,6 +531,10 @@ export class TeamHost {
   }
 
   private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    if (this.stopping) {
+      rejectWsUpgrade(socket, 503, "Host shutting down");
+      return;
+    }
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     if (url.pathname !== "/ws/team") {
       rejectWsUpgrade(socket, 404, "WebSocket endpoint not found");
@@ -593,6 +595,7 @@ export class TeamHost {
     });
 
     ws.onClose(() => {
+      if (!this.isRunning()) return;
       const current = this.socketsByMember.get(member.id);
       if (current) {
         current.delete(ws);
@@ -606,6 +609,10 @@ export class TeamHost {
   }
 
   private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (this.stopping) {
+      sendJson(res, 503, { error: "Host shutting down" });
+      return;
+    }
     try {
       const method = (req.method ?? "GET").toUpperCase();
       const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
@@ -813,7 +820,7 @@ export class TeamHost {
         }
         res.writeHead(200, {
           "Content-Type": file.mimeType,
-          "Cache-Control": "private, max-age=86400",
+          "Cache-Control": "private, no-store",
           "X-Content-Type-Options": "nosniff",
           "Content-Security-Policy": "default-src 'none'; sandbox",
           "Content-Length": String(file.bytes.length),
@@ -841,6 +848,7 @@ export class TeamHost {
     author: TeamAuthor,
     input: TeamSubmitMessageInput,
   ): TeamSubmitResult {
+    if (this.stopping) throw new TeamHostHttpError(503, "Host shutting down");
     const channel = this.store.getChannel(channelId, this.getGeneratingChannelIds());
     if (!channel) {
       throw new TeamHostHttpError(404, "Channel not found");

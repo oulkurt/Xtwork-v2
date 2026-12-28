@@ -244,7 +244,7 @@ export const serveTeam = Effect.fnUntraced(function* (service: TeamService) {
             status: 200,
             headers: {
               "content-type": file.mimeType,
-              "cache-control": "private, max-age=86400",
+              "cache-control": "private, no-store",
               "x-content-type-options": "nosniff",
               "content-security-policy": "default-src 'none'; sandbox",
             },

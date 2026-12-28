@@ -1,5 +1,6 @@
 export const RELAY_PROTOCOL_VERSION = 1;
 export const RELAY_SERVICE_NAME = "xtwork-relay-worker";
+export const MAX_INFLIGHT_REQUEST_BYTES = 24 * 1024 * 1024;
 export const MAX_HTTP_REQUEST_BODY_BYTES = 24 * 1024 * 1024;
 export const HTTP_CHUNK_BYTES = 48 * 1024;
 export const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
@@ -82,6 +83,10 @@ function bytesToHex(bytes: Uint8Array): string {
     output += (bytes[index] ?? 0).toString(16).padStart(2, "0");
   }
   return output;
+}
+
+export function relayRoomProof(code: string | null): string | null {
+  return code && /^r2_[0-9a-f]{32}$/.test(code) ? code.slice(3) : null;
 }
 
 export function normalizeTokenHash(raw: string | null | undefined): string | null {
@@ -232,7 +237,7 @@ export function parseRelayControlFrame(raw: unknown): RelayControlFrame | null {
       if (value.key !== undefined && typeof value.key !== "string") {
         return null;
       }
-      if (value.hostKey !== undefined && !isNonEmptyString(value.hostKey)) return null;
+      if (value.hostKey !== undefined && typeof value.hostKey !== "string") return null;
       return {
         t: "register",
         ...(value.hostKey !== undefined ? { hostKey: value.hostKey } : {}),
