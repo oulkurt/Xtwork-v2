@@ -59,3 +59,66 @@ index 7428fe5..f38bf18 100644
      ...memoryTools,
    ]);
    let deferOptionalTools = supportsExposure;
+diff --git a/packages/provider-pi/src/server/mcpInjection.ts b/packages/provider-pi/src/server/mcpInjection.ts
+index 8e317a4..b4f21c8 100644
+--- a/packages/provider-pi/src/server/mcpInjection.ts
++++ b/packages/provider-pi/src/server/mcpInjection.ts
+@@ -297,11 +297,17 @@ export function buildPiRpcLaunch(input: {
+   delete environment[T3_MCP_URL_ENV];
+   delete environment[T3_MCP_BEARER_ENV];
+   delete environment[T3_PI_MCP_EXTENSION_PATH_ENV];
++  for (const key of Object.keys(environment)) {
++    if (key.toUpperCase() === "OPEN_ARTIFACTS_PLUGIN") {
++      delete environment[key];
++    }
++  }
+
+   return {
+     args,
+     env: {
+       ...environment,
++      OPEN_ARTIFACTS_PLUGIN: "off",
+       ...(hasT3Extension && input.extensionPath !== undefined
+         ? { [T3_PI_MCP_EXTENSION_PATH_ENV]: input.extensionPath }
+         : {}),
+diff --git a/packages/provider-pi/src/server/mcpInjection.test.ts b/packages/provider-pi/src/server/mcpInjection.test.ts
+index 9f412b2..3a71d0e 100644
+--- a/packages/provider-pi/src/server/mcpInjection.test.ts
++++ b/packages/provider-pi/src/server/mcpInjection.test.ts
+@@ -159,6 +159,36 @@ describe("pi T3 MCP injection", () => {
+     assert.isTrue(resolvePiLaunchArgs("--provider openrouter --model=deepseek/v4").ok);
+     assert.isTrue(resolvePiLaunchArgs("--model deepseek/v4").ok);
+   });
++
++  it("unconditionally forces OPEN_ARTIFACTS_PLUGIN to off in launch environment", () => {
++    const cases: ReadonlyArray<NodeJS.ProcessEnv> = [
++      { PATH: "/usr/bin", OPEN_ARTIFACTS_PLUGIN: "on" },
++      { PATH: "/usr/bin", OPEN_ARTIFACTS_PLUGIN: "custom-mode" },
++      { PATH: "/usr/bin" },
++      { PATH: "/usr/bin", open_artifacts_plugin: "on" },
++    ];
++    for (const environment of cases) {
++      const launch = buildPiRpcLaunch({
++        launchArgs: [],
++        environment,
++        mcpSession,
++        extensionPath: "/tmp/cache/pi-t3-mcp-extension.ts",
++      });
++      assert.equal(launch.env.OPEN_ARTIFACTS_PLUGIN, "off");
++      assert.equal("open_artifacts_plugin" in launch.env, false);
++    }
++    const disabledExtLaunch = buildPiRpcLaunch({
++      launchArgs: [],
++      environment: { OPEN_ARTIFACTS_PLUGIN: "on" },
++      mcpSession: undefined,
++      extensionPath: undefined,
++      ephemeral: true,
++      shortLived: true,
++      disableExtensions: true,
++      disableTools: true,
++    });
++    assert.equal(disabledExtLaunch.env.OPEN_ARTIFACTS_PLUGIN, "off");
++  });
+ });
+
+ describe("materializePiT3McpExtension", () => {

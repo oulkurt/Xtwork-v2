@@ -9,6 +9,7 @@
     "build": "node build.mjs"
   },
   "dependencies": {
+    "@openartifactsai/cli": "0.40.4",
     "@openartifactsai/harness-kit": "0.40.4"
   },
   "devDependencies": {

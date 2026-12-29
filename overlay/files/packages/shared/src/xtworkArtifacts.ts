@@ -175,6 +175,7 @@ const OPEN_ARTIFACT_TYPE_SET = new Set<string>(OPEN_ARTIFACTS_BUILTIN_TYPES);
 const OPEN_ARTIFACTS_TOOL_NAME_SET = new Set<string>(OPEN_ARTIFACTS_TOOL_NAMES);
 const INTERNAL_TOOL_PREFIX = "artifact__";
 const WINDOWS_DRIVE_ABSOLUTE_PATTERN = /^[a-zA-Z]:[\\/]/u;
+const UNC_OR_DEVICE_PATH_PATTERN = /^[\\/]{2}|^\\\?\?[\\/]/u;
 const POSIX_SYSTEM_DIRS = ["/system", "/usr", "/bin", "/sbin", "/etc", "/var", "/library"] as const;
 const WINDOWS_SYSTEM_DIR_PREFIXES = [
   "c:\\windows",
@@ -231,10 +232,14 @@ export function normalizeArtifactStorageConfig(raw: unknown): ArtifactStorageCon
   };
 }
 
+function isUncOrDevicePath(value: string): boolean {
+  return UNC_OR_DEVICE_PATH_PATTERN.test(value);
+}
+
 function isAbsoluteStoragePath(value: string): boolean {
+  if (isUncOrDevicePath(value)) return false;
   if (value.startsWith("/")) return true;
   if (WINDOWS_DRIVE_ABSOLUTE_PATTERN.test(value)) return true;
-  if (value.startsWith("\\\\")) return true;
   return false;
 }
 
@@ -257,6 +262,7 @@ export function validateClientArtifactStoragePath(raw: string): string | null {
   const trimmed = raw.trim();
   if (trimmed.length === 0) return "";
   if (trimmed.includes("\u0000")) return null;
+  if (isUncOrDevicePath(trimmed)) return null;
   const segments = trimmed.split(/[\\/]+/u);
   for (const segment of segments) {
     if (segment === "..") return null;
@@ -272,12 +278,6 @@ export function validateClientArtifactStoragePath(raw: string): string | null {
       if (windowsKey === systemDir) return null;
       if (windowsKey.startsWith(`${systemDir}\\`)) return null;
     }
-    return trimmed;
-  }
-
-  if (trimmed.startsWith("\\\\")) {
-    const uncRemainder = trimmed.slice(2);
-    if (uncRemainder.length === 0) return null;
     return trimmed;
   }
 

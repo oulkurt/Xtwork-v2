@@ -99,12 +99,54 @@ describe("validateArtifactStorageRootPath", () => {
         realpathSync: throwingRealpath,
       }),
     ).toBe("D:\\XtworkArtifacts");
+  });
+
+  it("rejects all Windows UNC and device namespace paths across platforms", () => {
+    const uncCandidates = [
+      "\\\\server\\share",
+      "\\\\server\\share\\artifacts",
+      "\\\\SERVER\\SHARE\\Artifacts",
+      "\\\\nas\\share\\artifacts",
+      "//server/share",
+      "//server/share/artifacts",
+      "//SERVER/SHARE/Artifacts",
+      "\\\\?\\UNC\\server\\share",
+      "\\\\?\\unc\\server\\share\\artifacts",
+      "\\\\?\\UnC\\Server\\Share\\Dir",
+      "//?/UNC/server/share",
+      "//?/unc/server/share/artifacts",
+      "\\\\?\\D:\\XtworkArtifacts",
+      "\\\\.\\pipe\\artifacts",
+      "\\\\.\\D:\\XtworkArtifacts",
+      "//./pipe/artifacts",
+      "\\/server/share",
+      "\\/server\\share\\artifacts",
+      "/\\server\\share",
+      "/\\server/share/artifacts",
+      "\\??\\UNC\\server\\share",
+      "\\??\\unc\\server\\share\\artifacts",
+    ];
+    for (const platform of ["win32", "darwin", "linux"]) {
+      for (const candidate of uncCandidates) {
+        expect(
+          validateArtifactStorageRootPath(candidate, {
+            platform,
+            realpathSync: throwingRealpath,
+          }),
+        ).toBeNull();
+      }
+    }
+
+    const uncSymlinkRealpath = (target: string): string => {
+      if (target === "D:\\link") return "\\\\server\\share\\artifacts";
+      throw new Error("not exists");
+    };
     expect(
-      validateArtifactStorageRootPath("\\\\nas\\share\\artifacts", {
+      validateArtifactStorageRootPath("D:\\link", {
         platform: "win32",
-        realpathSync: throwingRealpath,
+        realpathSync: uncSymlinkRealpath,
       }),
-    ).toBe("\\\\nas\\share\\artifacts");
+    ).toBeNull();
   });
 
   it("rejects empty, relative, traversal and root paths", () => {

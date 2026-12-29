@@ -127,11 +127,15 @@ if (existsSync(brandAssetsManifest)) {
 const openArtifactsKitDir = join(root, "open-artifacts-kit");
 const openArtifactsManifest = join(openArtifactsKitDir, "package.json");
 if (existsSync(openArtifactsManifest)) {
+  const openArtifactsDeps = readJson(openArtifactsManifest).dependencies ?? {};
   const harnessKitPackage = join(openArtifactsKitDir, "node_modules", "@openartifactsai", "harness-kit", "package.json");
+  const cliPackage = join(openArtifactsKitDir, "node_modules", "@openartifactsai", "cli", "package.json");
   if (
     !existsSync(join(openArtifactsKitDir, "node_modules", "esbuild")) ||
     !existsSync(harnessKitPackage) ||
-    readJson(harnessKitPackage).version !== readJson(openArtifactsManifest).dependencies["@openartifactsai/harness-kit"]
+    readJson(harnessKitPackage).version !== openArtifactsDeps["@openartifactsai/harness-kit"] ||
+    !existsSync(cliPackage) ||
+    readJson(cliPackage).version !== openArtifactsDeps["@openartifactsai/cli"]
   ) {
     run("npm", ["ci", "--no-audit", "--no-fund"], { cwd: openArtifactsKitDir });
   }

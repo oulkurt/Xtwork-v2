@@ -50,6 +50,7 @@ export interface ArtifactStorageRootResolution {
 
 const WINDOWS_DRIVE_ABSOLUTE_PATTERN = /^[a-zA-Z]:[\\/]/u;
 const WINDOWS_DRIVE_LETTER_PATTERN = /^[a-zA-Z]:$/u;
+const UNC_OR_DEVICE_PATH_PATTERN = /^[\\/]{2}|^\\\?\?[\\/]/u;
 const POSIX_SYSTEM_DIRS = ["/system", "/usr", "/bin", "/sbin", "/etc", "/var", "/library"] as const;
 const WINDOWS_SYSTEM_DIR_PREFIXES = [
   "c:\\windows",
@@ -131,9 +132,14 @@ function isFilesystemRootFor(platform: string, value: string): boolean {
   return normalized === "/";
 }
 
+function isUncOrDevicePath(value: string): boolean {
+  return UNC_OR_DEVICE_PATH_PATTERN.test(value);
+}
+
 function isAbsoluteFor(platform: string, value: string): boolean {
+  if (isUncOrDevicePath(value)) return false;
   if (isWindowsPlatform(platform)) {
-    return WINDOWS_DRIVE_ABSOLUTE_PATTERN.test(value) || /^\\\\[^\\]+\\[^\\]+\\.+$/u.test(value);
+    return WINDOWS_DRIVE_ABSOLUTE_PATTERN.test(value);
   }
   return value.startsWith("/");
 }
@@ -219,6 +225,7 @@ export function validateArtifactStorageRootPath(
   const trimmed = rawPath.trim();
   if (trimmed.length === 0) return null;
   if (trimmed.includes("\u0000")) return null;
+  if (isUncOrDevicePath(trimmed)) return null;
   if (hasTraversalSegment(trimmed)) return null;
 
   const platform = options?.platform ?? process.platform;
@@ -229,6 +236,7 @@ export function validateArtifactStorageRootPath(
   if (isWindowsSystemPath(trimmed) || isPosixSystemPath(trimmed)) return null;
 
   const real = resolveRealPathBestEffort(trimmed, platform, realpathSync);
+  if (isUncOrDevicePath(real)) return null;
   if (isFilesystemRootFor(platform, real)) return null;
   if (isWindowsSystemPath(real) || isPosixSystemPath(real)) return null;
 

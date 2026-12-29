@@ -112,8 +112,10 @@ export interface ArtifactsService {
   }) => Effect.Effect<void, ArtifactsServiceError>;
   readonly detachSession: (input: {
     readonly threadId: string;
-    readonly workspace: string;
+    readonly workspace?: string;
   }) => Effect.Effect<void, ArtifactsServiceError>;
+  readonly isSessionAttached: (threadId: string) => boolean;
+  readonly getAttachedWorkspace: (threadId: string) => string | undefined;
   readonly buildTurnInstructions: (input: {
     readonly threadId: string;
     readonly workspace: string;
@@ -738,6 +740,14 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     if (threadId === undefined) {
       return yield* new ArtifactsServiceError({ status: 400, message: "缺少会话 ID。" });
     }
+    const previous = sessions.get(threadId);
+    if (previous !== undefined && previous.workspace !== input.workspace) {
+      yield* Effect.tryPromise({
+        try: () => harness.detach({ session: threadId, workspace: previous.workspace }),
+        catch: () => undefined,
+      }).pipe(Effect.ignore);
+      sessions.delete(threadId);
+    }
     const readOnly = input.readOnly === true;
     yield* Effect.tryPromise({
       try: () =>
@@ -776,19 +786,37 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
 
   const detachSession = Effect.fnUntraced(function* (input: {
     readonly threadId: string;
-    readonly workspace: string;
+    readonly workspace?: string;
   }) {
+    const threadId = normalizeNonEmpty(input.threadId);
+    if (threadId === undefined) return;
+    const tracked = sessions.get(threadId);
+    const workspace = normalizeNonEmpty(input.workspace) ?? tracked?.workspace;
+    if (workspace === undefined) {
+      sessions.delete(threadId);
+      return;
+    }
     yield* Effect.tryPromise({
-      try: () => harness.detach({ session: input.threadId, workspace: input.workspace }),
+      try: () => harness.detach({ session: threadId, workspace }),
       catch: () =>
         new ArtifactsServiceError({
           status: 503,
           message: "Open Artifacts 会话卸载失败。",
           code: "ARTIFACTS_DETACH_FAILED",
         }),
-    });
-    sessions.delete(input.threadId);
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          sessions.delete(threadId);
+        }),
+      ),
+    );
   });
+
+  const isSessionAttached = (threadId: string): boolean => sessions.has(threadId);
+
+  const getAttachedWorkspace = (threadId: string): string | undefined =>
+    sessions.get(threadId)?.workspace;
 
   const buildTurnInstructions = Effect.fnUntraced(function* (input: {
     readonly threadId: string;
@@ -1173,6 +1201,8 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     attachSession,
     markSessionIdle,
     detachSession,
+    isSessionAttached,
+    getAttachedWorkspace,
     buildTurnInstructions,
     callTool,
     reportWrites,

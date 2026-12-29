@@ -67,6 +67,19 @@ index 117ce12..b978b6a 100644
    Layer.provide(
      RunFinalizationService.layerObserver.pipe(
        Layer.provide(ProjectionStoreV2.layer),
+@@ -647,7 +660,11 @@ const layerOrchestrationApplication = Layer.merge(
+
+ const layerThreadSettlementWorker = Layer.effectDiscard(
+   ThreadSettlementService.make.pipe(Effect.flatMap((service) => service.start())),
+-).pipe(Layer.provide(layerPullRequestService), Layer.provide(ProjectionStoreV2.layer));
++).pipe(
++  Layer.provide(layerPullRequestService),
++  Layer.provide(ProjectionStoreV2.layer),
++  Layer.provide(layerXtworkArtifacts),
++);
+
+ const layerIdleCompactionWorker = Layer.effectDiscard(
+   IdleCompactionService.make.pipe(Effect.flatMap((service) => service.start())),
 @@ -903,6 +916,7 @@ const layerMakeRoutes = Layer.mergeAll(
      XtworkProviderProvisioner.route,
      XtworkModelChannels.route,

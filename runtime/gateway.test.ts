@@ -3196,4 +3196,31 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
     assert.equal("GH_TOKEN" in winEnv, false);
     assert.equal("OPENAI_API_KEY" in winEnv, false);
   });
+
+  it("unconditionally forces OPEN_ARTIFACTS_PLUGIN to off for on, arbitrary, and undefined inputs", () => {
+    for (const platform of ["darwin", "linux", "win32"]) {
+      const fromOn: Record<string, string | undefined> = { PATH: "/usr/bin", OPEN_ARTIFACTS_PLUGIN: "on" };
+      filterLaunchEnvironment(fromOn, platform);
+      assert.equal(fromOn.OPEN_ARTIFACTS_PLUGIN, "off");
+
+      const fromArbitrary: Record<string, string | undefined> = {
+        PATH: "/usr/bin",
+        OPEN_ARTIFACTS_PLUGIN: "custom-enabled",
+      };
+      filterLaunchEnvironment(fromArbitrary, platform);
+      assert.equal(fromArbitrary.OPEN_ARTIFACTS_PLUGIN, "off");
+
+      const fromUndefined: Record<string, string | undefined> = { PATH: "/usr/bin" };
+      filterLaunchEnvironment(fromUndefined, platform);
+      assert.equal(fromUndefined.OPEN_ARTIFACTS_PLUGIN, "off");
+    }
+
+    const winMixedCase: Record<string, string | undefined> = {
+      Path: "C:\\Windows\\System32",
+      open_artifacts_plugin: "on",
+    };
+    filterLaunchEnvironment(winMixedCase, "win32");
+    assert.equal(winMixedCase.OPEN_ARTIFACTS_PLUGIN, "off");
+    assert.equal("open_artifacts_plugin" in winMixedCase, false);
+  });
 });

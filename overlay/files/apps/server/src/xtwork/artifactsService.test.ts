@@ -271,6 +271,75 @@ it.layer(NodeServices.layer)("artifactsService", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("multi-thread attach and detach cleans up both internal sessions Map and daemon sessions", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-multi-detach-" });
+      const { fake, service } = yield* bootFakeAndService(dir);
+
+      yield* service.attachSession({
+        threadId: "thread-alpha",
+        workspace: "/tmp/ws-alpha",
+        title: "Alpha",
+      });
+      yield* service.attachSession({
+        threadId: "thread-beta",
+        workspace: "/tmp/ws-beta",
+        readOnly: true,
+      });
+      yield* service.attachSession({
+        threadId: "thread-gamma",
+        workspace: "/tmp/ws-gamma",
+      });
+
+      expect(service.isSessionAttached("thread-alpha")).toBe(true);
+      expect(service.isSessionAttached("thread-beta")).toBe(true);
+      expect(service.isSessionAttached("thread-gamma")).toBe(true);
+      expect(service.getAttachedWorkspace("thread-alpha")).toBe("/tmp/ws-alpha");
+      expect(service.getAttachedWorkspace("thread-beta")).toBe("/tmp/ws-beta");
+      expect(service.getAttachedWorkspace("thread-gamma")).toBe("/tmp/ws-gamma");
+      expect(
+        [...fake.sessions.values()].map((entry) => entry.session).sort(),
+      ).toEqual(["thread-alpha", "thread-beta", "thread-gamma"]);
+
+      yield* service.detachSession({ threadId: "thread-alpha" });
+      expect(service.isSessionAttached("thread-alpha")).toBe(false);
+      expect(service.getAttachedWorkspace("thread-alpha")).toBeUndefined();
+      expect(service.isSessionAttached("thread-beta")).toBe(true);
+      expect(service.isSessionAttached("thread-gamma")).toBe(true);
+      expect(
+        [...fake.sessions.values()].map((entry) => entry.session).sort(),
+      ).toEqual(["thread-beta", "thread-gamma"]);
+
+      const detachCountBeforeNoop = fake.calls.filter((call) => call.method === "session.detach").length;
+      yield* service.detachSession({ threadId: "thread-alpha" });
+      const detachCountAfterNoop = fake.calls.filter((call) => call.method === "session.detach").length;
+      expect(detachCountAfterNoop).toBe(detachCountBeforeNoop);
+
+      yield* service.detachSession({ threadId: "thread-beta" });
+      expect(service.isSessionAttached("thread-beta")).toBe(false);
+      expect(
+        [...fake.sessions.values()].map((entry) => entry.session),
+      ).toEqual(["thread-gamma"]);
+
+      yield* service.attachSession({
+        threadId: "thread-gamma",
+        workspace: "/tmp/ws-gamma-migrated",
+      });
+      expect(service.isSessionAttached("thread-gamma")).toBe(true);
+      expect(service.getAttachedWorkspace("thread-gamma")).toBe("/tmp/ws-gamma-migrated");
+      const gammaSessions = [...fake.sessions.values()].filter(
+        (entry) => entry.session === "thread-gamma",
+      );
+      expect(gammaSessions).toHaveLength(1);
+      expect(gammaSessions[0]?.workspace).toBe("/tmp/ws-gamma-migrated");
+
+      yield* service.detachSession({ threadId: "thread-gamma" });
+      expect(service.isSessionAttached("thread-gamma")).toBe(false);
+      expect(fake.sessions.size).toBe(0);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("routes Artifact tools to the daemon, records artifacts and emits SSE events", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

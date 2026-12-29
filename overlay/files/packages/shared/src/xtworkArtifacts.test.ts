@@ -175,10 +175,34 @@ describe("validateClientArtifactStoragePath", () => {
     );
   });
 
-  it("accepts valid UNC paths", () => {
-    expect(validateClientArtifactStoragePath("\\\\nas\\share\\artifacts")).toBe(
+  it("rejects all Windows UNC and device namespace paths", () => {
+    const uncCandidates = [
+      "\\\\server\\share",
+      "\\\\server\\share\\artifacts",
+      "\\\\SERVER\\SHARE\\Artifacts",
       "\\\\nas\\share\\artifacts",
-    );
+      "//server/share",
+      "//server/share/artifacts",
+      "//SERVER/SHARE/Artifacts",
+      "\\\\?\\UNC\\server\\share",
+      "\\\\?\\unc\\server\\share\\artifacts",
+      "\\\\?\\UnC\\Server\\Share\\Dir",
+      "//?/UNC/server/share",
+      "//?/unc/server/share/artifacts",
+      "\\\\?\\C:\\XtworkArtifacts",
+      "\\\\.\\pipe\\artifacts",
+      "\\\\.\\C:\\XtworkArtifacts",
+      "//./pipe/artifacts",
+      "\\/server/share",
+      "\\/server\\share\\artifacts",
+      "/\\server\\share",
+      "/\\server/share/artifacts",
+      "\\??\\UNC\\server\\share",
+      "\\??\\unc\\server\\share\\artifacts",
+    ];
+    for (const candidate of uncCandidates) {
+      expect(validateClientArtifactStoragePath(candidate)).toBeNull();
+    }
   });
 
   it("trims surrounding whitespace", () => {

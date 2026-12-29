@@ -129,6 +129,13 @@ const maliciousPathArbitrary = intArbitrary.pipe(
       "/System/Library/x",
       "~/artifacts",
       "\\\\",
+      "\\\\server\\share\\artifacts",
+      "//server/share/artifacts",
+      "\\\\?\\UNC\\server\\share\\artifacts",
+      "\\\\?\\unc\\SERVER\\Share",
+      "\\\\.\\pipe\\artifacts",
+      "\\/server/share",
+      "/\\server\\share",
     ];
     return { path: candidates[Math.abs(n) % candidates.length] ?? "/" };
   }),

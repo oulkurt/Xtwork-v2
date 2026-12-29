@@ -199,3 +199,111 @@ index 2cbe0ad..c3d6eaf 100644
    });
    return RunFinalizationService.of({ finalize });
  });
+diff --git a/apps/server/src/orchestration-v2/EffectWorker.ts b/apps/server/src/orchestration-v2/EffectWorker.ts
+index 1d4d889..c8a2f14 100644
+--- a/apps/server/src/orchestration-v2/EffectWorker.ts
++++ b/apps/server/src/orchestration-v2/EffectWorker.ts
+@@ -31,6 +31,7 @@ import * as RuntimeRequestService from "./RuntimeRequestService.ts";
+ import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
+ import * as ThreadManagementService from "./ThreadManagementService.ts";
+ import * as ServerSettings from "../serverSettings.ts";
+ import { continueRestartedRun } from "./RestartContinuation.ts";
++import { XtworkArtifacts } from "../xtwork/artifactsService.ts";
+
+ const isProviderTurnControlError = Schema.is(ProviderTurnControlService.ProviderTurnControlError);
+@@ -117,6 +118,12 @@ export const layerExecutor: Layer.Layer<
+     const threads = yield* ThreadManagementService.ThreadManagementService;
+     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+     const settings = yield* ServerSettings.ServerSettingsService;
++    const openArtifacts = Option.getOrUndefined(yield* Effect.serviceOption(XtworkArtifacts));
++    const detachArtifactsSession = (threadId: string) =>
++      openArtifacts === undefined
++        ? Effect.void
++        : openArtifacts.detachSession({ threadId }).pipe(Effect.ignore);
++
+     const startRun = (
+       effect: EffectOutbox.OrchestrationEffectV2,
+       runId: RunId,
+@@ -195,6 +202,7 @@ export const layerExecutor: Layer.Layer<
+                   : { revokeMcpCredential: effect.request.revokeMcpCredential }),
+               })
+               .pipe(
++                Effect.ensuring(detachArtifactsSession(effect.threadId)),
+                 Effect.mapError(
+                   (cause) =>
+                     new OrchestrationEffectExecutionError({
+@@ -630,6 +638,7 @@ export const layerExecutor: Layer.Layer<
+               ],
+               (cleanup) => cleanup,
+             ).pipe(
++              Effect.ensuring(detachArtifactsSession(effect.threadId)),
+               Effect.flatMap(([, [failure]]) =>
+                 failure === undefined ? Effect.void : Effect.fail(failure),
+               ),
+diff --git a/apps/server/src/orchestration-v2/ThreadSettlementService.ts b/apps/server/src/orchestration-v2/ThreadSettlementService.ts
+index 8e7a114..d7f023c 100644
+--- a/apps/server/src/orchestration-v2/ThreadSettlementService.ts
++++ b/apps/server/src/orchestration-v2/ThreadSettlementService.ts
+@@ -20,6 +20,7 @@ import * as DateTime from "effect/DateTime";
+ import * as Effect from "effect/Effect";
+ import * as FiberSet from "effect/FiberSet";
+ import * as FileSystem from "effect/FileSystem";
++import * as Option from "effect/Option";
+ import * as Path from "effect/Path";
+ import * as Schedule from "effect/Schedule";
+ import * as Semaphore from "effect/Semaphore";
+@@ -39,6 +40,7 @@ import { makeNoPullRequestRechecks } from "./noPullRequestRechecks.ts";
+ import * as Orchestrator from "./Orchestrator.ts";
+ import * as ProjectionStore from "./ProjectionStore.ts";
+ import { QUIET_AFTER_MS, QUIET_SYNC_INTERVAL_MS } from "./PullRequestSyncReactor.ts";
++import { XtworkArtifacts } from "../xtwork/artifactsService.ts";
+
+ export interface SettlementPullRequest {
+   readonly state: "open" | "closed" | "merged";
+@@ -342,6 +344,11 @@ export const make = Effect.gen(function* () {
+   // Repeated thread.settled retains settledAt; run the action only once per settlement.
+   const settleActionRunAt = new Map<ThreadId, number>();
+   const noPullRequestRechecks = makeNoPullRequestRechecks();
++  const openArtifacts = Option.getOrUndefined(yield* Effect.serviceOption(XtworkArtifacts));
++  const detachArtifactsSession = (threadId: ThreadId) =>
++    openArtifacts === undefined
++      ? Effect.void
++      : openArtifacts.detachSession({ threadId }).pipe(Effect.ignore);
+
+   const sweep = Effect.fn("ThreadSettlementServiceV2.sweep")(function* (
+     mergedPullRequest: PullRequestService.PullRequestMergeEvent | null,
+@@ -750,14 +757,31 @@ export const make = Effect.gen(function* () {
+   const processEvent = (event: OrchestrationV2DomainEvent) => {
+     switch (event.type) {
+       case "thread.settled":
+-        return cleanUpSettledThread(event.threadId).pipe(Effect.andThen(enqueueFullSweep()));
++        return detachArtifactsSession(event.threadId).pipe(
++          Effect.andThen(cleanUpSettledThread(event.threadId)),
++          Effect.andThen(enqueueFullSweep()),
++        );
+       case "thread.archived":
+       case "thread.deleted":
+-        return enqueueFullSweep();
++        return detachArtifactsSession(event.threadId).pipe(Effect.andThen(enqueueFullSweep()));
++      case "provider-session.detached":
++        return detachArtifactsSession(event.threadId).pipe(
++          Effect.andThen(enqueueThread(event.threadId)),
++        );
++      case "thread.metadata-updated": {
++        const attachedWorkspace = openArtifacts?.getAttachedWorkspace(event.threadId);
++        if (
++          attachedWorkspace !== undefined &&
++          event.payload.worktreePath !== null &&
++          event.payload.worktreePath !== attachedWorkspace
++        ) {
++          return detachArtifactsSession(event.threadId);
++        }
++        return Effect.void;
++      }
+       case "thread.pull-request-link-updated":
+       case "thread.pull-request-synced":
+       case "thread.issue-synced":
+-      case "provider-session.detached":
+       case "run.background-work-cancelled":
+         return enqueueThread(event.threadId);
+       // Sweep only when the work can have ended: progress updates cannot settle anything.
