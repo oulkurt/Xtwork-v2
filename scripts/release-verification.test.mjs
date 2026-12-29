@@ -475,7 +475,7 @@ test("parseReleaseBuildOptions rejects typoed mode or flags and conflicting manu
   assert.equal(JSON.stringify(conflict).includes("super-secret-private-key-do-not-print"), false);
 });
 
-test("renderWindowsInstallerEntryNsh inlines single-source guard with UTF-8 BOM and compiles with separate work dir when makensis is available", () => {
+test("renderWindowsInstallerEntryNsh inlines single-source guard with UTF-8 BOM and compiles with separate work dir when makensis is available", async (t) => {
   const scriptPath = join(process.cwd(), "shell", "installer.windows.nsh");
   const guardSource = readFileSync(scriptPath, "utf8");
 
@@ -486,6 +486,10 @@ test("renderWindowsInstallerEntryNsh inlines single-source guard with UTF-8 BOM 
   assert.equal(entry.includes('!define XTWORK_APP_ID "cn.skykale.xtwork.v2"'), true);
   assert.equal(entry.includes('!define XTWORK_APP_EXE "小瞳 Work v2.exe"'), true);
   assert.equal(entry.includes('!include "installer.windows.nsh"'), false);
+  assert.equal(entry.includes("Function XtworkCheckWebView2Runtime"), true);
+  assert.equal(entry.includes("XTWORK_WEBVIEW2_MIN_MAJOR"), true);
+  assert.equal(entry.includes("https://go.microsoft.com/fwlink/p/?LinkId=2124703"), true);
+  assert.equal(entry.includes("IfSilent wv2_done"), true);
   assert.equal(entry.endsWith(guardSource), true);
 
   const escaped = renderWindowsInstallerEntryNsh(
@@ -495,11 +499,23 @@ test("renderWindowsInstallerEntryNsh inlines single-source guard with UTF-8 BOM 
   assert.equal(escaped.includes('Test $$1 $\\"App$\\".exe'), true);
   assert.equal(isForbiddenPublicReleaseFile(WINDOWS_BUILD_EVIDENCE_FILENAME), true);
 
-  const makensisBin = process.env.XTWORK_MAKENSIS_BIN || "makensis";
-  const probe = spawnSync(makensisBin, ["-VERSION"], { encoding: "utf8" });
-  if (probe.error || probe.status !== 0) return;
+  await t.test("compiles installer entry with makensis", (sub) => {
+    const makensisBin = process.env.XTWORK_MAKENSIS_BIN || "makensis";
+    const probe = spawnSync(makensisBin, ["-VERSION"], { encoding: "utf8" });
+    if (probe.error?.code === "ENOENT") {
+      sub.skip(`makensis binary not found: ${makensisBin}`);
+      return;
+    }
+    if (probe.error) {
+      throw probe.error;
+    }
+    assert.equal(
+      probe.status,
+      0,
+      `makensis version probe failed for ${makensisBin}: ${probe.stderr || probe.stdout}`,
+    );
 
-  const tmpBase = mkdtempSync(join(tmpdir(), "xtwork-nsis-compile-"));
+    const tmpBase = mkdtempSync(join(tmpdir(), "xtwork-nsis-compile-"));
   try {
     const projectDir = join(tmpBase, "产品 目录 小瞳 Work v2");
     const workDir = join(tmpBase, "build work dir");
@@ -594,6 +610,7 @@ test("renderWindowsInstallerEntryNsh inlines single-source guard with UTF-8 BOM 
   } finally {
     rmSync(tmpBase, { recursive: true, force: true });
   }
+  });
 });
 
 test("Windows release preflight, Authenticode verification, and cross-host attestation reject unsigned or PE-only formal builds", () => {
