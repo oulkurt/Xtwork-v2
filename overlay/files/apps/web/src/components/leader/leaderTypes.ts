@@ -7,6 +7,7 @@ import {
   type NavigatorRoleTemplate,
   type NavigatorRoleTemplateId,
 } from "@t3tools/shared/xtworkTeam";
+import type { OpenArtifactType } from "@t3tools/shared/xtworkArtifacts";
 import { readDesktopPrimaryBearerToken } from "../../environments/primary/desktopAuth";
 import { useClientSettings } from "../../hooks/useSettings";
 import type { RemoteImChannel } from "../settings/remoteImThemes";
@@ -114,6 +115,8 @@ export type WorkCardReportState = "pending" | "delivered" | "failed" | null;
 export interface WorkCardDeliverable {
   readonly path: string;
   readonly title: string;
+  readonly artifactUrl?: string | undefined;
+  readonly artifactType?: OpenArtifactType | undefined;
 }
 
 export interface WorkCard {

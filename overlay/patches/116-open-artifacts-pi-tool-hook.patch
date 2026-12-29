@@ -6,7 +6,7 @@ index 7428fe5..f38bf18 100644
        } catch {}
        return { block: true, reason: "This tool call did not receive IM authorization." };
      }
-+    if ((event.toolName === "write" || event.toolName === "edit") && client !== undefined && !imSession) {
++    if (ARTIFACT_WRITE_TOOLS.has(event.toolName.toLowerCase()) && client !== undefined && !imSession) {
 +      try {
 +        const policy = await client.callTool(
 +          "artifact__native_policy",
@@ -31,12 +31,14 @@ index 7428fe5..f38bf18 100644
      const mode = runtimeMode();
      if (mode === "full-access") return;
      if ((event.toolName === "tool_search" ? hasBuiltinToolSearch() : READ_ONLY_TOOLS.has(event.toolName)) || isReadOnlyMcpTool(event.toolName)) {
-@@ -869,6 +891,17 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -869,6 +891,19 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
      }
    });
 
++  const ARTIFACT_WRITE_TOOLS = new Set(["write", "edit", "multi_edit", "write_file", "edit_file", "create_file", "apply_patch"]);
++
 +  pi.on("tool_result", (event) => {
-+    if ((event.toolName !== "write" && event.toolName !== "edit") || event.isError === true) return;
++    if (!ARTIFACT_WRITE_TOOLS.has(event.toolName.toLowerCase()) || event.isError === true) return;
 +    if (client === undefined) return;
 +    const input = event.input as { path?: unknown; filePath?: unknown; file_path?: unknown } | undefined;
 +    const candidate = input?.path ?? input?.filePath ?? input?.file_path;

@@ -1,23 +1,34 @@
-// @effect-diagnostics globalDateInEffect:off
+// @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off globalJsonInEffect:off
+import { readdirSync, readFileSync, statSync, type Dirent } from "node:fs";
+import { isAbsolute as pathIsAbsolute, join as joinPath, resolve as resolvePath } from "node:path";
 import {
   ARTIFACT_TYPE_META,
   DEFAULT_ARTIFACT_ENFORCEMENT_THRESHOLD_CHARS,
+  MAX_ARTIFACT_REPAIR_TURNS,
   STRICT_ARTIFACT_ENFORCEMENT_THRESHOLD_CHARS,
+  extractArtifactIdFromUrl,
   isOpenArtifactType,
+  isValidArtifactUrl,
+  parseArtifactValidationReport,
   type ArtifactEnforcementMode,
   type ArtifactRecord,
+  type ArtifactValidationDiagnostic,
+  type ArtifactValidationReport,
   type ArtifactValidationStatus,
   type OpenArtifactType,
+  type SynthesizeArtifactsRequest,
+  type TeamArtifactSummary,
 } from "@t3tools/shared/xtworkArtifacts";
 import * as Effect from "effect/Effect";
 
-// @effect-diagnostics globalDateInEffect:off
+// @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off globalJsonInEffect:off
 import {
   ArtifactsServiceError,
+  type ArtifactToolCaller,
   type ArtifactToolResult,
   type ArtifactsService,
 } from "./artifactsService.ts";
-// @effect-diagnostics globalDateInEffect:off
+// @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off globalJsonInEffect:off
 import { buildArtifactFolderPath } from "./artifactsStorage.ts";
 
 export const RAW_ARTIFACT_WRITE_BLOCK_REASON =
@@ -338,6 +349,180 @@ export function evaluateWritePolicy(input: WritePolicyInput): WritePolicyResult 
   return { allowed: false, reason: RAW_ARTIFACT_WRITE_BLOCK_REASON };
 }
 
+const STRAY_SCAN_SKIP_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".build",
+  ".xtwork",
+  "dist",
+  "target",
+  "vendor",
+]);
+
+const STRAY_SCAN_MAX_DEPTH = 3;
+const STRAY_IMPORT_MAX_BYTES = 2 * 1024 * 1024;
+const MAX_STRAY_ADOPTIONS_PER_TURN = 4;
+const TEXT_IMPORTABLE_EXTENSIONS = new Set([".html", ".htm", ".csv", ".md", ".svg"]);
+
+export function scanWorkspaceStrayDeliverables(options: {
+  readonly workspaceRoot: string;
+  readonly registeredArtifactRoots: readonly string[];
+  readonly candidateFiles?: readonly string[];
+  readonly sinceMs?: number;
+  readonly isGitSourceOnly?: boolean;
+}): readonly string[] {
+  const isGitSourceOnly = options.isGitSourceOnly === true;
+  const isStray = (filePath: string): boolean => {
+    if (typeof filePath !== "string" || filePath.trim() === "") return false;
+    if (isInsideRegisteredArtifactRoot(filePath, options.registeredArtifactRoots)) return false;
+    return deliverableTypeForPath(filePath, isGitSourceOnly) !== null;
+  };
+
+  if (options.candidateFiles !== undefined) {
+    const matches = new Set<string>();
+    for (const candidate of options.candidateFiles) {
+      if (isStray(candidate)) matches.add(candidate.trim());
+    }
+    return [...matches].sort();
+  }
+
+  const workspaceRoot = typeof options.workspaceRoot === "string" ? options.workspaceRoot.trim() : "";
+  if (workspaceRoot === "") return [];
+  const matches = new Set<string>();
+  const visit = (dir: string, depth: number): void => {
+    if (depth > STRAY_SCAN_MAX_DEPTH) return;
+    let entries: ReadonlyArray<Dirent>;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const fullPath = joinPath(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (STRAY_SCAN_SKIP_DIRS.has(entry.name)) continue;
+        visit(fullPath, depth + 1);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (!isStray(fullPath)) continue;
+      if (options.sinceMs !== undefined) {
+        try {
+          const stat = statSync(fullPath);
+          if (stat.mtimeMs < options.sinceMs) continue;
+        } catch {
+          continue;
+        }
+      }
+      matches.add(fullPath);
+    }
+  };
+  visit(workspaceRoot, 0);
+  return [...matches].sort();
+}
+
+function resolveDeliverableImportFormat(filePath: string): string | null {
+  const ext = extensionOf(normalizeFileKey(filePath));
+  if (!TEXT_IMPORTABLE_EXTENSIONS.has(ext)) return null;
+  if (ext === ".md") return "markdown";
+  if (ext === ".csv") return "csv";
+  if (ext === ".html" || ext === ".htm") return "html";
+  if (ext === ".svg") return "svg";
+  return null;
+}
+
+function readDeliverableContent(filePath: string): string | null {
+  const format = resolveDeliverableImportFormat(filePath);
+  if (format === null) return null;
+  try {
+    const stat = statSync(filePath);
+    if (!stat.isFile() || stat.size > STRAY_IMPORT_MAX_BYTES) return null;
+    return readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function deriveDiagnostics(
+  summary: string,
+  status: ArtifactValidationStatus,
+): ArtifactValidationDiagnostic[] {
+  const diagnostics: ArtifactValidationDiagnostic[] = [];
+  const lines = summary
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+  for (const line of lines) {
+    if (diagnostics.length >= 20) break;
+    const lowered = line.toLowerCase();
+    const level = /(error|fail|错误|失败)/u.test(lowered)
+      ? ("error" as const)
+      : /(warn|警告)/u.test(lowered)
+        ? ("warning" as const)
+        : ("info" as const);
+    const targetMatch = /(?:^|\s)((?:[\w.-]+\/)*[\w.-]+\.[a-z0-9]{1,8})(?::\d+)?(?:\s|$|:)/iu.exec(line);
+    diagnostics.push({
+      level,
+      message: line.slice(0, 300),
+      ...(targetMatch !== null ? { target: targetMatch[1] } : {}),
+    });
+  }
+  if (diagnostics.length === 0 && summary.trim() !== "" && status !== "passed") {
+    diagnostics.push({
+      level: status === "failed" ? "error" : status === "warning" ? "warning" : "info",
+      message: summary.trim().slice(0, 300),
+    });
+  }
+  return diagnostics;
+}
+
+function buildValidationReport(input: {
+  readonly status: ArtifactValidationStatus;
+  readonly summary: string;
+  readonly checkedAt: number;
+  readonly repairAttempt: number;
+}): ArtifactValidationReport {
+  const summary = input.summary.slice(0, 2000);
+  return {
+    status: input.status,
+    checkedAt: input.checkedAt,
+    repairAttempt: input.repairAttempt,
+    maxRepairTurns: MAX_ARTIFACT_REPAIR_TURNS,
+    summary,
+    diagnostics: deriveDiagnostics(summary, input.status),
+  };
+}
+
+const repairAttemptsByArtifact = new Map<string, number>();
+
+function effectiveRepairAttempt(artifact: ArtifactRecord, inputAttempt?: number): number {
+  const persisted = parseArtifactValidationReport(artifact.validationSummary)?.repairAttempt ?? 0;
+  const memory = repairAttemptsByArtifact.get(artifact.artifactId) ?? 0;
+  return Math.max(persisted, memory, inputAttempt ?? 0);
+}
+
+function noteRepairAttempt(artifactId: string, attempt: number): void {
+  const current = repairAttemptsByArtifact.get(artifactId) ?? 0;
+  if (attempt > current) repairAttemptsByArtifact.set(artifactId, attempt);
+}
+
+function normalizeMatchKey(filePath: string): string {
+  return filePath.replace(/\\/gu, "/").replace(/\/+$/u, "").toLowerCase();
+}
+
+function artifactMatchesDeliverablePath(artifact: ArtifactRecord, deliverablePath: string): boolean {
+  const key = normalizeMatchKey(deliverablePath);
+  const rootKey = normalizeMatchKey(artifact.rootPath);
+  if (rootKey !== "" && (key === rootKey || key.startsWith(`${rootKey}/`))) return true;
+  return false;
+}
+
+function artifactMatchesTitle(artifact: ArtifactRecord, title: string): boolean {
+  const normalized = title.trim().toLowerCase();
+  if (normalized === "") return false;
+  return artifact.title.trim().toLowerCase() === normalized;
+}
+
 export interface EnforcerTurnInput {
   readonly threadId: string;
   readonly workspace: string;
@@ -349,6 +534,8 @@ export interface EnforcerTurnInput {
   readonly isDiscussionSummary?: boolean;
   readonly explicitArtifactRequest?: boolean;
   readonly isGitSourceOnly?: boolean;
+  readonly scanStrayFiles?: boolean;
+  readonly turnStartedAtMs?: number;
   readonly repairAttempt?: number;
   readonly requestRepair?: ((validation: {
     readonly artifactId: string;
@@ -453,6 +640,8 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
     const mutableArtifacts = [...existingArtifacts];
     for (const artifact of existingArtifacts) {
       if (ARTIFACT_TYPE_META[artifact.artifactType].supportsCheck !== true) continue;
+      const nowMs = (input.now ?? new Date()).getTime();
+      const baseAttempt = effectiveRepairAttempt(artifact, input.repairAttempt);
       const checkResult = yield* service
         .callTool(
           "Artifact",
@@ -461,18 +650,42 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
         )
         .pipe(Effect.orElseSucceed(() => null));
       if (checkResult === null) {
+        const failedReport = buildValidationReport({
+          status: "warning",
+          summary: "check_call_failed",
+          checkedAt: nowMs,
+          repairAttempt: baseAttempt,
+        });
         validations.push({ artifactId: artifact.artifactId, status: "warning", summary: "check_call_failed" });
+        const failedRecord: ArtifactRecord = {
+          ...artifact,
+          validationStatus: "warning",
+          validationSummary: JSON.stringify(failedReport),
+          updatedAt: nowMs,
+        };
+        yield* service.recordArtifact(failedRecord).pipe(Effect.ignore);
+        const failedIndex = mutableArtifacts.findIndex((entry) => entry.artifactId === artifact.artifactId);
+        if (failedIndex >= 0) mutableArtifacts[failedIndex] = failedRecord;
         continue;
       }
       const summary = summarizeToolResult(checkResult);
       const failed = toolResultSignalsFailure(checkResult);
-      const status: ArtifactValidationStatus = failed ? "failed" : "passed";
+      const warning =
+        failed === false &&
+        /(^|[^a-z])(warn|warning|警告)([^a-z]|$)/u.test(summary.toLowerCase());
+      const status: ArtifactValidationStatus = failed ? "failed" : warning ? "warning" : "passed";
       validations.push({ artifactId: artifact.artifactId, status, summary });
-      const updatedRecord: ArtifactRecord = {
+      const report = buildValidationReport({
+        status,
+        summary,
+        checkedAt: nowMs,
+        repairAttempt: baseAttempt,
+      });
+      let updatedRecord: ArtifactRecord = {
         ...artifact,
         validationStatus: status,
-        validationSummary: summary.slice(0, 4000),
-        updatedAt: (input.now ?? new Date()).getTime(),
+        validationSummary: JSON.stringify(report),
+        updatedAt: nowMs,
       };
       yield* service.recordArtifact(updatedRecord).pipe(Effect.ignore);
       const index = mutableArtifacts.findIndex((entry) => entry.artifactId === artifact.artifactId);
@@ -480,11 +693,26 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
 
       if (
         status === "failed" &&
-        (input.repairAttempt ?? 0) < 1 &&
+        baseAttempt < MAX_ARTIFACT_REPAIR_TURNS &&
         input.requestRepair !== undefined &&
         !repairRequested
       ) {
         repairRequested = true;
+        const triggeredAttempt = baseAttempt + 1;
+        noteRepairAttempt(artifact.artifactId, triggeredAttempt);
+        const repairedReport = buildValidationReport({
+          status,
+          summary,
+          checkedAt: nowMs,
+          repairAttempt: triggeredAttempt,
+        });
+        updatedRecord = {
+          ...updatedRecord,
+          validationSummary: JSON.stringify(repairedReport),
+          updatedAt: (input.now ?? new Date()).getTime(),
+        };
+        yield* service.recordArtifact(updatedRecord).pipe(Effect.ignore);
+        if (index >= 0) mutableArtifacts[index] = updatedRecord;
         const requestRepair = input.requestRepair;
         yield* Effect.promise(() =>
           Promise.resolve(
@@ -514,6 +742,31 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
   }
 
   const mode = service.getConfigSync().enforcementMode;
+  const explicitWrittenFiles = Array.isArray(input.writtenFiles)
+    ? input.writtenFiles.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
+    : [];
+
+  let strayFiles: readonly string[] = [];
+  if (input.scanStrayFiles === true && explicitWrittenFiles.length === 0) {
+    const threadRecords = yield* service
+      .listArtifacts({ threadId: input.threadId })
+      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArtifactRecord>));
+    const roots = threadRecords
+      .map((entry) => entry.rootPath)
+      .filter((root) => typeof root === "string" && root.trim() !== "");
+    strayFiles = scanWorkspaceStrayDeliverables({
+      workspaceRoot: input.workspace,
+      registeredArtifactRoots: roots,
+      ...(input.turnStartedAtMs !== undefined ? { sinceMs: input.turnStartedAtMs } : {}),
+      isGitSourceOnly: input.isGitSourceOnly === true,
+    });
+  }
+
+  const writtenFiles = [
+    ...explicitWrittenFiles,
+    ...strayFiles.filter((entry) => !explicitWrittenFiles.includes(entry)),
+  ];
+
   const classification = classifyTurnOutput({
     text: input.text,
     mode,
@@ -524,7 +777,7 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
     ...(input.explicitArtifactRequest !== undefined
       ? { explicitArtifactRequest: input.explicitArtifactRequest }
       : {}),
-    ...(input.writtenFiles !== undefined ? { writtenFiles: input.writtenFiles } : {}),
+    writtenFiles,
     ...(input.isGitSourceOnly !== undefined ? { isGitSourceOnly: input.isGitSourceOnly } : {}),
   });
 
@@ -550,18 +803,64 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
     .pipe(Effect.orElseSucceed(() => null));
   const effectiveRoot = statusResult?.effectiveRoot ?? input.workspace;
 
-  let identity: { readonly artifactId: string; readonly artifactUrl: string } | null = null;
+  const isGitSourceOnly = input.isGitSourceOnly === true;
+  const deliverableFiles = writtenFiles
+    .filter((filePath) => deliverableTypeForPath(filePath, isGitSourceOnly) !== null)
+    .slice(0, MAX_STRAY_ADOPTIONS_PER_TURN);
 
-  if (classification.sourceFilePath !== undefined) {
-    const adoptResult = yield* service
-      .callTool(
-        "Artifact",
-        { action: "adopt", folder: classification.sourceFilePath },
-        callerBase,
-      )
-      .pipe(Effect.orElseSucceed(() => null));
-    identity = adoptResult !== null ? artifactIdentityFromResult(adoptResult) : null;
-  } else {
+  const recordCreated = Effect.fnUntraced(function* (inputRecord: ArtifactRecord) {
+    yield* service.recordArtifact(inputRecord).pipe(
+      Effect.mapError(
+        () =>
+          new ArtifactsServiceError({
+            status: 500,
+            message: "自动封装产物登记失败。",
+            code: "ARTIFACTS_AUTOWRAP_RECORD_FAILED",
+          }),
+      ),
+    );
+    created.push(inputRecord);
+  });
+
+  if (deliverableFiles.length > 0) {
+    for (const filePath of deliverableFiles) {
+      const fileType = deliverableTypeForPath(filePath, isGitSourceOnly) ?? artifactType;
+      const fileTitle = deriveAdoptionTitle(filePath, input.text, fileType);
+      const adoption = yield* adoptOrImportDeliverable(service, callerBase, filePath, fileType, fileTitle);
+      if (adoption === null) continue;
+      const rootPath = buildArtifactFolderPath(effectiveRoot, {
+        title: fileTitle,
+        artifactId: adoption.artifactId,
+        now,
+        platform: statusResult?.platform,
+      });
+      yield* recordCreated({
+        artifactId: adoption.artifactId,
+        artifactUrl: adoption.artifactUrl,
+        artifactType: fileType,
+        title: fileTitle,
+        rootPath,
+        workspaceRoot: input.workspace,
+        projectId: input.projectId ?? null,
+        threadId: input.threadId,
+        runId: input.runId,
+        messageId: input.messageId ?? null,
+        teamChannelId: null,
+        teamMessageId: null,
+        leaderTaskId: null,
+        discussionGroupId: null,
+        sourceMode: "auto_adopted",
+        validationStatus: ARTIFACT_TYPE_META[fileType].supportsCheck ? "pending" : "not_applicable",
+        validationSummary: null,
+        viewUrl: null,
+        thumbnailUrl: null,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      });
+    }
+  }
+
+  if (created.length === 0 && (deliverableFiles.length === 0 || input.text.trim() !== "")) {
     const publishResult = yield* service
       .callTool(
         "Artifact",
@@ -574,7 +873,7 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
         callerBase,
       )
       .pipe(Effect.orElseSucceed(() => null));
-    identity = publishResult !== null ? artifactIdentityFromResult(publishResult) : null;
+    const identity = publishResult !== null ? artifactIdentityFromResult(publishResult) : null;
 
     if (identity !== null && input.text.trim() !== "") {
       yield* service
@@ -593,9 +892,41 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
         )
         .pipe(Effect.ignore);
     }
+
+    if (identity !== null) {
+      const rootPath = buildArtifactFolderPath(effectiveRoot, {
+        title: deriveTitle(input.text, artifactType),
+        artifactId: identity.artifactId,
+        now,
+        platform: statusResult?.platform,
+      });
+      yield* recordCreated({
+        artifactId: identity.artifactId,
+        artifactUrl: identity.artifactUrl,
+        artifactType,
+        title: deriveTitle(input.text, artifactType),
+        rootPath,
+        workspaceRoot: input.workspace,
+        projectId: input.projectId ?? null,
+        threadId: input.threadId,
+        runId: input.runId,
+        messageId: input.messageId ?? null,
+        teamChannelId: null,
+        teamMessageId: null,
+        leaderTaskId: null,
+        discussionGroupId: null,
+        sourceMode: "auto_wrapped",
+        validationStatus: ARTIFACT_TYPE_META[artifactType].supportsCheck ? "pending" : "not_applicable",
+        validationSummary: null,
+        viewUrl: null,
+        thumbnailUrl: null,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      });
+    }
   }
 
-  if (identity === null) {
+  if (created.length === 0) {
     return {
       artifactsCreated: created,
       validations,
@@ -608,48 +939,6 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
     } satisfies EnforcerTurnResult;
   }
 
-  const rootPath = buildArtifactFolderPath(effectiveRoot, {
-    title: deriveTitle(input.text, artifactType),
-    artifactId: identity.artifactId,
-    now,
-    platform: statusResult?.platform,
-  });
-
-  const record: ArtifactRecord = {
-    artifactId: identity.artifactId,
-    artifactUrl: identity.artifactUrl,
-    artifactType,
-    title: deriveTitle(input.text, artifactType),
-    rootPath,
-    workspaceRoot: input.workspace,
-    projectId: input.projectId ?? null,
-    threadId: input.threadId,
-    runId: input.runId,
-    messageId: input.messageId ?? null,
-    teamChannelId: null,
-    teamMessageId: null,
-    leaderTaskId: null,
-    discussionGroupId: null,
-    sourceMode: classification.sourceFilePath !== undefined ? "auto_adopted" : "auto_wrapped",
-    validationStatus: ARTIFACT_TYPE_META[artifactType].supportsCheck ? "pending" : "not_applicable",
-    validationSummary: null,
-    viewUrl: null,
-    thumbnailUrl: null,
-    createdAt: nowMs,
-    updatedAt: nowMs,
-  };
-  yield* service.recordArtifact(record).pipe(
-    Effect.mapError(
-      () =>
-        new ArtifactsServiceError({
-          status: 500,
-          message: "自动封装产物登记失败。",
-          code: "ARTIFACTS_AUTOWRAP_RECORD_FAILED",
-        }),
-    ),
-  );
-  created.push(record);
-
   return {
     artifactsCreated: created,
     validations,
@@ -658,6 +947,14 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
     classification,
   } satisfies EnforcerTurnResult;
 });
+
+function isExistingFile(targetPath: string): boolean {
+  try {
+    return statSync(targetPath).isFile();
+  } catch {
+    return false;
+  }
+}
 
 function deriveTitle(text: string, artifactType: OpenArtifactType): string {
   const firstLine = text
@@ -668,3 +965,782 @@ function deriveTitle(text: string, artifactType: OpenArtifactType): string {
   if (base !== "") return base;
   return ARTIFACT_TYPE_META[artifactType].labelZh;
 }
+
+function deriveAdoptionTitle(
+  filePath: string,
+  turnText: string,
+  artifactType: OpenArtifactType,
+): string {
+  const base = baseNameOf(normalizeFileKey(filePath)).replace(/\.[a-z0-9]+$/iu, "").trim();
+  if (base !== "") return base.slice(0, 60);
+  return deriveTitle(turnText, artifactType);
+}
+
+export const adoptOrImportDeliverable = Effect.fnUntraced(function* (
+  service: ArtifactsService,
+  caller: ArtifactToolCaller,
+  filePath: string,
+  artifactType: OpenArtifactType,
+  title: string,
+) {
+  const adoptResult = yield* service
+    .callTool("Artifact", { action: "adopt", folder: filePath }, caller)
+    .pipe(Effect.orElseSucceed(() => null));
+  const adoptIdentity = adoptResult !== null && adoptResult.isError !== true
+    ? artifactIdentityFromResult(adoptResult)
+    : null;
+  if (adoptIdentity !== null) {
+    return { ...adoptIdentity, adopted: true } as const;
+  }
+
+  const publishResult = yield* service
+    .callTool(
+      "Artifact",
+      {
+        action: "publish",
+        type_url: `open-artifacts://type/${artifactType}`,
+        title,
+        open: "never",
+      },
+      caller,
+    )
+    .pipe(Effect.orElseSucceed(() => null));
+  const publishIdentity = publishResult !== null && publishResult.isError !== true
+    ? artifactIdentityFromResult(publishResult)
+    : null;
+  if (publishIdentity === null) return null;
+
+  const content = readDeliverableContent(filePath);
+  const format = content !== null ? resolveDeliverableImportFormat(filePath) : null;
+  if (content !== null && format !== null) {
+    yield* service
+      .callTool(
+        "Artifact",
+        {
+          action: "call",
+          url: publishIdentity.artifactUrl,
+          name: "import",
+          args: { format, content },
+        },
+        caller,
+      )
+      .pipe(Effect.ignore);
+  }
+  return { ...publishIdentity, adopted: false } as const;
+});
+
+export interface EnforceTeamTurnInput {
+  readonly channelId: string;
+  readonly channelName: string;
+  readonly threadId: string;
+  readonly workspace: string;
+  readonly runId: string;
+  readonly messageId: string;
+  readonly text: string;
+  readonly writtenFiles?: readonly string[];
+  readonly now?: Date;
+}
+
+export interface EnforceTeamTurnResult {
+  readonly artifacts: ReadonlyArray<ArtifactRecord>;
+  readonly summaries: ReadonlyArray<TeamArtifactSummary>;
+  readonly autoWrapped: boolean;
+}
+
+function toTeamArtifactSummary(record: ArtifactRecord): TeamArtifactSummary {
+  return {
+    artifactId: record.artifactId,
+    artifactUrl: record.artifactUrl,
+    artifactType: record.artifactType,
+    title: record.title,
+    previewUrl: `/api/team/artifacts/${encodeURIComponent(record.artifactId)}/snapshot`,
+    exportFormats: ARTIFACT_TYPE_META[record.artifactType].exportFormats,
+    validationStatus: record.validationStatus,
+    sourceMode: record.sourceMode,
+  };
+}
+
+const runSupportsCheckValidation = Effect.fnUntraced(function* (
+  service: ArtifactsService,
+  caller: ArtifactToolCaller,
+  artifact: ArtifactRecord,
+  nowMs: number,
+) {
+  if (ARTIFACT_TYPE_META[artifact.artifactType].supportsCheck !== true) return artifact;
+  const checkResult = yield* service
+    .callTool("Artifact", { action: "call", url: artifact.artifactUrl, name: "check" }, caller)
+    .pipe(Effect.orElseSucceed(() => null));
+  const attempt = effectiveRepairAttempt(artifact);
+  if (checkResult === null) {
+    const report = buildValidationReport({
+      status: "warning",
+      summary: "check_call_failed",
+      checkedAt: nowMs,
+      repairAttempt: attempt,
+    });
+    return {
+      ...artifact,
+      validationStatus: "warning" as const,
+      validationSummary: JSON.stringify(report),
+      updatedAt: nowMs,
+    };
+  }
+  const summary = summarizeToolResult(checkResult);
+  const failed = toolResultSignalsFailure(checkResult);
+  const warning =
+    failed === false && /(^|[^a-z])(warn|warning|警告)([^a-z]|$)/u.test(summary.toLowerCase());
+  const status: ArtifactValidationStatus = failed ? "failed" : warning ? "warning" : "passed";
+  const report = buildValidationReport({ status, summary, checkedAt: nowMs, repairAttempt: attempt });
+  return {
+    ...artifact,
+    validationStatus: status,
+    validationSummary: JSON.stringify(report),
+    updatedAt: nowMs,
+  };
+});
+
+export const enforceTeamTurnOutput = Effect.fnUntraced(function* (
+  service: ArtifactsService,
+  input: EnforceTeamTurnInput,
+) {
+  const caller: ArtifactToolCaller = {
+    threadId: input.threadId,
+    workspace: input.workspace,
+    runId: input.runId,
+    messageId: input.messageId,
+  };
+  const nowMs = (input.now ?? new Date()).getTime();
+
+  const existing = yield* service
+    .listArtifacts({ threadId: input.threadId, runId: input.runId })
+    .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArtifactRecord>));
+
+  if (existing.length > 0) {
+    const stamped: ArtifactRecord[] = [];
+    for (const artifact of existing) {
+      const validated = yield* runSupportsCheckValidation(service, caller, artifact, nowMs);
+      const next: ArtifactRecord = {
+        ...validated,
+        teamChannelId: input.channelId,
+        teamMessageId: input.messageId,
+        updatedAt: nowMs,
+      };
+      yield* service.recordArtifact(next).pipe(Effect.ignore);
+      stamped.push(next);
+    }
+    return {
+      artifacts: stamped,
+      summaries: stamped.map(toTeamArtifactSummary),
+      autoWrapped: false,
+    } satisfies EnforceTeamTurnResult;
+  }
+
+  const hasDeliverables = (input.writtenFiles ?? []).some(
+    (filePath) => typeof filePath === "string" && deliverableTypeForPath(filePath, false) !== null,
+  );
+  if (input.text.trim().length === 0 && !hasDeliverables) {
+    return { artifacts: [], summaries: [], autoWrapped: false } satisfies EnforceTeamTurnResult;
+  }
+
+  const finalized = yield* finalizeTurnWithEnforcer(service, {
+    threadId: input.threadId,
+    workspace: input.workspace,
+    runId: input.runId,
+    messageId: input.messageId,
+    text: input.text,
+    isDiscussionSummary: true,
+    scanStrayFiles: true,
+    ...(input.writtenFiles !== undefined ? { writtenFiles: input.writtenFiles } : {}),
+    ...(input.now !== undefined ? { now: input.now } : {}),
+  }).pipe(
+    Effect.orElseSucceed(() => null),
+  );
+
+  if (finalized === null || finalized.artifactsCreated.length === 0) {
+    return { artifacts: [], summaries: [], autoWrapped: false } satisfies EnforceTeamTurnResult;
+  }
+
+  const stamped: ArtifactRecord[] = [];
+  for (const artifact of finalized.artifactsCreated) {
+    const validated = yield* runSupportsCheckValidation(service, caller, artifact, nowMs);
+    const next: ArtifactRecord = {
+      ...validated,
+      teamChannelId: input.channelId,
+      teamMessageId: input.messageId,
+      updatedAt: nowMs,
+    };
+    yield* service.recordArtifact(next).pipe(Effect.ignore);
+    stamped.push(next);
+  }
+  return {
+    artifacts: stamped,
+    summaries: stamped.map(toTeamArtifactSummary),
+    autoWrapped: true,
+  } satisfies EnforceTeamTurnResult;
+});
+
+export interface TaskDeliverableLike {
+  readonly path: string;
+  readonly title: string;
+  readonly artifactUrl?: string | undefined;
+  readonly artifactType?: OpenArtifactType | undefined;
+}
+
+export interface EnsureTaskDeliverablesInput {
+  readonly taskId: string;
+  readonly taskTitle: string;
+  readonly threadId: string;
+  readonly runId: string;
+  readonly workspace: string;
+  readonly projectId?: string | null;
+  readonly summary?: string | null;
+  readonly deliverables: ReadonlyArray<TaskDeliverableLike>;
+  readonly now?: Date;
+}
+
+export interface EnsureTaskDeliverablesResult {
+  readonly deliverables: ReadonlyArray<TaskDeliverableLike>;
+  readonly artifacts: ReadonlyArray<ArtifactRecord>;
+  readonly autoWrappedCount: number;
+}
+
+export const ensureTaskDeliverablesRegistered = Effect.fnUntraced(function* (
+  service: ArtifactsService,
+  input: EnsureTaskDeliverablesInput,
+) {
+  const caller: ArtifactToolCaller = {
+    threadId: input.threadId,
+    workspace: input.workspace,
+    runId: input.runId,
+    ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+  };
+  const now = input.now ?? new Date();
+  const nowMs = now.getTime();
+
+  const statusResult = yield* service
+    .getSettingsStatus({
+      projectId: input.projectId ?? null,
+      workspaceRoot: input.workspace,
+    })
+    .pipe(Effect.orElseSucceed(() => null));
+  const effectiveRoot = statusResult?.effectiveRoot ?? input.workspace;
+
+  const threadArtifacts = yield* service
+    .listArtifacts({ threadId: input.threadId })
+    .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArtifactRecord>));
+  const runArtifacts = threadArtifacts.filter((artifact) => artifact.runId === input.runId);
+
+  const outArtifacts: ArtifactRecord[] = [];
+  const outArtifactIds = new Set<string>();
+  const outDeliverables: TaskDeliverableLike[] = [];
+  let autoWrappedCount = 0;
+
+  const pushArtifact = (record: ArtifactRecord): void => {
+    if (!outArtifactIds.has(record.artifactId)) {
+      outArtifactIds.add(record.artifactId);
+      outArtifacts.push(record);
+    }
+  };
+
+  const stampLeaderTask = Effect.fnUntraced(function* (artifact: ArtifactRecord) {
+    const validated = yield* runSupportsCheckValidation(service, caller, artifact, nowMs);
+    const next: ArtifactRecord = {
+      ...validated,
+      leaderTaskId: input.taskId,
+      updatedAt: nowMs,
+    };
+    yield* service.recordArtifact(next).pipe(Effect.ignore);
+    pushArtifact(next);
+    return next;
+  });
+
+  const wrapTextArtifact = Effect.fnUntraced(function* (title: string, text: string) {
+    const publishResult = yield* service
+      .callTool(
+        "Artifact",
+        {
+          action: "publish",
+          type_url: "open-artifacts://type/docs",
+          title,
+          open: "never",
+        },
+        caller,
+      )
+      .pipe(Effect.orElseSucceed(() => null));
+    const identity = publishResult !== null && publishResult.isError !== true
+      ? artifactIdentityFromResult(publishResult)
+      : null;
+    if (identity === null) return null;
+    if (text.trim() !== "") {
+      yield* service
+        .callTool(
+          "Artifact",
+          {
+            action: "call",
+            url: identity.artifactUrl,
+            name: "import",
+            args: { format: "markdown", content: text },
+          },
+          caller,
+        )
+        .pipe(Effect.ignore);
+    }
+    const rootPath = buildArtifactFolderPath(effectiveRoot, {
+      title,
+      artifactId: identity.artifactId,
+      now,
+      platform: statusResult?.platform,
+    });
+    const record: ArtifactRecord = {
+      artifactId: identity.artifactId,
+      artifactUrl: identity.artifactUrl,
+      artifactType: "docs",
+      title,
+      rootPath,
+      workspaceRoot: input.workspace,
+      projectId: input.projectId ?? null,
+      threadId: input.threadId,
+      runId: input.runId,
+      messageId: null,
+      teamChannelId: null,
+      teamMessageId: null,
+      leaderTaskId: input.taskId,
+      discussionGroupId: null,
+      sourceMode: "auto_wrapped",
+      validationStatus: "not_applicable",
+      validationSummary: null,
+      viewUrl: null,
+      thumbnailUrl: null,
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    };
+    yield* service.recordArtifact(record).pipe(
+      Effect.mapError(
+        () =>
+          new ArtifactsServiceError({
+            status: 500,
+            message: "任务交付物登记失败。",
+            code: "ARTIFACTS_AUTOWRAP_RECORD_FAILED",
+          }),
+      ),
+    );
+    pushArtifact(record);
+    return record;
+  });
+
+  if (input.deliverables.length === 0) {
+    if (runArtifacts.length > 0) {
+      for (const artifact of runArtifacts) {
+        const stamped = yield* stampLeaderTask(artifact);
+        outDeliverables.push({
+          path: stamped.rootPath !== "" ? stamped.rootPath : stamped.artifactUrl,
+          title: stamped.title,
+          artifactUrl: stamped.artifactUrl,
+          artifactType: stamped.artifactType,
+        });
+      }
+      return { deliverables: outDeliverables, artifacts: outArtifacts, autoWrappedCount } satisfies EnsureTaskDeliverablesResult;
+    }
+    const summary = typeof input.summary === "string" ? input.summary : "";
+    if (summary.trim() !== "") {
+      const record = yield* wrapTextArtifact(input.taskTitle, summary);
+      if (record !== null) {
+        autoWrappedCount = 1;
+        outDeliverables.push({
+          path: record.rootPath !== "" ? record.rootPath : record.artifactUrl,
+          title: record.title,
+          artifactUrl: record.artifactUrl,
+          artifactType: record.artifactType,
+        });
+      }
+    }
+    return { deliverables: outDeliverables, artifacts: outArtifacts, autoWrappedCount } satisfies EnsureTaskDeliverablesResult;
+  }
+
+  for (const deliverable of input.deliverables) {
+    if (isValidArtifactUrl(deliverable.artifactUrl)) {
+      const artifactId = extractArtifactIdFromUrl(deliverable.artifactUrl ?? "");
+      const existing = artifactId !== null ? yield* service.getArtifact(artifactId) : undefined;
+      if (existing !== undefined) {
+        const stamped = yield* stampLeaderTask(existing);
+        outDeliverables.push({
+          ...deliverable,
+          artifactUrl: stamped.artifactUrl,
+          artifactType: deliverable.artifactType ?? stamped.artifactType,
+        });
+        continue;
+      }
+    }
+
+    const resolvedPath = pathIsAbsolute(deliverable.path)
+      ? deliverable.path
+      : resolvePath(input.workspace, deliverable.path);
+    const matched =
+      threadArtifacts.find((artifact) => artifactMatchesDeliverablePath(artifact, resolvedPath)) ??
+      threadArtifacts.find((artifact) => artifactMatchesTitle(artifact, deliverable.title));
+    if (matched !== undefined) {
+      const stamped = yield* stampLeaderTask(matched);
+      outDeliverables.push({
+        ...deliverable,
+        artifactUrl: stamped.artifactUrl,
+        artifactType: stamped.artifactType,
+      });
+      continue;
+    }
+
+    const fileType = deliverable.artifactType ?? deliverableTypeForPath(resolvedPath, false) ?? "docs";
+    const fileTitle = deliverable.title.trim() !== "" ? deliverable.title : deriveAdoptionTitle(resolvedPath, "", fileType);
+
+    const existsOnDisk = isExistingFile(resolvedPath);
+
+    if (existsOnDisk) {
+      const adoption = yield* adoptOrImportDeliverable(service, caller, resolvedPath, fileType, fileTitle);
+      if (adoption !== null) {
+        autoWrappedCount += 1;
+        const rootPath = buildArtifactFolderPath(effectiveRoot, {
+          title: fileTitle,
+          artifactId: adoption.artifactId,
+          now,
+          platform: statusResult?.platform,
+        });
+        const record: ArtifactRecord = {
+          artifactId: adoption.artifactId,
+          artifactUrl: adoption.artifactUrl,
+          artifactType: fileType,
+          title: fileTitle,
+          rootPath,
+          workspaceRoot: input.workspace,
+          projectId: input.projectId ?? null,
+          threadId: input.threadId,
+          runId: input.runId,
+          messageId: null,
+          teamChannelId: null,
+          teamMessageId: null,
+          leaderTaskId: input.taskId,
+          discussionGroupId: null,
+          sourceMode: "auto_adopted",
+          validationStatus: ARTIFACT_TYPE_META[fileType].supportsCheck ? "pending" : "not_applicable",
+          validationSummary: null,
+          viewUrl: null,
+          thumbnailUrl: null,
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        };
+        yield* service.recordArtifact(record).pipe(Effect.ignore);
+        const stamped = yield* runSupportsCheckValidation(service, caller, record, nowMs);
+        const finalRecord = { ...stamped, leaderTaskId: input.taskId, updatedAt: nowMs };
+        yield* service.recordArtifact(finalRecord).pipe(Effect.ignore);
+        pushArtifact(finalRecord);
+        outDeliverables.push({
+          ...deliverable,
+          artifactUrl: adoption.artifactUrl,
+          artifactType: fileType,
+        });
+        continue;
+      }
+    }
+
+    const fallbackText = typeof input.summary === "string" ? input.summary : "";
+    const record = yield* wrapTextArtifact(fileTitle, fallbackText);
+    if (record !== null) {
+      autoWrappedCount += 1;
+      const validated = yield* runSupportsCheckValidation(service, caller, record, nowMs);
+      const finalRecord = { ...validated, leaderTaskId: input.taskId, updatedAt: nowMs };
+      yield* service.recordArtifact(finalRecord).pipe(Effect.ignore);
+      outArtifactIds.delete(record.artifactId);
+      pushArtifact(finalRecord);
+      outDeliverables.push({
+        ...deliverable,
+        artifactUrl: record.artifactUrl,
+        artifactType: record.artifactType,
+      });
+      continue;
+    }
+    outDeliverables.push(deliverable);
+  }
+
+  return { deliverables: outDeliverables, artifacts: outArtifacts, autoWrappedCount } satisfies EnsureTaskDeliverablesResult;
+});
+
+const synthesizeEscapeCell = (value: string): string =>
+  value.replace(/\|/gu, "\\|").replace(/\r?\n/gu, " ").trim();
+
+function firstMeaningfulLine(text: string, maxLength: number): string {
+  const line = text
+    .split("\n")
+    .map((entry) => entry.replace(/^#+\s*/u, "").trim())
+    .find((entry) => entry.length > 0);
+  if (line === undefined) return "";
+  return line.length > maxLength ? `${line.slice(0, maxLength)}…` : line;
+}
+
+export const synthesizeComparisonArtifact = (
+  service: ArtifactsService,
+  input: SynthesizeArtifactsRequest & { readonly runId?: string; readonly now?: Date },
+): Effect.Effect<
+  { readonly artifact: ArtifactRecord; readonly viewUrl: string | null },
+  ArtifactsServiceError
+> =>
+  Effect.gen(function* () {
+    if (!Array.isArray(input.items) || input.items.length === 0) {
+      return yield* new ArtifactsServiceError({
+        status: 400,
+        message: "缺少待综合的方案条目。",
+        code: "ARTIFACTS_SYNTHESIZE_EMPTY",
+      });
+    }
+    const caller: ArtifactToolCaller = {
+      threadId: input.threadId,
+      workspace: input.workspace,
+      ...(input.runId !== undefined ? { runId: input.runId } : {}),
+      ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+    };
+    const now = input.now ?? new Date();
+    const nowMs = now.getTime();
+    const title =
+      typeof input.title === "string" && input.title.trim() !== "" ? input.title.trim() : "多模型方案对比";
+
+    const rows = input.items.map((item, index) => {
+      const label =
+        item.label.trim() !== "" ? item.label.trim() : item.model?.trim() || `方案 ${index + 1}`;
+      const modelCell = synthesizeEscapeCell(item.model?.trim() || label);
+      const status = item.text.trim() !== "" ? "已完成" : "无输出";
+      const chars = String(item.text.trim().length);
+      const digest = synthesizeEscapeCell(firstMeaningfulLine(item.text, 80)) || "（空）";
+      return `| ${modelCell} | ${status} | ${chars} | ${digest} |`;
+    });
+
+    const overviewLines = [
+      `# ${title}`,
+      "",
+      ...(typeof input.prompt === "string" && input.prompt.trim() !== ""
+        ? ["## 任务背景", "", input.prompt.trim(), ""]
+        : []),
+      "## 对比总览",
+      "",
+      "| 模型 / 角色 | 状态 | 字数 | 核心摘要 |",
+      "| --- | --- | --- | --- |",
+      ...rows,
+      "",
+      "## 要点",
+      "",
+      ...input.items.map((item, index) => {
+        const label =
+          item.label.trim() !== "" ? item.label.trim() : item.model?.trim() || `方案 ${index + 1}`;
+        const highlight = firstMeaningfulLine(item.text, 120) || "（该方案无输出内容）";
+        return `- **${label}**：${highlight}`;
+      }),
+    ];
+
+    const tabs = input.items.map((item, index) => {
+      const label =
+        item.label.trim() !== "" ? item.label.trim() : item.model?.trim() || `方案 ${index + 1}`;
+      return {
+        title: label,
+        content: item.text.trim() !== "" ? item.text : "（该方案无输出内容）",
+      };
+    });
+
+    const fullMarkdown = [
+      overviewLines.join("\n"),
+      "",
+      ...tabs.map((tab) => ["", `## ${tab.title}`, "", tab.content].join("\n")),
+    ].join("\n");
+
+    const publishResult = yield* service
+      .callTool(
+        "Artifact",
+        {
+          action: "publish",
+          type_url: "open-artifacts://type/docs",
+          title,
+          open: "never",
+        },
+        caller,
+      )
+      .pipe(
+        Effect.mapError(
+          () =>
+            new ArtifactsServiceError({
+              status: 503,
+              message: "综合对比作品创建失败。",
+              code: "ARTIFACTS_SYNTHESIZE_PUBLISH_FAILED",
+            }),
+        ),
+      );
+    const identity = publishResult.isError !== true ? artifactIdentityFromResult(publishResult) : null;
+    if (identity === null) {
+      return yield* new ArtifactsServiceError({
+        status: 502,
+        message: "综合对比作品创建失败：未返回作品标识。",
+        code: "ARTIFACTS_SYNTHESIZE_PUBLISH_FAILED",
+      });
+    }
+
+    yield* service
+      .callTool(
+        "Artifact",
+        {
+          action: "call",
+          url: identity.artifactUrl,
+          name: "import",
+          args: { format: "markdown", content: fullMarkdown, tabs },
+        },
+        caller,
+      )
+      .pipe(Effect.ignore);
+
+    const statusResult = yield* service
+      .getSettingsStatus({
+        projectId: input.projectId ?? null,
+        workspaceRoot: input.workspace,
+      })
+      .pipe(Effect.orElseSucceed(() => null));
+    const effectiveRoot = statusResult?.effectiveRoot ?? input.workspace;
+    const rootPath = buildArtifactFolderPath(effectiveRoot, {
+      title,
+      artifactId: identity.artifactId,
+      now,
+      platform: statusResult?.platform,
+    });
+
+    const record: ArtifactRecord = {
+      artifactId: identity.artifactId,
+      artifactUrl: identity.artifactUrl,
+      artifactType: "docs",
+      title,
+      rootPath,
+      workspaceRoot: input.workspace,
+      projectId: input.projectId ?? null,
+      threadId: input.threadId,
+      runId: input.runId ?? null,
+      messageId: null,
+      teamChannelId: null,
+      teamMessageId: null,
+      leaderTaskId: null,
+      discussionGroupId: input.discussionGroupId ?? null,
+      sourceMode: "auto_wrapped",
+      validationStatus: "not_applicable",
+      validationSummary: null,
+      viewUrl: null,
+      thumbnailUrl: null,
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    };
+    yield* service.recordArtifact(record);
+    const viewUrl = yield* service.getViewUrl(identity.artifactId).pipe(Effect.orElseSucceed(() => null));
+    return { artifact: record, viewUrl };
+  });
+
+export const triggerBoundedArtifactRepair = Effect.fnUntraced(function* (
+  service: ArtifactsService,
+  input: {
+    readonly artifactId: string;
+    readonly requestRepair?: ((validation: {
+      readonly artifactId: string;
+      readonly artifactUrl: string;
+      readonly checkErrors: string;
+    }) => void | Promise<void>);
+    readonly now?: Date;
+  },
+) {
+  const artifact = yield* service.getArtifact(input.artifactId).pipe(
+    Effect.mapError(
+      () =>
+        new ArtifactsServiceError({
+          status: 500,
+          message: "读取产物记录失败。",
+          code: "ARTIFACTS_REPAIR_LOOKUP_FAILED",
+        }),
+    ),
+  );
+  if (artifact === undefined) {
+    return { ok: false, artifact: null, repairTriggered: false, reason: "artifact_not_found" } as const;
+  }
+
+  const attempt = effectiveRepairAttempt(artifact);
+  if (attempt >= MAX_ARTIFACT_REPAIR_TURNS) {
+    return { ok: false, artifact, repairTriggered: false, reason: "repair_limit_reached" } as const;
+  }
+  if (ARTIFACT_TYPE_META[artifact.artifactType].supportsCheck !== true) {
+    return { ok: false, artifact, repairTriggered: false, reason: "check_not_supported" } as const;
+  }
+
+  const triggeredAttempt = attempt + 1;
+  noteRepairAttempt(artifact.artifactId, triggeredAttempt);
+  const nowMs = (input.now ?? new Date()).getTime();
+
+  const priorReport = parseArtifactValidationReport(artifact.validationSummary);
+  const seedSummary = priorReport?.summary ?? "";
+  const pendingReport = buildValidationReport({
+    status: "pending",
+    summary: seedSummary !== "" ? seedSummary : "repair_in_progress",
+    checkedAt: nowMs,
+    repairAttempt: triggeredAttempt,
+  });
+  let current: ArtifactRecord = {
+    ...artifact,
+    validationStatus: "pending",
+    validationSummary: JSON.stringify(pendingReport),
+    updatedAt: nowMs,
+  };
+  yield* service.recordArtifact(current).pipe(Effect.ignore);
+
+  if (input.requestRepair !== undefined) {
+    const requestRepair = input.requestRepair;
+    yield* Effect.promise(() =>
+      Promise.resolve(
+        requestRepair({
+          artifactId: artifact.artifactId,
+          artifactUrl: artifact.artifactUrl,
+          checkErrors: seedSummary,
+        }),
+      ).catch(() => undefined),
+    );
+    return { ok: true, artifact: current, repairTriggered: true, reason: "repair_triggered" } as const;
+  }
+
+  const caller: ArtifactToolCaller = {
+    threadId: artifact.threadId,
+    workspace: artifact.workspaceRoot,
+    ...(artifact.runId !== null && artifact.runId !== undefined ? { runId: artifact.runId } : {}),
+  };
+  const checkResult = yield* service
+    .callTool("Artifact", { action: "call", url: artifact.artifactUrl, name: "check" }, caller)
+    .pipe(Effect.orElseSucceed(() => null));
+  if (checkResult === null) {
+    const report = buildValidationReport({
+      status: "warning",
+      summary: "check_call_failed",
+      checkedAt: nowMs,
+      repairAttempt: triggeredAttempt,
+    });
+    current = {
+      ...current,
+      validationStatus: "warning",
+      validationSummary: JSON.stringify(report),
+      updatedAt: nowMs,
+    };
+    yield* service.recordArtifact(current).pipe(Effect.ignore);
+    return { ok: true, artifact: current, repairTriggered: true, reason: "repair_triggered" } as const;
+  }
+  const summary = summarizeToolResult(checkResult);
+  const failed = toolResultSignalsFailure(checkResult);
+  const warning =
+    failed === false && /(^|[^a-z])(warn|warning|警告)([^a-z]|$)/u.test(summary.toLowerCase());
+  const status: ArtifactValidationStatus = failed ? "failed" : warning ? "warning" : "passed";
+  const report = buildValidationReport({
+    status,
+    summary,
+    checkedAt: nowMs,
+    repairAttempt: triggeredAttempt,
+  });
+  current = {
+    ...current,
+    validationStatus: status,
+    validationSummary: JSON.stringify(report),
+    updatedAt: nowMs,
+  };
+  yield* service.recordArtifact(current).pipe(Effect.ignore);
+  return { ok: true, artifact: current, repairTriggered: true, reason: "repair_triggered" } as const;
+});

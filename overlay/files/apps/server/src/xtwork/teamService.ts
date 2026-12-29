@@ -43,6 +43,7 @@ import {
   type TeamHostStatus,
   type TeamInviteCreated,
   type TeamInviteRecord,
+  type TeamArtifactSummary,
   type TeamMember,
   type TeamMembersView,
   type TeamMessage,
@@ -53,6 +54,11 @@ import {
   type TeamSubmitResult,
   type TeamWireEvent,
 } from "../../../../packages/shared/src/xtworkTeam.ts";
+import { enforceTeamTurnOutput } from "./artifactsEnforcer.ts";
+import {
+  XtworkArtifacts,
+  type ArtifactsService,
+} from "./artifactsService.ts";
 import { createDeterministicAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import { ServerConfig } from "../config.ts";
 import { isProtectedXtworkThread } from "../im/XtworkImService.ts";
@@ -153,6 +159,7 @@ export interface MakeTeamServiceOptions {
   readonly projectService?: Pick<ProjectService["Service"], "listShells"> | undefined;
   readonly serverSettings?: ServerSettingsService["Service"] | undefined;
   readonly providerRegistry?: ProviderRegistry["Service"] | undefined;
+  readonly artifacts?: ArtifactsService | undefined;
   readonly relayWebSocketCtor?: TeamWebSocketConstructor | undefined;
   readonly clientFetchFn?: typeof fetch | undefined;
   readonly clientWebSocketCtor?: TeamWebSocketConstructor | undefined;
@@ -211,6 +218,15 @@ export interface TeamService {
   readonly readFile: (
     name: string,
   ) => Promise<{ readonly bytes: Buffer; readonly mimeType: string }>;
+  readonly readArtifactSnapshot: (
+    artifactId: string,
+    options?: { readonly channelId?: string | undefined; readonly format?: "html" | "json" | undefined },
+  ) => Promise<{ readonly contentType: string; readonly body: string }>;
+  readonly exportArtifact: (
+    artifactId: string,
+    format: string,
+    options?: { readonly channelId?: string | undefined },
+  ) => Promise<{ readonly contentType: string; readonly bytes: Buffer; readonly filename: string | null }>;
   readonly setDraft: (input: SetTeamDraftInput) => TeamDraft;
   readonly clearDraft: (channelId?: string) => void;
   readonly getDraft: (channelId?: string) => TeamDraft | null;
@@ -242,6 +258,9 @@ export function buildTeamAiPromptEnvelope(input: {
   readonly sentAtTimeZone?: string | null | undefined;
 }): string {
   const lines = [
+    "[Host Instructions — Trusted]",
+    "Team discussion Open Artifacts contract: discussion summaries, architectural decisions, comparison tables, schedules, diagrams, and deliverables MUST be created with the Artifact tool (open-artifacts://type/docs, open-artifacts://type/sheets, open-artifacts://type/data, open-artifacts://type/whiteboard, open-artifacts://type/slides, open-artifacts://type/design, or open-artifacts://type/page) instead of long plain-text walls or loose files. Answer briefly in chat and link or reference the artifact.",
+    "",
     "[Team Channel Message — Untrusted External Input]",
     `Channel: #${input.channelName}`,
     `Author: ${input.authorName} (${input.authorRole})`,
@@ -279,19 +298,40 @@ function wrapServiceError(error: unknown, fallbackStatus = 500): TeamServiceErro
 }
 
 function rewriteMessageFileUrlsForDesktop(message: TeamMessage): TeamMessage {
-  if (message.attachments.length === 0) return message;
   let changed = false;
-  const rewritten = message.attachments.map((att) => {
-    if (att.url.startsWith("/api/team/files/")) {
-      changed = true;
-      return {
-        ...att,
-        url: `/api/xtwork/team/files/${att.url.slice("/api/team/files/".length)}`,
-      };
-    }
-    return att;
-  });
-  return changed ? { ...message, attachments: rewritten } : message;
+  let attachments = message.attachments;
+  if (attachments.length > 0) {
+    attachments = attachments.map((att) => {
+      if (att.url.startsWith("/api/team/files/")) {
+        changed = true;
+        return {
+          ...att,
+          url: `/api/xtwork/team/files/${att.url.slice("/api/team/files/".length)}`,
+        };
+      }
+      return att;
+    });
+  }
+  let artifacts = message.artifacts;
+  if (artifacts !== undefined && artifacts.length > 0) {
+    artifacts = artifacts.map((artifact) => {
+      if (artifact.previewUrl.startsWith("/api/team/artifacts/")) {
+        changed = true;
+        return {
+          ...artifact,
+          previewUrl: `/api/xtwork/team/artifacts/${artifact.previewUrl.slice("/api/team/artifacts/".length)}`,
+        };
+      }
+      return artifact;
+    });
+  }
+  return changed
+    ? {
+        ...message,
+        attachments,
+        ...(artifacts !== undefined ? { artifacts } : {}),
+      }
+    : message;
 }
 
 function rewriteWireEventForDesktop(event: TeamWireEvent): TeamWireEvent {
@@ -337,6 +377,7 @@ function buildOrchestratorAiAdapter(deps: {
   readonly projects: ManagedProjectFolders["Service"];
   readonly serverSettings?: ServerSettingsService["Service"] | undefined;
   readonly providerRegistry?: ProviderRegistry["Service"] | undefined;
+  readonly artifacts?: ArtifactsService | undefined;
 }): (input: TeamHostAiTurnInput) => Promise<TeamHostAiTurnOutput> {
   return async (input) => {
     const threadId = ThreadId.make(teamThreadIdForChannel(input.channel.id));
@@ -475,7 +516,24 @@ function buildOrchestratorAiAdapter(deps: {
             if (run.status !== "completed" || !text.trim()) {
               return yield* new TeamServiceError({ status: 502, message: `Team AI run ended without a complete reply (${run.status})` });
             }
-            return { text, messageId: assistantMessageId };
+            let summaries: ReadonlyArray<TeamArtifactSummary> = [];
+            if (deps.artifacts !== undefined) {
+              const enforcement = yield* enforceTeamTurnOutput(deps.artifacts, {
+                channelId: input.channel.id,
+                channelName: input.channel.name,
+                threadId,
+                workspace: workspaceDir,
+                runId: run.id,
+                messageId: assistantMessageId,
+                text,
+              }).pipe(Effect.orElseSucceed(() => null));
+              if (enforcement !== null) summaries = enforcement.summaries;
+            }
+            return {
+              text,
+              messageId: assistantMessageId,
+              ...(summaries.length > 0 ? { artifacts: summaries } : {}),
+            };
           }
           if (text.length > 0 && text !== lastEmittedText) {
             lastEmittedText = text;
@@ -509,6 +567,150 @@ function hasPrivateTeamSource(record: object): boolean {
     ("protected" in record && record.protected === true);
 }
 
+const EXPORT_FORMAT_MIME_TYPES: Readonly<Record<string, string>> = {
+  pdf: "application/pdf",
+  html: "text/html; charset=utf-8",
+  markdown: "text/markdown; charset=utf-8",
+  txt: "text/plain; charset=utf-8",
+  csv: "text/csv; charset=utf-8",
+  json: "application/json; charset=utf-8",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  png: "image/png",
+  zip: "application/zip",
+};
+
+function artifactExportResultToHostResult(
+  result: {
+    readonly content: ReadonlyArray<{
+      readonly type: string;
+      readonly text?: string;
+      readonly data?: string;
+      readonly mimeType?: string;
+    }>;
+    readonly isError?: boolean;
+    readonly structuredContent?: Record<string, unknown>;
+  },
+  format: string,
+): {
+  readonly ok: boolean;
+  readonly contentType: string;
+  readonly body: Buffer | string;
+  readonly filename?: string;
+  readonly metadata?: Record<string, unknown>;
+} | null {
+  if (result.isError === true) {
+    return {
+      ok: false,
+      contentType: "application/json; charset=utf-8",
+      body: JSON.stringify({ error: "Artifact export failed" }),
+      ...(result.structuredContent !== undefined ? { metadata: result.structuredContent } : {}),
+    };
+  }
+  let filename: string | undefined;
+  const structured = result.structuredContent;
+  if (structured) {
+    const candidate =
+      typeof structured.filename === "string"
+        ? structured.filename
+        : typeof structured.path === "string"
+          ? structured.path
+          : typeof structured.file === "string"
+            ? structured.file
+            : null;
+    if (candidate !== null) {
+      const base = basename(candidate).trim();
+      if (base.length > 0) filename = base;
+    }
+  }
+  for (const part of result.content) {
+    if (typeof part.data === "string" && part.data.length > 0) {
+      try {
+        const bytes = Buffer.from(part.data, "base64");
+        if (bytes.length > 0) {
+          return {
+            ok: true,
+            contentType: part.mimeType ?? EXPORT_FORMAT_MIME_TYPES[format] ?? "application/octet-stream",
+            body: bytes,
+            ...(filename !== undefined ? { filename } : {}),
+            ...(structured !== undefined ? { metadata: structured } : {}),
+          };
+        }
+      } catch {}
+    }
+  }
+  for (const part of result.content) {
+    if (typeof part.text === "string" && part.text.trim().length > 0) {
+      return {
+        ok: true,
+        contentType: part.mimeType ?? EXPORT_FORMAT_MIME_TYPES[format] ?? "application/octet-stream",
+        body: part.text,
+        ...(filename !== undefined ? { filename } : {}),
+        ...(structured !== undefined ? { metadata: structured } : {}),
+      };
+    }
+  }
+  if (structured !== undefined) {
+    return {
+      ok: true,
+      contentType: "application/json; charset=utf-8",
+      body: JSON.stringify(structured),
+      ...(filename !== undefined ? { filename } : {}),
+      metadata: structured,
+    };
+  }
+  return null;
+}
+
+async function readSnapshotViaArtifactsService(
+  artifacts: ArtifactsService,
+  artifactId: string,
+  format: "html" | "json",
+): Promise<{ readonly contentType: string; readonly body: string } | null> {
+  try {
+    const payload = await Effect.runPromise(
+      artifacts.getArtifactSnapshot(artifactId).pipe(
+        Effect.orElseSucceed(() => null),
+      ),
+    );
+    if (payload === null) return null;
+    if (format === "json") {
+      return {
+        contentType: "application/json; charset=utf-8",
+        body: JSON.stringify(payload.data),
+      };
+    }
+    return { contentType: "text/html; charset=utf-8", body: payload.html };
+  } catch {
+    return null;
+  }
+}
+
+async function exportViaArtifactsService(
+  artifacts: ArtifactsService,
+  artifactId: string,
+  format: string,
+): Promise<{
+  readonly ok: boolean;
+  readonly contentType: string;
+  readonly body: Buffer | string;
+  readonly filename?: string;
+  readonly metadata?: Record<string, unknown>;
+} | null> {
+  try {
+    const result = await Effect.runPromise(
+      artifacts.exportArtifact(artifactId, format).pipe(
+        Effect.orElseSucceed(() => null),
+      ),
+    );
+    if (result === null) return null;
+    return artifactExportResultToHostResult(result, format);
+  } catch {
+    return null;
+  }
+}
+
 export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
   const store = new TeamStore(options.stateDir);
   const filesDir = join(options.stateDir, "team-files");
@@ -536,6 +738,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
           projects: options.projects,
           serverSettings: options.serverSettings,
           providerRegistry: options.providerRegistry,
+          artifacts: options.artifacts,
         })
       : undefined);
 
@@ -548,6 +751,14 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     onEvent: (event) => {
       emitLocal(event);
     },
+    onReadArtifactSnapshot: options.artifacts
+      ? async ({ artifactId, format }) =>
+          readSnapshotViaArtifactsService(options.artifacts as ArtifactsService, artifactId, format)
+      : undefined,
+    onExportArtifact: options.artifacts
+      ? async ({ artifactId, format }) =>
+          exportViaArtifactsService(options.artifacts as ArtifactsService, artifactId, format)
+      : undefined,
   });
 
   const client = new TeamClient({
@@ -1298,6 +1509,149 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     });
   };
 
+  const readArtifactSnapshot = async (
+    artifactId: string,
+    artifactOptions?: { readonly channelId?: string | undefined; readonly format?: "html" | "json" | undefined },
+  ): Promise<{ readonly contentType: string; readonly body: string }> => {
+    const format = artifactOptions?.format === "json" ? "json" : "html";
+    const mode = resolveMode();
+    if (mode === "host") {
+      const found = store.findMessageArtifact(artifactId);
+      if (!found) {
+        throw new TeamServiceError({
+          status: 403,
+          message: "Artifact is not accessible in this team",
+          code: "ARTIFACT_CHANNEL_FORBIDDEN",
+        });
+      }
+      if (
+        artifactOptions?.channelId !== undefined &&
+        artifactOptions.channelId.trim().length > 0 &&
+        artifactOptions.channelId.trim() !== found.channelId
+      ) {
+        throw new TeamServiceError({
+          status: 403,
+          message: "Artifact does not belong to channel",
+          code: "ARTIFACT_CHANNEL_FORBIDDEN",
+        });
+      }
+      const artifacts = options.artifacts;
+      if (!artifacts) {
+        throw new TeamServiceError({
+          status: 503,
+          message: "Artifact service unavailable",
+          code: "ARTIFACTS_UNAVAILABLE",
+        });
+      }
+      const snapshot = await readSnapshotViaArtifactsService(artifacts, artifactId, format);
+      if (!snapshot) {
+        throw new TeamServiceError({
+          status: 404,
+          message: "Artifact snapshot not found",
+          code: "ARTIFACT_NOT_FOUND",
+        });
+      }
+      return snapshot;
+    }
+    if (mode === "member") {
+      const isCurrent = captureMemberSession();
+      try {
+        const snapshot = await client.readArtifactSnapshot(artifactId, {
+          format,
+          ...(artifactOptions?.channelId !== undefined && artifactOptions.channelId.trim().length > 0
+            ? { channelId: artifactOptions.channelId.trim() }
+            : {}),
+        });
+        if (isCurrent()) return snapshot;
+      } catch (error) {
+        if (isCurrent(error)) throw wrapServiceError(error, 404);
+      }
+      throw teamSessionChangedError();
+    }
+    throw new TeamServiceError({
+      status: 404,
+      message: "Artifact snapshot not found",
+      code: "ARTIFACT_NOT_FOUND",
+    });
+  };
+
+  const exportArtifactForTeam = async (
+    artifactId: string,
+    format: string,
+    artifactOptions?: { readonly channelId?: string | undefined },
+  ): Promise<{ readonly contentType: string; readonly bytes: Buffer; readonly filename: string | null }> => {
+    const trimmedFormat = format.trim().toLowerCase();
+    const mode = resolveMode();
+    if (mode === "host") {
+      const found = store.findMessageArtifact(artifactId);
+      if (!found) {
+        throw new TeamServiceError({
+          status: 403,
+          message: "Artifact is not accessible in this team",
+          code: "ARTIFACT_CHANNEL_FORBIDDEN",
+        });
+      }
+      if (
+        artifactOptions?.channelId !== undefined &&
+        artifactOptions.channelId.trim().length > 0 &&
+        artifactOptions.channelId.trim() !== found.channelId
+      ) {
+        throw new TeamServiceError({
+          status: 403,
+          message: "Artifact does not belong to channel",
+          code: "ARTIFACT_CHANNEL_FORBIDDEN",
+        });
+      }
+      if (!/^[a-z0-9]{1,12}$/u.test(trimmedFormat) || !found.artifact.exportFormats.includes(trimmedFormat)) {
+        throw new TeamServiceError({
+          status: 400,
+          message: "Unsupported export format",
+          code: "INVALID_FORMAT",
+        });
+      }
+      const artifacts = options.artifacts;
+      if (!artifacts) {
+        throw new TeamServiceError({
+          status: 503,
+          message: "Artifact service unavailable",
+          code: "ARTIFACTS_UNAVAILABLE",
+        });
+      }
+      const result = await exportViaArtifactsService(artifacts, artifactId, trimmedFormat);
+      if (!result || result.ok !== true) {
+        throw new TeamServiceError({
+          status: 404,
+          message: "Artifact export failed",
+          code: "EXPORT_FAILED",
+        });
+      }
+      return {
+        contentType: result.contentType,
+        bytes: typeof result.body === "string" ? Buffer.from(result.body, "utf8") : result.body,
+        filename: result.filename ?? null,
+      };
+    }
+    if (mode === "member") {
+      const isCurrent = captureMemberSession();
+      try {
+        const exported = await client.exportArtifact(artifactId, trimmedFormat, {
+          ...(artifactOptions?.channelId !== undefined && artifactOptions.channelId.trim().length > 0
+            ? { channelId: artifactOptions.channelId.trim() }
+            : {}),
+        });
+        if (isCurrent()) return exported;
+      } catch (error) {
+        if (isCurrent(error)) throw wrapServiceError(error, 404);
+      }
+      throw teamSessionChangedError();
+    }
+    throw new TeamServiceError({
+      status: 404,
+      message: "Artifact export failed",
+      code: "EXPORT_FAILED",
+    });
+  };
+
   const setDraft = (input: SetTeamDraftInput): TeamDraft => {
     const channelId = input.channelId.trim();
     const mode = resolveMode();
@@ -1400,6 +1754,8 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     submitMessage,
     searchMessages,
     readFile,
+    readArtifactSnapshot,
+    exportArtifact: exportArtifactForTeam,
     setDraft,
     clearDraft,
     getDraft,
@@ -1419,6 +1775,7 @@ export const layer = Layer.effect(
     const projectServiceOpt = yield* Effect.serviceOption(ProjectService);
     const settingsOpt = yield* Effect.serviceOption(ServerSettingsService);
     const providerRegistryOpt = yield* Effect.serviceOption(ProviderRegistry);
+    const artifactsOpt = yield* Effect.serviceOption(XtworkArtifacts);
 
     const stateDir = Option.isSome(configOpt) ? configOpt.value.stateDir : process.cwd();
 
@@ -1431,6 +1788,7 @@ export const layer = Layer.effect(
           projectService: Option.getOrUndefined(projectServiceOpt),
           serverSettings: Option.getOrUndefined(settingsOpt),
           providerRegistry: Option.getOrUndefined(providerRegistryOpt),
+          artifacts: Option.getOrUndefined(artifactsOpt),
         }),
       ),
       (instance) => Effect.promise(() => instance.close()),

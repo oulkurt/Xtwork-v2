@@ -234,7 +234,7 @@ it.layer(NodeServices.layer)("artifactsMcp", (it) => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect("artifact__report_writes forwards paths to the daemon as agent.wrote", () =>
+  it.effect("artifact__report_writes filters to registered artifact roots before forwarding agent.wrote", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-writes-" });
@@ -242,8 +242,31 @@ it.layer(NodeServices.layer)("artifactsMcp", (it) => {
       const server = yield* buildInProcessServer(service);
 
       yield* service.attachSession({ threadId: "thread-writes-1", workspace: "/tmp/ws-writes" });
-      const wroteWait = fake.waitFor("agent.wrote");
-      const result = yield* server
+      yield* service.recordArtifact({
+        artifactId: "art_rooted_writes",
+        artifactUrl: "open-artifacts://artifact/art_rooted_writes",
+        artifactType: "docs",
+        title: "已注册作品",
+        rootPath: "/tmp/ws-writes/art",
+        workspaceRoot: "/tmp/ws-writes",
+        projectId: null,
+        threadId: "thread-writes-1",
+        runId: null,
+        messageId: null,
+        teamChannelId: null,
+        teamMessageId: null,
+        leaderTaskId: null,
+        discussionGroupId: null,
+        sourceMode: "native_tool",
+        validationStatus: "pending",
+        validationSummary: null,
+        viewUrl: null,
+        thumbnailUrl: null,
+        createdAt: 1,
+        updatedAt: 1,
+      });
+
+      const insideResult = yield* server
         .callTool({
           name: "artifact__report_writes",
           arguments: { paths: ["/tmp/ws-writes/art/doc/doc.json"] },
@@ -252,8 +275,57 @@ it.layer(NodeServices.layer)("artifactsMcp", (it) => {
           Effect.provideService(McpSchema.McpServerClient, client),
           Effect.provideService(McpInvocationContext.McpInvocationContext, makeInvocation("thread-writes-1")),
         );
-      expect(result.isError).toBe(false);
-      yield* Effect.promise(() => wroteWait);
+      expect(insideResult.isError).toBe(false);
+      const insidePayload = insideResult.structuredContent as {
+        ok: boolean;
+        paths: string[];
+        skipped: number;
+      };
+      expect(insidePayload.paths).toEqual(["/tmp/ws-writes/art/doc/doc.json"]);
+      expect(insidePayload.skipped).toBe(0);
+
+      const mixedWait = fake.waitFor("agent.wrote");
+      const mixedResult = yield* server
+        .callTool({
+          name: "artifact__report_writes",
+          arguments: {
+            paths: ["/tmp/ws-writes/art/doc/doc.json", "/tmp/ws-writes/stray/file.txt"],
+          },
+        })
+        .pipe(
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, makeInvocation("thread-writes-1")),
+        );
+      expect(mixedResult.isError).toBe(false);
+      const mixedPayload = mixedResult.structuredContent as {
+        ok: boolean;
+        paths: string[];
+        skipped: number;
+      };
+      expect(mixedPayload.paths).toEqual(["/tmp/ws-writes/art/doc/doc.json"]);
+      expect(mixedPayload.skipped).toBe(1);
+      yield* Effect.promise(() => mixedWait);
+
+      const strayOnlyResult = yield* server
+        .callTool({
+          name: "artifact__report_writes",
+          arguments: { paths: ["/tmp/ws-writes/stray/file.txt"] },
+        })
+        .pipe(
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, makeInvocation("thread-writes-1")),
+        );
+      expect(strayOnlyResult.isError).toBe(false);
+      const strayPayload = strayOnlyResult.structuredContent as {
+        ok: boolean;
+        paths: string[];
+        skipped: number;
+      };
+      expect(strayPayload.paths).toEqual([]);
+      expect(strayPayload.skipped).toBe(1);
+
+      const wroteCalls = fake.calls.filter((call) => call.method === "agent.wrote");
+      expect(wroteCalls).toHaveLength(2);
 
       const emptyResult = yield* server
         .callTool({ name: "artifact__report_writes", arguments: { paths: [] } })

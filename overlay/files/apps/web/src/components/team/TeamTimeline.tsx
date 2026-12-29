@@ -1,4 +1,9 @@
-import type { TeamChannel, TeamMessage, TeamMessagesResponse } from "@t3tools/shared/xtworkTeam";
+import type {
+  TeamArtifactSummary,
+  TeamChannel,
+  TeamMessage,
+  TeamMessagesResponse,
+} from "@t3tools/shared/xtworkTeam";
 import { ChevronDownIcon, SquareIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../ui/button";
@@ -54,6 +59,8 @@ export function TeamTimeline({
   onJumped,
   refresh,
   onRead,
+  teamMode,
+  onOpenArtifactSnapshot,
 }: {
   teamKey: string;
   unread: number;
@@ -73,6 +80,8 @@ export function TeamTimeline({
   onJumped: () => void;
   refresh: number;
   onRead: () => void;
+  teamMode?: "host" | "member" | undefined;
+  onOpenArtifactSnapshot?: ((artifact: TeamArtifactSummary) => void) | undefined;
 }) {
   const messageListRef = useRef<HTMLDivElement>(null);
   const [initial] = useState(() => loadTeamScroll(teamKey, channel.id));
@@ -288,6 +297,9 @@ export function TeamTimeline({
               aliases={aliases}
               readOnly={readOnly}
               onReply={onReply}
+              teamMode={teamMode}
+              channelLinkedThreadId={channel.linkedThreadId}
+              onOpenArtifactSnapshot={onOpenArtifactSnapshot}
             />
           ))}
           <OptimisticRows outbox={outbox} readOnly={readOnly} name={name} />

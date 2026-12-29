@@ -24,6 +24,7 @@ interface ArtifactsStoreState {
   readonly unsavedByArtifactId: Record<string, boolean>;
   readonly openRequestsByThread: Record<string, readonly ArtifactOpenRequest[]>;
   readonly hydrateThreadArtifacts: (threadId: string, list: ReadonlyArray<ArtifactRecord>) => void;
+  readonly upsertArtifact: (artifact: ArtifactRecord) => void;
   readonly applyEvent: (event: ArtifactEvent) => void;
   readonly setPlace: (artifactId: string, hash: string) => void;
   readonly setUnsaved: (artifactId: string, unsaved: boolean) => void;
@@ -91,6 +92,12 @@ export const useArtifactsStore = create<ArtifactsStoreState>()((set, get) => ({
         artifactsById,
         artifactIdsByThread: { ...state.artifactIdsByThread, [threadId]: [...mergedIds] },
       };
+    }),
+
+  upsertArtifact: (artifact) =>
+    set((state) => {
+      const next = upsertArtifact(state, artifact, false);
+      return next ?? {};
     }),
 
   applyEvent: (event) =>

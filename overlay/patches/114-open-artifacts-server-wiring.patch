@@ -92,8 +92,8 @@ index 117ce12..b978b6a 100644
    Layer.provide(ServerHttp.layerHttpCompression),
  ).pipe(
    Layer.provide(XtworkFeedbackService.layer),
-+  Layer.provide(layerXtworkArtifacts),
    Layer.provide(XtworkTeamService.layer),
++  Layer.provide(layerXtworkArtifacts),
    Layer.provide(XtworkMcpRoutes.layer),
    Layer.provide(XtworkSkillsRoutes.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
 diff --git a/packages/shared/package.json b/packages/shared/package.json

@@ -234,6 +234,70 @@ export const serveTeam = Effect.fnUntraced(function* (service: TeamService) {
       );
     }
 
+    const artifactSnapshotMatch = /^artifacts\/([^/]+)\/snapshot$/u.exec(action);
+    if (artifactSnapshotMatch) {
+      const artifactId = decodeURIComponent(artifactSnapshotMatch[1] ?? "");
+      const rawFormat = (url.searchParams.get("format") ?? "html").trim().toLowerCase();
+      if (rawFormat !== "html" && rawFormat !== "json") {
+        return errorResponse("无效的快照格式。", 400, "INVALID_FORMAT");
+      }
+      const channelId = url.searchParams.get("channelId")?.trim() || undefined;
+      return yield* runPromiseRoute(
+        () =>
+          service.readArtifactSnapshot(artifactId, {
+            format: rawFormat,
+            ...(channelId !== undefined ? { channelId } : {}),
+          }),
+        (snapshot) => {
+          const body = new TextEncoder().encode(snapshot.body);
+          const isHtml = snapshot.contentType.toLowerCase().includes("text/html");
+          return HttpServerResponse.uint8Array(body, {
+            status: 200,
+            headers: {
+              "content-type": snapshot.contentType,
+              "cache-control": "private, no-store",
+              "x-content-type-options": "nosniff",
+              "content-security-policy": isHtml
+                ? "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; sandbox"
+                : "default-src 'none'; sandbox",
+            },
+          });
+        },
+      );
+    }
+
+    const artifactExportGetMatch = /^artifacts\/([^/]+)\/export$/u.exec(action);
+    if (artifactExportGetMatch) {
+      const artifactId = decodeURIComponent(artifactExportGetMatch[1] ?? "");
+      const format = (url.searchParams.get("format") ?? "").trim().toLowerCase();
+      if (!/^[a-z0-9]{1,12}$/u.test(format)) {
+        return errorResponse("无效的导出格式。", 400, "INVALID_FORMAT");
+      }
+      const channelId = url.searchParams.get("channelId")?.trim() || undefined;
+      return yield* runPromiseRoute(
+        () =>
+          service.exportArtifact(artifactId, format, {
+            ...(channelId !== undefined ? { channelId } : {}),
+          }),
+        (exported) => {
+          const headers: Record<string, string> = {
+            "content-type": exported.contentType,
+            "cache-control": "private, no-store",
+            "x-content-type-options": "nosniff",
+            "content-security-policy": "default-src 'none'; sandbox",
+          };
+          if (exported.filename !== null) {
+            const safeName = exported.filename.replaceAll(/[^a-zA-Z0-9._-]/gu, "_").slice(0, 128) || `artifact.${format}`;
+            headers["content-disposition"] = `attachment; filename="${safeName}"`;
+          }
+          return HttpServerResponse.uint8Array(new Uint8Array(exported.bytes), {
+            status: 200,
+            headers,
+          });
+        },
+      );
+    }
+
     const fileMatch = /^files\/([^/]+)$/u.exec(action);
     if (fileMatch) {
       const fileName = decodeURIComponent(fileMatch[1] ?? "");
@@ -477,6 +541,38 @@ export const serveTeam = Effect.fnUntraced(function* (service: TeamService) {
       return yield* runPromiseRoute(
         () => service.submitMessage(channelId, parseSubmitBody(body)),
         (result) => jsonResponse(result),
+      );
+    }
+
+    const artifactExportPostMatch = /^artifacts\/([^/]+)\/export$/u.exec(action);
+    if (artifactExportPostMatch && method === "POST") {
+      const artifactId = decodeURIComponent(artifactExportPostMatch[1] ?? "");
+      const format = (asNonEmptyString(body.format) ?? url.searchParams.get("format")?.trim() ?? "").toLowerCase();
+      if (!/^[a-z0-9]{1,12}$/u.test(format)) {
+        return errorResponse("无效的导出格式。", 400, "INVALID_FORMAT");
+      }
+      const channelId = asNonEmptyString(body.channelId) ?? url.searchParams.get("channelId")?.trim() ?? undefined;
+      return yield* runPromiseRoute(
+        () =>
+          service.exportArtifact(artifactId, format, {
+            ...(channelId !== undefined ? { channelId } : {}),
+          }),
+        (exported) => {
+          const headers: Record<string, string> = {
+            "content-type": exported.contentType,
+            "cache-control": "private, no-store",
+            "x-content-type-options": "nosniff",
+            "content-security-policy": "default-src 'none'; sandbox",
+          };
+          if (exported.filename !== null) {
+            const safeName = exported.filename.replaceAll(/[^a-zA-Z0-9._-]/gu, "_").slice(0, 128) || `artifact.${format}`;
+            headers["content-disposition"] = `attachment; filename="${safeName}"`;
+          }
+          return HttpServerResponse.uint8Array(new Uint8Array(exported.bytes), {
+            status: 200,
+            headers,
+          });
+        },
       );
     }
 

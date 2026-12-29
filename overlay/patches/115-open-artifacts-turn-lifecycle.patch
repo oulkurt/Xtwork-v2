@@ -38,7 +38,7 @@ index c00c68b..f5a67c9 100644
 +  const readInstruction = taskIds.length === 1
      ? `Delegated task ${taskList} reached a terminal state. Use task_status with taskId ${taskList} to read the result.`
      : `Delegated tasks ${taskList} reached terminal states. Use task_status with each taskId to read the results.`;
-+  return `${readInstruction} When summarizing multi-task deliverables or discussion outcomes, consolidate them into Open Artifacts works (docs for reports and summaries, data for dashboards) with the Artifact tool instead of scattering plain files or long plain text.`;
++  return `${readInstruction} When summarizing delegated task deliverables or discussion outcomes, consolidate them into a single unified Open Artifacts work with the Artifact tool: use docs for reports, summaries and comparisons, data for dashboards, and whiteboard for visual collaboration. Never scatter plain files or long plain-text deliverables.`;
  }
 
  function currentDelegatedCompletionDelivery(
@@ -46,6 +46,14 @@ diff --git a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts b/apps
 index 06eed8e..bea5df7 100644
 --- a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
 +++ b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
+@@ -7,6 +7,7 @@
+ import {
+   isProtectedXtworkThread,
+   recordXtworkNativeThreadPolicy,
++  resolveXtworkNavigatorCallerRole,
+   resolveXtworkNavigatorTurnContext,
+   resolveXtworkProviderPolicy,
+   verifyXtworkWorkThreadTurnStart,
 @@ -57,6 +57,7 @@ import * as Predicate from "effect/Predicate";
  import * as Schema from "effect/Schema";
 
@@ -62,7 +70,7 @@ index 06eed8e..bea5df7 100644
      const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
      const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
 
-@@ -1216,6 +1218,37 @@ export const layer: Layer.Layer<
+@@ -1216,6 +1218,43 @@ export const layer: Layer.Layer<
            }),
          );
        });
@@ -74,12 +82,18 @@ index 06eed8e..bea5df7 100644
 +              .isScratchProject(projection.thread.projectId)
 +              .pipe(Effect.orElseSucceed(() => false))
 +          : false;
++        const isReadOnlyWorkThread =
++          resolveXtworkNavigatorCallerRole({ thread: { threadId: projection.thread.id } }) ===
++          "read_only_work_thread";
 +        yield* openArtifacts
 +          .attachSession({
 +            threadId: projection.thread.id,
 +            workspace: activeCwd,
 +            title: projection.thread.title,
-+            readOnly: xtworkPolicy.protected || isProtectedXtworkThread(projection.thread.id),
++            readOnly:
++              xtworkPolicy.protected ||
++              isProtectedXtworkThread(projection.thread.id) ||
++              isReadOnlyWorkThread,
 +            projectId: projection.thread.projectId,
 +          })
 +          .pipe(
@@ -137,7 +151,7 @@ index 2cbe0ad..c3d6eaf 100644
    const refreshes = yield* FiberSet.make<void>();
 
    const finalize: RunFinalizationService["Service"]["finalize"] = Effect.fn(
-@@ -91,6 +94,61 @@ const make = Effect.gen(function* () {
+@@ -91,6 +94,69 @@ const make = Effect.gen(function* () {
          FiberSet.run(refreshes),
        );
      }
@@ -168,11 +182,19 @@ index 2cbe0ad..c3d6eaf 100644
 +          );
 +        })();
 +        const finalText = typeof finalMessage?.text === "string" ? finalMessage.text : "";
++        const turnRunRecords = yield* projections
++          .getThreadRecords(input.threadId, ["runs"])
++          .pipe(Effect.orElseSucceed(() => null));
++        const turnRun = turnRunRecords?.runs.find((run) => run.id === input.runId);
++        const turnStartedAtMs =
++          turnRun?.startedAt?.epochMilliseconds ?? turnRun?.requestedAt.epochMilliseconds;
 +        yield* finalizeTurnWithEnforcer(openArtifacts, {
 +          threadId: input.threadId,
 +          runId: input.runId,
 +          workspace: cwd,
 +          text: finalText,
++          scanStrayFiles: true,
++          ...(turnStartedAtMs !== undefined ? { turnStartedAtMs } : {}),
 +          ...(threadShell !== null ? { projectId: threadShell.projectId } : {}),
 +          ...(finalMessage !== undefined ? { messageId: finalMessage.id } : {}),
 +        }).pipe(

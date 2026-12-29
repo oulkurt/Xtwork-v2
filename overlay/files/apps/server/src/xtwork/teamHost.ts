@@ -16,6 +16,7 @@ import {
   TEAM_MAX_QUOTE_LENGTH,
   TEAM_ORGANIZER_ID,
   TEAM_PROTOCOL_VERSION,
+  type TeamArtifactSummary,
   type TeamAttachment,
   type TeamAuthor,
   type TeamChannel,
@@ -58,6 +59,20 @@ export interface TeamHostAiTurnInput {
 export interface TeamHostAiTurnOutput {
   readonly text: string;
   readonly messageId?: string | undefined;
+  readonly artifacts?: ReadonlyArray<TeamArtifactSummary> | undefined;
+}
+
+export interface TeamHostArtifactSnapshotResult {
+  readonly contentType: string;
+  readonly body: string;
+}
+
+export interface TeamHostArtifactExportResult {
+  readonly ok: boolean;
+  readonly contentType: string;
+  readonly body: Buffer | string;
+  readonly filename?: string;
+  readonly metadata?: Record<string, unknown>;
 }
 
 export interface TeamHostOptions {
@@ -68,6 +83,19 @@ export interface TeamHostOptions {
   readonly heartbeatIntervalMs?: number | undefined;
   readonly onAskAi?: ((input: TeamHostAiTurnInput) => Promise<TeamHostAiTurnOutput | string | void>) | undefined;
   readonly onEvent?: ((event: TeamWireEvent) => void) | undefined;
+  readonly onReadArtifactSnapshot?: ((input: {
+    readonly artifactId: string;
+    readonly channelId: string;
+    readonly member: TeamMember;
+    readonly format: "html" | "json";
+  }) => Promise<TeamHostArtifactSnapshotResult | null>) | undefined;
+  readonly onExportArtifact?: ((input: {
+    readonly artifactId: string;
+    readonly channelId: string;
+    readonly member: TeamMember;
+    readonly format: string;
+  }) => Promise<TeamHostArtifactExportResult | null>) | undefined;
+  readonly isMemberAllowedInChannel?: ((member: TeamMember, channelId: string) => boolean) | undefined;
 }
 
 export class TeamHostHttpError {
@@ -308,6 +336,23 @@ export class TeamHost {
     | ((input: TeamHostAiTurnInput) => Promise<TeamHostAiTurnOutput | string | void>)
     | undefined;
   private readonly onEvent: ((event: TeamWireEvent) => void) | undefined;
+  private readonly onReadArtifactSnapshot:
+    | ((input: {
+        readonly artifactId: string;
+        readonly channelId: string;
+        readonly member: TeamMember;
+        readonly format: "html" | "json";
+      }) => Promise<TeamHostArtifactSnapshotResult | null>)
+    | undefined;
+  private readonly onExportArtifact:
+    | ((input: {
+        readonly artifactId: string;
+        readonly channelId: string;
+        readonly member: TeamMember;
+        readonly format: string;
+      }) => Promise<TeamHostArtifactExportResult | null>)
+    | undefined;
+  private readonly isMemberAllowedInChannel: ((member: TeamMember, channelId: string) => boolean) | undefined;
 
   private server: Server | null = null;
   private starting: Promise<{ readonly port: number; readonly lanUrls: ReadonlyArray<string> }> | null = null;
@@ -327,6 +372,9 @@ export class TeamHost {
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? TEAM_HEARTBEAT_INTERVAL_MS;
     this.onAskAi = options.onAskAi;
     this.onEvent = options.onEvent;
+    this.onReadArtifactSnapshot = options.onReadArtifactSnapshot;
+    this.onExportArtifact = options.onExportArtifact;
+    this.isMemberAllowedInChannel = options.isMemberAllowedInChannel;
   }
 
   isRunning(): boolean {
@@ -680,6 +728,26 @@ export class TeamHost {
     });
   }
 
+  private authenticateArtifactRequest(
+    req: IncomingMessage,
+  ):
+    | { readonly ok: true; readonly member: TeamMember }
+    | { readonly ok: false; readonly status: number; readonly error: string; readonly code: string } {
+    const token = extractBearerToken(req);
+    if (!token) {
+      return { ok: false, status: 401, error: "Unauthorized", code: "MISSING_TOKEN" };
+    }
+    const onlineSet = new Set(this.getConnectedMemberIds());
+    const result = this.store.inspectMemberTokenStatus(token, onlineSet);
+    if (result.status === "revoked") {
+      return { ok: false, status: 403, error: "Member access revoked", code: "MEMBER_REVOKED" };
+    }
+    if (result.status === "unknown") {
+      return { ok: false, status: 403, error: "Not a team member", code: "NOT_A_MEMBER" };
+    }
+    return { ok: true, member: result.member };
+  }
+
   private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (this.stopping) {
       sendJson(res, 503, { error: "Host shutting down" });
@@ -757,6 +825,123 @@ export class TeamHost {
 
       if (!pathname.startsWith("/api/team/")) {
         sendJson(res, 404, { error: "Not found" });
+        return;
+      }
+
+      const artifactMatch = /^\/api\/team\/artifacts\/([^/]+)\/(snapshot|export)$/u.exec(pathname);
+      if (artifactMatch) {
+        const artifactId = decodeURIComponent(artifactMatch[1] ?? "");
+        const operation = artifactMatch[2];
+        const artifactAuth = this.authenticateArtifactRequest(req);
+        if (!artifactAuth.ok) {
+          sendJson(res, artifactAuth.status, { error: artifactAuth.error, code: artifactAuth.code });
+          return;
+        }
+        const artifactMember = artifactAuth.member;
+        const found = this.store.findMessageArtifact(artifactId);
+        if (!found) {
+          sendJson(res, 403, { error: "Artifact is not accessible in this team", code: "ARTIFACT_CHANNEL_FORBIDDEN" });
+          return;
+        }
+        let exportBodyPayload: Record<string, unknown> = {};
+        if (operation === "export" && method === "POST") {
+          exportBodyPayload = await readJsonBody(req, MAX_JSON_BODY_BYTES);
+        }
+        const requestedChannelId =
+          url.searchParams.get("channelId")?.trim() ||
+          (typeof exportBodyPayload.channelId === "string" ? exportBodyPayload.channelId.trim() : "");
+        if (requestedChannelId && requestedChannelId !== found.channelId) {
+          sendJson(res, 403, { error: "Artifact does not belong to channel", code: "ARTIFACT_CHANNEL_FORBIDDEN" });
+          return;
+        }
+        if (this.isMemberAllowedInChannel && !this.isMemberAllowedInChannel(artifactMember, found.channelId)) {
+          sendJson(res, 403, { error: "Channel membership required", code: "CHANNEL_FORBIDDEN" });
+          return;
+        }
+        this.store.touchMemberSeen(artifactMember.id);
+        if (operation === "snapshot") {
+          if (method !== "GET") {
+            sendJson(res, 405, { error: "Method not allowed" });
+            return;
+          }
+          const formatParam = (url.searchParams.get("format") ?? "html").trim().toLowerCase();
+          if (formatParam !== "html" && formatParam !== "json") {
+            sendJson(res, 400, { error: "Snapshot format must be html or json", code: "INVALID_FORMAT" });
+            return;
+          }
+          const onReadArtifactSnapshot = this.onReadArtifactSnapshot;
+          if (!onReadArtifactSnapshot) {
+            sendJson(res, 503, { error: "Artifact service unavailable", code: "ARTIFACTS_UNAVAILABLE" });
+            return;
+          }
+          const snapshot = await onReadArtifactSnapshot({
+            artifactId,
+            channelId: found.channelId,
+            member: artifactMember,
+            format: formatParam,
+          });
+          if (!snapshot) {
+            sendJson(res, 404, { error: "Artifact snapshot not found", code: "ARTIFACT_NOT_FOUND" });
+            return;
+          }
+          const contentType = snapshot.contentType || (formatParam === "json" ? "application/json; charset=utf-8" : "text/html; charset=utf-8");
+          const csp = formatParam === "html"
+            ? "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; sandbox"
+            : "default-src 'none'; sandbox";
+          const body = snapshot.body;
+          res.writeHead(200, {
+            "Content-Type": contentType,
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": csp,
+            "Content-Length": String(Buffer.byteLength(body, "utf8")),
+          });
+          res.end(body);
+          return;
+        }
+        if (method !== "POST" && method !== "GET") {
+          sendJson(res, 405, { error: "Method not allowed" });
+          return;
+        }
+        const rawFormat =
+          (typeof exportBodyPayload.format === "string" ? exportBodyPayload.format : "") ||
+          url.searchParams.get("format") ||
+          "";
+        const format = rawFormat.trim().toLowerCase();
+        if (!/^[a-z0-9]{1,12}$/u.test(format) || !found.artifact.exportFormats.includes(format)) {
+          sendJson(res, 400, { error: "Unsupported export format", code: "INVALID_FORMAT" });
+          return;
+        }
+        const onExportArtifact = this.onExportArtifact;
+        if (!onExportArtifact) {
+          sendJson(res, 503, { error: "Artifact service unavailable", code: "ARTIFACTS_UNAVAILABLE" });
+          return;
+        }
+        const exportResult = await onExportArtifact({
+          artifactId,
+          channelId: found.channelId,
+          member: artifactMember,
+          format,
+        });
+        if (!exportResult || exportResult.ok !== true) {
+          sendJson(res, 404, { error: "Artifact export failed", code: "EXPORT_FAILED" });
+          return;
+        }
+        const exportBody = exportResult.body;
+        const exportBuffer = typeof exportBody === "string" ? Buffer.from(exportBody, "utf8") : exportBody;
+        const headers: Record<string, string> = {
+          "Content-Type": exportResult.contentType || "application/octet-stream",
+          "Cache-Control": "private, no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "default-src 'none'; sandbox",
+          "Content-Length": String(exportBuffer.length),
+        };
+        if (exportResult.filename) {
+          const safeName = exportResult.filename.replaceAll(/[^a-zA-Z0-9._-]/gu, "_").slice(0, 128) || `artifact.${format}`;
+          headers["Content-Disposition"] = `attachment; filename="${safeName}"`;
+        }
+        res.writeHead(200, headers);
+        res.end(exportBuffer);
         return;
       }
 
@@ -1082,11 +1267,15 @@ export class TeamHost {
       };
       try {
         let text: string;
+        let artifacts: ReadonlyArray<TeamArtifactSummary> | undefined;
         try {
           const result = await onAskAi({ channel, triggerMessage, signal, emitDelta });
           if (signal.aborted) return;
           text = (typeof result === "string" ? result : result?.text ?? "").trim();
           if (typeof result === "object" && result?.messageId) assistantId = result.messageId;
+          if (typeof result === "object" && Array.isArray(result?.artifacts) && result.artifacts.length > 0) {
+            artifacts = result.artifacts;
+          }
         } catch (error) {
           if (signal.aborted) return;
           this.store.recordAudit("assistant", "ai_turn_error", {
@@ -1104,6 +1293,7 @@ export class TeamHost {
           role: "assistant",
           author: { memberId: "assistant", name: "小瞳", avatar: null },
           text,
+          ...(artifacts ? { artifacts } : {}),
           replyToId: triggerMessage.id,
         });
         this.broadcast({ type: "team_message_added", data: message, timestamp: new Date().toISOString() });

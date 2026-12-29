@@ -7,6 +7,7 @@ import {
   type ModelSelection,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
+import { isOpenArtifactType, isValidArtifactUrl } from "@t3tools/shared/xtworkArtifacts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -244,7 +245,7 @@ export function sanitizeDeliverablesInput(raw: unknown): readonly Deliverable[] 
     }
     const keys = Object.keys(item);
     for (const key of keys) {
-      if (key !== "path" && key !== "title") {
+      if (key !== "path" && key !== "title" && key !== "artifactUrl" && key !== "artifactType") {
         throw new Error(`交付物包含不支持的字段：${key}`);
       }
     }
@@ -253,7 +254,28 @@ export function sanitizeDeliverablesInput(raw: unknown): readonly Deliverable[] 
     if (!title || title.length > MAX_DELIVERABLE_TITLE_CHARS) {
       throw new Error("每项交付物必须提供非空标题。");
     }
-    out.push({ path, title });
+    let artifactUrl: string | undefined;
+    if (item.artifactUrl !== undefined) {
+      if (typeof item.artifactUrl !== "string" || !isValidArtifactUrl(item.artifactUrl)) {
+        throw new Error(
+          "交付物 artifactUrl 必须为合法的 open-artifacts://artifact/<id> 链接，不接受其他协议或路径。",
+        );
+      }
+      artifactUrl = item.artifactUrl;
+    }
+    let artifactType: Deliverable["artifactType"];
+    if (item.artifactType !== undefined) {
+      if (!isOpenArtifactType(item.artifactType)) {
+        throw new Error(`交付物 artifactType 不受支持：${String(item.artifactType)}`);
+      }
+      artifactType = item.artifactType;
+    }
+    out.push({
+      path,
+      title,
+      ...(artifactUrl !== undefined ? { artifactUrl } : {}),
+      ...(artifactType !== undefined ? { artifactType } : {}),
+    });
   }
   return out;
 }
@@ -264,10 +286,13 @@ export function buildWorkThreadPrompt(task: {
   readonly description: string;
   readonly workspaceMode: WorkspaceMode;
 }): string {
-  const modeLine =
-    task.workspaceMode === "read"
-      ? "Workspace mode: read-only (inspect files and report findings without modifying workspace files)."
-      : "Workspace mode: read-write.";
+  const isReadOnly = task.workspaceMode === "read";
+  const modeLine = isReadOnly
+    ? "Workspace mode: read-only (may: { create: false, modify: false, remove: false }). Inspect files and report findings without modifying workspace files. You may inspect existing Open Artifacts with read-only Artifact actions (list/read/history), but you must not create, modify or remove artifacts or workspace files."
+    : "Workspace mode: read-write. Reports, plans, tables, diagrams and every deliverable must be produced as Open Artifacts via the Artifact tool (docs for reports and summaries, data for dashboards and comparisons, whiteboard for architecture diagrams).";
+  const deliverableLine = isReadOnly
+    ? `- Use navigator__task_update with taskId="${task.id}" to record structured progress, concise resultSummary, relative deliverable paths, and outcomeKind ("completed" when done, or "needs_user" with a specific blockedReason if user input is needed). Report findings through resultSummary rather than creating files.`
+    : `- Use navigator__task_update with taskId="${task.id}" to record structured progress, concise resultSummary, deliverables, and outcomeKind ("completed" when done, or "needs_user" with a specific blockedReason if user input is needed). Every deliverable created with the Artifact tool must report its artifactUrl (open-artifacts://artifact/<id>) and artifactType inside the deliverables entries.`;
   return [
     `[Work thread · ${task.id}]`,
     `Title: ${task.title}`,
@@ -275,7 +300,7 @@ export function buildWorkThreadPrompt(task: {
     modeLine,
     "",
     "Reporting instructions:",
-    `- Use navigator__task_update with taskId="${task.id}" to record structured progress, concise resultSummary, relative deliverable paths, and outcomeKind ("completed" when done, or "needs_user" with a specific blockedReason if user input is needed).`,
+    deliverableLine,
     "- Do not spawn sub-threads or dispatch new work threads.",
   ].join("\n");
 }

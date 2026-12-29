@@ -38,7 +38,7 @@ Claude 和 OpenCode 的 `background_wait` 只标记需要等完的后台工作�
 1. **背景**：当前母任务与该子任务的定位。
 2. **范围**：具体读取的文件、目录或限制条件。
 3. **只读/写入边界**：明确声明仅调研审查还是可独立修改，不让多个子智能体同时写入同一文件。
-4. **交付结构**：期望输出格式与核验证据要求。
+4. **交付结构**：期望输出格式与核验证据要求。子任务的最终报告、调研结论、方案对比等交付物必须以 Open Artifacts 形式产出（用 Artifact 工具创建：报告与总结用 docs，数据看板与对比用 data，架构图用 whiteboard），并在结果摘要中附上 `open-artifacts://artifact/<id>` 链接与类型，不要只写大段纯文本或散落的工作区文件。
 
 ## 等待与汇总
 
@@ -46,3 +46,4 @@ Claude 和 OpenCode 的 `background_wait` 只标记需要等完的后台工作�
 - 等待超时不会取消任务。遇到待回答的问题或待审批的操作，说明阻塞原因，不要把等待结束当成任务完成。
 - 汇总前逐项确认所依赖的任务都已返回 `workState: "result_available"`，再核对 `status` 和 `summary`。如实说明哪些任务失败、被取消或中断，以及哪些结果仍然缺失。
 - 摘要不足时，用 `thread_read` 分页回看子会话。把 `childThreadId` 作为 `threadId` 传入，远程任务使用 `remoteChild` 中的 `environmentId` 和 `threadId`。主智能体亲自核实关键证据后再给出结论。
+- 多个子任务并行探索、多模型对比或对抗式审查结束后的汇总报告，必须由主智能体用 Artifact 工具产出为一份 Open Artifacts 成品：报告与总结用 docs，对比结论与数据看板用 data，架构图用 whiteboard。最终答复引用这份 artifact 的链接，而不是把各子任务原文拼接成纯文本长墙。

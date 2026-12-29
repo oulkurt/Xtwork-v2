@@ -1,6 +1,12 @@
+// @effect-diagnostics globalDateInEffect:off
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { OPEN_ARTIFACTS_BUILTIN_TYPES } from "@t3tools/shared/xtworkArtifacts";
+import {
+  MAX_ARTIFACT_REPAIR_TURNS,
+  OPEN_ARTIFACTS_BUILTIN_TYPES,
+  parseArtifactValidationReport,
+  type ArtifactRecord,
+} from "@t3tools/shared/xtworkArtifacts";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -9,9 +15,14 @@ import * as Schema from "effect/Schema";
 import { startFakeDaemon } from "../vendor/open-artifacts/testing.mjs";
 import {
   classifyTurnOutput,
+  enforceTeamTurnOutput,
+  ensureTaskDeliverablesRegistered,
   evaluateWritePolicy,
   finalizeTurnWithEnforcer,
   isInsideRegisteredArtifactRoot,
+  scanWorkspaceStrayDeliverables,
+  synthesizeComparisonArtifact,
+  triggerBoundedArtifactRepair,
 } from "./artifactsEnforcer.ts";
 import { makeService, type ArtifactsService } from "./artifactsService.ts";
 import { validateArtifactStorageRootPath } from "./artifactsStorage.ts";
@@ -566,6 +577,488 @@ it.layer(NodeServices.layer)("artifactsEnforcer daemon convergence properties", 
       expect(artifact).toBeDefined();
       expect(artifact?.sourceMode).toBe("auto_adopted");
       expect(/^open-artifacts:\/\/artifact\/[A-Za-z0-9_-]+$/u.test(artifact?.artifactUrl ?? "")).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("scanWorkspaceStrayDeliverables finds stray deliverables and skips sources, registered roots and deep paths", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-scan-" });
+      yield* fs.makeDirectory(`${dir}/outputs`, { recursive: true });
+      yield* fs.writeFileString(`${dir}/outputs/summary.md`, "# 总结\n正文");
+      yield* fs.writeFileString(`${dir}/stray.html`, "<html><body>x</body></html>");
+      yield* fs.writeFileString(`${dir}/stray.csv`, "a,b\n1,2");
+      yield* fs.writeFileString(`${dir}/code.ts`, "export const x = 1;");
+      yield* fs.writeFileString(`${dir}/README.md`, "# readme");
+      yield* fs.makeDirectory(`${dir}/node_modules/pkg`, { recursive: true });
+      yield* fs.writeFileString(`${dir}/node_modules/pkg/inner.html`, "<html/>");
+      yield* fs.makeDirectory(`${dir}/.xtwork/artifacts/reg`, { recursive: true });
+      yield* fs.writeFileString(`${dir}/.xtwork/artifacts/reg/inner.csv`, "x,y");
+      yield* fs.makeDirectory(`${dir}/deep/a/b/c`, { recursive: true });
+      yield* fs.writeFileString(`${dir}/deep/a/b/c/too-deep.html`, "<html/>");
+
+      const found = scanWorkspaceStrayDeliverables({
+        workspaceRoot: dir,
+        registeredArtifactRoots: [`${dir}/.xtwork/artifacts/reg`],
+      });
+      expect(found).toContain(`${dir}/outputs/summary.md`);
+      expect(found).toContain(`${dir}/stray.html`);
+      expect(found).toContain(`${dir}/stray.csv`);
+      expect(found).not.toContain(`${dir}/code.ts`);
+      expect(found).not.toContain(`${dir}/README.md`);
+      expect(found).not.toContain(`${dir}/node_modules/pkg/inner.html`);
+      expect(found).not.toContain(`${dir}/.xtwork/artifacts/reg/inner.csv`);
+      expect(found).not.toContain(`${dir}/deep/a/b/c/too-deep.html`);
+
+      const candidateFiltered = scanWorkspaceStrayDeliverables({
+        workspaceRoot: dir,
+        registeredArtifactRoots: [`${dir}/.xtwork/artifacts/reg`],
+        candidateFiles: [
+          `${dir}/outputs/summary.md`,
+          `${dir}/code.ts`,
+          `${dir}/.xtwork/artifacts/reg/inner.csv`,
+        ],
+      });
+      expect(candidateFiltered).toEqual([`${dir}/outputs/summary.md`]);
+
+      const sinceFiltered = scanWorkspaceStrayDeliverables({
+        workspaceRoot: dir,
+        registeredArtifactRoots: [],
+        sinceMs: Date.now() + 60_000,
+      });
+      expect(sinceFiltered).toEqual([]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("external-provider stray deliverables are auto-adopted after the turn while source files are ignored", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-ext-adopt-" });
+      const { service } = yield* bootHarness(dir);
+      yield* service.attachSession({ threadId: "thread-ext", workspace: dir });
+      yield* fs.makeDirectory(`${dir}/outputs`, { recursive: true });
+      yield* fs.writeFileString(`${dir}/outputs/analysis.md`, "# 外部分析报告\n\n结论正文。");
+      yield* fs.writeFileString(`${dir}/index.ts`, "export const a = 1;");
+
+      const result = yield* finalizeTurnWithEnforcer(service, {
+        threadId: "thread-ext",
+        workspace: dir,
+        runId: "run-ext-1",
+        text: "",
+        scanStrayFiles: true,
+      });
+      expect(result.autoWrapped).toBe(true);
+      expect(result.artifactsCreated).toHaveLength(1);
+      const artifact = result.artifactsCreated[0];
+      expect(artifact?.sourceMode).toBe("auto_adopted");
+      expect(artifact?.artifactType).toBe("docs");
+      expect(/^open-artifacts:\/\/artifact\/[A-Za-z0-9_-]+$/u.test(artifact?.artifactUrl ?? "")).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("stray adoption falls back to publish+import when the daemon cannot adopt a loose file", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-adopt-fallback-" });
+      const home = `${dir}/oa-home`;
+      let publishCounter = 0;
+      let importCalls = 0;
+      const fake = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          startFakeDaemon({
+            home,
+            host: fakeHostDeclaration,
+            onToolCall: (name, args) => {
+              if (name === "Artifact" && args.action === "adopt") {
+                return { isError: true, content: [{ type: "text", text: "not an artifact folder" }] };
+              }
+              if (name === "Artifact" && args.action === "publish") {
+                publishCounter += 1;
+                const id = `art_fb${publishCounter}`;
+                return {
+                  content: [{ type: "text", text: "published" }],
+                  structuredContent: { url: `open-artifacts://artifact/${id}`, id },
+                };
+              }
+              if (name === "Artifact" && args.action === "call" && args.name === "import") {
+                importCalls += 1;
+                return { content: [{ type: "text", text: "imported" }] };
+              }
+              return { content: [{ type: "text", text: "ok" }] };
+            },
+          }),
+        ),
+        (daemon) => Effect.promise(() => daemon.close()),
+      );
+      void fake;
+      const service = yield* Effect.acquireRelease(
+        makeService({ stateDir: dir, homeDir: home, serverOrigin: "http://127.0.0.1:3999" }),
+        (s) => s.dispose(),
+      );
+      yield* service.attachSession({ threadId: "thread-fb", workspace: dir });
+      yield* fs.writeFileString(`${dir}/dashboard.html`, "<html><body>dash</body></html>");
+
+      const result = yield* finalizeTurnWithEnforcer(service, {
+        threadId: "thread-fb",
+        workspace: dir,
+        runId: "run-fb-1",
+        text: "",
+        scanStrayFiles: true,
+      });
+      expect(result.autoWrapped).toBe(true);
+      expect(result.artifactsCreated).toHaveLength(1);
+      expect(result.artifactsCreated[0]?.sourceMode).toBe("auto_adopted");
+      expect(result.artifactsCreated[0]?.artifactType).toBe("page");
+      expect(importCalls).toBeGreaterThanOrEqual(1);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("post-turn check persists a structured validation report JSON with diagnostics", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-check-report-" });
+      const { service } = yield* bootHarness(dir, { checkBehavior: "fail" });
+      yield* service.attachSession({ threadId: "thread-report", workspace: dir });
+
+      const seedRecord: Parameters<ArtifactsService["recordArtifact"]>[0] = {
+        artifactId: "art_chk1",
+        artifactUrl: "open-artifacts://artifact/art_chk1",
+        artifactType: "slides",
+        title: "汇报",
+        rootPath: `${dir}/.xtwork/artifacts/x`,
+        workspaceRoot: dir,
+        projectId: null,
+        threadId: "thread-report",
+        runId: "run-report-1",
+        messageId: null,
+        teamChannelId: null,
+        teamMessageId: null,
+        leaderTaskId: null,
+        discussionGroupId: null,
+        sourceMode: "native_tool",
+        validationStatus: "pending",
+        validationSummary: null,
+        viewUrl: null,
+        thumbnailUrl: null,
+        createdAt: 1_000,
+        updatedAt: 1_000,
+      };
+      yield* service.recordArtifact(seedRecord);
+
+      yield* finalizeTurnWithEnforcer(service, {
+        threadId: "thread-report",
+        workspace: dir,
+        runId: "run-report-1",
+        text: "done",
+        repairAttempt: 1,
+      });
+      const recorded = yield* service.getArtifact("art_chk1");
+      expect(recorded?.validationStatus).toBe("failed");
+      const report = parseArtifactValidationReport(recorded?.validationSummary);
+      expect(report).not.toBeNull();
+      expect(report?.status).toBe("failed");
+      expect(report?.maxRepairTurns).toBe(MAX_ARTIFACT_REPAIR_TURNS);
+      expect(typeof report?.checkedAt).toBe("number");
+      expect(report?.summary).toContain("check failed");
+      expect(report?.diagnostics.length).toBeGreaterThanOrEqual(1);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("triggerBoundedArtifactRepair runs exactly one repair across repeated invocations", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-bounded-repair-" });
+      const { service } = yield* bootHarness(dir, { checkBehavior: "fail" });
+      yield* service.attachSession({ threadId: "thread-brepair", workspace: dir });
+
+      const seedRecord: Parameters<ArtifactsService["recordArtifact"]>[0] = {
+        artifactId: "art_brep1",
+        artifactUrl: "open-artifacts://artifact/art_brep1",
+        artifactType: "design",
+        title: "设计稿",
+        rootPath: `${dir}/.xtwork/artifacts/d`,
+        workspaceRoot: dir,
+        projectId: null,
+        threadId: "thread-brepair",
+        runId: "run-brepair-1",
+        messageId: null,
+        teamChannelId: null,
+        teamMessageId: null,
+        leaderTaskId: null,
+        discussionGroupId: null,
+        sourceMode: "native_tool",
+        validationStatus: "failed",
+        validationSummary: null,
+        viewUrl: null,
+        thumbnailUrl: null,
+        createdAt: 1_000,
+        updatedAt: 1_000,
+      };
+      yield* service.recordArtifact(seedRecord);
+
+      let repairCalls = 0;
+      const requestRepair = () => {
+        repairCalls += 1;
+      };
+
+      const first = yield* triggerBoundedArtifactRepair(service, {
+        artifactId: "art_brep1",
+        requestRepair,
+      });
+      expect(first.ok).toBe(true);
+      expect(first.repairTriggered).toBe(true);
+      expect(first.reason).toBe("repair_triggered");
+      expect(repairCalls).toBe(1);
+
+      const firstReport = parseArtifactValidationReport(first.artifact?.validationSummary);
+      expect(firstReport?.repairAttempt).toBe(1);
+
+      for (let iteration = 0; iteration < 3; iteration += 1) {
+        const followUp = yield* triggerBoundedArtifactRepair(service, {
+          artifactId: "art_brep1",
+          requestRepair,
+        });
+        expect(followUp.repairTriggered).toBe(false);
+        expect(followUp.reason).toBe("repair_limit_reached");
+        expect(followUp.ok).toBe(false);
+      }
+      expect(repairCalls).toBe(1);
+
+      const missing = yield* triggerBoundedArtifactRepair(service, { artifactId: "art_missing" });
+      expect(missing.ok).toBe(false);
+      expect(missing.reason).toBe("artifact_not_found");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("enforceTeamTurnOutput stamps channel fields on native artifacts and auto-wraps text-only turns", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-team-turn-" });
+      const { service } = yield* bootHarness(dir);
+      yield* service.attachSession({ threadId: "thread-team", workspace: dir });
+
+      const seedRecord: Parameters<ArtifactsService["recordArtifact"]>[0] = {
+        artifactId: "art_team1",
+        artifactUrl: "open-artifacts://artifact/art_team1",
+        artifactType: "docs",
+        title: "团队文档",
+        rootPath: `${dir}/.xtwork/artifacts/t`,
+        workspaceRoot: dir,
+        projectId: null,
+        threadId: "thread-team",
+        runId: "run-team-1",
+        messageId: null,
+        teamChannelId: null,
+        teamMessageId: null,
+        leaderTaskId: null,
+        discussionGroupId: null,
+        sourceMode: "native_tool",
+        validationStatus: "not_applicable",
+        validationSummary: null,
+        viewUrl: null,
+        thumbnailUrl: null,
+        createdAt: 1_000,
+        updatedAt: 1_000,
+      };
+      yield* service.recordArtifact(seedRecord);
+
+      const stamped = yield* enforceTeamTurnOutput(service, {
+        channelId: "chan-1",
+        channelName: "设计讨论",
+        threadId: "thread-team",
+        workspace: dir,
+        runId: "run-team-1",
+        messageId: "msg-team-1",
+        text: "已完成方案。",
+      });
+      expect(stamped.autoWrapped).toBe(false);
+      expect(stamped.artifacts).toHaveLength(1);
+      expect(stamped.artifacts[0]?.teamChannelId).toBe("chan-1");
+      expect(stamped.artifacts[0]?.teamMessageId).toBe("msg-team-1");
+      expect(stamped.summaries).toHaveLength(1);
+      expect(stamped.summaries[0]?.previewUrl).toBe("/api/team/artifacts/art_team1/snapshot");
+      expect(stamped.summaries[0]?.exportFormats.length).toBeGreaterThan(0);
+
+      const longText = buildStructuredMarkdown({
+        headingCount: 3,
+        fillerRepeat: 120,
+        includeTable: true,
+        includeMermaid: false,
+        headingLevel: 2,
+      });
+      const wrapped = yield* enforceTeamTurnOutput(service, {
+        channelId: "chan-1",
+        channelName: "设计讨论",
+        threadId: "thread-team",
+        workspace: dir,
+        runId: "run-team-2",
+        messageId: "msg-team-2",
+        text: longText,
+      });
+      expect(wrapped.autoWrapped).toBe(true);
+      expect(wrapped.artifacts).toHaveLength(1);
+      expect(wrapped.artifacts[0]?.teamChannelId).toBe("chan-1");
+      expect(wrapped.artifacts[0]?.teamMessageId).toBe("msg-team-2");
+      expect(wrapped.artifacts[0]?.sourceMode).toBe("auto_wrapped");
+
+      const emptyTurn = yield* enforceTeamTurnOutput(service, {
+        channelId: "chan-1",
+        channelName: "设计讨论",
+        threadId: "thread-team",
+        workspace: dir,
+        runId: "run-team-3",
+        messageId: "msg-team-3",
+        text: "",
+      });
+      expect(emptyTurn.autoWrapped).toBe(false);
+      expect(emptyTurn.artifacts).toHaveLength(0);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("ensureTaskDeliverablesRegistered adopts files on disk, links existing artifacts and wraps summaries", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-task-deliverables-" });
+      const { service } = yield* bootHarness(dir);
+      yield* service.attachSession({ threadId: "thread-task", workspace: dir });
+      yield* fs.makeDirectory(`${dir}/outputs`, { recursive: true });
+      yield* fs.writeFileString(`${dir}/outputs/report.md`, "# 交付报告\n\n正文。");
+
+      const adopted = yield* ensureTaskDeliverablesRegistered(service, {
+        taskId: "task-1",
+        taskTitle: "产出周报",
+        threadId: "thread-task",
+        runId: "run-task-1",
+        workspace: dir,
+        deliverables: [{ path: "outputs/report.md", title: "交付报告" }],
+      });
+      expect(adopted.autoWrappedCount).toBe(1);
+      expect(adopted.deliverables).toHaveLength(1);
+      expect(adopted.deliverables[0]?.artifactUrl).toMatch(/^open-artifacts:\/\/artifact\//u);
+      expect(adopted.artifacts[0]?.leaderTaskId).toBe("task-1");
+      expect(adopted.artifacts[0]?.sourceMode).toBe("auto_adopted");
+
+      const missingFile = yield* ensureTaskDeliverablesRegistered(service, {
+        taskId: "task-2",
+        taskTitle: "整理纪要",
+        threadId: "thread-task",
+        runId: "run-task-2",
+        workspace: dir,
+        summary: "## 会议纪要\n\n- 要点一\n- 要点二",
+        deliverables: [{ path: "outputs/nonexistent-summary.md", title: "整理纪要" }],
+      });
+      expect(missingFile.autoWrappedCount).toBe(1);
+      expect(missingFile.deliverables[0]?.artifactUrl).toMatch(/^open-artifacts:\/\/artifact\//u);
+      expect(missingFile.artifacts[0]?.leaderTaskId).toBe("task-2");
+      expect(missingFile.artifacts[0]?.sourceMode).toBe("auto_wrapped");
+      expect(missingFile.artifacts[0]?.artifactType).toBe("docs");
+
+      const summaryOnly = yield* ensureTaskDeliverablesRegistered(service, {
+        taskId: "task-3",
+        taskTitle: "无交付物任务",
+        threadId: "thread-task",
+        runId: "run-task-3",
+        workspace: dir,
+        summary: "## 任务总结\n\n完成。",
+        deliverables: [],
+      });
+      expect(summaryOnly.autoWrappedCount).toBe(1);
+      expect(summaryOnly.deliverables).toHaveLength(1);
+      expect(summaryOnly.deliverables[0]?.artifactType).toBe("docs");
+      expect(summaryOnly.artifacts[0]?.leaderTaskId).toBe("task-3");
+
+      const linked = yield* ensureTaskDeliverablesRegistered(service, {
+        taskId: "task-4",
+        taskTitle: "复用任务",
+        threadId: "thread-task",
+        runId: "run-task-1",
+        workspace: dir,
+        deliverables: [],
+      });
+      expect(linked.autoWrappedCount).toBe(0);
+      expect(linked.deliverables.length).toBeGreaterThanOrEqual(1);
+      expect(linked.artifacts.every((entry) => entry.leaderTaskId === "task-4")).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("synthesizeComparisonArtifact publishes a structured comparison doc and persists provenance", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-synth-" });
+      let importedTabs: unknown = null;
+      let importContent = "";
+      const home = `${dir}/oa-home`;
+      let publishCounter = 0;
+      const fake = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          startFakeDaemon({
+            home,
+            host: fakeHostDeclaration,
+            onToolCall: (name, args) => {
+              if (name === "Artifact" && args.action === "publish") {
+                publishCounter += 1;
+                const id = `art_syn${publishCounter}`;
+                return {
+                  content: [{ type: "text", text: "published" }],
+                  structuredContent: { url: `open-artifacts://artifact/${id}`, id },
+                };
+              }
+              if (name === "Artifact" && args.action === "call" && args.name === "import") {
+                const importArgs = args.args as { content?: string; tabs?: unknown } | undefined;
+                importContent = typeof importArgs?.content === "string" ? importArgs.content : "";
+                importedTabs = importArgs?.tabs ?? null;
+                return { content: [{ type: "text", text: "imported" }] };
+              }
+              return { content: [{ type: "text", text: "ok" }] };
+            },
+          }),
+        ),
+        (daemon) => Effect.promise(() => daemon.close()),
+      );
+      void fake;
+      const service = yield* Effect.acquireRelease(
+        makeService({ stateDir: dir, homeDir: home, serverOrigin: "http://127.0.0.1:3999" }),
+        (s) => s.dispose(),
+      );
+      yield* service.attachSession({ threadId: "thread-synth", workspace: dir });
+
+      const result = yield* synthesizeComparisonArtifact(service, {
+        threadId: "thread-synth",
+        workspace: dir,
+        title: "三模型方案对比",
+        prompt: "设计一个数据导出方案",
+        discussionGroupId: "group-1",
+        items: [
+          { label: "Claude", model: "claude-opus", text: "## Claude 方案\n\n使用流式导出。" },
+          { label: "GPT", model: "gpt-5", text: "## GPT 方案\n\n使用批量导出。" },
+          { label: "Gemini", model: "gemini-3", text: "" },
+        ],
+      });
+      expect(result.artifact.artifactType).toBe("docs");
+      expect(result.artifact.discussionGroupId).toBe("group-1");
+      expect(result.artifact.sourceMode).toBe("auto_wrapped");
+      expect(result.artifact.title).toBe("三模型方案对比");
+
+      expect(importContent).toContain("| 模型 / 角色 | 状态 | 字数 | 核心摘要 |");
+      expect(importContent).toContain("claude-opus");
+      expect(importContent).toContain("无输出");
+      expect(importContent).toContain("设计一个数据导出方案");
+      expect(Array.isArray(importedTabs)).toBe(true);
+      const tabs = importedTabs as ReadonlyArray<{ title: string; content: string }>;
+      expect(tabs).toHaveLength(3);
+      expect(tabs[0]?.title).toBe("Claude");
+      expect(tabs[2]?.content).toContain("无输出内容");
+
+      const stored = yield* service.getArtifact(result.artifact.artifactId);
+      expect(stored).toBeDefined();
+      expect(stored?.discussionGroupId).toBe("group-1");
+
+      const emptyFailure = yield* synthesizeComparisonArtifact(service, {
+        threadId: "thread-synth",
+        workspace: dir,
+        items: [],
+      }).pipe(Effect.flip);
+      expect(emptyFailure.status).toBe(400);
     }).pipe(Effect.scoped),
   );
 });
