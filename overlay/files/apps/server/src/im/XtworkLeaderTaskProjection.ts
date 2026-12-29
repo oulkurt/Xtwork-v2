@@ -10,6 +10,7 @@ import {
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -23,6 +24,13 @@ import type { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import type { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import type { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
 import type { ProjectService } from "../project/ProjectService.ts";
+import {
+  isOpenArtifactType,
+  isValidArtifactUrl,
+  type OpenArtifactType,
+} from "@t3tools/shared/xtworkArtifacts";
+import { ensureTaskDeliverablesRegistered } from "../xtwork/artifactsEnforcer.ts";
+import type { ArtifactsService } from "../xtwork/artifactsService.ts";
 import { ImError, hashArgs, imError } from "./XtworkImSecurity.ts";
 import type { LeaderStore } from "./XtworkLeaderStore.ts";
 import {
@@ -46,6 +54,8 @@ export const MAX_REPORT_BACKOFF_MS = 60_000;
 export const DEFAULT_REPORT_POLL_INTERVAL_MS = 1_000;
 export const DEFAULT_STREAM_RECONNECT_DELAY_MS = 1_000;
 export const DEFAULT_RECONCILE_POLL_INTERVAL_MS = 2_000;
+export const DEFAULT_ARTIFACT_ENRICHMENT_TIMEOUT_MS = 1_500;
+export const MAX_CONCURRENT_ARTIFACT_ENRICHMENTS = 2;
 export const NO_PROJECT_TITLE = "无项目";
 const MAX_FALLBACK_SUMMARY_CHARS = 500;
 
@@ -268,9 +278,16 @@ function parseReportPayload(raw: string): TaskReportPayload | null {
           typeof (item as { path?: unknown }).path === "string" &&
           typeof (item as { title?: unknown }).title === "string"
         ) {
+          const record = item as { path: string; title: string; artifactUrl?: unknown; artifactType?: unknown };
+          const artifactUrl = isValidArtifactUrl(record.artifactUrl) ? record.artifactUrl.trim() : undefined;
+          const artifactType = isOpenArtifactType(record.artifactType)
+            ? (record.artifactType as OpenArtifactType)
+            : undefined;
           deliverables.push({
-            path: (item as { path: string }).path,
-            title: (item as { title: string }).title,
+            path: record.path,
+            title: record.title,
+            ...(artifactUrl !== undefined ? { artifactUrl } : {}),
+            ...(artifactType !== undefined ? { artifactType } : {}),
           });
         }
       }
@@ -410,11 +427,104 @@ export function formatWorkThreadReportText(
   }
   if (payload.deliverables.length > 0) {
     lines.push(
-      `交付物：${payload.deliverables.map((d) => `${d.title} (${d.path})`).join("、")}`,
+      `交付物：${payload.deliverables
+        .map((d) =>
+          d.artifactUrl !== undefined
+            ? `${d.title} (${d.artifactUrl})`
+            : `${d.title} (${d.path})`,
+        )
+        .join("、")}`,
     );
   }
   return lines.join("\n");
 }
+
+export const resolveTaskDoneDeliverables = Effect.fnUntraced(function* (
+  service: ArtifactsService,
+  input: {
+    readonly taskId: string;
+    readonly taskTitle: string;
+    readonly threadId: string;
+    readonly runId: string;
+    readonly workspace: string;
+    readonly projectId?: string | null;
+    readonly summary?: string | null;
+    readonly deliverables: readonly Deliverable[];
+    readonly now?: number;
+    readonly timeoutMs?: number;
+    readonly onSettled?: () => void;
+  },
+) {
+  const timeoutMs =
+    input.timeoutMs !== undefined && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
+      ? Math.floor(input.timeoutMs)
+      : DEFAULT_ARTIFACT_ENRICHMENT_TIMEOUT_MS;
+  const fiber = yield* Effect.forkDetach(
+    ensureTaskDeliverablesRegistered(service, {
+      taskId: input.taskId,
+      taskTitle: input.taskTitle,
+      threadId: input.threadId,
+      runId: input.runId,
+      workspace: input.workspace,
+      ...(input.projectId !== undefined && input.projectId !== null
+        ? { projectId: input.projectId }
+        : {}),
+      ...(input.summary !== undefined && input.summary !== null && input.summary.trim().length > 0
+        ? { summary: input.summary }
+        : {}),
+      deliverables: input.deliverables.map((deliverable) => ({
+        path: deliverable.path,
+        title: deliverable.title,
+        ...(deliverable.artifactUrl !== undefined ? { artifactUrl: deliverable.artifactUrl } : {}),
+        ...(deliverable.artifactType !== undefined ? { artifactType: deliverable.artifactType } : {}),
+      })),
+      ...(input.now !== undefined ? { now: DateTime.toDate(DateTime.makeUnsafe(input.now)) } : {}),
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          input.onSettled?.();
+        }),
+      ),
+    ),
+  );
+  const timed = yield* Fiber.join(fiber).pipe(
+    Effect.timeoutOption(Duration.millis(timeoutMs)),
+    Effect.result,
+  );
+  if (timed._tag === "Failure" || Option.isNone(timed.success)) {
+    yield* Effect.forkDetach(Fiber.interrupt(fiber));
+    return null;
+  }
+  const resolvedValue = timed.success.value;
+  const deliverables: Deliverable[] = [];
+  for (const entry of resolvedValue.deliverables as readonly unknown[]) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const record = entry as {
+      readonly path?: unknown;
+      readonly title?: unknown;
+      readonly artifactUrl?: unknown;
+      readonly artifactType?: unknown;
+    };
+    if (typeof record.path !== "string" || typeof record.title !== "string") continue;
+    const artifactUrl = isValidArtifactUrl(record.artifactUrl) ? record.artifactUrl.trim() : undefined;
+    const artifactType = isOpenArtifactType(record.artifactType)
+      ? (record.artifactType as OpenArtifactType)
+      : undefined;
+    deliverables.push({
+      path: record.path,
+      title: record.title,
+      ...(artifactUrl !== undefined ? { artifactUrl } : {}),
+      ...(artifactType !== undefined ? { artifactType } : {}),
+    });
+  }
+  return {
+    deliverables,
+    autoWrappedCount:
+      typeof (resolvedValue as { readonly autoWrappedCount?: unknown }).autoWrappedCount === "number"
+        ? (resolvedValue as { readonly autoWrappedCount: number }).autoWrappedCount
+        : 0,
+  };
+});
 
 function buildReportPayload(input: {
   readonly task: LeaderTaskRecord;
@@ -667,6 +777,7 @@ export interface TaskProjectionDeps {
   readonly projection?: Pick<ProjectionStoreV2["Service"], "getThreadSnapshot">;
   readonly managedProjects?: Pick<ManagedProjectFolders["Service"], "isScratchProject">;
   readonly projectService?: Pick<ProjectService["Service"], "getById">;
+  readonly artifacts?: ArtifactsService;
   readonly onTodoSync?: (input: {
     readonly todoItemId: string;
     readonly status: LeaderTaskStatus;
@@ -687,6 +798,7 @@ export interface TaskProjectionDeps {
   readonly reportPollIntervalMs?: number;
   readonly streamReconnectDelayMs?: number;
   readonly reconcilePollIntervalMs?: number;
+  readonly artifactEnrichmentTimeoutMs?: number;
 }
 
 export interface InsertReportInTxnInput {
@@ -772,8 +884,11 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
   const streamReconnectDelayMs = deps.streamReconnectDelayMs ?? DEFAULT_STREAM_RECONNECT_DELAY_MS;
   const reconcilePollIntervalMs =
     deps.reconcilePollIntervalMs ?? DEFAULT_RECONCILE_POLL_INTERVAL_MS;
+  const artifactEnrichmentTimeoutMs =
+    deps.artifactEnrichmentTimeoutMs ?? DEFAULT_ARTIFACT_ENRICHMENT_TIMEOUT_MS;
 
   const threadLocks = new Map<string, Semaphore.Semaphore>();
+  const inFlightEnrichments = new Set<string>();
   const projectTitleCache = new Map<string, string>();
   const reportConsumerLock = Semaphore.makeUnsafe(1);
   const sseSubscribers = new Map<string, Set<SseSubscriberEntry>>();
@@ -1267,6 +1382,25 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
     return migratedTaskIds.length;
   });
 
+  const resolveEnrichmentWorkspace = Effect.fnUntraced(function* (
+    projection: OrchestrationV2ThreadProjection,
+    projectedProjectId: string | null,
+  ) {
+    const worktreePath = projection.thread.worktreePath;
+    if (typeof worktreePath === "string" && worktreePath.trim().length > 0) {
+      return worktreePath;
+    }
+    if (projectedProjectId !== null && deps.projectService) {
+      const found = yield* deps.projectService
+        .getById(ProjectId.make(projectedProjectId))
+        .pipe(Effect.orElseSucceed(() => Option.none()));
+      if (Option.isSome(found) && found.value.workspaceRoot.trim().length > 0) {
+        return found.value.workspaceRoot;
+      }
+    }
+    return "";
+  });
+
   const syncWorkThread = Effect.fnUntraced(function* (
     threadId: string,
     options?: { readonly deletedHint?: boolean; readonly strict?: boolean },
@@ -1369,6 +1503,137 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
     const isThreadArchived = projection.thread.archivedAt !== null;
     const isThreadDeleted = projection.thread.deletedAt !== null;
     const now = yield* nowMs();
+
+    const enrichedByRunId = new Map<
+      string,
+      { readonly sourceFingerprint: string; readonly deliverables: readonly Deliverable[] }
+    >();
+    if (
+      deps.artifacts !== undefined &&
+      initialTask.workspaceMode !== "read" &&
+      terminalRuns.some(
+        (run) =>
+          run.status === "completed" && !runHasRunningProviderTurn(projection, run),
+      )
+    ) {
+      yield* Effect.gen(function* () {
+        const artifactsService = deps.artifacts;
+        if (artifactsService === undefined) return;
+        const preReportRows = yield* sql<{ readonly runId: string; readonly reportKind: string }>`
+          SELECT run_id AS "runId", report_kind AS "reportKind"
+          FROM xtwork_leader_task_reports
+          WHERE task_id = ${initialTask.id}
+        `.pipe(Effect.orElseSucceed(() => [] as Array<{ readonly runId: string; readonly reportKind: string }>));
+        const preCommittedTerminalRunIds = new Set<string>();
+        for (const row of preReportRows) {
+          if (
+            row.reportKind === "completed" ||
+            row.reportKind === "failed" ||
+            row.reportKind === "stopped"
+          ) {
+            preCommittedTerminalRunIds.add(row.runId);
+          }
+        }
+        const preHasLaunchStopReport = preReportRows.some(
+          (row) =>
+            row.runId === `launch/stop:${initialTask.id}` && row.reportKind === "stopped",
+        );
+        const preMetaRows = hasRunMetaTable
+          ? yield* sql<TaskRunMetaRow>`
+              SELECT run_id AS "runId",
+                     outcome_kind AS "outcomeKind",
+                     result_summary AS "resultSummary",
+                     blocked_reason AS "blockedReason",
+                     deliverables_json AS "deliverablesJson"
+              FROM xtwork_leader_task_run_meta
+              WHERE task_id = ${initialTask.id}
+            `.pipe(Effect.orElseSucceed(() => [] as TaskRunMetaRow[]))
+          : ([] as TaskRunMetaRow[]);
+        const preMetaByRunId = new Map<string, TaskRunMetaRow>();
+        for (const metaRow of preMetaRows) {
+          preMetaByRunId.set(metaRow.runId, metaRow);
+        }
+        const preLeaseByRunId = new Map<string, LeaseStateRow>();
+        if (hasLeaseTable) {
+          const preLeaseRows = yield* sql<LeaseStateRow>`
+            SELECT run_id AS "runId", state, stop_reason AS "stopReason"
+            FROM xtwork_leader_run_leases
+            WHERE thread_id = ${threadId}
+          `.pipe(Effect.orElseSucceed(() => [] as LeaseStateRow[]));
+          for (const leaseRow of preLeaseRows) {
+            preLeaseByRunId.set(leaseRow.runId, leaseRow);
+          }
+        }
+        const candidateRuns = terminalRuns.filter(
+          (run) =>
+            run.status === "completed" &&
+            !runHasRunningProviderTurn(projection, run) &&
+            !preCommittedTerminalRunIds.has(run.id) &&
+            !isCancelledInitialLaunchRun(initialTask, run, preHasLaunchStopReport) &&
+            preLeaseByRunId.get(run.id)?.stopReason !== "timeout" &&
+            preLeaseByRunId.get(run.id)?.stopReason !== "user",
+        );
+        if (candidateRuns.length === 0) return;
+        const workspace = yield* resolveEnrichmentWorkspace(projection, projectedProjectId);
+        for (const run of candidateRuns) {
+          const metaRow = preMetaByRunId.get(run.id);
+          let candidateDeliverables: readonly Deliverable[] = [];
+          let candidateSummary: string | null = null;
+          let candidateBlockedReason: string | null = null;
+          let candidateOutcomeKind: OutcomeKind | null = null;
+          if (metaRow) {
+            candidateOutcomeKind = normalizeOutcomeKind(metaRow.outcomeKind);
+            candidateSummary = metaRow.resultSummary ?? null;
+            candidateBlockedReason = metaRow.blockedReason ?? null;
+            candidateDeliverables = parseDeliverablesJson(metaRow.deliverablesJson);
+          } else if (
+            preMetaByRunId.size === 0 &&
+            (initialTask.runId === run.id ||
+              (initialTask.runId === null && initialTask.lastSyncedRunId === run.id))
+          ) {
+            candidateOutcomeKind = initialTask.outcomeKind;
+            candidateSummary = initialTask.resultSummary;
+            candidateBlockedReason = initialTask.blockedReason;
+            candidateDeliverables = initialTask.deliverables;
+          }
+          const isExplicitNeedsUser =
+            candidateOutcomeKind === "needs_user" &&
+            candidateBlockedReason !== null &&
+            candidateBlockedReason.trim().length > 0;
+          if (isExplicitNeedsUser) continue;
+          const sourceFingerprint = stringifyJson(candidateDeliverables);
+          const enrichmentKey = `${initialTask.id}:${run.id}`;
+          if (
+            inFlightEnrichments.has(enrichmentKey) ||
+            inFlightEnrichments.size >= MAX_CONCURRENT_ARTIFACT_ENRICHMENTS
+          ) {
+            continue;
+          }
+          inFlightEnrichments.add(enrichmentKey);
+          const resolved = yield* resolveTaskDoneDeliverables(artifactsService, {
+            taskId: initialTask.id,
+            taskTitle: initialTask.title,
+            threadId,
+            runId: run.id,
+            workspace,
+            projectId: projectedProjectId,
+            summary: candidateSummary ?? extractFinalAssistantSummary(projection, run.id),
+            deliverables: candidateDeliverables,
+            now,
+            timeoutMs: artifactEnrichmentTimeoutMs,
+            onSettled: () => {
+              inFlightEnrichments.delete(enrichmentKey);
+            },
+          });
+          if (resolved !== null) {
+            enrichedByRunId.set(run.id, {
+              sourceFingerprint,
+              deliverables: resolved.deliverables,
+            });
+          }
+        }
+      }).pipe(Effect.ignore);
+    }
 
     const txnOutcome = yield* sql
       .withTransaction(
@@ -1478,6 +1743,17 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
               deliverables: [] as readonly Deliverable[],
               hasExplicitRow: false,
             };
+          };
+
+          const enrichedDeliverablesForRun = (
+            runId: string,
+            fallback: readonly Deliverable[],
+          ): readonly Deliverable[] => {
+            const enrichment = enrichedByRunId.get(runId);
+            if (enrichment && enrichment.sourceFingerprint === stringifyJson(fallback)) {
+              return enrichment.deliverables;
+            }
+            return fallback;
           };
 
           const leaseByRunId = new Map<string, LeaseStateRow>();
@@ -1624,6 +1900,7 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
                 yield* supersedeUndeliveredNeedsUser(run.id);
                 const fallbackSummary = extractFinalAssistantSummary(projection, run.id);
                 const runSummary = meta.resultSummary ?? fallbackSummary;
+                const enrichedDeliverables = enrichedDeliverablesForRun(run.id, meta.deliverables);
                 const inserted = yield* insertReportInTxn({
                   task: { ...task, projectId: projectedProjectId },
                   runId: run.id,
@@ -1632,8 +1909,17 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
                   now,
                   summaryOverride: runSummary,
                   blockedReasonOverride: null,
-                  deliverablesOverride: meta.deliverables,
+                  deliverablesOverride: enrichedDeliverables,
                 });
+                if (enrichedDeliverables !== meta.deliverables && meta.hasExplicitRow) {
+                  yield* sql`
+                    UPDATE xtwork_leader_task_run_meta
+                    SET deliverables_json = ${stringifyJson(enrichedDeliverables)},
+                        updated_at = ${now}
+                    WHERE task_id = ${task.id}
+                      AND run_id = ${run.id}
+                  `.pipe(Effect.mapError(imError));
+                }
                 committedTerminalByRunId.set(run.id, "completed");
                 if (inserted) {
                   reportInserted = true;
@@ -1897,6 +2183,7 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
                       nextWaitingReason = null;
                       nextBlockedReason = null;
                       nextResultSummary = meta.resultSummary ?? fallbackSummary;
+                      nextDeliverables = enrichedDeliverablesForRun(displayRun.id, meta.deliverables);
                       nextCompletedAt =
                         task.status === "done" && task.lastSyncedRunId === displayRun.id
                           ? (task.completedAt ?? now)

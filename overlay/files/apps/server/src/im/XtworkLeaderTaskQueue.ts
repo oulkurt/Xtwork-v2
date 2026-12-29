@@ -1,5 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
 import { CommandId, MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  isOpenArtifactType,
+  isValidArtifactUrl,
+  type OpenArtifactType,
+} from "@t3tools/shared/xtworkArtifacts";
 import * as Effect from "effect/Effect";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -39,6 +44,8 @@ export type TaskWaitingReason =
 export interface Deliverable {
   readonly path: string;
   readonly title: string;
+  readonly artifactUrl?: string | undefined;
+  readonly artifactType?: OpenArtifactType | undefined;
 }
 
 export interface TaskThreadBinding {
@@ -151,7 +158,25 @@ export function parseDeliverablesJson(raw: string | null | undefined): readonly 
         const path = (item as { path: string }).path.trim();
         const title = (item as { title: string }).title.trim();
         if (path && title) {
-          out.push({ path, title });
+          const record = item as {
+            readonly path: string;
+            readonly title: string;
+            readonly artifactUrl?: unknown;
+            readonly artifactType?: unknown;
+          };
+          const artifactUrl =
+            typeof record.artifactUrl === "string" && isValidArtifactUrl(record.artifactUrl)
+              ? record.artifactUrl
+              : undefined;
+          const artifactType = isOpenArtifactType(record.artifactType)
+            ? record.artifactType
+            : undefined;
+          out.push({
+            path,
+            title,
+            ...(artifactUrl !== undefined ? { artifactUrl } : {}),
+            ...(artifactType !== undefined ? { artifactType } : {}),
+          });
         }
       }
     }

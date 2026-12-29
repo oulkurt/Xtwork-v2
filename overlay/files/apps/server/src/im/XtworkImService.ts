@@ -48,6 +48,7 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import { XtworkPlugins } from "../mcp/XtworkPluginService.ts";
 import { forkParked } from "../serverActivation.ts";
 import { PI_DRIVER, PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
+import { XtworkArtifacts } from "../xtwork/artifactsService.ts";
 import {
   NO_AVAILABLE_MODEL_ERROR_CODE,
   UNSELECTED_PI_MODEL_SELECTION,
@@ -916,6 +917,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     Effect.orElseSucceed(() => undefined),
   );
   const plugins = Option.getOrUndefined(yield* Effect.serviceOption(XtworkPlugins));
+  const openArtifacts = Option.getOrUndefined(yield* Effect.serviceOption(XtworkArtifacts));
   const leadersResult = yield* makeLeaderStore().pipe(Effect.result);
   const leaders = leadersResult._tag === "Success" ? leadersResult.success : undefined;
   const options = yield* Effect.try({ try: bridgeOptions, catch: imError }).pipe(Effect.orElseSucceed(() => undefined));
@@ -1015,6 +1017,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           ...(projection ? { projection } : {}),
           ...(projects ? { managedProjects: projects } : {}),
           ...(projectService ? { projectService } : {}),
+          ...(openArtifacts ? { artifacts: openArtifacts } : {}),
           onTodoSync: syncTodoCompletion,
           onRunTerminalObserved: ({ threadId, runId }) =>
             activeCheckoutScheduler

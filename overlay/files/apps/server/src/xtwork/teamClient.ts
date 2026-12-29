@@ -912,6 +912,91 @@ export class TeamClient {
     return { bytes: Buffer.from(ab), mimeType };
   }
 
+  private async readArtifactErrorResponse(
+    response: Response,
+    token: string | null,
+    fallback: string,
+  ): Promise<TeamClientError> {
+    let data: unknown = null;
+    try {
+      data = await response.json();
+    } catch {}
+    if (
+      response.status === 403 &&
+      isRecord(data) &&
+      data.code === "MEMBER_REVOKED" &&
+      token !== null &&
+      this.markRevoked(token)
+    ) {
+      return new TeamClientError(401, "Membership revoked", "REVOKED");
+    }
+    const message = isRecord(data) && typeof data.error === "string" ? data.error : fallback;
+    const code = isRecord(data) && typeof data.code === "string" ? data.code : undefined;
+    return new TeamClientError(response.status, message, code);
+  }
+
+  async readArtifactSnapshot(
+    artifactId: string,
+    options?: { readonly format?: "html" | "json" | undefined; readonly channelId?: string | undefined },
+  ): Promise<{ readonly contentType: string; readonly body: string }> {
+    const token = this.memberToken();
+    const params = new URLSearchParams();
+    if (options?.format) params.set("format", options.format);
+    if (options?.channelId) params.set("channelId", options.channelId);
+    const query = params.size > 0 ? `?${params.toString()}` : "";
+    const response = await this.authorizedRawFetch(
+      `/api/team/artifacts/${encodeURIComponent(artifactId)}/snapshot${query}`,
+      { method: "GET" },
+    );
+    let body: string;
+    try {
+      if (!response.ok) {
+        throw await this.readArtifactErrorResponse(response, token, "Artifact snapshot not found");
+      }
+      body = await response.text();
+    } catch (error) {
+      this.requireSession(token, error);
+      throw error;
+    }
+    this.requireSession(token);
+    const contentType = response.headers.get("content-type") ?? "text/html; charset=utf-8";
+    return { contentType, body };
+  }
+
+  async exportArtifact(
+    artifactId: string,
+    format: string,
+    options?: { readonly channelId?: string | undefined },
+  ): Promise<{ readonly contentType: string; readonly bytes: Buffer; readonly filename: string | null }> {
+    const token = this.memberToken();
+    const response = await this.authorizedRawFetch(
+      `/api/team/artifacts/${encodeURIComponent(artifactId)}/export`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          format,
+          ...(options?.channelId ? { channelId: options.channelId } : {}),
+        }),
+      },
+    );
+    let ab: ArrayBuffer;
+    try {
+      if (!response.ok) {
+        throw await this.readArtifactErrorResponse(response, token, "Artifact export failed");
+      }
+      ab = await response.arrayBuffer();
+    } catch (error) {
+      this.requireSession(token, error);
+      throw error;
+    }
+    this.requireSession(token);
+    const contentType = response.headers.get("content-type") ?? "application/octet-stream";
+    const disposition = response.headers.get("content-disposition") ?? "";
+    const filenameMatch = /filename="([^"]+)"/u.exec(disposition);
+    return { contentType, bytes: Buffer.from(ab), filename: filenameMatch?.[1] ?? null };
+  }
+
   leave(): void {
     this.joinEpoch++;
     this.stopped = true;

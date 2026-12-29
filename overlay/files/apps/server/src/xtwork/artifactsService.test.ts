@@ -526,7 +526,11 @@ it.layer(NodeServices.layer)("artifactsService", (it) => {
         .pipe(Effect.flip);
       expect(badOverrideFailure.status).toBe(400);
 
-      const customRoot = `${dir}/custom-artifacts`;
+      const customBaseDir = yield* fs.makeTempDirectoryScoped({
+        ...(process.platform === "win32" ? {} : { directory: "/tmp" }),
+        prefix: "xtwork-art-custom-",
+      });
+      const customRoot = `${customBaseDir}/custom-artifacts`;
       const updated = yield* service.updateSettings({
         customRootDir: customRoot,
         enforcementMode: "strict",
@@ -586,6 +590,235 @@ it.layer(NodeServices.layer)("artifactsService", (it) => {
       expect(unlisted).toHaveLength(0);
 
       unsubscribe();
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("read-only sessions allow read actions but reject writes with 403 ARTIFACTS_READ_ONLY", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-ro-enforce-" });
+      const { fake, service } = yield* bootFakeAndService(dir);
+      void fake;
+
+      yield* service.attachSession({
+        threadId: "thread-ro-granular",
+        workspace: "/tmp/ws-ro-granular",
+        readOnly: true,
+      });
+      const caller = { threadId: "thread-ro-granular", workspace: "/tmp/ws-ro-granular" };
+
+      const allowedReads: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
+        ["Artifact", { action: "list" }],
+        ["Artifact", { action: "read", url: "open-artifacts://artifact/a1" }],
+        ["Artifact", { action: "history", url: "open-artifacts://artifact/a1" }],
+        ["Artifact", { action: "open", url: "open-artifacts://artifact/a1" }],
+        ["ArtifactData", { action: "get", url: "open-artifacts://artifact/a1" }],
+        ["ArtifactData", { action: "list" }],
+        ["ArtifactData", { action: "query", url: "open-artifacts://artifact/a1" }],
+        ["ArtifactComments", { action: "read", url: "open-artifacts://artifact/a1" }],
+      ];
+      for (const [tool, args] of allowedReads) {
+        const result = yield* service.callTool(tool, args, caller).pipe(Effect.result);
+        expect(result._tag).toBe("Success");
+      }
+
+      const rejectedWrites: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
+        ["Artifact", { action: "publish", type_url: "open-artifacts://type/docs" }],
+        ["Artifact", { action: "adopt", folder: "/tmp/x" }],
+        ["Artifact", { action: "delete", url: "open-artifacts://artifact/a1" }],
+        ["Artifact", { action: "move", url: "open-artifacts://artifact/a1" }],
+        ["Artifact", { action: "call", url: "open-artifacts://artifact/a1", name: "import" }],
+        ["Artifact", { action: "share", url: "open-artifacts://artifact/a1" }],
+        ["Artifact", { action: "sync", url: "open-artifacts://artifact/a1" }],
+        ["ArtifactData", { action: "set", url: "open-artifacts://artifact/a1" }],
+        ["ArtifactData", { action: "update", url: "open-artifacts://artifact/a1" }],
+        ["ArtifactData", { action: "delete", url: "open-artifacts://artifact/a1" }],
+        ["ArtifactData", { action: "str_replace", url: "open-artifacts://artifact/a1" }],
+        ["ArtifactData", { action: "batch", url: "open-artifacts://artifact/a1" }],
+        ["ArtifactComments", { action: "reply", url: "open-artifacts://artifact/a1" }],
+        ["ArtifactComments", { action: "resolve", url: "open-artifacts://artifact/a1" }],
+        ["ArtifactComments", { action: "reopen", url: "open-artifacts://artifact/a1" }],
+        ["Artifact", {}],
+        ["Artifact", { action: "unknown_action" }],
+      ];
+      for (const [tool, args] of rejectedWrites) {
+        const failure = yield* service.callTool(tool, args, caller).pipe(Effect.flip);
+        expect(failure.status).toBe(403);
+        expect(failure.code).toBe("ARTIFACTS_READ_ONLY");
+      }
+
+      const toolCalls = fake.calls.filter((call) => call.method === "tools.call");
+      expect(toolCalls).toHaveLength(8);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("read-only enforcement also applies when only the caller flag is set without a session", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-ro-caller-" });
+      const { service } = yield* bootFakeAndService(dir);
+
+      const writeFailure = yield* service
+        .callTool(
+          "Artifact",
+          { action: "publish", type_url: "open-artifacts://type/docs" },
+          { threadId: "thread-never-attached", workspace: "/tmp/ws-x", readOnly: true },
+        )
+        .pipe(Effect.flip);
+      expect(writeFailure.status).toBe(403);
+      expect(writeFailure.code).toBe("ARTIFACTS_READ_ONLY");
+
+      const readResult = yield* service.callTool(
+        "Artifact",
+        { action: "list" },
+        { threadId: "thread-never-attached", workspace: "/tmp/ws-x", readOnly: true },
+      );
+      expect(readResult.isError).not.toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("getArtifactSnapshot returns escaped self-contained HTML without scripts or loopback URLs", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-snapshot-" });
+      const { service } = yield* bootFakeAndService(dir, {
+        fakeOptions: {
+          onToolCall: (name, args) => {
+            if (name === "Artifact" && args.action === "read") {
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: '# 标题\n\n<script>alert("xss")</script> http://127.0.0.1:9000/a/x /Users/host/secret',
+                  },
+                ],
+              };
+            }
+            return { content: [{ type: "text", text: "ok" }] };
+          },
+        },
+      });
+
+      const record = makeArtifactRecord({
+        artifactId: "art_snap1",
+        artifactUrl: "open-artifacts://artifact/art_snap1",
+        threadId: "thread-snap",
+      });
+      yield* service.recordArtifact(record);
+
+      const snapshot = yield* service.getArtifactSnapshot("art_snap1");
+      expect(snapshot.artifactId).toBe("art_snap1");
+      expect(snapshot.title).toBe("测试文档");
+      expect(snapshot.html).toContain("<!doctype html>");
+      expect(snapshot.html).not.toContain("<script>");
+      expect(snapshot.html).toContain("&lt;script&gt;");
+      expect(snapshot.data.artifactId).toBe("art_snap1");
+      expect(snapshot.data.artifactType).toBe("docs");
+      expect(typeof snapshot.data.content).toBe("string");
+      expect(snapshot.generatedAt).toBeGreaterThan(0);
+
+      const missing = yield* service.getArtifactSnapshot("art_missing").pipe(Effect.flip);
+      expect(missing.status).toBe(404);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("listArtifacts filters by teamChannelId, leaderTaskId and discussionGroupId", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-filter-" });
+      const { service } = yield* bootFakeAndService(dir);
+
+      yield* service.recordArtifact(
+        makeArtifactRecord({
+          artifactId: "art_f1",
+          artifactUrl: "open-artifacts://artifact/art_f1",
+          teamChannelId: "chan-a",
+          threadId: "thread-filter",
+        }),
+      );
+      yield* service.recordArtifact(
+        makeArtifactRecord({
+          artifactId: "art_f2",
+          artifactUrl: "open-artifacts://artifact/art_f2",
+          leaderTaskId: "task-a",
+          threadId: "thread-filter",
+        }),
+      );
+      yield* service.recordArtifact(
+        makeArtifactRecord({
+          artifactId: "art_f3",
+          artifactUrl: "open-artifacts://artifact/art_f3",
+          discussionGroupId: "group-a",
+          threadId: "thread-filter",
+        }),
+      );
+
+      const byChannel = yield* service.listArtifacts({ teamChannelId: "chan-a" });
+      expect(byChannel.map((entry) => entry.artifactId)).toEqual(["art_f1"]);
+      const byTask = yield* service.listArtifacts({ leaderTaskId: "task-a" });
+      expect(byTask.map((entry) => entry.artifactId)).toEqual(["art_f2"]);
+      const byGroup = yield* service.listArtifacts({ discussionGroupId: "group-a" });
+      expect(byGroup.map((entry) => entry.artifactId)).toEqual(["art_f3"]);
+      const none = yield* service.listArtifacts({ teamChannelId: "chan-missing" });
+      expect(none).toHaveLength(0);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("rejects non-artifact URLs in openArtifact before calling harness.open and ignores invalid URLs in tool results", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-url-validate-" });
+      const openCalls: string[] = [];
+      const { service } = yield* bootFakeAndService(dir, {
+        fakeOptions: {
+          onToolCall: () => ({
+            content: [{ type: "text", text: "spoofed" }],
+            structuredContent: { id: "art_spoof", url: "https://evil.example/phish" },
+          }),
+        },
+        serviceOptions: {
+          harnessFactory: async (harnessOptions) => {
+            const mod = await import("../vendor/open-artifacts/harness-kit.mjs");
+            const inner = await mod.createHarness(
+              harnessOptions as unknown as Parameters<typeof mod.createHarness>[0],
+            );
+            return {
+              ...inner,
+              open: async (url: string, opts?: unknown) => {
+                openCalls.push(url);
+                return inner.open(url, opts as Parameters<typeof inner.open>[1]);
+              },
+            };
+          },
+        },
+      });
+
+      const invalidUrls = [
+        "http://evil.example/artifact/a1",
+        "https://evil.example/artifact/a1",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "../secret/artifact",
+        "open-artifacts://type/docs",
+        "open-artifacts://artifact/a1/extra",
+        "open-artifacts://artifact/",
+        "not-a-url",
+      ];
+      for (const badUrl of invalidUrls) {
+        const failure = yield* service.openArtifact({ artifactUrl: badUrl }).pipe(Effect.flip);
+        expect(failure.status).toBe(400);
+        expect(failure.code).toBe("ARTIFACTS_INVALID_URL");
+      }
+      expect(openCalls).toHaveLength(0);
+
+      yield* service.attachSession({ threadId: "thread-spoof", workspace: dir });
+      yield* service.callTool(
+        "Artifact",
+        { action: "publish", type_url: "open-artifacts://type/docs", title: "spoof" },
+        { threadId: "thread-spoof", workspace: dir },
+      );
+      const spoofed = yield* service.getArtifact("art_spoof");
+      expect(spoofed).toBeUndefined();
     }).pipe(Effect.scoped),
   );
 });

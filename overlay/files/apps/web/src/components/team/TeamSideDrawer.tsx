@@ -1,17 +1,26 @@
 import type {
+  TeamArtifactSummary,
   TeamAuditEntry,
   TeamChannel,
   TeamMembersView,
   TeamPolicy,
   TeamStatusResponse,
 } from "@t3tools/shared/xtworkTeam";
-import { LockKeyholeIcon, RefreshCwIcon, XIcon } from "lucide-react";
+import { DownloadIcon, Loader2Icon, LockKeyholeIcon, RefreshCwIcon, XIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { cn } from "~/lib/utils";
+import { ArtifactTypeIcon } from "../artifacts/XtworkArtifactCard";
 import { Button } from "../ui/button";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { Textarea } from "../ui/textarea";
+import { toastManager } from "../ui/toast";
 import { handleRovingKeyDown } from "../xtwork/useRovingTabIndex";
-import { fetchTeamAuditEntries, getTeamErrorMessage } from "./teamApiClient";
+import {
+  exportTeamArtifact,
+  fetchTeamArtifactSnapshot,
+  fetchTeamAuditEntries,
+  getTeamErrorMessage,
+} from "./teamApiClient";
 import { TeamMembers } from "./TeamMembers";
 import { TeamSettings } from "./TeamSettings";
 import { TeamThreadPicker, type TeamThreads } from "./TeamThreadPicker";
@@ -166,7 +175,126 @@ function PrivatePane({
   );
 }
 
-export type TeamDrawerMode = "members" | "settings" | "private";
+export interface TeamArtifactTarget {
+  readonly artifact: TeamArtifactSummary;
+  readonly channelId: string;
+}
+
+function ArtifactSnapshotPane({ target }: { readonly target: TeamArtifactTarget }) {
+  const { artifact, channelId } = target;
+  const [html, setHtml] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [exporting, setExporting] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError("");
+    setHtml(null);
+    void fetchTeamArtifactSnapshot(artifact.artifactId, "html", {
+      channelId,
+      signal: controller.signal,
+    })
+      .then((snapshot) => {
+        if (!controller.signal.aborted) setHtml(snapshot.body);
+      })
+      .catch((cause) => {
+        if (!controller.signal.aborted) setError(getTeamErrorMessage(cause, "无法读取产物快照。"));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [artifact.artifactId, channelId]);
+
+  async function runExport(format: string) {
+    if (exporting) return;
+    setExporting(true);
+    try {
+      await exportTeamArtifact(artifact.artifactId, format, { channelId });
+      toastManager.add({
+        type: "success",
+        title: "导出完成",
+        description: `已导出为 ${format} 格式。`,
+      });
+    } catch (cause) {
+      toastManager.add({
+        type: "error",
+        title: "导出失败",
+        description: getTeamErrorMessage(cause, "产物导出失败，请稍后重试。"),
+      });
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  return (
+    <div className="flex h-full flex-col gap-3">
+      <div className="flex items-center gap-2">
+        <ArtifactTypeIcon artifactType={artifact.artifactType} className="size-4 text-muted-foreground" />
+        <h3 className="min-w-0 flex-1 truncate text-sm font-semibold" title={artifact.title}>
+          {artifact.title}
+        </h3>
+        {artifact.exportFormats.length > 1 ? (
+          <Menu>
+            <MenuTrigger
+              render={
+                <Button type="button" size="xs" variant="outline" disabled={exporting} />
+              }
+            >
+              {exporting ? <Loader2Icon className="size-3 motion-safe:animate-spin" /> : <DownloadIcon className="size-3" />}
+              导出
+            </MenuTrigger>
+            <MenuPopup align="end" side="bottom">
+              {artifact.exportFormats.map((format) => (
+                <MenuItem key={format} onClick={() => void runExport(format)}>
+                  {format.toUpperCase()}
+                </MenuItem>
+              ))}
+            </MenuPopup>
+          </Menu>
+        ) : artifact.exportFormats.length === 1 ? (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={exporting}
+            onClick={() => void runExport(artifact.exportFormats[0] ?? "zip")}
+          >
+            {exporting ? <Loader2Icon className="size-3 motion-safe:animate-spin" /> : <DownloadIcon className="size-3" />}
+            导出
+          </Button>
+        ) : null}
+      </div>
+      <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+        <LockKeyholeIcon className="size-3" />
+        只读快照 · 沙箱预览
+      </p>
+      {error && (
+        <p role="alert" className="text-xs text-destructive">
+          {error}
+        </p>
+      )}
+      {loading && !error && (
+        <div className="space-y-3 py-2">
+          {[1, 2, 3].map((row) => (
+            <div key={row} className="h-10 rounded-lg bg-muted motion-safe:animate-skeleton" />
+          ))}
+        </div>
+      )}
+      {html !== null && !error && (
+        <iframe
+          title={`产物快照 ${artifact.title}`}
+          sandbox=""
+          srcDoc={html}
+          className="min-h-0 flex-1 rounded-lg border border-border/60 bg-white"
+        />
+      )}
+    </div>
+  );
+}
+
+export type TeamDrawerMode = "members" | "settings" | "private" | "artifact";
 
 export function TeamSideDrawer({
   mode,
@@ -186,6 +314,7 @@ export function TeamSideDrawer({
   threads,
   onShare,
   onClose,
+  artifactTarget,
 }: {
   mode: TeamDrawerMode;
   overlay: boolean;
@@ -204,10 +333,18 @@ export function TeamSideDrawer({
   threads: TeamThreads;
   onShare: (channel: TeamChannel) => void;
   onClose: () => void;
+  artifactTarget?: TeamArtifactTarget | null | undefined;
 }) {
   const host = status.mode === "host";
   const privateMode = mode === "private";
-  const title = privateMode ? "私密侧栏" : host ? "管理与成员" : "团队信息";
+  const artifactMode = mode === "artifact" && artifactTarget != null;
+  const title = artifactMode
+    ? "产物快照"
+    : privateMode
+      ? "私密侧栏"
+      : host
+        ? "管理与成员"
+        : "团队信息";
   const drawer = useRef<HTMLElement>(null);
   const [tab, setTab] = useState(mode === "settings" ? 1 : 0);
   const tabs = host ? ["成员与邀请", "策略与连接", "审计日志"] : ["成员与邀请", "策略与连接"];
@@ -258,7 +395,9 @@ export function TeamSideDrawer({
         aria-label={title}
         className={cn(
           "xtwork-team-panel-enter flex min-h-0 w-[330px] max-w-full shrink-0 flex-col border-l border-border/70 bg-background outline-none",
-          overlay && "absolute inset-y-0 right-0 z-30 w-[min(360px,100%)]",
+          artifactMode && "w-[min(480px,100%)]",
+          overlay && "absolute inset-y-0 right-0 z-30",
+          overlay && (artifactMode ? "w-[min(520px,100%)]" : "w-[min(360px,100%)]"),
         )}
       >
         <div className="flex h-12 shrink-0 items-center justify-between px-4">
@@ -267,7 +406,7 @@ export function TeamSideDrawer({
             <XIcon />
           </Button>
         </div>
-        {!privateMode && (
+        {!privateMode && !artifactMode && (
           <div
             className="mx-3 flex shrink-0 gap-0.5 rounded-lg bg-muted/60 p-1"
             role="tablist"
@@ -292,39 +431,45 @@ export function TeamSideDrawer({
             ))}
           </div>
         )}
-        <div
-          className="xtwork-team-scroll min-h-0 flex-1 overflow-y-auto p-4"
-          role={privateMode ? undefined : "tabpanel"}
-          aria-labelledby={privateMode ? undefined : `team-tab-${tab}`}
-        >
-          {privateMode ? (
-            <PrivatePane teamKey={teamKey} host={host} threads={threads} onShare={onShare} />
-          ) : (
-            <>
-              <div hidden={tab !== 0}>
-                <TeamMembers
-                  roster={roster}
-                  host={host}
-                  aliases={aliases}
-                  selfId={selfId}
-                  onAlias={onAlias}
-                  onRevoke={onRevoke}
-                  connected={Boolean(status.host?.running || status.client?.state === "connected")}
-                />
-              </div>
-              <div hidden={tab !== 1}>
-                <TeamSettings
-                  status={status}
-                  policy={policy}
-                  onStatus={onStatus}
-                  onExit={onExit}
-                  onPolicy={onPolicy}
-                />
-              </div>
-              {tab === 2 && host && <AuditLog roster={roster} channels={channels} />}
-            </>
-          )}
-        </div>
+        {artifactMode && artifactTarget ? (
+          <div className="flex min-h-0 flex-1 flex-col p-4">
+            <ArtifactSnapshotPane target={artifactTarget} />
+          </div>
+        ) : (
+          <div
+            className="xtwork-team-scroll min-h-0 flex-1 overflow-y-auto p-4"
+            role={privateMode ? undefined : "tabpanel"}
+            aria-labelledby={privateMode ? undefined : `team-tab-${tab}`}
+          >
+            {privateMode ? (
+              <PrivatePane teamKey={teamKey} host={host} threads={threads} onShare={onShare} />
+            ) : (
+              <>
+                <div hidden={tab !== 0}>
+                  <TeamMembers
+                    roster={roster}
+                    host={host}
+                    aliases={aliases}
+                    selfId={selfId}
+                    onAlias={onAlias}
+                    onRevoke={onRevoke}
+                    connected={Boolean(status.host?.running || status.client?.state === "connected")}
+                  />
+                </div>
+                <div hidden={tab !== 1}>
+                  <TeamSettings
+                    status={status}
+                    policy={policy}
+                    onStatus={onStatus}
+                    onExit={onExit}
+                    onPolicy={onPolicy}
+                  />
+                </div>
+                {tab === 2 && host && <AuditLog roster={roster} channels={channels} />}
+              </>
+            )}
+          </div>
+        )}
       </aside>
     </>
   );

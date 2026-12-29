@@ -5,7 +5,9 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   DEFAULT_ARTIFACT_STORAGE_CONFIG,
   OPEN_ARTIFACTS_BUILTIN_TYPES,
+  extractArtifactIdFromUrl,
   isOpenArtifactType,
+  isValidArtifactUrl,
   normalizeArtifactStorageConfig,
   type ArtifactEvent,
   type ArtifactRecord,
@@ -104,6 +106,23 @@ export interface ArtifactToolResult {
   readonly structuredContent?: Record<string, unknown>;
 }
 
+export interface ArtifactSnapshotPayload {
+  readonly artifactId: string;
+  readonly artifactUrl: string;
+  readonly artifactType: OpenArtifactType;
+  readonly title: string;
+  readonly validationStatus: ArtifactValidationStatus;
+  readonly html: string;
+  readonly data: Record<string, unknown>;
+  readonly generatedAt: number;
+}
+
+const READ_ONLY_TOOL_ACTIONS: Readonly<Record<string, ReadonlySet<string>>> = {
+  Artifact: new Set(["list", "read", "history", "open"]),
+  ArtifactData: new Set(["get", "list", "query"]),
+  ArtifactComments: new Set(["read"]),
+};
+
 export interface ArtifactsService {
   readonly attachSession: (input: AttachSessionInput) => Effect.Effect<void, ArtifactsServiceError>;
   readonly markSessionIdle: (input: {
@@ -136,9 +155,15 @@ export interface ArtifactsService {
     readonly threadId?: string;
     readonly runId?: string;
     readonly projectId?: string;
+    readonly teamChannelId?: string;
+    readonly leaderTaskId?: string;
+    readonly discussionGroupId?: string;
   }) => Effect.Effect<ReadonlyArray<ArtifactRecord>>;
   readonly getArtifact: (artifactId: string) => Effect.Effect<ArtifactRecord | undefined>;
   readonly getViewUrl: (artifactId: string) => Effect.Effect<string | null>;
+  readonly getArtifactSnapshot: (
+    artifactId: string,
+  ) => Effect.Effect<ArtifactSnapshotPayload, ArtifactsServiceError>;
   readonly exportArtifact: (
     artifactId: string,
     format: string,
@@ -223,6 +248,14 @@ function normalizeNonEmpty(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function stringifyPrettySafe(value: unknown): string | null {
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return null;
+  }
+}
+
 function stringifyPretty(value: unknown): string {
   return JSON.stringify(value, null, 2);
 }
@@ -233,6 +266,15 @@ function parseJsonSafe(raw: string): unknown {
   } catch {
     return null;
   }
+}
+
+function escapeHtmlEntities(value: string): string {
+  return value
+    .replace(/&/gu, "&amp;")
+    .replace(/</gu, "&lt;")
+    .replace(/>/gu, "&gt;")
+    .replace(/"/gu, "&quot;")
+    .replace(/'/gu, "&#39;");
 }
 
 function rowToRecord(row: ArtifactRow): ArtifactRecord | undefined {
@@ -276,8 +318,8 @@ function isValidationStatus(value: unknown): value is ArtifactValidationStatus {
 }
 
 function artifactIdFromUrl(url: string): string | undefined {
-  const match = /^open-artifacts:\/\/artifact\/([A-Za-z0-9_-]+)\s*$/u.exec(url.trim());
-  return match?.[1];
+  if (!isValidArtifactUrl(url)) return undefined;
+  return extractArtifactIdFromUrl(url) ?? undefined;
 }
 
 function extractArtifactIdentity(
@@ -298,9 +340,9 @@ function extractArtifactIdentity(
       if (isRecord(parsed.artifact)) candidates.push(parsed.artifact);
     }
     const urlMatch = /open-artifacts:\/\/artifact\/[A-Za-z0-9_-]+/u.exec(part.text);
-    if (urlMatch) {
-      const id = artifactIdFromUrl(urlMatch[0]);
-      if (id !== undefined) {
+    if (urlMatch && isValidArtifactUrl(urlMatch[0])) {
+      const id = extractArtifactIdFromUrl(urlMatch[0]);
+      if (id !== null) {
         return { artifactId: id, artifactUrl: urlMatch[0] };
       }
     }
@@ -308,9 +350,9 @@ function extractArtifactIdentity(
   for (const candidate of candidates) {
     if (!isRecord(candidate)) continue;
     const url = normalizeNonEmpty(candidate.url) ?? normalizeNonEmpty(candidate.artifactUrl);
-    if (url !== undefined) {
-      const id = normalizeNonEmpty(candidate.id) ?? artifactIdFromUrl(url);
-      if (id !== undefined) {
+    if (url !== undefined && isValidArtifactUrl(url)) {
+      const id = extractArtifactIdFromUrl(url);
+      if (id !== null) {
         return { artifactId: id, artifactUrl: url };
       }
     }
@@ -481,15 +523,22 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     readonly threadId?: string;
     readonly runId?: string;
     readonly projectId?: string;
+    readonly teamChannelId?: string;
+    readonly leaderTaskId?: string;
+    readonly discussionGroupId?: string;
   }) {
+    const matchesFilter = (record: ArtifactRecord): boolean => {
+      if (filter?.threadId !== undefined && record.threadId !== filter.threadId) return false;
+      if (filter?.runId !== undefined && record.runId !== filter.runId) return false;
+      if (filter?.projectId !== undefined && record.projectId !== filter.projectId) return false;
+      if (filter?.teamChannelId !== undefined && record.teamChannelId !== filter.teamChannelId) return false;
+      if (filter?.leaderTaskId !== undefined && record.leaderTaskId !== filter.leaderTaskId) return false;
+      if (filter?.discussionGroupId !== undefined && record.discussionGroupId !== filter.discussionGroupId)
+        return false;
+      return true;
+    };
     if (!sqlAvailable || sql === undefined) {
-      const all = [...memoryStore.values()];
-      return all.filter((record) => {
-        if (filter?.threadId !== undefined && record.threadId !== filter.threadId) return false;
-        if (filter?.runId !== undefined && record.runId !== filter.runId) return false;
-        if (filter?.projectId !== undefined && record.projectId !== filter.projectId) return false;
-        return true;
-      });
+      return [...memoryStore.values()].filter(matchesFilter);
     }
     const rows = yield* sql<ArtifactRow>`SELECT * FROM xtwork_artifacts WHERE deleted_at IS NULL`.pipe(
       Effect.orElseSucceed(() => [] as ReadonlyArray<ArtifactRow>),
@@ -498,9 +547,7 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     for (const row of rows) {
       const record = rowToRecord(row);
       if (record === undefined) continue;
-      if (filter?.threadId !== undefined && record.threadId !== filter.threadId) continue;
-      if (filter?.runId !== undefined && record.runId !== filter.runId) continue;
-      if (filter?.projectId !== undefined && record.projectId !== filter.projectId) continue;
+      if (!matchesFilter(record)) continue;
       records.push(record);
     }
     return records;
@@ -874,11 +921,15 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     }
     const sessionEntry = sessions.get(caller.threadId);
     if (caller.readOnly === true || sessionEntry?.readOnly === true) {
-      return yield* new ArtifactsServiceError({
-        status: 403,
-        message: "当前会话为只读模式，无法写入 Open Artifacts 作品。",
-        code: "ARTIFACTS_READ_ONLY",
-      });
+      const action = typeof args.action === "string" ? args.action.trim().toLowerCase() : "";
+      const allowedActions = READ_ONLY_TOOL_ACTIONS[name];
+      if (allowedActions === undefined || action === "" || !allowedActions.has(action)) {
+        return yield* new ArtifactsServiceError({
+          status: 403,
+          message: "当前会话为只读模式，无法写入 Open Artifacts 作品。",
+          code: "ARTIFACTS_READ_ONLY",
+        });
+      }
     }
     const workspace = resolveCallerWorkspace(caller);
     const result = yield* Effect.tryPromise({
@@ -962,6 +1013,9 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     readonly threadId?: string;
     readonly runId?: string;
     readonly projectId?: string;
+    readonly teamChannelId?: string;
+    readonly leaderTaskId?: string;
+    readonly discussionGroupId?: string;
   }) {
     const records = yield* selectRows(filter);
     return [...records].sort((a, b) => b.updatedAt - a.updatedAt);
@@ -978,6 +1032,87 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
       () => harness.viewUrl(record.artifactUrl).catch(() => null),
     );
     return resolved ?? record.viewUrl ?? null;
+  });
+
+  const getArtifactSnapshot = Effect.fnUntraced(function* (artifactId: string) {
+    const record = yield* lookupArtifact(artifactId);
+    if (record === undefined) {
+      return yield* new ArtifactsServiceError({
+        status: 404,
+        message: "找不到指定的产物。",
+        code: "ARTIFACTS_NOT_FOUND",
+      });
+    }
+    const workspace = sessions.get(record.threadId)?.workspace ?? record.workspaceRoot;
+    const readResult = yield* Effect.tryPromise({
+      try: () =>
+        harness.call(
+          "Artifact",
+          { action: "read", url: record.artifactUrl },
+          { session: record.threadId, workspace },
+        ),
+      catch: () => undefined,
+    }).pipe(Effect.orElseSucceed(() => undefined));
+
+    const contentParts: string[] = [];
+    if (readResult !== undefined && readResult.isError !== true) {
+      for (const part of Array.isArray(readResult.content) ? readResult.content : []) {
+        if (typeof part?.text === "string" && part.text.trim() !== "") {
+          contentParts.push(part.text);
+        }
+      }
+      if (contentParts.length === 0 && isRecord(readResult.structuredContent)) {
+        const formatted = stringifyPrettySafe(readResult.structuredContent);
+        if (formatted !== null) {
+          contentParts.push(formatted);
+        }
+      }
+    }
+    const content = contentParts
+      .join("\n\n")
+      .slice(0, 200_000)
+      .replace(/https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/[^\s"'<>]*)?/giu, "[local-url-redacted]");
+    const generatedAt = Date.now();
+    const escapedTitle = escapeHtmlEntities(record.title);
+    const escapedType = escapeHtmlEntities(record.artifactType);
+    const escapedContent = escapeHtmlEntities(content);
+    const html = [
+      "<!doctype html>",
+      '<html lang="zh-CN"><head><meta charset="utf-8"/>',
+      '<meta name="viewport" content="width=device-width, initial-scale=1"/>',
+      `<title>${escapedTitle}</title>`,
+      "<style>",
+      "body{margin:0;padding:32px 24px;font-family:system-ui,-apple-system,sans-serif;background:#f8f8f6;color:#1c1c1a}",
+      "main{max-width:860px;margin:0 auto;background:#fff;border:1px solid #e2e0da;border-radius:12px;padding:24px 28px}",
+      "h1{font-size:20px;margin:0 0 4px}",
+      ".meta{font-size:12px;color:#6b6a66;margin-bottom:16px}",
+      "pre{white-space:pre-wrap;word-break:break-word;font-size:13px;line-height:1.7;margin:0;font-family:ui-monospace,monospace}",
+      "</style></head><body><main>",
+      `<h1>${escapedTitle}</h1>`,
+      `<div class="meta">${escapedType} · 只读快照</div>`,
+      `<pre>${escapedContent}</pre>`,
+      "</main></body></html>",
+    ].join("");
+    const data: Record<string, unknown> = {
+      artifactId: record.artifactId,
+      artifactUrl: record.artifactUrl,
+      artifactType: record.artifactType,
+      title: record.title,
+      validationStatus: record.validationStatus,
+      sourceMode: record.sourceMode,
+      updatedAt: record.updatedAt,
+      content,
+    };
+    return {
+      artifactId: record.artifactId,
+      artifactUrl: record.artifactUrl,
+      artifactType: record.artifactType,
+      title: record.title,
+      validationStatus: record.validationStatus,
+      html,
+      data,
+      generatedAt,
+    } satisfies ArtifactSnapshotPayload;
   });
 
   const exportArtifact = Effect.fnUntraced(function* (artifactId: string, format: string) {
@@ -1022,7 +1157,15 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     readonly artifactUrl?: string;
     readonly threadId?: string | null;
   }) {
-    let artifactUrl = normalizeNonEmpty(input.artifactUrl);
+    const rawInputUrl = input.artifactUrl;
+    if (rawInputUrl !== undefined && !isValidArtifactUrl(rawInputUrl)) {
+      return yield* new ArtifactsServiceError({
+        status: 400,
+        message: "无效的产物链接：仅支持 open-artifacts://artifact/<id>。",
+        code: "ARTIFACTS_INVALID_URL",
+      });
+    }
+    let artifactUrl = normalizeNonEmpty(rawInputUrl);
     let record: ArtifactRecord | undefined;
     const requestedId = normalizeNonEmpty(input.artifactId);
     if (requestedId !== undefined) {
@@ -1039,7 +1182,22 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     if (artifactUrl === undefined) {
       return yield* new ArtifactsServiceError({ status: 400, message: "缺少产物标识。" });
     }
-    const resolvedId = requestedId ?? artifactIdFromUrl(artifactUrl) ?? artifactUrl;
+    if (!isValidArtifactUrl(artifactUrl)) {
+      return yield* new ArtifactsServiceError({
+        status: 400,
+        message: "无效的产物链接：仅支持 open-artifacts://artifact/<id>。",
+        code: "ARTIFACTS_INVALID_URL",
+      });
+    }
+    const canonicalUrl = artifactUrl.trim();
+    const resolvedId = requestedId ?? extractArtifactIdFromUrl(canonicalUrl);
+    if (resolvedId === null) {
+      return yield* new ArtifactsServiceError({
+        status: 400,
+        message: "无效的产物链接：仅支持 open-artifacts://artifact/<id>。",
+        code: "ARTIFACTS_INVALID_URL",
+      });
+    }
     if (record === undefined) {
       record = yield* lookupArtifact(resolvedId);
     }
@@ -1049,7 +1207,7 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
         : "";
     const opened = yield* Effect.tryPromise({
       try: () =>
-        harness.open(artifactUrl, {
+        harness.open(canonicalUrl, {
           session: input.threadId ?? record?.threadId ?? null,
           workspace,
         }),
@@ -1060,13 +1218,13 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
           code: "ARTIFACTS_OPEN_FAILED",
         }),
     });
-    const lookedUp = yield* Effect.promise(() => harness.viewUrl(artifactUrl).catch(() => null));
+    const lookedUp = yield* Effect.promise(() => harness.viewUrl(canonicalUrl).catch(() => null));
     const viewUrl = normalizeNonEmpty(opened.view_url) ?? lookedUp ?? record?.viewUrl ?? null;
     emitEvent({
       type: "artifact_open_requested",
       threadId: input.threadId ?? record?.threadId ?? null,
       artifactId: resolvedId,
-      artifactUrl,
+      artifactUrl: canonicalUrl,
       viewUrl: viewUrl ?? "",
       title: record?.title ?? resolvedId,
       artifactType: record?.artifactType ?? "page",
@@ -1209,6 +1367,7 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     listArtifacts,
     getArtifact,
     getViewUrl,
+    getArtifactSnapshot,
     exportArtifact,
     openArtifact,
     recordArtifact,

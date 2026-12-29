@@ -29,10 +29,16 @@ import {
   type TeamMember,
   type TeamMemberRole,
   type TeamMemberStatus,
+  type TeamArtifactSummary,
   type TeamMessage,
   type TeamPolicy,
   type TeamSubmitResult,
 } from "../../../../packages/shared/src/xtworkTeam.ts";
+import {
+  isOpenArtifactType,
+  type ArtifactSourceMode,
+  type ArtifactValidationStatus,
+} from "../../../../packages/shared/src/xtworkArtifacts.ts";
 
 const TEAM_FILE_PREFIX = "/api/team/files/";
 
@@ -87,6 +93,7 @@ export interface AppendTeamMessageInput {
   readonly author: TeamAuthor;
   readonly text: string;
   readonly attachments?: ReadonlyArray<TeamAttachment> | undefined;
+  readonly artifacts?: ReadonlyArray<TeamArtifactSummary> | undefined;
   readonly replyToId?: string | null | undefined;
   readonly quote?: string | null | undefined;
   readonly sentAtTimeZone?: string | null | undefined;
@@ -171,6 +178,7 @@ type MessageRow = {
   author_avatar: string | null;
   text: string;
   attachments_json: string;
+  artifacts_json: string | null;
   reply_to_id: string | null;
   quote: string | null;
   sent_at_time_zone: string | null;
@@ -314,6 +322,61 @@ function parseStringArrayJson(raw: string): ReadonlyArray<string> {
   }
 }
 
+function isArtifactValidationStatusValue(value: unknown): value is ArtifactValidationStatus {
+  return (
+    value === "pending" ||
+    value === "passed" ||
+    value === "warning" ||
+    value === "failed" ||
+    value === "not_applicable"
+  );
+}
+
+function isArtifactSourceModeValue(value: unknown): value is ArtifactSourceMode {
+  return value === "native_tool" || value === "auto_wrapped" || value === "auto_adopted";
+}
+
+export function parseArtifactsJson(raw: string | null | undefined): ReadonlyArray<TeamArtifactSummary> {
+  if (typeof raw !== "string" || raw.length === 0) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const items: Array<TeamArtifactSummary> = [];
+    for (const entry of parsed) {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+      const rec = entry as Record<string, unknown>;
+      if (
+        typeof rec.artifactId !== "string" ||
+        rec.artifactId.length === 0 ||
+        typeof rec.artifactUrl !== "string" ||
+        typeof rec.title !== "string" ||
+        typeof rec.previewUrl !== "string" ||
+        !Array.isArray(rec.exportFormats) ||
+        !isOpenArtifactType(rec.artifactType) ||
+        !isArtifactValidationStatusValue(rec.validationStatus)
+      ) {
+        continue;
+      }
+      const exportFormats = rec.exportFormats.filter(
+        (item): item is string => typeof item === "string" && /^[a-z0-9]{1,12}$/u.test(item),
+      );
+      items.push({
+        artifactId: rec.artifactId,
+        artifactUrl: rec.artifactUrl,
+        artifactType: rec.artifactType,
+        title: rec.title,
+        previewUrl: rec.previewUrl,
+        exportFormats,
+        validationStatus: rec.validationStatus,
+        ...(isArtifactSourceModeValue(rec.sourceMode) ? { sourceMode: rec.sourceMode } : {}),
+      });
+    }
+    return items;
+  } catch {
+    return [];
+  }
+}
+
 function mapMemberRow(row: MemberRow, onlineIds?: ReadonlySet<string>): TeamMember {
   const role: TeamMemberRole = row.role === "organizer" ? "organizer" : "member";
   const status: TeamMemberStatus = row.status === "revoked" ? "revoked" : "active";
@@ -359,6 +422,7 @@ function mapChannelRow(row: ChannelRow, generatingIds?: ReadonlySet<string>): Te
 }
 
 function mapMessageRow(row: MessageRow): TeamMessage {
+  const artifacts = parseArtifactsJson(row.artifacts_json);
   return {
     seq: Number(row.seq),
     id: row.id,
@@ -371,6 +435,7 @@ function mapMessageRow(row: MessageRow): TeamMessage {
     },
     text: row.text,
     attachments: parseAttachmentsJson(row.attachments_json),
+    ...(artifacts.length > 0 ? { artifacts } : {}),
     replyToId: row.reply_to_id,
     quote: row.quote,
     sentAtTimeZone: row.sent_at_time_zone,
@@ -468,6 +533,7 @@ export class TeamStore {
         author_avatar TEXT,
         text TEXT NOT NULL,
         attachments_json TEXT NOT NULL DEFAULT '[]',
+        artifacts_json TEXT NOT NULL DEFAULT '[]',
         reply_to_id TEXT,
         quote TEXT,
         created_at TEXT NOT NULL
@@ -545,6 +611,7 @@ export class TeamStore {
         author_avatar TEXT,
         text TEXT NOT NULL,
         attachments_json TEXT NOT NULL DEFAULT '[]',
+        artifacts_json TEXT NOT NULL DEFAULT '[]',
         reply_to_id TEXT,
         quote TEXT,
         created_at TEXT NOT NULL
@@ -558,6 +625,8 @@ export class TeamStore {
       ["team_host_config", "host_secret", "TEXT"],
       ["team_messages", "sent_at_time_zone", "TEXT"],
       ["team_cached_messages", "sent_at_time_zone", "TEXT"],
+      ["team_messages", "artifacts_json", "TEXT NOT NULL DEFAULT '[]'"],
+      ["team_cached_messages", "artifacts_json", "TEXT NOT NULL DEFAULT '[]'"],
       ["team_membership", "revoked_at", "TEXT"],
       ["team_cached_channels", "synced_seq", "INTEGER NOT NULL DEFAULT 0"],
     ] as const) {
@@ -822,6 +891,29 @@ export class TeamStore {
     return row && timingSafeHexEqual(row.token_hash, candidateHash) ? mapMemberRow(row, onlineIds) : null;
   }
 
+  inspectMemberTokenStatus(
+    token: string,
+    onlineIds?: ReadonlySet<string>,
+  ):
+    | { readonly status: "active"; readonly member: TeamMember }
+    | { readonly status: "revoked"; readonly memberId: string }
+    | { readonly status: "unknown" } {
+    if (typeof token !== "string" || !token.startsWith(TEAM_TOKEN_PREFIX) || token.length < TEAM_TOKEN_PREFIX.length + 16) {
+      return { status: "unknown" };
+    }
+    const candidateHash = sha256Hex(token);
+    const row = this.db
+      .prepare("SELECT * FROM team_members WHERE token_hash = ?")
+      .get(candidateHash) as MemberRow | undefined;
+    if (!row || !timingSafeHexEqual(row.token_hash, candidateHash)) {
+      return { status: "unknown" };
+    }
+    if (row.status === "revoked") {
+      return { status: "revoked", memberId: row.id };
+    }
+    return { status: "active", member: mapMemberRow(row, onlineIds) };
+  }
+
   listMembers(onlineIds?: ReadonlySet<string>): ReadonlyArray<TeamMember> {
     const rows = this.db
       .prepare("SELECT * FROM team_members ORDER BY invited_at ASC, id ASC")
@@ -1040,12 +1132,13 @@ export class TeamStore {
     const id = input.id?.trim() || `tm_${randomBytes(10).toString("hex")}`;
     const createdAt = input.createdAt ?? new Date().toISOString();
     const attachments = input.attachments ?? [];
+    const artifacts = input.artifacts ?? [];
     const result = this.db
       .prepare(
         `INSERT INTO team_messages (
           id, channel_id, role, author_id, author_name, author_avatar,
-          text, attachments_json, reply_to_id, quote, created_at, sent_at_time_zone
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          text, attachments_json, artifacts_json, reply_to_id, quote, created_at, sent_at_time_zone
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -1056,6 +1149,7 @@ export class TeamStore {
         input.author.avatar ?? null,
         input.text,
         JSON.stringify(attachments),
+        JSON.stringify(artifacts),
         input.replyToId ?? null,
         input.quote ?? null,
         createdAt,
@@ -1073,6 +1167,7 @@ export class TeamStore {
       },
       text: input.text,
       attachments,
+      ...(artifacts.length > 0 ? { artifacts } : {}),
       replyToId: input.replyToId ?? null,
       quote: input.quote ?? null,
       sentAtTimeZone: input.sentAtTimeZone ?? null,
@@ -1142,6 +1237,28 @@ export class TeamStore {
     params.push(limit);
     const rows = this.db.prepare(sqlText).all(...params) as MessageRow[];
     return rows.map(mapMessageRow);
+  }
+
+  findMessageArtifact(
+    artifactId: string,
+  ): { readonly channelId: string; readonly messageId: string; readonly artifact: TeamArtifactSummary } | null {
+    if (typeof artifactId !== "string" || artifactId.trim().length === 0) return null;
+    const rows = this.db
+      .prepare(
+        `SELECT m.* FROM team_messages m
+         INNER JOIN team_channels c ON c.id = m.channel_id AND c.archived_at IS NULL
+         WHERE m.artifacts_json LIKE ? ESCAPE '\\'
+         ORDER BY m.seq DESC LIMIT 50`,
+      )
+      .all(`%${escapeLikePattern(artifactId)}%`) as MessageRow[];
+    for (const row of rows) {
+      const artifacts = parseArtifactsJson(row.artifacts_json);
+      const match = artifacts.find((artifact) => artifact.artifactId === artifactId);
+      if (match) {
+        return { channelId: row.channel_id, messageId: row.id, artifact: match };
+      }
+    }
+    return null;
   }
 
   getPolicy(): TeamPolicy {
@@ -1439,8 +1556,8 @@ export class TeamStore {
     const stmt = this.db.prepare(
       `INSERT INTO team_cached_messages (
         seq, id, channel_id, role, author_id, author_name, author_avatar,
-        text, attachments_json, reply_to_id, quote, created_at, sent_at_time_zone
-      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        text, attachments_json, artifacts_json, reply_to_id, quote, created_at, sent_at_time_zone
+      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         WHERE EXISTS (SELECT 1 FROM team_cached_channels WHERE id = ?)
       ON CONFLICT(id) DO NOTHING`,
     );
@@ -1462,6 +1579,7 @@ export class TeamStore {
           msg.author.avatar,
           msg.text,
           JSON.stringify(msg.attachments),
+          JSON.stringify(msg.artifacts ?? []),
           msg.replyToId,
           msg.quote,
           msg.createdAt,

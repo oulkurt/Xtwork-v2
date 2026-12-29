@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef, useState, type TransitionEvent } from "react";
 import { useNavigate } from "@tanstack/react-router";
-import type { EnvironmentId } from "@t3tools/contracts";
+import { ThreadId, type EnvironmentId } from "@t3tools/contracts";
 import {
   AlertCircleIcon,
   ArrowUpRightIcon,
@@ -15,7 +15,14 @@ import {
   ReplyIcon,
   SquareIcon,
 } from "lucide-react";
+import {
+  ARTIFACT_TYPE_META,
+  extractArtifactIdFromUrl,
+} from "@t3tools/shared/xtworkArtifacts";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { usePrimaryEnvironmentId } from "../../state/environments";
+import { useRightPanelStore } from "../../rightPanelStore";
+import { ArtifactTypeIcon } from "../artifacts/XtworkArtifactCard";
 import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import "../xtwork/xtworkMotion.css";
 import "./leaderSpatialTile.css";
@@ -25,6 +32,7 @@ import {
   useNavigatorLang,
   type NavigatorLang,
   type WorkCard,
+  type WorkCardDeliverable,
   type WorkCardReportState,
 } from "./leaderTypes";
 import {
@@ -263,7 +271,9 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
     ? [
         card.revision,
         primaryText,
-        card.deliverables.map((item) => `${item.path}:${item.title}`).join(","),
+        card.deliverables
+          .map((item) => `${item.path}:${item.title}:${item.artifactUrl ?? ""}`)
+          .join(","),
         actionError,
         canPromote ? "1" : "0",
         isQuoted ? "1" : "0",
@@ -301,7 +311,9 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
         attentionText,
         activeDetail?.kind ?? "",
         activeDetail?.text ?? "",
-        card.deliverables.map((item) => `${item.path}:${item.title}`).join(","),
+        card.deliverables
+          .map((item) => `${item.path}:${item.title}:${item.artifactUrl ?? ""}`)
+          .join(","),
         actionError,
         card.isNoProject ? "1" : "0",
         canPromote ? "1" : "0",
@@ -435,6 +447,58 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
       assigneeName: assigneeLabel,
     });
     onFocusComposer?.();
+  };
+
+  const handleOpenArtifactDeliverable = (item: WorkCardDeliverable) => {
+    if (item.artifactUrl === undefined) return;
+    const artifactId = extractArtifactIdFromUrl(item.artifactUrl);
+    if (artifactId === null) return;
+    const targetThreadId = originThreadId || card.threadId;
+    if (!targetThreadId) return;
+    const artifactType = item.artifactType ?? "docs";
+    useRightPanelStore.getState().openArtifact(
+      scopeThreadRef(environmentId, ThreadId.make(targetThreadId)),
+      {
+        artifactId,
+        artifactUrl: item.artifactUrl,
+        title: item.title,
+        artifactType,
+      },
+    );
+  };
+
+  const renderDeliverableItem = (item: WorkCardDeliverable) => {
+    const artifactId =
+      item.artifactUrl !== undefined ? extractArtifactIdFromUrl(item.artifactUrl) : null;
+    if (item.artifactUrl !== undefined && artifactId !== null) {
+      const artifactType = item.artifactType ?? "docs";
+      const typeLabel = ARTIFACT_TYPE_META[artifactType]?.labelZh ?? artifactType;
+      return (
+        <li key={`${item.path}:${item.title}:${item.artifactUrl}`}>
+          <button
+            type="button"
+            data-artifact-deliverable={artifactId}
+            title={item.artifactUrl}
+            onClick={() => handleOpenArtifactDeliverable(item)}
+            className="inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1 rounded-md border border-border/90 bg-background/75 px-[7px] py-[2px] text-[11px] leading-[1.35] text-foreground hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <ArtifactTypeIcon artifactType={artifactType} className="size-3 shrink-0" />
+            <span className="truncate">{formatDeliverableLabel(item.title, item.path)}</span>
+            <span className="shrink-0 text-[9px] text-muted-foreground/80">{typeLabel}</span>
+          </button>
+        </li>
+      );
+    }
+    return (
+      <li
+        key={`${item.path}:${item.title}`}
+        title={item.path}
+        className="xtwork-spatial-deliverable"
+      >
+        <FileTextIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
+        <span className="truncate">{formatDeliverableLabel(item.title, item.path)}</span>
+      </li>
+    );
   };
 
   const handleStop = async () => {
@@ -645,16 +709,7 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
                   data-testid={isDone ? `work-card-deliverables-${card.taskId}` : undefined}
                   className="xtwork-spatial-deliverables"
                 >
-                  {renderedDone.deliverables.map((item) => (
-                    <li
-                      key={`${item.path}:${item.title}`}
-                      title={item.path}
-                      className="xtwork-spatial-deliverable"
-                    >
-                      <FileTextIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
-                      <span className="truncate">{formatDeliverableLabel(item.title, item.path)}</span>
-                    </li>
-                  ))}
+                  {renderedDone.deliverables.map(renderDeliverableItem)}
                 </ul>
               ) : null}
 
@@ -743,16 +798,7 @@ const InlineWorkCardItem = memo(function InlineWorkCardItem({
                   data-testid={!isDone ? `work-card-deliverables-${card.taskId}` : undefined}
                   className="xtwork-spatial-deliverables"
                 >
-                  {renderedBody.deliverables.map((item) => (
-                    <li
-                      key={`${item.path}:${item.title}`}
-                      title={item.path}
-                      className="xtwork-spatial-deliverable"
-                    >
-                      <FileTextIcon aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
-                      <span className="truncate">{formatDeliverableLabel(item.title, item.path)}</span>
-                    </li>
-                  ))}
+                  {renderedBody.deliverables.map(renderDeliverableItem)}
                 </ul>
               ) : null}
 

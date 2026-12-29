@@ -3,6 +3,7 @@ import type {
   ArtifactRecord,
   ArtifactStorageConfig,
   ArtifactStorageStatus,
+  SynthesizeArtifactsRequest,
 } from "@t3tools/shared/xtworkArtifacts";
 import {
   readDesktopPrimaryBearerToken,
@@ -209,6 +210,58 @@ export async function requestOpenArtifact(
   return {
     opened: payload.opened === true,
     viewUrl: typeof payload.viewUrl === "string" && payload.viewUrl.length > 0 ? payload.viewUrl : null,
+  };
+}
+
+export async function synthesizeArtifacts(
+  input: SynthesizeArtifactsRequest,
+  signal?: AbortSignal,
+): Promise<{ readonly artifact: ArtifactRecord; readonly viewUrl: string | null }> {
+  const payload = await artifactsRequest<{
+    readonly artifact?: unknown;
+    readonly viewUrl?: unknown;
+  }>("synthesize", {
+    method: "POST",
+    body: input,
+    ...(signal ? { signal } : {}),
+  });
+  const artifact = payload.artifact as ArtifactRecord | undefined;
+  if (!artifact || typeof artifact !== "object") {
+    throw createArtifactApiError("产物综合结果格式异常，请稍后重试。", 502, "INVALID_ARTIFACT");
+  }
+  return {
+    artifact,
+    viewUrl: typeof payload.viewUrl === "string" && payload.viewUrl.length > 0 ? payload.viewUrl : null,
+  };
+}
+
+export async function repairArtifact(
+  artifactId: string,
+  signal?: AbortSignal,
+): Promise<{
+  readonly ok: boolean;
+  readonly artifact: ArtifactRecord | null;
+  readonly repairTriggered: boolean;
+  readonly reason?: string;
+}> {
+  const payload = await artifactsRequest<{
+    readonly ok?: unknown;
+    readonly artifact?: unknown;
+    readonly repairTriggered?: unknown;
+    readonly reason?: unknown;
+  }>(`item/${encodeURIComponent(artifactId)}/repair`, {
+    method: "POST",
+    body: {},
+    ...(signal ? { signal } : {}),
+  });
+  return {
+    ok: payload.ok === true,
+    artifact:
+      payload.artifact && typeof payload.artifact === "object"
+        ? (payload.artifact as ArtifactRecord)
+        : null,
+    repairTriggered: payload.repairTriggered === true,
+    ...(typeof payload.reason === "string" ? { reason: payload.reason } : {}),
   };
 }
 

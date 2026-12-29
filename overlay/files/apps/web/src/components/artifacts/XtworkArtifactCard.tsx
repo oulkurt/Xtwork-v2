@@ -1,6 +1,7 @@
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import {
   ARTIFACT_TYPE_META,
+  parseArtifactValidationReport,
   type ArtifactRecord,
   type ArtifactValidationStatus,
   type OpenArtifactType,
@@ -8,12 +9,14 @@ import {
 import {
   BarChart3,
   CheckCircle2,
+  CircleAlert,
   Clock,
   Download,
   ExternalLink,
   FileText,
   Film,
   Globe,
+  Info,
   LayoutGrid,
   Loader2,
   Palette,
@@ -22,6 +25,7 @@ import {
   Sparkles,
   Table,
   TriangleAlert,
+  Wrench,
   XCircle,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ComponentType } from "react";
@@ -37,7 +41,9 @@ import {
   exportArtifact,
   getArtifactDetail,
   getArtifactErrorMessage,
+  isArtifactApiError,
   listArtifacts,
+  repairArtifact,
   requestOpenArtifact,
   subscribeArtifactEvents,
 } from "./artifactsClient";
@@ -87,6 +93,14 @@ const VALIDATION_PILL: Readonly<
   warning: { Icon: TriangleAlert, label: "警告", badgeVariant: "warning" },
   failed: { Icon: XCircle, label: "校验失败", badgeVariant: "error" },
   not_applicable: null,
+};
+
+const DIAGNOSTIC_ICONS: Readonly<
+  Record<"error" | "warning" | "info", ComponentType<{ className?: string }>>
+> = {
+  error: XCircle,
+  warning: TriangleAlert,
+  info: Info,
 };
 
 const threadLoadInflight = new Map<string, Promise<void>>();
@@ -148,27 +162,54 @@ async function resolveArtifactViewUrl(record: ArtifactRecord): Promise<string | 
   }
 }
 
+export interface XtworkArtifactCardProps {
+  readonly artifact: ArtifactRecord;
+  readonly threadRef?: ScopedThreadRef | null;
+  readonly compact?: boolean;
+  readonly readOnlyRemote?: boolean;
+  readonly onOpenOverride?: () => void;
+  readonly onExportOverride?: (format: string) => Promise<void> | void;
+}
+
 export function XtworkArtifactCard({
   artifact,
   threadRef,
-}: {
-  readonly artifact: ArtifactRecord;
-  readonly threadRef: ScopedThreadRef;
-}) {
+  compact = false,
+  readOnlyRemote = false,
+  onOpenOverride,
+  onExportOverride,
+}: XtworkArtifactCardProps) {
   const isLiveArrival = useArtifactsStore(
     (state) => state.liveArrivedIds[artifact.artifactId] === true,
   );
   const consumeLiveReveal = useArtifactsStore((state) => state.consumeLiveReveal);
   const [opening, setOpening] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [repairing, setRepairing] = useState(false);
   const openingRef = useRef(false);
 
   const meta = ARTIFACT_TYPE_META[artifact.artifactType];
   const TypeIcon = ARTIFACT_TYPE_ICONS[artifact.artifactType] ?? Sparkles;
   const validation = VALIDATION_PILL[artifact.validationStatus] ?? null;
   const exportFormats = meta?.exportFormats ?? [];
+  const validationReport = useMemo(
+    () => parseArtifactValidationReport(artifact.validationSummary),
+    [artifact.validationSummary],
+  );
+  const repairLimitReached =
+    validationReport !== null && validationReport.repairAttempt >= validationReport.maxRepairTurns;
+  const showDiagnostics =
+    artifact.validationStatus === "failed" || artifact.validationStatus === "warning";
 
   const handleOpenInPanel = async () => {
+    if (readOnlyRemote) {
+      onOpenOverride?.();
+      return;
+    }
+    if (threadRef == null) {
+      onOpenOverride?.();
+      return;
+    }
     if (openingRef.current) return;
     openingRef.current = true;
     setOpening(true);
@@ -216,6 +257,10 @@ export function XtworkArtifactCard({
     if (exporting) return;
     setExporting(true);
     try {
+      if (onExportOverride !== undefined) {
+        await onExportOverride(format);
+        return;
+      }
       const result = await exportArtifact(artifact.artifactId, format);
       if (result.ok) {
         toastManager.add({
@@ -240,6 +285,77 @@ export function XtworkArtifactCard({
       setExporting(false);
     }
   };
+
+  const handleRepair = async () => {
+    if (repairing || repairLimitReached) return;
+    setRepairing(true);
+    try {
+      const result = await repairArtifact(artifact.artifactId);
+      if (result.artifact) {
+        useArtifactsStore.getState().upsertArtifact(result.artifact);
+      }
+      if (result.repairTriggered) {
+        toastManager.add({
+          type: "success",
+          title: "已开始自动修复",
+          description: "修复完成后将自动重新校验。",
+        });
+      } else {
+        toastManager.add({
+          type: "info",
+          title: "未触发修复",
+          description: result.reason === "repair_limit_reached" ? "已达修复上限。" : "当前状态无需修复。",
+        });
+      }
+    } catch (error) {
+      const limitReached =
+        isArtifactApiError(error) && error.status === 409;
+      toastManager.add({
+        type: limitReached ? "info" : "error",
+        title: limitReached ? "已达修复上限" : "修复失败",
+        description: limitReached
+          ? "已达到最大自动修复次数上限，请手动修复。"
+          : getArtifactErrorMessage(error, "产物修复请求失败，请稍后重试。"),
+      });
+    } finally {
+      setRepairing(false);
+    }
+  };
+
+  if (compact) {
+    return (
+      <div
+        data-artifact-card={artifact.artifactId}
+        className="flex min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-muted/20 px-2.5 py-1.5"
+      >
+        <span className="flex size-6 shrink-0 items-center justify-center rounded-md border border-border/60 bg-background/80 text-foreground/80">
+          <TypeIcon className="size-3" />
+        </span>
+        <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+          {artifact.title}
+        </span>
+        <Badge size="sm" variant="outline">
+          {meta ? meta.labelZh : artifact.artifactType}
+        </Badge>
+        {validation ? (
+          <Badge size="sm" variant={validation.badgeVariant} className="gap-1">
+            <validation.Icon className="size-3" />
+            {validation.label}
+          </Badge>
+        ) : null}
+        <Button
+          type="button"
+          size="xs"
+          variant="outline"
+          disabled={opening}
+          onClick={() => void handleOpenInPanel()}
+        >
+          {opening ? <Loader2 className="size-3 motion-safe:animate-spin" /> : null}
+          {readOnlyRemote ? "查看快照" : "打开"}
+        </Button>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -292,6 +408,76 @@ export function XtworkArtifactCard({
           </div>
         </div>
       </div>
+      {showDiagnostics ? (
+        <div
+          role="status"
+          className={cn(
+            "flex flex-col gap-1.5 rounded-lg border px-2.5 py-2",
+            artifact.validationStatus === "failed"
+              ? "border-destructive/40 bg-destructive/5"
+              : "border-amber-500/40 bg-amber-500/5",
+          )}
+        >
+          <div className="flex items-center gap-1.5">
+            {artifact.validationStatus === "failed" ? (
+              <XCircle className="size-3.5 shrink-0 text-destructive" />
+            ) : (
+              <TriangleAlert className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            )}
+            <span className="text-xs font-medium text-foreground">
+              {artifact.validationStatus === "failed" ? "校验未通过" : "校验存在警告"}
+            </span>
+            {validationReport !== null ? (
+              <span className="text-[11px] text-muted-foreground">
+                已修复 {validationReport.repairAttempt}/{validationReport.maxRepairTurns} 次
+              </span>
+            ) : null}
+          </div>
+          {validationReport !== null && validationReport.diagnostics.length > 0 ? (
+            <ul className="flex flex-col gap-0.5">
+              {validationReport.diagnostics.slice(0, 5).map((diagnostic, index) => {
+                const DiagnosticIcon = DIAGNOSTIC_ICONS[diagnostic.level] ?? CircleAlert;
+                return (
+                  <li
+                    key={`${diagnostic.level}-${index}`}
+                    className="flex min-w-0 items-start gap-1.5 text-[11px] text-muted-foreground"
+                  >
+                    <DiagnosticIcon className="mt-0.5 size-3 shrink-0" />
+                    <span className="min-w-0 break-words">
+                      {diagnostic.target !== undefined ? `[${diagnostic.target}] ` : ""}
+                      {diagnostic.message}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : validationReport !== null && validationReport.summary.trim() !== "" ? (
+            <p className="text-[11px] text-muted-foreground">{validationReport.summary}</p>
+          ) : null}
+          {!readOnlyRemote ? (
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                data-artifact-repair={artifact.artifactId}
+                disabled={repairing || repairLimitReached}
+                onClick={() => void handleRepair()}
+              >
+                {repairing ? (
+                  <Loader2 className="size-3 motion-safe:animate-spin" />
+                ) : (
+                  <Wrench className="size-3" />
+                )}
+                一键修复
+              </Button>
+              {repairLimitReached ? (
+                <span className="text-[11px] text-muted-foreground">已达修复上限</span>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
         <Button
           type="button"
@@ -301,7 +487,7 @@ export function XtworkArtifactCard({
           onClick={() => void handleOpenInPanel()}
         >
           {opening ? <Loader2 className="size-3 motion-safe:animate-spin" /> : null}
-          打开编辑
+          {readOnlyRemote ? "查看快照" : "打开编辑"}
         </Button>
         {exportFormats.length === 1 ? (
           <Button
@@ -333,22 +519,24 @@ export function XtworkArtifactCard({
             </MenuPopup>
           </Menu>
         ) : null}
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                type="button"
-                size="icon-xs"
-                variant="ghost-muted"
-                aria-label="在浏览器打开"
-                onClick={() => void handleOpenInBrowser()}
-              />
-            }
-          >
-            <ExternalLink className="size-3.5" />
-          </TooltipTrigger>
-          <TooltipPopup side="top">在浏览器打开</TooltipPopup>
-        </Tooltip>
+        {!readOnlyRemote ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost-muted"
+                  aria-label="在浏览器打开"
+                  onClick={() => void handleOpenInBrowser()}
+                />
+              }
+            >
+              <ExternalLink className="size-3.5" />
+            </TooltipTrigger>
+            <TooltipPopup side="top">在浏览器打开</TooltipPopup>
+          </Tooltip>
+        ) : null}
       </div>
     </div>
   );

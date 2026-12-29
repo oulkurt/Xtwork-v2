@@ -1,5 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
 import { RunId, ThreadId } from "@t3tools/contracts";
+import {
+  OPEN_ARTIFACTS_BUILTIN_TYPES,
+  OPEN_ARTIFACTS_INTERNAL_TOOL_NAMES,
+  OPEN_ARTIFACTS_TOOL_NAMES,
+} from "@t3tools/shared/xtworkArtifacts";
 import { NAVIGATOR_MEMORY_TOOLS } from "@t3tools/shared/xtworkMcp";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -119,6 +124,8 @@ const deliverableItemSchema = {
   properties: {
     path: field,
     title: field,
+    artifactUrl: field,
+    artifactType: { type: "string", enum: [...OPEN_ARTIFACTS_BUILTIN_TYPES] },
   },
   required: ["path", "title"],
   additionalProperties: false,
@@ -311,6 +318,9 @@ function roleAllowsTool(role: NavigatorMcpCallerRole, tool: string, listing: boo
     );
   }
   if (tool.startsWith("im__")) return false;
+  if (listing && (OPEN_ARTIFACTS_INTERNAL_TOOL_NAMES as readonly string[]).includes(tool)) {
+    return false;
+  }
   if (role === "external" || role === "ordinary") {
     return !isNavigatorTool(tool);
   }
@@ -321,7 +331,11 @@ function roleAllowsTool(role: NavigatorMcpCallerRole, tool: string, listing: boo
     return true;
   }
   if (role === "read_only_work_thread") {
-    return tool === "navigator__task_update" || tool === "navigator__task_status";
+    return (
+      tool === "navigator__task_update" ||
+      tool === "navigator__task_status" ||
+      (OPEN_ARTIFACTS_TOOL_NAMES as readonly string[]).includes(tool)
+    );
   }
   if (role === "work_thread") {
     if (WORK_THREAD_FORBIDDEN_TOOLS.has(tool) || tool.startsWith("team__")) {

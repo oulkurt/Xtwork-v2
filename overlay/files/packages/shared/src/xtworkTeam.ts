@@ -1,4 +1,8 @@
 // @effect-diagnostics globalDate:off
+import type { TeamArtifactSummary } from "./xtworkArtifacts.ts";
+
+export type { TeamArtifactSummary } from "./xtworkArtifacts.ts";
+
 export const TEAM_PROTOCOL_VERSION = 1;
 export const DEFAULT_TEAM_HOST_PORT = 23111;
 export const DEFAULT_TEAM_RELAY_URL = "https://relay.skykale.cn";
@@ -84,6 +88,7 @@ export interface TeamMessage {
   readonly quote: string | null;
   readonly sentAtTimeZone: string | null;
   readonly createdAt: string;
+  readonly artifacts?: ReadonlyArray<TeamArtifactSummary> | undefined;
 }
 
 export interface TeamMessageQuery {

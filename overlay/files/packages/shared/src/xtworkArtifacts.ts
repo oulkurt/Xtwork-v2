@@ -171,6 +171,120 @@ export const OPEN_ARTIFACTS_INTERNAL_TOOL_NAMES = [
   "artifact__report_writes",
 ] as const;
 
+export const MAX_ARTIFACT_REPAIR_TURNS = 1;
+export const OPEN_ARTIFACT_URL_PATTERN = /^open-artifacts:\/\/artifact\/([A-Za-z0-9_-]+)$/u;
+
+export function isValidArtifactUrl(value: unknown): value is string {
+  return typeof value === "string" && OPEN_ARTIFACT_URL_PATTERN.test(value.trim());
+}
+
+export function extractArtifactIdFromUrl(url: string): string | null {
+  const match = OPEN_ARTIFACT_URL_PATTERN.exec(url.trim());
+  return match?.[1] ?? null;
+}
+
+export interface TeamArtifactSummary {
+  readonly artifactId: string;
+  readonly artifactUrl: string;
+  readonly artifactType: OpenArtifactType;
+  readonly title: string;
+  readonly previewUrl: string;
+  readonly exportFormats: readonly string[];
+  readonly validationStatus: ArtifactValidationStatus;
+  readonly sourceMode?: ArtifactSourceMode;
+}
+
+export interface SynthesizeArtifactItem {
+  readonly label: string;
+  readonly threadId?: string | null;
+  readonly model?: string | null;
+  readonly text: string;
+}
+
+export interface SynthesizeArtifactsRequest {
+  readonly threadId: string;
+  readonly workspace: string;
+  readonly projectId?: string | null;
+  readonly title?: string;
+  readonly prompt?: string;
+  readonly discussionGroupId?: string | null;
+  readonly items: readonly SynthesizeArtifactItem[];
+}
+
+export interface ArtifactValidationDiagnostic {
+  readonly level: "error" | "warning" | "info";
+  readonly message: string;
+  readonly target?: string;
+}
+
+export interface ArtifactValidationReport {
+  readonly status: ArtifactValidationStatus;
+  readonly checkedAt: number;
+  readonly repairAttempt: number;
+  readonly maxRepairTurns: number;
+  readonly summary: string;
+  readonly diagnostics: readonly ArtifactValidationDiagnostic[];
+}
+
+function isValidationStatusValue(value: unknown): value is ArtifactValidationStatus {
+  return (
+    value === "pending" ||
+    value === "passed" ||
+    value === "warning" ||
+    value === "failed" ||
+    value === "not_applicable"
+  );
+}
+
+export function parseArtifactValidationReport(
+  raw: string | null | undefined,
+): ArtifactValidationReport | null {
+  if (typeof raw !== "string" || raw.trim() === "") return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  const record = parsed as Record<string, unknown>;
+  if (!isValidationStatusValue(record.status)) return null;
+  if (typeof record.summary !== "string") return null;
+  const diagnostics: ArtifactValidationDiagnostic[] = [];
+  if (Array.isArray(record.diagnostics)) {
+    for (const entry of record.diagnostics) {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+      const diagnostic = entry as Record<string, unknown>;
+      const level =
+        diagnostic.level === "error" || diagnostic.level === "warning" || diagnostic.level === "info"
+          ? diagnostic.level
+          : null;
+      if (level === null || typeof diagnostic.message !== "string") continue;
+      diagnostics.push({
+        level,
+        message: diagnostic.message,
+        ...(typeof diagnostic.target === "string" && diagnostic.target.trim() !== ""
+          ? { target: diagnostic.target }
+          : {}),
+      });
+    }
+  }
+  return {
+    status: record.status,
+    checkedAt: typeof record.checkedAt === "number" && Number.isFinite(record.checkedAt) ? record.checkedAt : 0,
+    repairAttempt:
+      typeof record.repairAttempt === "number" && Number.isFinite(record.repairAttempt)
+        ? Math.max(0, Math.floor(record.repairAttempt))
+        : 0,
+    maxRepairTurns:
+      typeof record.maxRepairTurns === "number" && Number.isFinite(record.maxRepairTurns)
+        ? Math.max(0, Math.floor(record.maxRepairTurns))
+        : MAX_ARTIFACT_REPAIR_TURNS,
+    summary: record.summary,
+    diagnostics,
+  };
+}
+
 const OPEN_ARTIFACT_TYPE_SET = new Set<string>(OPEN_ARTIFACTS_BUILTIN_TYPES);
 const OPEN_ARTIFACTS_TOOL_NAME_SET = new Set<string>(OPEN_ARTIFACTS_TOOL_NAMES);
 const INTERNAL_TOOL_PREFIX = "artifact__";

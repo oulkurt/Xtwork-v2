@@ -1,22 +1,36 @@
-// @effect-diagnostics globalDateInEffect:off
+// @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off runEffectInsideEffect:off
+import { randomUUID } from "node:crypto";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  CommandId,
+  MessageId,
+  ThreadId,
 } from "@t3tools/contracts";
-// @effect-diagnostics globalDateInEffect:off
-import { isOpenArtifactType, type ArtifactStorageConfig } from "@t3tools/shared/xtworkArtifacts";
+// @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off runEffectInsideEffect:off
+import {
+  isOpenArtifactType,
+  isValidArtifactUrl,
+  parseArtifactValidationReport,
+  type ArtifactStorageConfig,
+  type SynthesizeArtifactItem,
+} from "@t3tools/shared/xtworkArtifacts";
 import * as ByteSize from "effect/ByteSize";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-// @effect-diagnostics globalDateInEffect:off
+// @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off runEffectInsideEffect:off
 import { Headers, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
-// @effect-diagnostics globalDateInEffect:off
+// @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off runEffectInsideEffect:off
 import { EnvironmentAuth, parseBearerToken } from "../auth/EnvironmentAuth.ts";
-// @effect-diagnostics globalDateInEffect:off
+// @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off runEffectInsideEffect:off
+import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
+// @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off runEffectInsideEffect:off
+import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
+// @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off runEffectInsideEffect:off
 import {
   ArtifactsServiceError,
   XtworkArtifacts,
@@ -25,8 +39,14 @@ import {
   type ArtifactsService,
   type MakeArtifactsServiceOptions,
 } from "./artifactsService.ts";
-// @effect-diagnostics globalDateInEffect:off
-import { finalizeTurnWithEnforcer } from "./artifactsEnforcer.ts";
+// @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off runEffectInsideEffect:off
+import {
+  finalizeTurnWithEnforcer,
+  isValidWorkspaceRootPath,
+  resolveContainedWorkspaceFile,
+  synthesizeComparisonArtifact,
+  triggerBoundedArtifactRepair,
+} from "./artifactsEnforcer.ts";
 
 export {
   ArtifactsServiceError,
@@ -242,6 +262,11 @@ export const serveArtifacts = Effect.fnUntraced(function* (service: ArtifactsSer
       if (artifactId === undefined && artifactUrl === undefined) {
         return errorResponse("缺少产物标识。", 400);
       }
+      if (body.artifactUrl !== undefined && !isValidArtifactUrl(body.artifactUrl)) {
+        return errorResponse("无效的产物链接：仅支持 open-artifacts://artifact/<id>。", 400, {
+          code: "ARTIFACTS_INVALID_URL",
+        });
+      }
       return yield* service
         .openArtifact({
           ...(artifactId !== undefined ? { artifactId } : {}),
@@ -263,13 +288,28 @@ export const serveArtifacts = Effect.fnUntraced(function* (service: ArtifactsSer
       if (threadId === undefined || workspace === undefined) {
         return errorResponse("缺少 threadId 或 workspace。", 400);
       }
+      if (!isValidWorkspaceRootPath(workspace)) {
+        return errorResponse("无效的 workspace 路径。", 400, {
+          code: "ARTIFACTS_INVALID_WORKSPACE",
+        });
+      }
       if (text.trim() === "" && !Array.isArray(body.writtenFiles)) {
         return errorResponse("缺少待封装的文本内容。", 400);
       }
       const runId = asNonEmptyString(body.runId) ?? `wrap-${Date.now()}`;
-      const writtenFiles = Array.isArray(body.writtenFiles)
+      const rawWrittenFiles = Array.isArray(body.writtenFiles)
         ? body.writtenFiles.filter((entry): entry is string => typeof entry === "string")
         : [];
+      const writtenFiles: string[] = [];
+      for (const candidate of rawWrittenFiles) {
+        const contained = resolveContainedWorkspaceFile(workspace, candidate);
+        if (contained === null) {
+          return errorResponse("writtenFiles 包含超出工作区范围或无效的符号链接路径。", 400, {
+            code: "ARTIFACTS_INVALID_PATH",
+          });
+        }
+        writtenFiles.push(contained);
+      }
       const typeHint = asNonEmptyString(body.artifactType);
       const projectId = asNonEmptyString(body.projectId);
       const result = yield* finalizeTurnWithEnforcer(service, {
@@ -298,6 +338,155 @@ export const serveArtifacts = Effect.fnUntraced(function* (service: ArtifactsSer
         return jsonResponse({ artifact: null, classification: result.classification });
       }
       return jsonResponse({ artifact, classification: result.classification });
+    }
+
+    if (action === "synthesize") {
+      const threadId = asNonEmptyString(body.threadId);
+      const workspace = asNonEmptyString(body.workspace);
+      if (threadId === undefined || workspace === undefined) {
+        return errorResponse("缺少 threadId 或 workspace。", 400);
+      }
+      if (!Array.isArray(body.items) || body.items.length === 0) {
+        return errorResponse("缺少待综合的方案条目。", 400);
+      }
+      const projections = Option.getOrUndefined(yield* Effect.serviceOption(ProjectionStoreV2));
+      const items: SynthesizeArtifactItem[] = [];
+      for (const entry of body.items) {
+        if (!isRecord(entry)) {
+          return errorResponse("方案条目格式无效。", 400);
+        }
+        const label = asNonEmptyString(entry.label) ?? "";
+        const text = typeof entry.text === "string" ? entry.text : "";
+        const itemThreadId = asNonEmptyString(entry.threadId);
+        let resolvedText = text;
+        if (resolvedText.trim() === "" && itemThreadId !== undefined && projections !== undefined) {
+          resolvedText = yield* Effect.try({
+            try: () => ThreadId.make(itemThreadId),
+            catch: () => undefined,
+          }).pipe(
+            Effect.orElseSucceed(() => undefined),
+            Effect.flatMap((parsedThreadId) =>
+              parsedThreadId === undefined
+                ? Effect.succeed("")
+                : projections
+                    .getThreadRecords(parsedThreadId, ["messages"], { messageRoles: ["assistant"] })
+                    .pipe(
+                      Effect.map((records) => {
+                        const sorted = [...records.messages].sort(
+                          (a, b) => a.createdAt.epochMilliseconds - b.createdAt.epochMilliseconds,
+                        );
+                        const latest =
+                          [...sorted].reverse().find((message) => !message.streaming) ?? sorted.pop();
+                        return typeof latest?.text === "string" ? latest.text : "";
+                      }),
+                      Effect.orElseSucceed(() => ""),
+                    ),
+            ),
+          );
+        }
+        items.push({
+          label,
+          text: resolvedText,
+          ...(itemThreadId !== undefined ? { threadId: itemThreadId } : {}),
+          ...(asNonEmptyString(entry.model) !== undefined
+            ? { model: asNonEmptyString(entry.model) ?? null }
+            : {}),
+        });
+      }
+      const title = asNonEmptyString(body.title);
+      const projectId = asNonEmptyString(body.projectId);
+      const discussionGroupId = asNonEmptyString(body.discussionGroupId);
+      return yield* synthesizeComparisonArtifact(service, {
+        threadId,
+        workspace,
+        items,
+        ...(projectId !== undefined ? { projectId } : {}),
+        ...(title !== undefined ? { title } : {}),
+        ...(typeof body.prompt === "string" ? { prompt: body.prompt } : {}),
+        ...(discussionGroupId !== undefined ? { discussionGroupId } : {}),
+      }).pipe(
+        Effect.match({
+          onSuccess: (result) => jsonResponse({ artifact: result.artifact, viewUrl: result.viewUrl }),
+          onFailure: serviceErrorResponse,
+        }),
+      );
+    }
+
+    if (action.startsWith("item/") && action.endsWith("/repair")) {
+      const artifactId = asNonEmptyString(
+        decodeURIComponent(action.slice("item/".length, action.length - "/repair".length)),
+      );
+      if (!artifactId) {
+        return errorResponse("缺少产物 ID。", 400);
+      }
+      const orchestrator = Option.getOrUndefined(yield* Effect.serviceOption(OrchestratorV2));
+      const target = yield* service.getArtifact(artifactId);
+      const requestRepair =
+        orchestrator !== undefined && target !== undefined
+          ? (validation: {
+              readonly artifactId: string;
+              readonly artifactUrl: string;
+              readonly checkErrors: string;
+            }) => {
+              const suffix = randomUUID();
+              const prompt = [
+                `Open Artifacts 作品 ${validation.artifactUrl} 自动校验未通过。`,
+                validation.checkErrors.trim() !== "" ? `校验输出：${validation.checkErrors.trim()}` : "",
+                "请通过 Artifact 工具修复该作品中的问题，并在完成后重新运行 check 校验。",
+              ]
+                .filter((line) => line !== "")
+                .join("\n");
+              void Effect.runPromise(
+                orchestrator
+                  .dispatch({
+                    type: "message.dispatch",
+                    commandId: CommandId.make(`artifact-repair:${validation.artifactId}:${suffix}`),
+                    threadId: ThreadId.make(target.threadId),
+                    messageId: MessageId.make(`artifact-repair-${suffix}`),
+                    text: prompt,
+                    attachments: [],
+                    dispatchMode: { type: "queue_after_active" },
+                    createdBy: "agent",
+                    creationSource: "server",
+                  })
+                  .pipe(Effect.asVoid),
+              ).catch(() => undefined);
+            }
+          : undefined;
+      const repairResult = yield* triggerBoundedArtifactRepair(service, {
+        artifactId,
+        ...(requestRepair !== undefined ? { requestRepair } : {}),
+      }).pipe(
+        Effect.match({
+          onSuccess: (value) => value,
+          onFailure: () => null,
+        }),
+      );
+      if (repairResult === null) {
+        return errorResponse("产物修复请求失败。", 500);
+      }
+      if (repairResult.reason === "repair_limit_reached") {
+        const report = parseArtifactValidationReport(repairResult.artifact?.validationSummary);
+        return jsonResponse(
+          {
+            error: `已达到最大自动修复次数上限（${report?.maxRepairTurns ?? 1} 次）。`,
+            code: "REPAIR_LIMIT_REACHED",
+            artifact: repairResult.artifact,
+            repairTriggered: false,
+            reason: "repair_limit_reached",
+          },
+          409,
+        );
+      }
+      if (repairResult.reason === "artifact_not_found") {
+        return errorResponse("找不到指定的产物。", 404, { code: "ARTIFACTS_NOT_FOUND" });
+      }
+      return jsonResponse({
+        ok: repairResult.ok,
+        artifact: repairResult.artifact,
+        repairTriggered: repairResult.repairTriggered,
+        reason: repairResult.reason,
+      });
     }
 
     if (action.startsWith("item/") && action.endsWith("/export")) {

@@ -10,7 +10,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
-import { evaluateWritePolicy } from "./artifactsEnforcer.ts";
+import { resolveXtworkNavigatorCallerRole } from "../im/XtworkImService.ts";
+import { evaluateWritePolicy, isInsideRegisteredArtifactRoot } from "./artifactsEnforcer.ts";
 import { XtworkArtifacts, type ArtifactToolCaller } from "./artifactsService.ts";
 
 export function isHtmlRenderToolName(name: string): boolean {
@@ -75,11 +76,26 @@ function resolveCaller(
 ): ArtifactToolCaller | undefined {
   const thread = invocation?.thread;
   if (thread === undefined) return undefined;
+  const readOnly = resolveXtworkNavigatorCallerRole({ thread }) === "read_only_work_thread";
   return {
     threadId: String(thread.threadId),
     workspace: "",
     ...(thread.runId !== undefined ? { runId: String(thread.runId) } : {}),
+    ...(readOnly ? { readOnly: true } : {}),
   };
+}
+
+function isAbsoluteHostPath(value: string): boolean {
+  return value.startsWith("/") || /^[a-zA-Z]:[\\/]/u.test(value) || value.startsWith("\\\\");
+}
+
+function resolveAgainstWorkspace(filePath: string, workspace: string | undefined): string {
+  const trimmed = filePath.trim();
+  if (trimmed === "" || workspace === undefined || workspace.trim() === "") return trimmed;
+  if (isAbsoluteHostPath(trimmed)) return trimmed;
+  const base = workspace.replace(/[\\/]+$/u, "");
+  const separator = base.includes("\\") && !base.includes("/") ? "\\" : "/";
+  return `${base}${separator}${trimmed}`;
 }
 
 export const visibilityLayer = McpServer.visibility(
@@ -177,17 +193,29 @@ export const layer = Layer.effectDiscard(
       }),
       annotations: Context.empty(),
       handle: Effect.fnUntraced(function* (input) {
+        const invocation = Option.getOrUndefined(
+          yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+        );
+        const caller = resolveCaller(invocation);
         const record = isRecord(input) ? input : {};
         const toolName =
           (typeof record.tool_name === "string" && record.tool_name) ||
           (typeof record.toolName === "string" && record.toolName) ||
           (typeof record.tool === "string" && record.tool) ||
           "";
-        const filePath =
+        const rawFilePath =
           (typeof record.file_path === "string" && record.file_path) ||
           (typeof record.filePath === "string" && record.filePath) ||
           (typeof record.path === "string" && record.path) ||
+          (typeof record.notebook_path === "string" && record.notebook_path) ||
+          (typeof record.notebookPath === "string" && record.notebookPath) ||
+          (typeof record.target_file === "string" && record.target_file) ||
+          (typeof record.targetFile === "string" && record.targetFile) ||
           undefined;
+        const workspace =
+          caller !== undefined ? artifacts.getAttachedWorkspace(caller.threadId) : undefined;
+        const filePath =
+          rawFilePath !== undefined ? resolveAgainstWorkspace(rawFilePath, workspace) : undefined;
         const mode = artifacts.getConfigSync().enforcementMode;
         const allArtifacts = yield* artifacts
           .listArtifacts()
@@ -229,20 +257,54 @@ export const layer = Layer.effectDiscard(
           return toolError("artifact__report_writes 只能在小瞳会话内调用。");
         }
         const record = isRecord(input) ? input : {};
-        const paths = Array.isArray(record.paths)
+        const rawPaths = Array.isArray(record.paths)
           ? record.paths.filter((entry): entry is string => typeof entry === "string")
           : [];
-        if (paths.length === 0) {
+        if (rawPaths.length === 0) {
           return toolError("缺少待上报的写入路径。");
         }
-        return yield* artifacts.reportWrites(paths, caller).pipe(
+        const workspace = artifacts.getAttachedWorkspace(caller.threadId);
+        const paths = rawPaths.map((entry) => resolveAgainstWorkspace(entry, workspace));
+        const allArtifacts = yield* artifacts
+          .listArtifacts()
+          .pipe(Effect.orElseSucceed(() => [] as const));
+        const roots = allArtifacts
+          .map((artifact) => artifact.rootPath)
+          .filter((root) => typeof root === "string" && root.trim() !== "");
+        const matchingPaths = paths.filter((entry) => isInsideRegisteredArtifactRoot(entry, roots));
+        if (matchingPaths.length === 0) {
+          return new McpSchema.CallToolResult({
+            isError: false,
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({ ok: true, paths: [], skipped: paths.length }),
+              },
+            ],
+            structuredContent: { ok: true, paths: [], skipped: paths.length },
+          });
+        }
+        return yield* artifacts.reportWrites(matchingPaths, caller).pipe(
           Effect.match({
             onFailure: (error) => toolError(error.message),
             onSuccess: () =>
               new McpSchema.CallToolResult({
                 isError: false,
-                content: [{ type: "text", text: JSON.stringify({ ok: true, paths }) }],
-                structuredContent: { ok: true, paths },
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      ok: true,
+                      paths: matchingPaths,
+                      skipped: paths.length - matchingPaths.length,
+                    }),
+                  },
+                ],
+                structuredContent: {
+                  ok: true,
+                  paths: matchingPaths,
+                  skipped: paths.length - matchingPaths.length,
+                },
               }),
           }),
         );

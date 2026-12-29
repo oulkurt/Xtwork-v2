@@ -388,6 +388,106 @@ export function searchTeamMessages(
   );
 }
 
+async function teamBinaryFetch(
+  path: string,
+  options: {
+    readonly method?: "GET" | "POST";
+    readonly body?: unknown;
+    readonly signal?: AbortSignal;
+  } = {},
+): Promise<Response> {
+  const token = await readDesktopPrimaryBearerToken();
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  if (options.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+  const response = await fetch(`/api/xtwork/team/${path}`, {
+    method: options.method ?? "GET",
+    headers,
+    cache: "no-store",
+    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  if (!response.ok) {
+    const rawPayload = await response.json().catch(() => null);
+    const record = asRecord(rawPayload);
+    const rawMessage =
+      record && typeof record.error === "string" && record.error.trim().length > 0
+        ? record.error.trim()
+        : `请求失败 (HTTP ${response.status})`;
+    const message = formatXtworkError(rawMessage, { lang: "zh" });
+    const code =
+      record && typeof record.code === "string" && record.code.trim().length > 0
+        ? record.code.trim()
+        : undefined;
+    throw createTeamApiError(message, response.status, code);
+  }
+  return response;
+}
+
+export async function fetchTeamArtifactSnapshot(
+  artifactId: string,
+  format: "html" | "json" = "html",
+  options?: { readonly channelId?: string; readonly signal?: AbortSignal },
+): Promise<{ readonly contentType: string; readonly body: string }> {
+  const params = new URLSearchParams({ format });
+  if (options?.channelId) params.set("channelId", options.channelId);
+  const response = await teamBinaryFetch(
+    `artifacts/${encodeURIComponent(artifactId)}/snapshot?${params.toString()}`,
+    options?.signal ? { signal: options.signal } : {},
+  );
+  const body = await response.text();
+  return {
+    contentType: response.headers.get("content-type") ?? "text/html; charset=utf-8",
+    body,
+  };
+}
+
+function parseContentDispositionFilename(header: string | null): string | null {
+  if (!header) return null;
+  const match = /filename="([^"]+)"/u.exec(header);
+  return match?.[1] ?? null;
+}
+
+export async function exportTeamArtifact(
+  artifactId: string,
+  format: string,
+  options?: { readonly channelId?: string; readonly signal?: AbortSignal },
+): Promise<{ readonly filename: string | null; readonly contentType: string }> {
+  const response = await teamBinaryFetch(
+    `artifacts/${encodeURIComponent(artifactId)}/export`,
+    {
+      method: "POST",
+      body: {
+        format,
+        ...(options?.channelId ? { channelId: options.channelId } : {}),
+      },
+      ...(options?.signal ? { signal: options.signal } : {}),
+    },
+  );
+  const blob = await response.blob();
+  const filename =
+    parseContentDispositionFilename(response.headers.get("content-disposition")) ??
+    `artifact.${format}`;
+  const contentType = response.headers.get("content-type") ?? "application/octet-stream";
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const anchor = document.createElement("a");
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    anchor.rel = "noopener";
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
+  }
+  return { filename, contentType };
+}
+
 function isTeamWireEventPayload(value: unknown): value is TeamWireEvent {
   const record = asRecord(value);
   return record !== null && typeof record.type === "string" && typeof record.timestamp === "string";

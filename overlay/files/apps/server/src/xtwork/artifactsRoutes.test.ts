@@ -267,20 +267,25 @@ it.layer(testLayer)("artifactsRoutes", (it) => {
       });
       expect(badEnum.status).toBe(400);
 
+      const customBaseDir = yield* fs.makeTempDirectoryScoped({
+        ...(process.platform === "win32" ? {} : { directory: "/tmp" }),
+        prefix: "xtwork-art-route-custom-",
+      });
+      const customRoot = `${customBaseDir}/custom`;
       const goodUpdate = yield* invokeRoute(service, {
         method: "POST",
         path: "/api/xtwork/artifacts/settings",
         token: "desktop",
-        body: { customRootDir: `${dir}/custom`, enforcementMode: "strict" },
+        body: { customRootDir: customRoot, enforcementMode: "strict" },
       });
       expect(goodUpdate.status).toBe(200);
       const updatedBody = goodUpdate.body as {
         config: { customRootDir: string; enforcementMode: string };
         effectiveRoot: string;
       };
-      expect(updatedBody.config.customRootDir).toBe(`${dir}/custom`);
+      expect(updatedBody.config.customRootDir).toBe(customRoot);
       expect(updatedBody.config.enforcementMode).toBe("strict");
-      expect(updatedBody.effectiveRoot).toBe(`${dir}/custom`);
+      expect(updatedBody.effectiveRoot).toBe(customRoot);
     }).pipe(Effect.scoped),
   );
 
@@ -354,7 +359,33 @@ it.layer(testLayer)("artifactsRoutes", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-route-open-" });
-      const { service } = yield* bootService(dir);
+      const openCalls: string[] = [];
+      const home = `${dir}/oa-home`;
+      yield* Effect.acquireRelease(
+        Effect.promise(() => startFakeDaemon({ home, host: fakeHostDeclaration })),
+        (daemon) => Effect.promise(() => daemon.close()),
+      );
+      const service = yield* Effect.acquireRelease(
+        makeService({
+          stateDir: dir,
+          homeDir: home,
+          serverOrigin: "http://127.0.0.1:3999",
+          harnessFactory: async (harnessOptions) => {
+            const mod = await import("../vendor/open-artifacts/harness-kit.mjs");
+            const inner = await mod.createHarness(
+              harnessOptions as unknown as Parameters<typeof mod.createHarness>[0],
+            );
+            return {
+              ...inner,
+              open: async (url: string, opts?: unknown) => {
+                openCalls.push(url);
+                return inner.open(url, opts as Parameters<typeof inner.open>[1]);
+              },
+            };
+          },
+        }),
+        (s) => s.dispose(),
+      );
       yield* service.recordArtifact(makeRecord("art_open1", "thread-1"));
 
       const noInput = yield* invokeRoute(service, {
@@ -382,6 +413,28 @@ it.layer(testLayer)("artifactsRoutes", (it) => {
         body: { artifactId: "art_missing" },
       });
       expect(missing.status).toBe(404);
+
+      const openCountBeforeInvalid = openCalls.length;
+      const invalidUrls = [
+        "http://evil.example/a1",
+        "https://evil.example/a1",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "../escape",
+        "open-artifacts://type/docs",
+        "open-artifacts://artifact/a1/sub",
+      ];
+      for (const artifactUrl of invalidUrls) {
+        const rejected = yield* invokeRoute(service, {
+          method: "POST",
+          path: "/api/xtwork/artifacts/open",
+          token: "desktop",
+          body: { artifactUrl },
+        });
+        expect(rejected.status).toBe(400);
+        expect((rejected.body as { code?: string }).code).toBe("ARTIFACTS_INVALID_URL");
+      }
+      expect(openCalls.length).toBe(openCountBeforeInvalid);
     }).pipe(Effect.scoped),
   );
 
@@ -433,6 +486,41 @@ it.layer(testLayer)("artifactsRoutes", (it) => {
       expect(wrappedBody.artifact).not.toBeNull();
       expect(wrappedBody.artifact?.artifactUrl.startsWith("open-artifacts://artifact/")).toBe(true);
       expect(wrappedBody.artifact?.sourceMode).toBe("auto_wrapped");
+
+      const workspaceDir = `${dir}/ws-wrap`;
+      const outsideDir = `${dir}/outside-wrap`;
+      yield* fs.makeDirectory(workspaceDir, { recursive: true });
+      yield* fs.makeDirectory(outsideDir, { recursive: true });
+      yield* fs.writeFileString(`${outsideDir}/secret.html`, "<html>secret</html>");
+      yield* fs.symlink(`${outsideDir}/secret.html`, `${workspaceDir}/link.html`);
+
+      const badWorkspace = yield* invokeRoute(service, {
+        method: "POST",
+        path: "/api/xtwork/artifacts/wrap",
+        token: "desktop",
+        body: {
+          threadId: "thread-wrap-1",
+          workspace: "relative/workspace",
+          text: longMarkdown,
+        },
+      });
+      expect(badWorkspace.status).toBe(400);
+
+      for (const escapedPath of ["/etc/report.html", "../outside-wrap/secret.html", `${workspaceDir}/link.html`, "//server/share/report.html"]) {
+        const badFile = yield* invokeRoute(service, {
+          method: "POST",
+          path: "/api/xtwork/artifacts/wrap",
+          token: "desktop",
+          body: {
+            threadId: "thread-wrap-1",
+            workspace: workspaceDir,
+            text: "",
+            writtenFiles: [escapedPath],
+          },
+        });
+        expect(badFile.status).toBe(400);
+        expect((badFile.body as { code?: string }).code).toBe("ARTIFACTS_INVALID_PATH");
+      }
     }).pipe(Effect.scoped),
   );
 

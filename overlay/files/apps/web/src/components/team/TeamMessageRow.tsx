@@ -1,17 +1,24 @@
 import {
   TEAM_MAX_QUOTE_LENGTH,
   TEAM_ORGANIZER_ID,
+  teamThreadIdForChannel,
+  type TeamArtifactSummary,
   type TeamMessage,
 } from "@t3tools/shared/xtworkTeam";
+import type { ArtifactRecord } from "@t3tools/shared/xtworkArtifacts";
+import { ThreadId } from "@t3tools/contracts";
 import { CornerUpLeftIcon, XIcon } from "lucide-react";
-import { memo, useEffect, useState, type RefObject } from "react";
+import { memo, useEffect, useMemo, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "~/lib/utils";
+import { usePrimaryEnvironmentId } from "../../state/environments";
+import { XtworkArtifactCard } from "../artifacts/XtworkArtifactCard";
 import { Button } from "../ui/button";
 import { TeamAttachmentImage } from "./TeamAttachmentImage";
 import type { TeamOutbox } from "./useTeamOutbox";
 import { TeamAvatar, TeamCopyButton } from "./TeamControls";
 import { TeamMessageMarkdown } from "./TeamMessageMarkdown";
+import { exportTeamArtifact } from "./teamApiClient";
 import {
   formatTeamMessageTime,
   formatTeamMessageTimeTooltip,
@@ -21,18 +28,107 @@ import {
 
 export type TeamReply = (message: TeamMessage, quote?: string) => void;
 
+function teamArtifactRecordForMessage(
+  summary: TeamArtifactSummary,
+  message: TeamMessage,
+  threadId: string,
+): ArtifactRecord {
+  const createdAtMs = Number.isFinite(Date.parse(message.createdAt)) ? Date.parse(message.createdAt) : 0;
+  return {
+    artifactId: summary.artifactId,
+    artifactUrl: summary.artifactUrl,
+    artifactType: summary.artifactType,
+    title: summary.title,
+    rootPath: "",
+    workspaceRoot: "",
+    threadId: ThreadId.make(threadId),
+    runId: null,
+    messageId: null,
+    teamChannelId: message.channelId,
+    teamMessageId: message.id,
+    leaderTaskId: null,
+    discussionGroupId: null,
+    sourceMode: summary.sourceMode ?? "native_tool",
+    validationStatus: summary.validationStatus,
+    validationSummary: null,
+    viewUrl: null,
+    thumbnailUrl: null,
+    createdAt: createdAtMs,
+    updatedAt: createdAtMs,
+  };
+}
+
+function TeamArtifactCards({
+  message,
+  teamMode,
+  channelLinkedThreadId,
+  onOpenArtifactSnapshot,
+}: {
+  message: TeamMessage;
+  teamMode: "host" | "member" | undefined;
+  channelLinkedThreadId: string | null | undefined;
+  onOpenArtifactSnapshot: ((artifact: TeamArtifactSummary) => void) | undefined;
+}) {
+  const environmentId = usePrimaryEnvironmentId();
+  const threadId = channelLinkedThreadId ?? teamThreadIdForChannel(message.channelId);
+  const threadRef = useMemo(() => {
+    if (teamMode !== "host" || environmentId === null) return null;
+    return { environmentId, threadId: ThreadId.make(threadId) };
+  }, [teamMode, environmentId, threadId]);
+  const artifacts = message.artifacts ?? [];
+  if (artifacts.length === 0) return null;
+  return (
+    <div className="flex flex-col gap-2 pt-1.5" data-team-message-artifacts={message.id}>
+      {artifacts.map((summary) => {
+        const record = teamArtifactRecordForMessage(summary, message, threadId);
+        if (teamMode === "host") {
+          return (
+            <XtworkArtifactCard
+              key={summary.artifactId}
+              artifact={record}
+              compact
+              {...(threadRef !== null ? { threadRef } : {})}
+              {...(threadRef === null && onOpenArtifactSnapshot !== undefined
+                ? { onOpenOverride: () => onOpenArtifactSnapshot(summary) }
+                : {})}
+            />
+          );
+        }
+        return (
+          <XtworkArtifactCard
+            key={summary.artifactId}
+            artifact={record}
+            compact
+            readOnlyRemote
+            onOpenOverride={() => onOpenArtifactSnapshot?.(summary)}
+            onExportOverride={async (format) => {
+              await exportTeamArtifact(summary.artifactId, format, { channelId: message.channelId });
+            }}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
 export const TeamMessageRow = memo(function TeamMessageRow({
   message,
   highlighted,
   aliases,
   readOnly,
   onReply,
+  teamMode,
+  channelLinkedThreadId,
+  onOpenArtifactSnapshot,
 }: {
   message: TeamMessage;
   highlighted: boolean;
   aliases: TeamNicknames;
   readOnly: boolean;
   onReply: TeamReply;
+  teamMode?: "host" | "member" | undefined;
+  channelLinkedThreadId?: string | null | undefined;
+  onOpenArtifactSnapshot?: ((artifact: TeamArtifactSummary) => void) | undefined;
 }) {
   const { author, text, quote, role, attachments, createdAt } = message;
   const assistant = role === "assistant";
@@ -86,6 +182,14 @@ export const TeamMessageRow = memo(function TeamMessageRow({
               <TeamAttachmentImage key={attachment.id} attachment={attachment} />
             ))}
           </div>
+        )}
+        {message.artifacts !== undefined && message.artifacts.length > 0 && (
+          <TeamArtifactCards
+            message={message}
+            teamMode={teamMode}
+            channelLinkedThreadId={channelLinkedThreadId}
+            onOpenArtifactSnapshot={onOpenArtifactSnapshot}
+          />
         )}
       </div>
       <div className="absolute -top-1 right-1 flex items-center gap-1 rounded-lg border border-border/70 bg-background p-0.5 opacity-0 transition-opacity group-focus-within/row:opacity-100 group-hover/row:opacity-100 pointer-coarse:opacity-100 motion-reduce:transition-none">

@@ -299,3 +299,122 @@ index da7ca64..d823450 100644
        renameDevice: (ref, surfaceId, title) =>
          set((state) =>
            userAction(state, scopedThreadKey(ref), (current) => ({
+diff --git a/apps/web/src/components/chat/useMultipleModelSend.ts b/apps/web/src/components/chat/useMultipleModelSend.ts
+--- a/apps/web/src/components/chat/useMultipleModelSend.ts
++++ b/apps/web/src/components/chat/useMultipleModelSend.ts
+@@ -28,10 +28,15 @@ import type { ComposerHandleRef } from "../../composerHandleContext";
+ import { releaseDraftAttachments } from "../../lib/attachmentUploadQueue";
+ import type { buildMessageContext } from "../../lib/composerContextRecords";
+ import { appAtomRegistry } from "../../rpc/atomRegistry";
++import { useRightPanelStore } from "../../rightPanelStore";
+ import { threadEnvironment } from "../../state/threads";
+ import { useOrchestrationCommand } from "../../state/use-orchestration-command";
+ import { buildThreadRouteParams } from "../../threadRoutes";
+ import { DEFAULT_INTERACTION_MODE } from "../../types";
++import {
++  getArtifactErrorMessage,
++  synthesizeArtifacts,
++} from "../artifacts/artifactsClient";
+ import { stackedThreadToast, toastManager } from "../ui/toast";
+ import {
+   boundAttachmentIds,
+@@ -148,6 +153,11 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
+     let releasedComposer = false;
+     let canRestoreDraft = () => false;
+     let startedCount = 0;
++    const startedTargets: Array<{
++      readonly threadId: string;
++      readonly model: string;
++      readonly label: string;
++    }> = [];
+     let pendingSendDraftToken: string | null = null;
+     let pendingSendDraftSettled = false;
+     const sendResult = await settlePromise(async () => {
+@@ -189,6 +199,9 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
+           targetThreadId: existingUncertain ?? newThreadId(),
+           messageId: newMessageId(),
+           targetRuntimeMode,
++          targetLabel: targetEntry
++            ? `${targetEntry.displayName} · ${target.selection.model}`
++            : target.selection.model,
+         };
+       });
+       promptRef.current = "";
+@@ -280,6 +293,11 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
+           });
+           if (started) {
+             startedCount += 1;
++            startedTargets.push({
++              threadId: targetThreadId,
++              model: target.selection.model,
++              label: plan.targetLabel,
++            });
+             commitPendingSendTargetAck(composerDraftTarget, pendingSendDraftToken, retryKey);
+           } else {
+             failedSelections.push(target.selection);
+@@ -292,6 +310,57 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
+       releasedComposer = true;
+       await starts;
+       if (startedCount > 0) {
++        const comparisonAction =
++          startedCount > 1
++            ? {
++                actionProps: {
++                  children: "汇总对比为 Open Artifacts",
++                  onClick: () => {
++                    const discussionGroupId = `multi-model-${Date.now()}-${startedTargets.length}`;
++                    void synthesizeArtifacts({
++                      threadId,
++                      workspace: project.workspaceRoot,
++                      projectId: project.id,
++                      title: `${title} · 多模型对比`,
++                      prompt: messageText,
++                      discussionGroupId,
++                      items: startedTargets.map((item) => ({
++                        label: item.label,
++                        threadId: item.threadId,
++                        model: item.model,
++                        text: "",
++                      })),
++                    })
++                      .then((res) => {
++                        useRightPanelStore.getState().openArtifact(
++                          scopeThreadRef(environmentId, threadId),
++                          {
++                            artifactId: res.artifact.artifactId,
++                            artifactUrl: res.artifact.artifactUrl,
++                            title: res.artifact.title,
++                            artifactType: res.artifact.artifactType,
++                            ...(res.viewUrl ? { viewUrl: res.viewUrl } : {}),
++                          },
++                        );
++                        toastManager.add(
++                          stackedThreadToast({
++                            type: "success",
++                            title: "已生成多模型对比 Artifacts",
++                          }),
++                        );
++                      })
++                      .catch((error: unknown) => {
++                        toastManager.add(
++                          stackedThreadToast({
++                            type: "error",
++                            title: getArtifactErrorMessage(error, "多模型汇总失败，请稍后重试。"),
++                          }),
++                        );
++                      });
++                  },
++                },
++              }
++            : {};
+         toastManager.add(
+           stackedThreadToast({
+             type: "success",
+@@ -301,6 +370,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
+                 { count: startedCount },
+               ),
+             ),
++            ...comparisonAction,
+           }),
+         );
+       }

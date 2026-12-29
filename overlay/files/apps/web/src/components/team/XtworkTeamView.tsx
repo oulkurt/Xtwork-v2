@@ -1,6 +1,7 @@
 import {
   DEFAULT_TEAM_POLICY,
   TEAM_ORGANIZER_ID,
+  type TeamArtifactSummary,
   type TeamMembersView,
   type TeamMessage,
   type TeamPolicy,
@@ -51,7 +52,7 @@ import { TeamComposer } from "./TeamComposer";
 import { ArmedButton, TeamStatusBadge, useTeamAction } from "./TeamControls";
 import type { TeamReply } from "./TeamMessageRow";
 import { TeamOnboardingView } from "./TeamOnboardingView";
-import { TeamSideDrawer, type TeamDrawerMode } from "./TeamSideDrawer";
+import { TeamSideDrawer, type TeamArtifactTarget, type TeamDrawerMode } from "./TeamSideDrawer";
 import { useTeamThreads } from "./TeamThreadPicker";
 import { TeamTimeline } from "./TeamTimeline";
 import {
@@ -234,6 +235,7 @@ function TeamWorkspace({
   const [drawer, setDrawer] = useState<TeamDrawerMode | null>(
     showInvites && host ? "members" : null,
   );
+  const [artifactTarget, setArtifactTarget] = useState<TeamArtifactTarget | null>(null);
   const [rootWidth, setRootWidth] = useState(1200);
   const narrow = rootWidth < 960;
   const compactRail = rootWidth < 720;
@@ -428,6 +430,16 @@ function TeamWorkspace({
   function toggleDrawer(next: TeamDrawerMode, button: HTMLElement) {
     trigger.current = button;
     setDrawer(next === "members" ? (isInfoOpen ? null : next) : drawer === next ? null : next);
+  }
+
+  function closeDrawer() {
+    setDrawer(null);
+    setArtifactTarget(null);
+  }
+
+  function openArtifactSnapshot(summary: TeamArtifactSummary, channelId: string) {
+    setArtifactTarget({ artifact: summary, channelId });
+    setDrawer("artifact");
   }
   const generation = {
     active: Boolean(active?.generating || deltas.length),
@@ -627,6 +639,8 @@ function TeamWorkspace({
                   refresh={refresh}
                   jump={jump}
                   onJumped={() => setJump(null)}
+                  teamMode={host ? "host" : "member"}
+                  onOpenArtifactSnapshot={(summary) => openArtifactSnapshot(summary, active.id)}
                 />
                 <TeamComposer
                   channel={active}
@@ -662,8 +676,9 @@ function TeamWorkspace({
         </div>
         {drawer && (
           <TeamSideDrawer
-            key={drawer}
+            key={drawer === "artifact" ? `artifact:${artifactTarget?.artifact.artifactId ?? "none"}` : drawer}
             mode={drawer}
+            artifactTarget={artifactTarget}
             overlay={overlay}
             teamKey={teamKey}
             status={status}
@@ -701,9 +716,9 @@ function TeamWorkspace({
             onShare={(channel) => {
               data.upsert(channel);
               select(channel.id);
-              setDrawer(null);
+              closeDrawer();
             }}
-            onClose={() => setDrawer(null)}
+            onClose={closeDrawer}
           />
         )}
       </div>
