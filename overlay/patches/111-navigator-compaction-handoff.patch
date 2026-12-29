@@ -1,0 +1,17 @@
+diff --git a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
+--- a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
++++ b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
+@@ -1053,7 +1053,12 @@
+         isCompactionCommandMessage(providerMessage) ||
+         (manualResume && unsentResumeMessage === undefined)
+           ? ""
+-          : yield* resolveXtworkNavigatorTurnContext(projection.thread.id);
++          : yield* resolveXtworkNavigatorTurnContext({
++              run,
++              runs: projection.runs,
++              floor: effectiveHandoffFloor,
++              message: providerMessage,
++            });
+       const codingAgentInstructions = yield* Effect.gen(function* () {
+         const turnCodingAgentOverride = providerMessage.context?.codingAgentOverride;
+         if (

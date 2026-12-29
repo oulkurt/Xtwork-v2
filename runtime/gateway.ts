@@ -2149,19 +2149,28 @@ export async function startBundledPi(
 
   let port = 0;
 
-  const buildPiSettingsJson = (defaultSlug: string | null) => {
+  const settingsPath = join(agentDir, "settings.json");
+  const writePiSettings = async (defaultSlug: string | null) => {
+    const raw = await readFile(settingsPath, "utf8").catch((error: unknown) => {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return "{}";
+      throw error;
+    });
+    const parsed: unknown = JSON.parse(raw);
+    const compaction =
+      parsed && typeof parsed === "object" && "compaction" in parsed ? parsed.compaction : undefined;
     const parsedDefault = defaultSlug ? parseModelSlug(defaultSlug) : null;
-    return {
+    await writeRuntimeConfig(settingsPath, {
       ...shellConfig,
       // Deterministic HTTP/SSE transport ensures Codex & all channels route reliably via the local loopback proxy.
       transport: "sse",
+      ...(compaction && typeof compaction === "object" && !Array.isArray(compaction) ? { compaction } : {}),
       ...(parsedDefault
         ? {
             defaultProvider: parsedDefault.channelId,
             defaultModel: parsedDefault.modelId,
           }
         : {}),
-    };
+    });
   };
 
   let defaultModelSlug: string | null = null;
@@ -2180,7 +2189,7 @@ export async function startBundledPi(
     // Write settings.json FIRST and commit models.json LAST so any reader observing models.json
     // is guaranteed to see matching settings.json and active gateway routes.
     await options.onBeforeCommitFile?.("settings.json");
-    await writeRuntimeConfig(join(agentDir, "settings.json"), buildPiSettingsJson(initialDefault));
+    await writePiSettings(initialDefault);
     await options.onBeforeCommitFile?.("models.json");
     await writeRuntimeConfig(
       join(agentDir, "models.json"),
@@ -2225,13 +2234,11 @@ export async function startBundledPi(
       const candidateChannels = [...nextChannels];
       const nextDefaultSlug = resolveFallbackModel(candidateChannels, devFallbackActive);
       const nextModelsJson = buildPiModelsJson(port, candidateChannels, devFallbackActive);
-      const nextSettingsJson = buildPiSettingsJson(nextDefaultSlug);
-      const settingsPath = join(agentDir, "settings.json");
       const modelsPath = join(agentDir, "models.json");
 
       // Phase 1: persist settings.json atomically FIRST. If this fails, routes & models.json are untouched.
       await options.onBeforeCommitFile?.("settings.json");
-      await writeRuntimeConfig(settingsPath, nextSettingsJson);
+      await writePiSettings(nextDefaultSlug);
 
       // Phase 2: non-destructively stage candidate OAuth bindings (NEVER evicting or clearing prior
       // live rotated caches before models.json commits!) and publish the candidate route snapshot.
@@ -2265,9 +2272,7 @@ export async function startBundledPi(
         snapshot = prevSnapshot;
         defaultModelSlug = prevDefaultModelSlug;
         zeroChannelState = prevZeroChannelState;
-        await writeRuntimeConfig(settingsPath, buildPiSettingsJson(prevDefaultModelSlug)).catch(
-          () => undefined,
-        );
+        await writePiSettings(prevDefaultModelSlug).catch(() => undefined);
         throw error;
       }
 

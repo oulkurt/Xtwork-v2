@@ -217,6 +217,8 @@ export function isUserInputRuntimeRequestKind(kind: string): boolean {
   return kind === "user_input";
 }
 
+export const WORK_REPORT_MESSAGE_PREFIX = "xtwork-report-msg:";
+
 export function deriveReportDispatchIds(
   taskId: string,
   runId: string,
@@ -230,7 +232,7 @@ export function deriveReportDispatchIds(
   const digest = hashArgs(keyParts).slice(0, 24);
   return {
     commandId: CommandId.make(`xtwork-report-cmd:${digest}`),
-    messageId: MessageId.make(`xtwork-report-msg:${digest}`),
+    messageId: MessageId.make(`${WORK_REPORT_MESSAGE_PREFIX}${digest}`),
   };
 }
 

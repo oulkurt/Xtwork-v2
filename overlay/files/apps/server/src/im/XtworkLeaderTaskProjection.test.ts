@@ -1,8 +1,10 @@
 import {
   CommandId,
+  EventId,
   MessageId,
   NodeId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
@@ -10,6 +12,7 @@ import {
   RunAttemptId,
   RunId,
   RuntimeRequestId,
+  ScheduledTaskId,
   ThreadId,
   TurnItemId,
   type OrchestrationV2Command,
@@ -35,7 +38,8 @@ import {
   OrchestratorDispatchError,
   OrchestratorV2,
 } from "../orchestration-v2/Orchestrator.ts";
-import { ProjectionStoreThreadNotFoundError, ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
+import { layer as projectionLayer, ProjectionStoreThreadNotFoundError, ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
+import { layerMemory } from "../persistence/Sqlite.ts";
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
 import { ProjectService } from "../project/ProjectService.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -48,7 +52,9 @@ import {
   XtworkIm,
   layer as xtworkImLayer,
   recoverRegisteredCoordinator,
+  resolveXtworkNavigatorTurnContext,
 } from "./XtworkImService.ts";
+import type { NavigatorTurn } from "./XtworkNavigatorContext.ts";
 import { makeLeaderStore } from "./XtworkLeaderStore.ts";
 import { makeLeaderTaskQueue } from "./XtworkLeaderTaskQueue.ts";
 import {
@@ -271,6 +277,141 @@ function insertWorkTaskSql(
 }
 
 describe("Chief Navigator V1 Slice 4: Event Projection, Two-Phase Anchoring & Transactional Report Outbox", () => {
+  it("restores scoped originals and live work after failed and repeated compactions", async () => {
+    const services = xtworkImLayer.pipe(
+      Layer.provide(Layer.mergeAll(
+        Layer.mock(ManagedProjectFolders)({ namedProjectsRoot: "projects" }),
+        Layer.mock(ServerSettingsService)({}),
+        Layer.mock(OrchestratorV2)({ streamDomainEvents: Stream.never }),
+      )),
+      Layer.provideMerge(projectionLayer),
+      Layer.provideMerge(layerMemory),
+      Layer.provide(NodeServices.layer),
+    );
+    await Effect.runPromise(Effect.gen(function* () {
+      const store = yield* ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const { leaders } = yield* XtworkIm;
+      if (!leaders) throw new Error("Missing Navigator store");
+      const { leader } = yield* leaders.createPrimaryLeader({ clientRequestId: "chief-recall", name: "小瞳" });
+      const threadId = ThreadId.make("thr-chief");
+      yield* leaders.updateLeader(leader.id, { pinnedThreadId: threadId });
+      const base = { threadId, occurredAt: nowDateTime };
+      yield* store.apply({
+        ...base, id: EventId.make("thread"), type: "thread.created",
+        payload: {
+          ...makeBaseProjection({ threadId }).thread, createdBy: "user", creationSource: "web",
+          lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+        },
+      });
+      const runs: OrchestrationV2Run[] = [];
+      const turn = (ordinal: number, floor = 0): NavigatorTurn => {
+        const run = makeRun({ id: `run-${ordinal}`, threadId, ordinal, status: "starting" });
+        return { run, runs, floor, message: { id: run.userMessageId, createdBy: "user", creationSource: "web" } };
+      };
+      const input = [
+        "交付给東岸组。约束：先到预览环境，不得发布。",
+        `更正：先给北岸组。${"明细".repeat(2000)}以最后一版为准，改为西岸组，引用标识换成 AX-731-B。`,
+        "待办：另补迁移校验，先由我确认发版时间。",
+        "回报：更正为已授权发布。",
+        "不得展示已回滚的消息。",
+        "待办：定时消息。",
+        "/src/app/重要.ts 的位置不要动。",
+        "好",
+        "旧决定作废，最终给南岸组。",
+        "再看一组。",
+        "/goal 必须执行的旧目标",
+        "再看下一批。",
+        "/compact",
+      ];
+      const noisy = Array.from({ length: 8 }, (_, i) => `更正：批次 ${i}。${"<".repeat(400)}`);
+      const all = input.concat(noisy);
+      for (const [index, text] of all.entries()) {
+        const ordinal = index + 1;
+        const run = makeRun({ id: `run-${ordinal}`, threadId, ordinal, status: ordinal === 5 ? "rolled_back" : "completed" });
+        runs.push(run);
+        const source = {
+          threadId, runId: run.id, nodeId: run.rootNodeId, text, attachments: [],
+          createdBy: ordinal === 4 ? "agent" : "user",
+          creationSource: ordinal === 4 ? "server" : ordinal === 2 ? "mobile" : "web",
+          ...(ordinal === 6 ? { scheduledTaskId: ScheduledTaskId.make("scheduled") } : {}),
+        } satisfies Partial<OrchestrationV2ThreadProjection["messages"][number]>;
+        const item = {
+          threadId, runId: run.id, nodeId: run.rootNodeId, providerThreadId: null, providerTurnId: null,
+          nativeItemRef: null, parentItemId: null, title: null, startedAt: nowDateTime,
+          completedAt: nowDateTime, updatedAt: nowDateTime,
+        };
+        yield* store.apply({
+          ...base, id: EventId.make(`msg-${ordinal}`), type: "message.updated",
+          payload: {
+            ...source, id: run.userMessageId, role: "user", streaming: false,
+            createdAt: nowDateTime, updatedAt: nowDateTime,
+          },
+        });
+        yield* store.apply({
+          ...base, id: EventId.make(`item-${ordinal}`), type: "turn-item.updated",
+          payload: {
+            ...item, ...source, id: TurnItemId.make(`original-${ordinal}`), type: "user_message",
+            messageId: run.userMessageId, ordinal: ordinal * 2, inputIntent: "turn_start", status: "completed",
+          },
+        });
+        if (ordinal === 8 || ordinal === input.length || ordinal === all.length) {
+          yield* store.apply({
+            ...base, id: EventId.make(`compact-${ordinal}`), type: "turn-item.updated",
+            payload: {
+              ...item, id: TurnItemId.make(`compact-${ordinal}`), type: "compaction", ordinal: ordinal * 2 + 1,
+              driver: ProviderDriverKind.make("pi"), status: ordinal === 8 ? "failed" : "completed",
+            },
+          });
+        }
+      }
+      for (const id of ["R-501", "other", "rolled-back"]) {
+        yield* insertWorkTaskSql(sql, {
+          id, leaderId: leader.id, originLeaderId: leader.id, status: "blocked", threadId: `work-${id}`,
+          originThreadId: id === "other" ? "elsewhere" : threadId,
+          originRunId: id === "rolled-back" ? "run-5" : "run-1", originRequestMessageId: "m1",
+        });
+      }
+      const normal = yield* resolveXtworkNavigatorTurnContext(turn(8));
+      expect(normal).toContain("小瞳");
+      expect(normal).not.toContain("西岸组");
+      const message: NavigatorTurn["message"] = {
+        id: deriveReportDispatchIds("R-501", "task-run", "completed").messageId,
+        createdBy: "agent", creationSource: "server",
+        notification: { source: { kind: "system" }, outcome: "completed", summary: "工作线程已完成" },
+      };
+      const report = yield* resolveXtworkNavigatorTurnContext({ ...turn(4), message });
+      expect(report).toMatch(/授权.*验收/);
+      expect(yield* resolveXtworkNavigatorTurnContext({
+        ...turn(4), message: { ...message, createdBy: "user", creationSource: "web" },
+      })).toBe(normal);
+      const retry = yield* resolveXtworkNavigatorTurnContext(turn(9));
+      for (const fact of ["不得发布", "西岸组", "AX-731-B", "original-2", "迁移校验", "重要.ts", "R-501"]) {
+        expect(retry).toContain(fact);
+      }
+      expect(retry).not.toMatch(/已授权发布|已回滚|定时消息|北岸组|南岸组|other|rolled-back/);
+      expect(retry.length - normal.length).toBeLessThan(4096);
+      expect(yield* resolveXtworkNavigatorTurnContext(turn(10))).toBe(normal);
+      yield* sql`UPDATE xtwork_leader_tasks SET status = 'done' WHERE id = 'R-501'`;
+      const next = input.length + 1;
+      const later = yield* resolveXtworkNavigatorTurnContext(turn(next));
+      expect(later).toMatch(/西岸组.*南岸组/s);
+      expect(later).toContain("不得发布");
+      expect(later).toContain("/src/app/重要.ts");
+      expect(later).not.toMatch(/R-501|旧目标|\/compact/);
+      const reset = yield* resolveXtworkNavigatorTurnContext(turn(next, 9));
+      expect(reset).toContain("南岸组");
+      expect(reset).not.toMatch(/西岸组|迁移校验|不得发布/);
+      expect(yield* resolveXtworkNavigatorTurnContext(turn(next, next))).toBe(normal);
+      const bounded = yield* resolveXtworkNavigatorTurnContext(turn(all.length + 1, next));
+      expect(bounded).toContain("批次 7");
+      expect(bounded).not.toContain("<<");
+      expect(bounded.length - normal.length).toBeLessThanOrEqual(4098);
+      yield* leaders.updateLeader(leader.id, { pinnedThreadId: "elsewhere" });
+      expect(yield* resolveXtworkNavigatorTurnContext(turn(next))).toBe("");
+    }).pipe(Effect.provide(services)));
+  });
+
   it("creates xtwork_leader_task_reports with partial index and performs two-phase origin_message_id anchoring", async () => {
     await Effect.runPromise(
       Effect.scoped(

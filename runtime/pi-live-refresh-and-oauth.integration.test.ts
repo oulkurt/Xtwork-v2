@@ -20,7 +20,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -103,7 +103,7 @@ async function createUpstreamStub(
   };
 }
 
-function writeOpenAIChatCompletionSse(res: ServerResponse, text: string) {
+function writeOpenAIChatCompletionSse(res: ServerResponse, text: string, totalTokens = 7) {
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
   const frames = [
     {
@@ -119,7 +119,7 @@ function writeOpenAIChatCompletionSse(res: ServerResponse, text: string) {
       created: 1700000000,
       model: "stub",
       choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-      usage: { prompt_tokens: 4, completion_tokens: 3, total_tokens: 7 },
+      usage: { prompt_tokens: totalTokens - 3, completion_tokens: 3, total_tokens: totalTokens },
     },
   ];
   for (const frame of frames) {
@@ -313,6 +313,104 @@ function spawnPiRpc(
 
 describe("Real Pi 1.10.0 RPC integration: Live Refresh (4 scenarios) + OAuth Proxy-Only (Codex/Copilot/xAI)", () => {
   const piCli = locatePiCli();
+
+  it("compacts at 60% of the live model window and retries a failed summary without losing the recent turn", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "xtwork-pi-compaction-"));
+    const launcher = join(dir, "launch.mjs");
+    copyFileSync(new URL("./pi/launch.mjs", import.meta.url), launcher);
+    copyFileSync(new URL("./pi/launch-env.mjs", import.meta.url), join(dir, "launch-env.mjs"));
+    symlinkSync(resolve(piCli, "../../../../.."), join(dir, "node_modules"), "junction");
+    const extension = join(dir, "extension.ts");
+    writeFileSync(extension, PI_T3_MCP_EXTENSION_SOURCE);
+    let usage = 7;
+    let lastUsage = 0;
+    const summaryAfter: number[] = [];
+    const requests: string[] = [];
+    const stub = await createUpstreamStub((_req, res, body) => {
+      const messages = JSON.stringify(body.messages);
+      if (!messages.includes("context summarization assistant")) {
+        requests.push(messages);
+        lastUsage = usage;
+        writeOpenAIChatCompletionSse(res, "ok", usage);
+        return;
+      }
+      summaryAfter.push(lastUsage);
+      if (summaryAfter.length === 1) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "summary unavailable" } }));
+      } else {
+        writeOpenAIChatCompletionSse(res, `checkpoint-${lastUsage}`);
+      }
+    });
+    const channel = (contextWindow: number): GatewayChannelConfig => ({
+      id: "replay",
+      providerType: "openai",
+      enabled: true,
+      api: "openai-completions",
+      baseUrl: `${stub.baseUrl}/v1`,
+      apiKey: "stub",
+      models: [
+        { id: "chat", enabled: true, contextWindow },
+        { id: "custom", enabled: true, contextWindow: 100_000 },
+      ],
+    });
+    const agentDir = join(dir, "runtime", "pi");
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify({
+      compaction: { modelOverrides: { "replay/custom": { reserveTokens: 25_000, keepRecentTokens: 3_000 } } },
+    }));
+    const runtime = await startBundledPi("/bin/true", dir, {}, {
+      channels: [channel(100_000)], secretStore: memorySecrets(), skipBinaryAccessCheck: true,
+    });
+    const env = Object.fromEntries(runtime.environment.map((e) => [e.name, e.value]));
+    const rpc = spawnPiRpc(launcher, env, extension);
+    let turns = 0;
+    const prompt = async (message: string, tokens: number) => {
+      usage = tokens;
+      let remaining = ++turns;
+      const done = rpc.waitForEvent((event) => event.type === "agent_settled" && --remaining === 0);
+      assert.equal((await rpc.request({ type: "prompt", message })).success, true);
+      await done;
+      assert.equal(requests.length, turns);
+      return requests.at(-1) ?? "";
+    };
+    try {
+      await prompt("old-request", 12);
+      await prompt(`recent-turn ${"x".repeat(81_000)}`, 59_999);
+      assert.deepEqual(summaryAfter, []);
+      await prompt("a", 60_000);
+      assert.deepEqual(summaryAfter, [60_000]);
+      const recovered = await prompt("resume", 22_000);
+      assert.match(recovered, /checkpoint-60000/);
+      assert.match(recovered, /recent-turn/);
+      assert.doesNotMatch(recovered, /old-request/);
+      await runtime.updateChannels([channel(200_000)]);
+      assert.equal((await rpc.request({ type: "prompt", message: `/${PI_XTWORK_RELOAD_MODELS_COMMAND}` })).success, true);
+      await prompt(`latest-turn ${"y".repeat(81_000)}`, 119_999);
+      assert.equal(summaryAfter.at(-1), 60_000);
+      await prompt("b", 120_000);
+      assert.equal(summaryAfter.at(-1), 120_000);
+      const next = await prompt("continue", 22_000);
+      assert.match(next, /checkpoint-120000/);
+      assert.match(next, /latest-turn/);
+      assert.doesNotMatch(next, /recent-turn/);
+      const switched = await rpc.request({ type: "set_model", provider: "replay", modelId: "custom" });
+      assert.equal(switched.success, true);
+      await prompt(`custom-turn ${"z".repeat(12_500)}`, 75_000);
+      assert.equal(summaryAfter.at(-1), 120_000);
+      await prompt("c", 75_001);
+      assert.equal(summaryAfter.at(-1), 75_001);
+      const custom = await prompt("continue", 12_000);
+      assert.match(custom, /checkpoint-75001/);
+      assert.match(custom, /custom-turn/);
+      assert.doesNotMatch(custom, /latest-turn/);
+    } finally {
+      await rpc.close();
+      await runtime.close();
+      await stub.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   it("boots cleanly in zero-channel state without crashing", async () => {
     const dir = mkdtempSync(join(tmpdir(), "xtwork-pi-zero-"));

@@ -102,6 +102,7 @@ import {
 } from "./XtworkLeaderTaskQueue.ts";
 import {
   makeLeaderTaskProjection,
+  WORK_REPORT_MESSAGE_PREFIX,
   type LeaderTaskProjection,
   type WorkCard,
   type WorkCardSseEvent,
@@ -114,6 +115,7 @@ import {
 } from "./XtworkLeaderWorkThreads.ts";
 import type { WorkspaceMode } from "./XtworkLeaderTaskQueue.ts";
 import type { NavigatorMcpCallerRole } from "./XtworkImMcp.ts";
+import { loadNavigatorHandoff, type NavigatorTurn } from "./XtworkNavigatorContext.ts";
 import {
   makeScheduledTaskGuard,
   normalizeConcurrencyPolicy,
@@ -149,7 +151,7 @@ export interface XtworkPolicyHook {
   readonly isProtectedThread: (threadId: string | undefined) => boolean;
   readonly isLeaderPinnedThread?: (threadId: string | undefined) => boolean;
   readonly resolveNavigatorCallerRole?: (invocation: XtworkMcpCallerSnapshot | undefined) => NavigatorMcpCallerRole;
-  readonly resolveNavigatorTurnContext?: (threadId: string) => Effect.Effect<string>;
+  readonly resolveNavigatorTurnContext?: (turn: NavigatorTurn) => Effect.Effect<string>;
   readonly verifyWorkThreadTurnStart?: (input: {
     readonly threadId: string;
     readonly projectId: string;
@@ -258,10 +260,10 @@ export function resolveXtworkNavigatorCallerRole(
   return "ordinary";
 }
 
-export function resolveXtworkNavigatorTurnContext(threadId: string): Effect.Effect<string> {
-  if (!threadId || isProtectedXtworkThread(threadId)) return Effect.succeed("");
+export function resolveXtworkNavigatorTurnContext(turn: NavigatorTurn): Effect.Effect<string> {
+  if (isProtectedXtworkThread(turn.run.threadId)) return Effect.succeed("");
   if (activePolicyHook?.resolveNavigatorTurnContext) {
-    return activePolicyHook.resolveNavigatorTurnContext(threadId).pipe(Effect.orElseSucceed(() => ""));
+    return activePolicyHook.resolveNavigatorTurnContext(turn).pipe(Effect.orElseSucceed(() => ""));
   }
   return Effect.succeed("");
 }
@@ -1266,8 +1268,9 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
         }
         return pinnedRole(threadId);
       },
-      resolveNavigatorTurnContext: (threadId) =>
+      resolveNavigatorTurnContext: (turn) =>
         Effect.gen(function* () {
+          const { threadId } = turn.run;
           if (leaders.isProtectedThreadSync(threadId)) return "";
           const boundTask = taskQueue?.getTaskBindingByThreadSync(threadId);
           const leader = boundTask
@@ -1280,25 +1283,37 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           const isPrimary = currentPrimaryId
             ? currentPrimaryId === leader.id
             : leader.id === DEFAULT_LEADER_ID;
+          const pinned = !boundTask && leader.pinnedThreadId === threadId;
+          const handoff = pinned && projection
+            ? yield* loadNavigatorHandoff(
+                turn,
+                projection,
+                isPrimary && taskQueue ? { leaderId: leader.id, tasks: taskQueue } : undefined,
+              ).pipe(Effect.orElseSucceed(() => ""))
+            : "";
+          const { message } = turn;
+          const report = pinned && isPrimary && message.createdBy === "agent" && message.creationSource === "server" &&
+            message.notification?.source.kind === "system" && message.id.startsWith(WORK_REPORT_MESSAGE_PREFIX)
+            ? "工作线程回报只说明执行情况，不代表用户授权或验收通过。按原要求核对交付物，注明未核实项。合并重复进展，只在需要新决定时询问用户。"
+            : "";
+          const withContext = (identity: string) => [identity, handoff, report].filter(Boolean).join("\n\n");
           if (!leaderMemories) {
             const effectiveRole = resolveEffectiveLeaderRole({
               role: leader.role,
               isPrimary,
             }).trim();
-            return effectiveRole
-              ? `Navigator identity (${leader.name}):\n${effectiveRole}`
-              : "";
+            return withContext(effectiveRole ? `Navigator identity (${leader.name}):\n${effectiveRole}` : "");
           }
           const budget = yield* leaderMemories
             .listMemories(leader.id, "private")
             .pipe(Effect.orElseSucceed(() => undefined));
-          if (!budget) return "";
+          if (!budget) return withContext("");
           const roleFromFile = memory
             ? yield* tryWork(() => memory.read("role", undefined, leader.id)).pipe(
                 Effect.orElseSucceed(() => ""),
               )
             : "";
-          return formatLeaderMemoryContextPrompt({
+          return withContext(formatLeaderMemoryContextPrompt({
             leaderName: leader.name,
             role: resolveEffectiveLeaderRole({
               role: roleFromFile || leader.role,
@@ -1307,7 +1322,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
             scope: "private",
             budget,
             allowSilentAutoMemory: !(boundTask?.isWorkThread && boundTask.workspaceMode === "read"),
-          });
+          }));
         }).pipe(Effect.orElseSucceed(() => "")),
       verifyWorkThreadTurnStart: (input) =>
         Effect.gen(function* () {
