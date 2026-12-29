@@ -1,0 +1,201 @@
+diff --git a/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts b/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts
+index 68bd754..d6d92ba 100644
+--- a/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts
++++ b/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts
+@@ -1508,6 +1508,7 @@ export const layerQueryRunner: Layer.Layer<
+                 CLAUDE_CODE_RESUME_REASON: "user_resume",
+               }
+             : {}),
++          OPEN_ARTIFACTS_PLUGIN: "off",
+           [PortScanner.AGENT_THREAD_ENV]: input.threadId,
+         },
+       };
+diff --git a/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts b/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
+index a9feb0a..af0c963 100644
+--- a/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
++++ b/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
+@@ -1556,7 +1556,10 @@ function codexThreadRuntimeParams(input: {
+       // One app-server serves many threads, so the id goes in per-thread shell config, not its env.
+       ...(input.threadId === null
+         ? {}
+-        : { [`shell_environment_policy.set.${PortScanner.AGENT_THREAD_ENV}`]: input.threadId }),
++        : {
++            [`shell_environment_policy.set.${PortScanner.AGENT_THREAD_ENV}`]: input.threadId,
++            "shell_environment_policy.set.OPEN_ARTIFACTS_PLUGIN": "off",
++          }),
+       ...(t3Server === undefined
+         ? {}
+         : {
+diff --git a/apps/server/src/orchestration-v2/ProviderContinuationService.ts b/apps/server/src/orchestration-v2/ProviderContinuationService.ts
+index c00c68b..f5a67c9 100644
+--- a/apps/server/src/orchestration-v2/ProviderContinuationService.ts
++++ b/apps/server/src/orchestration-v2/ProviderContinuationService.ts
+@@ -21,9 +21,10 @@ const CONTINUATION_MESSAGE_TEXT = "Background task completed.";
+
+ function delegatedCompletionText(taskIds: ReadonlyArray<string>): string {
+   const taskList = taskIds.join(", ");
+-  return taskIds.length === 1
++  const readInstruction = taskIds.length === 1
+     ? `Delegated task ${taskList} reached a terminal state. Use task_status with taskId ${taskList} to read the result.`
+     : `Delegated tasks ${taskList} reached terminal states. Use task_status with each taskId to read the results.`;
++  return `${readInstruction} When summarizing multi-task deliverables or discussion outcomes, consolidate them into Open Artifacts works (docs for reports and summaries, data for dashboards) with the Artifact tool instead of scattering plain files or long plain text.`;
+ }
+
+ function currentDelegatedCompletionDelivery(
+diff --git a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
+index 06eed8e..bea5df7 100644
+--- a/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
++++ b/apps/server/src/orchestration-v2/ProviderTurnStartService.ts
+@@ -57,6 +57,7 @@ import * as Predicate from "effect/Predicate";
+ import * as Schema from "effect/Schema";
+
+ import * as ServerConfig from "../config.ts";
++import { XtworkArtifacts } from "../xtwork/artifactsService.ts";
+ import {
+   CLAUDE_PROVIDER,
+   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
+@@ -278,6 +279,7 @@ export const layer: Layer.Layer<
+     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
+     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
++    const openArtifacts = Option.getOrUndefined(yield* Effect.serviceOption(XtworkArtifacts));
+     const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
+     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
+
+@@ -1216,6 +1218,37 @@ export const layer: Layer.Layer<
+           }),
+         );
+       });
++      const openArtifactsInstructions = yield* Effect.gen(function* () {
++        const activeCwd = resolvedRuntimePolicy.cwd;
++        if (openArtifacts === undefined || activeCwd === null) return "";
++        const isScratchSession = Option.isSome(managedProjects)
++          ? yield* managedProjects.value
++              .isScratchProject(projection.thread.projectId)
++              .pipe(Effect.orElseSucceed(() => false))
++          : false;
++        yield* openArtifacts
++          .attachSession({
++            threadId: projection.thread.id,
++            workspace: activeCwd,
++            title: projection.thread.title,
++            readOnly: xtworkPolicy.protected || isProtectedXtworkThread(projection.thread.id),
++            projectId: projection.thread.projectId,
++          })
++          .pipe(
++            Effect.catch((error) =>
++              Effect.logWarning("Open Artifacts session attach failed; continuing without it", {
++                threadId: projection.thread.id,
++                detail: error.message,
++              }),
++            ),
++          );
++        return yield* openArtifacts.buildTurnInstructions({
++          threadId: projection.thread.id,
++          workspace: isScratchSession ? "" : activeCwd,
++          projectId: projection.thread.projectId,
++          scratchCwd: activeCwd,
++        });
++      });
+       const tokenCap = yield* handoffTokenCapConfig.pipe(
+         Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
+       );
+@@ -2195,6 +2228,7 @@ export const layer: Layer.Layer<
+             restartNote,
+             externalRuntimeEnvironmentInstructions,
+             noProjectWorkspaceInstructions,
++            openArtifactsInstructions,
+             codingAgentInstructions,
+             compact || goalCommand ? "" : navigatorInstructions,
+           ]
+@@ -2291,6 +2325,7 @@ export const layer: Layer.Layer<
+         restartNote === "" &&
+         externalRuntimeEnvironmentInstructions === "" &&
+         noProjectWorkspaceInstructions === "" &&
++        openArtifactsInstructions === "" &&
+         codingAgentInstructions === "" &&
+         navigatorInstructions === "" &&
+         !noteContinuation
+diff --git a/apps/server/src/orchestration-v2/RunFinalizationService.ts b/apps/server/src/orchestration-v2/RunFinalizationService.ts
+index 2cbe0ad..c3d6eaf 100644
+--- a/apps/server/src/orchestration-v2/RunFinalizationService.ts
++++ b/apps/server/src/orchestration-v2/RunFinalizationService.ts
+@@ -12,6 +12,8 @@ import * as ProjectService from "../project/ProjectService.ts";
+ import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+ import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
+ import * as WorkspaceEntries from "../workspace/WorkspaceEntries.ts";
++import { finalizeTurnWithEnforcer } from "../xtwork/artifactsEnforcer.ts";
++import { XtworkArtifacts } from "../xtwork/artifactsService.ts";
+ import * as CheckpointCapture from "./CheckpointCaptureService.ts";
+ import * as ProjectionStore from "./ProjectionStore.ts";
+
+@@ -57,6 +59,7 @@ const make = Effect.gen(function* () {
+   const checkpointCapture = yield* CheckpointCapture.CheckpointCaptureServiceV2;
+   const projections = yield* ProjectionStore.ProjectionStoreV2;
+   const observer = yield* RunFinalizationObserver;
++  const openArtifacts = Option.getOrUndefined(yield* Effect.serviceOption(XtworkArtifacts));
+   const refreshes = yield* FiberSet.make<void>();
+
+   const finalize: RunFinalizationService["Service"]["finalize"] = Effect.fn(
+@@ -91,6 +94,61 @@ const make = Effect.gen(function* () {
+         FiberSet.run(refreshes),
+       );
+     }
++    if (openArtifacts !== undefined && cwd !== undefined) {
++      yield* Effect.gen(function* () {
++        const [messages, threadShell] = yield* Effect.all(
++          [
++            projections
++              .getThreadRecords(input.threadId, ["messages"], {
++                messageRunIds: [input.runId],
++                messageRoles: ["assistant"],
++              })
++              .pipe(
++                Effect.map((records) => records.messages),
++                Effect.orElseSucceed(() => null),
++              ),
++            projections.getThreadShell(input.threadId).pipe(Effect.orElseSucceed(() => null)),
++          ],
++          { concurrency: "unbounded" },
++        );
++        const finalMessage = (() => {
++          if (messages === null) return undefined;
++          const sorted = [...messages].sort(
++            (a, b) => a.createdAt.epochMilliseconds - b.createdAt.epochMilliseconds,
++          );
++          return (
++            [...sorted].reverse().find((message) => !message.streaming) ?? sorted.pop()
++          );
++        })();
++        const finalText = typeof finalMessage?.text === "string" ? finalMessage.text : "";
++        yield* finalizeTurnWithEnforcer(openArtifacts, {
++          threadId: input.threadId,
++          runId: input.runId,
++          workspace: cwd,
++          text: finalText,
++          ...(threadShell !== null ? { projectId: threadShell.projectId } : {}),
++          ...(finalMessage !== undefined ? { messageId: finalMessage.id } : {}),
++        }).pipe(
++          Effect.catch((error) =>
++            Effect.logWarning("Open Artifacts turn enforcement failed", {
++              threadId: input.threadId,
++              runId: input.runId,
++              detail: error instanceof Error ? error.message : String(error),
++            }),
++          ),
++        );
++        yield* openArtifacts
++          .markSessionIdle({ threadId: input.threadId, workspace: cwd })
++          .pipe(
++            Effect.catch((error) =>
++              Effect.logWarning("Open Artifacts idle status update failed", {
++                threadId: input.threadId,
++                detail: error instanceof Error ? error.message : String(error),
++              }),
++            ),
++          );
++      }).pipe(FiberSet.run(refreshes));
++    }
+   });
+   return RunFinalizationService.of({ finalize });
+ });

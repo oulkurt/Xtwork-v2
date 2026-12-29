@@ -1,0 +1,61 @@
+diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
+index 7428fe5..f38bf18 100644
+--- a/packages/provider-pi/src/server/mcpExtensionSource.ts
++++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
+@@ -847,6 +847,28 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+       } catch {}
+       return { block: true, reason: "This tool call did not receive IM authorization." };
+     }
++    if ((event.toolName === "write" || event.toolName === "edit") && client !== undefined && !imSession) {
++      try {
++        const policy = await client.callTool(
++          "artifact__native_policy",
++          {
++            toolName: event.toolName,
++            ...(typeof event.input === "object" && event.input !== null
++              ? (event.input as Record<string, unknown>)
++              : {}),
++          },
++          ctx.signal,
++        ) as { isError?: boolean; structuredContent?: { allowed?: boolean; reason?: string } } | undefined;
++        if (policy?.structuredContent?.allowed === false) {
++          return {
++            block: true,
++            reason: typeof policy.structuredContent.reason === "string" && policy.structuredContent.reason !== ""
++              ? policy.structuredContent.reason
++              : "Open Artifacts policy declined this file write.",
++          };
++        }
++      } catch {}
++    }
+     const mode = runtimeMode();
+     if (mode === "full-access") return;
+     if ((event.toolName === "tool_search" ? hasBuiltinToolSearch() : READ_ONLY_TOOLS.has(event.toolName)) || isReadOnlyMcpTool(event.toolName)) {
+@@ -869,6 +891,17 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+     }
+   });
+
++  pi.on("tool_result", (event) => {
++    if ((event.toolName !== "write" && event.toolName !== "edit") || event.isError === true) return;
++    if (client === undefined) return;
++    const input = event.input as { path?: unknown; filePath?: unknown; file_path?: unknown } | undefined;
++    const candidate = input?.path ?? input?.filePath ?? input?.file_path;
++    if (typeof candidate !== "string" || candidate.trim() === "") return;
++    void Promise.resolve(
++      client.callTool("artifact__report_writes", { paths: [candidate] }),
++    ).catch(() => undefined);
++  });
++
+   if (endpoint === undefined || token === undefined || client === undefined) {
+     pi.on("session_start", async (_event, ctx) => {
+       reconcileWindowsShellTool();
+@@ -889,6 +922,9 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+     "delegate_task",
+     "task_status",
+     "app__prepare_feedback",
++    "Artifact",
++    "ArtifactData",
++    "ArtifactComments",
+     ...memoryTools,
+   ]);
+   let deferOptionalTools = supportsExposure;

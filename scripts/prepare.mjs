@@ -124,6 +124,30 @@ if (existsSync(brandAssetsManifest)) {
   );
 }
 
+const openArtifactsKitDir = join(root, "open-artifacts-kit");
+const openArtifactsManifest = join(openArtifactsKitDir, "package.json");
+if (existsSync(openArtifactsManifest)) {
+  const harnessKitPackage = join(openArtifactsKitDir, "node_modules", "@openartifactsai", "harness-kit", "package.json");
+  if (
+    !existsSync(join(openArtifactsKitDir, "node_modules", "esbuild")) ||
+    !existsSync(harnessKitPackage) ||
+    readJson(harnessKitPackage).version !== readJson(openArtifactsManifest).dependencies["@openartifactsai/harness-kit"]
+  ) {
+    run("npm", ["ci", "--no-audit", "--no-fund"], { cwd: openArtifactsKitDir });
+  }
+  run(process.execPath, [join(openArtifactsKitDir, "build.mjs")], { cwd: openArtifactsKitDir });
+  const openArtifactsServerTarget = join(t3, "apps/server/src/vendor/open-artifacts");
+  mkdirSync(openArtifactsServerTarget, { recursive: true });
+  for (const file of ["harness-kit.mjs", "harness-kit.d.mts", "testing.mjs", "testing.d.mts", "package.json"]) {
+    cpSync(join(openArtifactsKitDir, "dist", file), join(openArtifactsServerTarget, file));
+  }
+  const openArtifactsWebTarget = join(t3, "apps/web/src/vendor/open-artifacts");
+  mkdirSync(openArtifactsWebTarget, { recursive: true });
+  for (const file of ["embed.mjs", "embed.d.mts", "package.json"]) {
+    cpSync(join(openArtifactsKitDir, "dist", file), join(openArtifactsWebTarget, file));
+  }
+}
+
 const runtimeDir = join(root, "runtime");
 if (existsSync(join(runtimeDir, "gateway.ts"))) {
   const target = join(t3, "apps/server/src/xtwork");

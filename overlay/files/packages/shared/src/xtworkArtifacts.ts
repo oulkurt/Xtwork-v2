@@ -1,0 +1,290 @@
+export const OPEN_ARTIFACTS_BUILTIN_TYPES = [
+  "docs",
+  "slides",
+  "sheets",
+  "data",
+  "whiteboard",
+  "design",
+  "design-system",
+  "page",
+  "motion",
+] as const;
+
+export type OpenArtifactType = (typeof OPEN_ARTIFACTS_BUILTIN_TYPES)[number];
+
+export type ArtifactEnforcementMode = "balanced" | "strict";
+
+export type ArtifactSourceMode = "native_tool" | "auto_wrapped" | "auto_adopted";
+
+export type ArtifactValidationStatus =
+  | "pending"
+  | "passed"
+  | "warning"
+  | "failed"
+  | "not_applicable";
+
+export interface ArtifactRecord {
+  readonly artifactId: string;
+  readonly artifactUrl: string;
+  readonly artifactType: OpenArtifactType;
+  readonly title: string;
+  readonly rootPath: string;
+  readonly workspaceRoot: string;
+  readonly projectId?: string | null;
+  readonly threadId: string;
+  readonly runId?: string | null;
+  readonly messageId?: string | null;
+  readonly teamChannelId?: string | null;
+  readonly teamMessageId?: string | null;
+  readonly leaderTaskId?: string | null;
+  readonly discussionGroupId?: string | null;
+  readonly sourceMode: ArtifactSourceMode;
+  readonly validationStatus: ArtifactValidationStatus;
+  readonly validationSummary?: string | null;
+  readonly viewUrl?: string | null;
+  readonly thumbnailUrl?: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface ArtifactStorageConfig {
+  readonly customRootDir: string;
+  readonly projectOverrides: Readonly<Record<string, string>>;
+  readonly enforcementMode: ArtifactEnforcementMode;
+  readonly hideHtmlRenderTool: boolean;
+}
+
+export interface ArtifactStorageStatus {
+  readonly config: ArtifactStorageConfig;
+  readonly resolvedDefaultRoot: string;
+  readonly effectiveRoot: string;
+  readonly platform: string;
+  readonly nonCDriveUsed: boolean;
+  readonly detectedNonCDrives: readonly string[];
+  readonly privateHomeDir: string;
+  readonly daemonConnected: boolean;
+  readonly builtinTypes: readonly OpenArtifactType[];
+}
+
+export type ArtifactEvent =
+  | { readonly type: "artifact_upserted"; readonly artifact: ArtifactRecord }
+  | { readonly type: "artifact_removed"; readonly artifactId: string; readonly threadId: string }
+  | {
+      readonly type: "artifact_open_requested";
+      readonly threadId: string | null;
+      readonly artifactId: string;
+      readonly artifactUrl: string;
+      readonly viewUrl: string;
+      readonly title: string;
+      readonly artifactType: OpenArtifactType;
+    }
+  | { readonly type: "settings_updated"; readonly status: ArtifactStorageStatus };
+
+export interface ArtifactTypeMeta {
+  readonly id: OpenArtifactType;
+  readonly labelZh: string;
+  readonly labelEn: string;
+  readonly exportFormats: readonly string[];
+  readonly supportsCheck: boolean;
+}
+
+export const ARTIFACT_TYPE_META: Readonly<Record<OpenArtifactType, ArtifactTypeMeta>> = {
+  docs: {
+    id: "docs",
+    labelZh: "文档",
+    labelEn: "Docs",
+    exportFormats: ["markdown", "txt", "docx", "pdf", "html", "zip"],
+    supportsCheck: false,
+  },
+  slides: {
+    id: "slides",
+    labelZh: "演示文稿",
+    labelEn: "Slides",
+    exportFormats: ["pdf", "pptx", "html", "png"],
+    supportsCheck: true,
+  },
+  sheets: {
+    id: "sheets",
+    labelZh: "表格",
+    labelEn: "Sheets",
+    exportFormats: ["xlsx", "csv", "zip"],
+    supportsCheck: false,
+  },
+  data: {
+    id: "data",
+    labelZh: "数据看板",
+    labelEn: "Data",
+    exportFormats: ["pdf", "html", "json", "zip"],
+    supportsCheck: false,
+  },
+  whiteboard: {
+    id: "whiteboard",
+    labelZh: "白板",
+    labelEn: "Whiteboard",
+    exportFormats: ["png", "gif", "mp4", "zip"],
+    supportsCheck: false,
+  },
+  design: {
+    id: "design",
+    labelZh: "设计稿",
+    labelEn: "Design",
+    exportFormats: ["png", "jpeg", "pdf", "html", "zip"],
+    supportsCheck: true,
+  },
+  "design-system": {
+    id: "design-system",
+    labelZh: "设计系统",
+    labelEn: "Design System",
+    exportFormats: ["zip"],
+    supportsCheck: true,
+  },
+  page: {
+    id: "page",
+    labelZh: "交互页面",
+    labelEn: "Page",
+    exportFormats: ["html", "zip"],
+    supportsCheck: false,
+  },
+  motion: {
+    id: "motion",
+    labelZh: "动效视频",
+    labelEn: "Motion",
+    exportFormats: ["mp4", "gif", "mov", "html", "zip"],
+    supportsCheck: false,
+  },
+};
+
+export const DEFAULT_ARTIFACT_STORAGE_CONFIG: ArtifactStorageConfig = {
+  customRootDir: "",
+  projectOverrides: {},
+  enforcementMode: "balanced",
+  hideHtmlRenderTool: true,
+};
+
+export const DEFAULT_ARTIFACT_ENFORCEMENT_THRESHOLD_CHARS = 1200;
+export const STRICT_ARTIFACT_ENFORCEMENT_THRESHOLD_CHARS = 400;
+
+export const OPEN_ARTIFACTS_TOOL_NAMES = ["Artifact", "ArtifactData", "ArtifactComments"] as const;
+
+export const OPEN_ARTIFACTS_INTERNAL_TOOL_NAMES = [
+  "artifact__native_policy",
+  "artifact__report_writes",
+] as const;
+
+const OPEN_ARTIFACT_TYPE_SET = new Set<string>(OPEN_ARTIFACTS_BUILTIN_TYPES);
+const OPEN_ARTIFACTS_TOOL_NAME_SET = new Set<string>(OPEN_ARTIFACTS_TOOL_NAMES);
+const INTERNAL_TOOL_PREFIX = "artifact__";
+const WINDOWS_DRIVE_ABSOLUTE_PATTERN = /^[a-zA-Z]:[\\/]/u;
+const POSIX_SYSTEM_DIRS = ["/system", "/usr", "/bin", "/sbin", "/etc", "/var", "/library"] as const;
+const WINDOWS_SYSTEM_DIR_PREFIXES = [
+  "c:\\windows",
+  "c:\\program files",
+  "c:\\program files (x86)",
+  "c:\\programdata",
+] as const;
+
+export function isOpenArtifactType(value: unknown): value is OpenArtifactType {
+  return typeof value === "string" && OPEN_ARTIFACT_TYPE_SET.has(value);
+}
+
+export function isArtifactEnforcementMode(value: unknown): value is ArtifactEnforcementMode {
+  return value === "balanced" || value === "strict";
+}
+
+export function isOpenArtifactsToolName(name: string): boolean {
+  if (OPEN_ARTIFACTS_TOOL_NAME_SET.has(name)) return true;
+  return name.startsWith(INTERNAL_TOOL_PREFIX);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function normalizeArtifactStorageConfig(raw: unknown): ArtifactStorageConfig {
+  if (!isRecord(raw)) {
+    return DEFAULT_ARTIFACT_STORAGE_CONFIG;
+  }
+  const customRootDir = typeof raw.customRootDir === "string" ? raw.customRootDir.trim() : "";
+  const projectOverrides: Record<string, string> = {};
+  if (isRecord(raw.projectOverrides)) {
+    for (const [key, value] of Object.entries(raw.projectOverrides)) {
+      const normalizedKey = key.trim();
+      if (normalizedKey.length === 0) continue;
+      if (typeof value !== "string") continue;
+      const normalizedValue = value.trim();
+      if (normalizedValue.length === 0) continue;
+      projectOverrides[normalizedKey] = normalizedValue;
+    }
+  }
+  const enforcementMode: ArtifactEnforcementMode = isArtifactEnforcementMode(raw.enforcementMode)
+    ? raw.enforcementMode
+    : DEFAULT_ARTIFACT_STORAGE_CONFIG.enforcementMode;
+  const hideHtmlRenderTool =
+    typeof raw.hideHtmlRenderTool === "boolean"
+      ? raw.hideHtmlRenderTool
+      : DEFAULT_ARTIFACT_STORAGE_CONFIG.hideHtmlRenderTool;
+  return {
+    customRootDir,
+    projectOverrides,
+    enforcementMode,
+    hideHtmlRenderTool,
+  };
+}
+
+function isAbsoluteStoragePath(value: string): boolean {
+  if (value.startsWith("/")) return true;
+  if (WINDOWS_DRIVE_ABSOLUTE_PATTERN.test(value)) return true;
+  if (value.startsWith("\\\\")) return true;
+  return false;
+}
+
+function normalizeWindowsComparisonPath(value: string): string {
+  return value.replace(/\//gu, "\\").replace(/\\+$/u, "").toLowerCase();
+}
+
+function normalizePosixComparisonPath(value: string): string {
+  return value.replace(/\/{2,}/gu, "/").replace(/\/+$/u, "").toLowerCase();
+}
+
+function matchesSystemDir(candidateLower: string, systemDirLower: string): boolean {
+  if (candidateLower === systemDirLower) return true;
+  return candidateLower.startsWith(`${systemDirLower}/`) ||
+    candidateLower.startsWith(`${systemDirLower}\\`);
+}
+
+export function validateClientArtifactStoragePath(raw: string): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return "";
+  if (trimmed.includes("\u0000")) return null;
+  const segments = trimmed.split(/[\\/]+/u);
+  for (const segment of segments) {
+    if (segment === "..") return null;
+  }
+  if (!isAbsoluteStoragePath(trimmed)) return null;
+
+  const driveMatch = /^([a-zA-Z]):[\\/]/u.exec(trimmed);
+  if (driveMatch) {
+    const rest = trimmed.slice(driveMatch[0].length);
+    if (rest.length === 0) return null;
+    const windowsKey = normalizeWindowsComparisonPath(trimmed);
+    for (const systemDir of WINDOWS_SYSTEM_DIR_PREFIXES) {
+      if (windowsKey === systemDir) return null;
+      if (windowsKey.startsWith(`${systemDir}\\`)) return null;
+    }
+    return trimmed;
+  }
+
+  if (trimmed.startsWith("\\\\")) {
+    const uncRemainder = trimmed.slice(2);
+    if (uncRemainder.length === 0) return null;
+    return trimmed;
+  }
+
+  if (trimmed === "/") return null;
+  const posixKey = normalizePosixComparisonPath(trimmed);
+  for (const systemDir of POSIX_SYSTEM_DIRS) {
+    if (matchesSystemDir(posixKey, systemDir)) return null;
+  }
+  return trimmed;
+}

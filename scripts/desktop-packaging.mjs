@@ -596,3 +596,54 @@ export async function bundleImBridge(imStagingDir, imDestDir, { t3Root }) {
   );
   cpSync(join(imStagingDir, "THIRD_PARTY_NOTICES"), join(imDestDir, "THIRD_PARTY_NOTICES"));
 }
+
+export const OPEN_ARTIFACTS_PACKAGED_TYPES = [
+  "docs",
+  "slides",
+  "sheets",
+  "data",
+  "whiteboard",
+  "design",
+  "design-system",
+  "page",
+  "motion",
+];
+
+export function resolveOpenArtifactsRuntimeSourceDir(repoRoot, runtimeSourceDir) {
+  const candidates = [
+    runtimeSourceDir,
+    process.env.XTWORK_OPEN_ARTIFACTS_CLI_DIR,
+    join(repoRoot, "open-artifacts-kit", "node_modules", "@openartifactsai", "cli"),
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate !== "" && existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+export function stageOpenArtifactsRuntime({
+  repoRoot,
+  resourcesDir,
+  runtimeSourceDir,
+  packRuntimeFn,
+}) {
+  mkdirSync(resourcesDir, { recursive: true });
+  for (const file of ["LICENSE.open-artifacts", "NOTICE.open-artifacts"]) {
+    cpSync(join(repoRoot, file), join(resourcesDir, file));
+  }
+  const sourceDir = resolveOpenArtifactsRuntimeSourceDir(repoRoot, runtimeSourceDir);
+  if (sourceDir === null) {
+    return { packed: false, reason: "missing-runtime-source", runtimeDir: join(resourcesDir, "open-artifacts") };
+  }
+  if (typeof packRuntimeFn !== "function") {
+    return { packed: false, reason: "missing-pack-runtime", runtimeDir: join(resourcesDir, "open-artifacts") };
+  }
+  const packed = packRuntimeFn({
+    from: sourceDir,
+    to: join(resourcesDir, "open-artifacts"),
+    types: OPEN_ARTIFACTS_PACKAGED_TYPES,
+  });
+  return { packed: true, runtimeDir: join(resourcesDir, "open-artifacts"), report: packed };
+}

@@ -4,6 +4,7 @@ import { createReadStream } from "node:fs";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { assertNoLeakedRuntimeBrand, assertNoLeakedUserVisibleBrand } from "./brandCatalog.mjs";
 import {
   bundleImBridge,
@@ -11,6 +12,7 @@ import {
   precompressStaticClient,
   pruneBundledPiRuntime,
   pruneServerNodeModules,
+  stageOpenArtifactsRuntime,
   stageWindowsNodeDistribution,
   stripNpmPackageDocs,
   verifyExecutableBinaryHeader,
@@ -242,6 +244,26 @@ run("go", ["build", "-trimpath", "-ldflags=-s -w", "-o", join(pluginHost, target
 });
 cpSync(join(root, "plugin-host", "THIRD_PARTY_NOTICES"), join(pluginHost, "THIRD_PARTY_NOTICES"));
 cpSync(join(root, "plugins"), join(resources, "plugins"), { recursive: true });
+
+const harnessKitEntry = join(root, "open-artifacts-kit", "dist", "harness-kit.mjs");
+let openArtifactsPackRuntime = null;
+if (existsSync(harnessKitEntry)) {
+  ({ packRuntime: openArtifactsPackRuntime } = await import(pathToFileURL(harnessKitEntry).href));
+} else {
+  console.warn("[open-artifacts] open-artifacts-kit/dist/harness-kit.mjs missing; run node scripts/prepare.mjs so the desktop build can pack the runtime");
+}
+const openArtifactsStaging = stageOpenArtifactsRuntime({
+  repoRoot: root,
+  resourcesDir: resources,
+  packRuntimeFn: openArtifactsPackRuntime,
+});
+if (openArtifactsStaging.packed) {
+  console.log(
+    `[open-artifacts] Packed runtime (${openArtifactsStaging.report?.types?.length ?? 0} types, ${openArtifactsStaging.report?.files ?? 0} files) into ${openArtifactsStaging.runtimeDir}`,
+  );
+} else {
+  console.warn(`[open-artifacts] Runtime not packed (${openArtifactsStaging.reason}); LICENSE.open-artifacts and NOTICE.open-artifacts still staged`);
+}
 
 if (isMac) {
   const eventKitDir = join(resources, "eventkit");

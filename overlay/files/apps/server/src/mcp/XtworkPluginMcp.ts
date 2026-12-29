@@ -10,6 +10,7 @@ import * as Semaphore from "effect/Semaphore";
 import { McpSchema, McpServer, Tool } from "effect/ai";
 import { HttpServerRequest } from "effect/http";
 import { isExternalMcpToolName } from "@t3tools/shared/xtworkMcp";
+import { isOpenArtifactsToolName } from "@t3tools/shared/xtworkArtifacts";
 import { isNavigatorTool, isTeamTool } from "../im/XtworkImMcp.ts";
 import {
   desktopContext,
@@ -42,6 +43,7 @@ const ALWAYS_RESERVED_PLUGIN_TOOL_PREFIXES = [
   "team__",
   "navigator__",
   "extmcp__",
+  "artifact__",
 ] as const;
 
 const FIRST_PARTY_PLUGIN_TOOL_PREFIXES = [
@@ -204,7 +206,8 @@ export const visibilityLayer = McpServer.visibility(
         !target.startsWith("im__") &&
         !isTeamTool(target) &&
         !isNavigatorTool(target) &&
-        !isExternalMcpToolName(target)
+        !isExternalMcpToolName(target) &&
+        !isOpenArtifactsToolName(target)
           ? activeTools.has(target)
           : true,
       );

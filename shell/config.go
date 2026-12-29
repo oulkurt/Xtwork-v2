@@ -266,7 +266,8 @@ func isManagedBackendEnvKey(key, goos string) bool {
 		match("XTWORK_SHELL_EVENTKIT_URL") ||
 		match("XTWORK_SHELL_EVENTKIT_TOKEN") ||
 		match("XTWORK_SHELL_EVENTKIT_FD") ||
-		match("XTWORK_DOCUMENTS_DIR")
+		match("XTWORK_DOCUMENTS_DIR") ||
+		match("XTWORK_OPEN_ARTIFACTS_RUNTIME_DIR")
 }
 
 type cachedShellEnv struct {
@@ -399,9 +400,10 @@ func buildBackendEnvironmentWithPrepared(cfg config, environ []string, goos stri
 	}
 	bins := platformResourceBinNames(goos)
 	for key, path := range map[string]string{
-		"XTWORK_PI_BINARY":       filepath.Join(cfg.resources, "runtime", "pi", bins.pi),
-		"XTWORK_PLUGIN_HOST_BIN": filepath.Join(cfg.resources, "plugin-host", bins.pluginHost),
-		"XTWORK_PLUGINS_DIR":     filepath.Join(cfg.resources, "plugins"),
+		"XTWORK_PI_BINARY":                  filepath.Join(cfg.resources, "runtime", "pi", bins.pi),
+		"XTWORK_PLUGIN_HOST_BIN":            filepath.Join(cfg.resources, "plugin-host", bins.pluginHost),
+		"XTWORK_PLUGINS_DIR":                filepath.Join(cfg.resources, "plugins"),
+		"XTWORK_OPEN_ARTIFACTS_RUNTIME_DIR": filepath.Join(cfg.resources, "open-artifacts"),
 	} {
 		if os.Getenv(key) == "" {
 			if _, err := os.Stat(path); err == nil {
