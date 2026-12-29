@@ -10,6 +10,7 @@ import {
 // @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off runEffectInsideEffect:off
 import {
   isOpenArtifactType,
+  isValidArtifactUrl,
   parseArtifactValidationReport,
   type ArtifactStorageConfig,
   type SynthesizeArtifactItem,
@@ -41,6 +42,8 @@ import {
 // @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off runEffectInsideEffect:off
 import {
   finalizeTurnWithEnforcer,
+  isValidWorkspaceRootPath,
+  resolveContainedWorkspaceFile,
   synthesizeComparisonArtifact,
   triggerBoundedArtifactRepair,
 } from "./artifactsEnforcer.ts";
@@ -259,6 +262,11 @@ export const serveArtifacts = Effect.fnUntraced(function* (service: ArtifactsSer
       if (artifactId === undefined && artifactUrl === undefined) {
         return errorResponse("缺少产物标识。", 400);
       }
+      if (body.artifactUrl !== undefined && !isValidArtifactUrl(body.artifactUrl)) {
+        return errorResponse("无效的产物链接：仅支持 open-artifacts://artifact/<id>。", 400, {
+          code: "ARTIFACTS_INVALID_URL",
+        });
+      }
       return yield* service
         .openArtifact({
           ...(artifactId !== undefined ? { artifactId } : {}),
@@ -280,13 +288,28 @@ export const serveArtifacts = Effect.fnUntraced(function* (service: ArtifactsSer
       if (threadId === undefined || workspace === undefined) {
         return errorResponse("缺少 threadId 或 workspace。", 400);
       }
+      if (!isValidWorkspaceRootPath(workspace)) {
+        return errorResponse("无效的 workspace 路径。", 400, {
+          code: "ARTIFACTS_INVALID_WORKSPACE",
+        });
+      }
       if (text.trim() === "" && !Array.isArray(body.writtenFiles)) {
         return errorResponse("缺少待封装的文本内容。", 400);
       }
       const runId = asNonEmptyString(body.runId) ?? `wrap-${Date.now()}`;
-      const writtenFiles = Array.isArray(body.writtenFiles)
+      const rawWrittenFiles = Array.isArray(body.writtenFiles)
         ? body.writtenFiles.filter((entry): entry is string => typeof entry === "string")
         : [];
+      const writtenFiles: string[] = [];
+      for (const candidate of rawWrittenFiles) {
+        const contained = resolveContainedWorkspaceFile(workspace, candidate);
+        if (contained === null) {
+          return errorResponse("writtenFiles 包含超出工作区范围或无效的符号链接路径。", 400, {
+            code: "ARTIFACTS_INVALID_PATH",
+          });
+        }
+        writtenFiles.push(contained);
+      }
       const typeHint = asNonEmptyString(body.artifactType);
       const projectId = asNonEmptyString(body.projectId);
       const result = yield* finalizeTurnWithEnforcer(service, {

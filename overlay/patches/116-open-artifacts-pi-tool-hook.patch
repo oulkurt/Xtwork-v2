@@ -2,11 +2,13 @@ diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/pr
 index 7428fe5..f38bf18 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.ts
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
-@@ -847,6 +847,28 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -847,6 +847,41 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
        } catch {}
        return { block: true, reason: "This tool call did not receive IM authorization." };
      }
 +    if (ARTIFACT_WRITE_TOOLS.has(event.toolName.toLowerCase()) && client !== undefined && !imSession) {
++      const targetPath = extractArtifactWritePath(event.input);
++      let policyFailed = false;
 +      try {
 +        const policy = await client.callTool(
 +          "artifact__native_policy",
@@ -26,23 +28,79 @@ index 7428fe5..f38bf18 100644
 +              : "Open Artifacts policy declined this file write.",
 +          };
 +        }
-+      } catch {}
++        if (policy?.isError === true || typeof policy?.structuredContent?.allowed !== "boolean") {
++          policyFailed = true;
++        }
++      } catch {
++        policyFailed = true;
++      }
++      if (policyFailed && targetPath !== undefined && looksLikeRawDeliverablePath(targetPath)) {
++        return {
++          block: true,
++          reason: "Open Artifacts policy check failed; blocking direct raw deliverable write.",
++        };
++      }
 +    }
      const mode = runtimeMode();
      if (mode === "full-access") return;
      if ((event.toolName === "tool_search" ? hasBuiltinToolSearch() : READ_ONLY_TOOLS.has(event.toolName)) || isReadOnlyMcpTool(event.toolName)) {
-@@ -869,6 +891,19 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -869,6 +904,64 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
      }
    });
 
-+  const ARTIFACT_WRITE_TOOLS = new Set(["write", "edit", "multi_edit", "write_file", "edit_file", "create_file", "apply_patch"]);
++  const ARTIFACT_WRITE_TOOLS = new Set([
++    "write",
++    "edit",
++    "notebook_edit",
++    "notebookedit",
++    "multi_edit",
++    "multiedit",
++    "write_file",
++    "edit_file",
++    "fs_write",
++    "fs_edit",
++    "str_replace",
++    "str_replace_editor",
++    "create_file",
++    "apply_patch",
++  ]);
++  const ARTIFACT_RAW_DELIVERABLE_EXTENSIONS = new Set([
++    ".html",
++    ".htm",
++    ".csv",
++    ".svg",
++    ".pptx",
++    ".docx",
++    ".xlsx",
++  ]);
++  const extractArtifactWritePath = (input: unknown): string | undefined => {
++    if (typeof input !== "object" || input === null) return undefined;
++    const record = input as Record<string, unknown>;
++    for (const key of ["path", "filePath", "file_path", "notebook_path", "notebookPath", "target_file", "targetFile"]) {
++      const value = record[key];
++      if (typeof value === "string" && value.trim() !== "") return value.trim();
++    }
++    return undefined;
++  };
++  const looksLikeRawDeliverablePath = (filePath: string): boolean => {
++    const normalized = filePath.replace(/\\\\/gu, "/").toLowerCase();
++    const slash = normalized.lastIndexOf("/");
++    const base = normalized.slice(slash + 1);
++    const dot = base.lastIndexOf(".");
++    if (dot <= 0) return false;
++    const ext = base.slice(dot);
++    if (ARTIFACT_RAW_DELIVERABLE_EXTENSIONS.has(ext)) return true;
++    if (ext === ".md") {
++      return normalized.startsWith("outputs/") || normalized.includes("/outputs/");
++    }
++    return false;
++  };
 +
 +  pi.on("tool_result", (event) => {
 +    if (!ARTIFACT_WRITE_TOOLS.has(event.toolName.toLowerCase()) || event.isError === true) return;
 +    if (client === undefined) return;
-+    const input = event.input as { path?: unknown; filePath?: unknown; file_path?: unknown } | undefined;
-+    const candidate = input?.path ?? input?.filePath ?? input?.file_path;
-+    if (typeof candidate !== "string" || candidate.trim() === "") return;
++    const candidate = extractArtifactWritePath(event.input);
++    if (candidate === undefined) return;
 +    void Promise.resolve(
 +      client.callTool("artifact__report_writes", { paths: [candidate] }),
 +    ).catch(() => undefined);
@@ -51,7 +109,7 @@ index 7428fe5..f38bf18 100644
    if (endpoint === undefined || token === undefined || client === undefined) {
      pi.on("session_start", async (_event, ctx) => {
        reconcileWindowsShellTool();
-@@ -889,6 +922,9 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -889,6 +982,9 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
      "delegate_task",
      "task_status",
      "app__prepare_feedback",
@@ -61,6 +119,152 @@ index 7428fe5..f38bf18 100644
      ...memoryTools,
    ]);
    let deferOptionalTools = supportsExposure;
+diff --git a/packages/provider-pi/src/server/mcpExtensionSource.test.ts b/packages/provider-pi/src/server/mcpExtensionSource.test.ts
+index 1111111..2222222 100644
+--- a/packages/provider-pi/src/server/mcpExtensionSource.test.ts
++++ b/packages/provider-pi/src/server/mcpExtensionSource.test.ts
+@@ -1216,6 +1216,141 @@ describe("Pi Windows shell tool credential isolation and fallback", () => {
+       s3.runtime_environment ?? "",
+       "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+     );
+     assert.isAbove(shellStatCalls, 2);
+   });
+ });
++
++describe("Pi Open Artifacts write policy hook", () => {
++  async function loadArtifactPolicyHook(
++    policyResponder: (params: { readonly name?: string; readonly arguments?: Record<string, unknown> }) => Promise<unknown>,
++  ) {
++    const handlers = new Map<
++      string,
++      (event: { toolName: string; input: unknown }, ctx: { signal?: AbortSignal; ui: { confirm: () => Promise<boolean> } }) => Promise<{ block: true; reason: string } | undefined>
++    >();
++    const policyCalls: Array<{ readonly toolName?: unknown; readonly path?: unknown }> = [];
++    const source = NodeModule.stripTypeScriptTypes(
++      PI_T3_MCP_EXTENSION_SOURCE.replace(/^import .*;$/gm, "").replace(
++        "export default async function",
++        "async function",
++      ),
++    );
++    await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
++      process: {
++        platform: process.platform,
++        arch: process.arch,
++        version: process.version,
++        cwd: () => "/workspace/project",
++        argv: [],
++        env: {
++          T3_MCP_URL: "http://fixture.invalid/mcp",
++          T3_MCP_BEARER_TOKEN: "fixture-token",
++          T3_PI_MCP_EXTENSION_PATH: "/fixture/pi-t3-extension.ts",
++          T3_PI_RUNTIME_MODE: "full-access",
++        },
++      },
++      AbortSignal,
++      NodeCrypto: process.getBuiltinModule("node:crypto"),
++      NodeFSP,
++      NodeOS,
++      NodePath,
++      Type: { Unsafe: (schema: unknown) => schema },
++      fetch: async (_url: string, transport: { body: string }) => {
++        const request = JSON.parse(transport.body) as {
++          id: number;
++          method: string;
++          params?: { name?: string; arguments?: Record<string, unknown> };
++        };
++        if (request.method === "tools/list") {
++          return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { tools: [] } }), {
++            headers: { "content-type": "application/json" },
++          });
++        }
++        if (request.method === "tools/call") {
++          if (request.params?.name === "artifact__native_policy") {
++            policyCalls.push({
++              toolName: request.params.arguments?.toolName,
++              path:
++                request.params.arguments?.path ??
++                request.params.arguments?.file_path ??
++                request.params.arguments?.notebook_path,
++            });
++          }
++          const result = await policyResponder(request.params ?? {});
++          return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }), {
++            headers: { "content-type": "application/json" },
++          });
++        }
++        return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: {} }), {
++          headers: { "content-type": "application/json" },
++        });
++      },
++      pi: {
++        on: (name: string, handler: never) => handlers.set(name, handler),
++        registerCommand: () => {},
++        registerTool: () => {},
++        getAllTools: () => [],
++        getActiveTools: () => ["read", "write", "edit"],
++        setActiveTools: () => {},
++      },
++    });
++    const toolCall = handlers.get("tool_call");
++    assert.isDefined(toolCall);
++    return { toolCall: toolCall!, policyCalls };
++  }
++
++  it("fails closed on raw deliverable writes when policy check throws or errors, while keeping source edits allowed", async () => {
++    const { toolCall, policyCalls } = await loadArtifactPolicyHook(async () => {
++      throw new Error("artifact policy timeout");
++    });
++    const ctx = { ui: { confirm: async () => true } };
++
++    const blockedCases: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
++      ["write", { path: "/proj/report.html" }],
++      ["edit", { file_path: "/proj/page.htm" }],
++      ["multi_edit", { filePath: "/proj/outputs/data.csv" }],
++      ["create_file", { path: "/proj/outputs/logo.svg" }],
++      ["write_file", { path: "/proj/deck.pptx" }],
++      ["notebook_edit", { notebook_path: "/proj/sheet.xlsx" }],
++      ["write", { path: "/proj/spec.docx" }],
++      ["write", { path: "/proj/outputs/summary.md" }],
++    ];
++    for (const [toolName, input] of blockedCases) {
++      const decision = await toolCall({ toolName, input }, ctx);
++      assert.equal(decision?.block, true, `${toolName} should fail closed on raw deliverable`);
++    }
++    assert.equal(policyCalls.length, blockedCases.length);
++
++    for (const sourcePath of ["/proj/src/index.ts", "/proj/README.md", "/proj/package.json"]) {
++      const decision = await toolCall({ toolName: "write", input: { path: sourcePath } }, ctx);
++      assert.isUndefined(decision, `${sourcePath} should remain allowed on policy error`);
++    }
++
++    const errorHook = await loadArtifactPolicyHook(async () => ({
++      isError: true,
++      content: [{ type: "text", text: "daemon unavailable" }],
++    }));
++    const errorBlocked = await errorHook.toolCall(
++      { toolName: "create_file", input: { path: "/proj/outputs/report.md" } },
++      ctx,
++    );
++    assert.equal(errorBlocked?.block, true);
++    const errorAllowed = await errorHook.toolCall(
++      { toolName: "create_file", input: { path: "/proj/src/app.tsx" } },
++      ctx,
++    );
++    assert.isUndefined(errorAllowed);
++  });
++
++  it("enforces explicit policy denial across the full write tool set", async () => {
++    const { toolCall } = await loadArtifactPolicyHook(async () => ({
++      structuredContent: { allowed: false, reason: "strict mode blocked" },
++    }));
++    const ctx = { ui: { confirm: async () => true } };
++    for (const toolName of ["write", "edit", "multi_edit", "create_file", "write_file", "notebook_edit"]) {
++      const decision = await toolCall({ toolName, input: { path: "/proj/report.pptx" } }, ctx);
++      assert.equal(decision?.block, true);
++      assert.equal(decision?.reason, "strict mode blocked");
++    }
++  });
++});
 diff --git a/packages/provider-pi/src/server/mcpInjection.ts b/packages/provider-pi/src/server/mcpInjection.ts
 index 8e317a4..b4f21c8 100644
 --- a/packages/provider-pi/src/server/mcpInjection.ts

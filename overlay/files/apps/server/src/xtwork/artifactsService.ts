@@ -5,7 +5,9 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   DEFAULT_ARTIFACT_STORAGE_CONFIG,
   OPEN_ARTIFACTS_BUILTIN_TYPES,
+  extractArtifactIdFromUrl,
   isOpenArtifactType,
+  isValidArtifactUrl,
   normalizeArtifactStorageConfig,
   type ArtifactEvent,
   type ArtifactRecord,
@@ -316,8 +318,8 @@ function isValidationStatus(value: unknown): value is ArtifactValidationStatus {
 }
 
 function artifactIdFromUrl(url: string): string | undefined {
-  const match = /^open-artifacts:\/\/artifact\/([A-Za-z0-9_-]+)\s*$/u.exec(url.trim());
-  return match?.[1];
+  if (!isValidArtifactUrl(url)) return undefined;
+  return extractArtifactIdFromUrl(url) ?? undefined;
 }
 
 function extractArtifactIdentity(
@@ -338,9 +340,9 @@ function extractArtifactIdentity(
       if (isRecord(parsed.artifact)) candidates.push(parsed.artifact);
     }
     const urlMatch = /open-artifacts:\/\/artifact\/[A-Za-z0-9_-]+/u.exec(part.text);
-    if (urlMatch) {
-      const id = artifactIdFromUrl(urlMatch[0]);
-      if (id !== undefined) {
+    if (urlMatch && isValidArtifactUrl(urlMatch[0])) {
+      const id = extractArtifactIdFromUrl(urlMatch[0]);
+      if (id !== null) {
         return { artifactId: id, artifactUrl: urlMatch[0] };
       }
     }
@@ -348,9 +350,9 @@ function extractArtifactIdentity(
   for (const candidate of candidates) {
     if (!isRecord(candidate)) continue;
     const url = normalizeNonEmpty(candidate.url) ?? normalizeNonEmpty(candidate.artifactUrl);
-    if (url !== undefined) {
-      const id = normalizeNonEmpty(candidate.id) ?? artifactIdFromUrl(url);
-      if (id !== undefined) {
+    if (url !== undefined && isValidArtifactUrl(url)) {
+      const id = extractArtifactIdFromUrl(url);
+      if (id !== null) {
         return { artifactId: id, artifactUrl: url };
       }
     }
@@ -1155,7 +1157,15 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     readonly artifactUrl?: string;
     readonly threadId?: string | null;
   }) {
-    let artifactUrl = normalizeNonEmpty(input.artifactUrl);
+    const rawInputUrl = input.artifactUrl;
+    if (rawInputUrl !== undefined && !isValidArtifactUrl(rawInputUrl)) {
+      return yield* new ArtifactsServiceError({
+        status: 400,
+        message: "无效的产物链接：仅支持 open-artifacts://artifact/<id>。",
+        code: "ARTIFACTS_INVALID_URL",
+      });
+    }
+    let artifactUrl = normalizeNonEmpty(rawInputUrl);
     let record: ArtifactRecord | undefined;
     const requestedId = normalizeNonEmpty(input.artifactId);
     if (requestedId !== undefined) {
@@ -1172,7 +1182,22 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     if (artifactUrl === undefined) {
       return yield* new ArtifactsServiceError({ status: 400, message: "缺少产物标识。" });
     }
-    const resolvedId = requestedId ?? artifactIdFromUrl(artifactUrl) ?? artifactUrl;
+    if (!isValidArtifactUrl(artifactUrl)) {
+      return yield* new ArtifactsServiceError({
+        status: 400,
+        message: "无效的产物链接：仅支持 open-artifacts://artifact/<id>。",
+        code: "ARTIFACTS_INVALID_URL",
+      });
+    }
+    const canonicalUrl = artifactUrl.trim();
+    const resolvedId = requestedId ?? extractArtifactIdFromUrl(canonicalUrl);
+    if (resolvedId === null) {
+      return yield* new ArtifactsServiceError({
+        status: 400,
+        message: "无效的产物链接：仅支持 open-artifacts://artifact/<id>。",
+        code: "ARTIFACTS_INVALID_URL",
+      });
+    }
     if (record === undefined) {
       record = yield* lookupArtifact(resolvedId);
     }
@@ -1182,7 +1207,7 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
         : "";
     const opened = yield* Effect.tryPromise({
       try: () =>
-        harness.open(artifactUrl, {
+        harness.open(canonicalUrl, {
           session: input.threadId ?? record?.threadId ?? null,
           workspace,
         }),
@@ -1193,13 +1218,13 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
           code: "ARTIFACTS_OPEN_FAILED",
         }),
     });
-    const lookedUp = yield* Effect.promise(() => harness.viewUrl(artifactUrl).catch(() => null));
+    const lookedUp = yield* Effect.promise(() => harness.viewUrl(canonicalUrl).catch(() => null));
     const viewUrl = normalizeNonEmpty(opened.view_url) ?? lookedUp ?? record?.viewUrl ?? null;
     emitEvent({
       type: "artifact_open_requested",
       threadId: input.threadId ?? record?.threadId ?? null,
       artifactId: resolvedId,
-      artifactUrl,
+      artifactUrl: canonicalUrl,
       viewUrl: viewUrl ?? "",
       title: record?.title ?? resolvedId,
       artifactType: record?.artifactType ?? "page",

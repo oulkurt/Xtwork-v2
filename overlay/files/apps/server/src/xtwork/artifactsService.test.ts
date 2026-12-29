@@ -526,7 +526,11 @@ it.layer(NodeServices.layer)("artifactsService", (it) => {
         .pipe(Effect.flip);
       expect(badOverrideFailure.status).toBe(400);
 
-      const customRoot = `${dir}/custom-artifacts`;
+      const customBaseDir = yield* fs.makeTempDirectoryScoped({
+        ...(process.platform === "win32" ? {} : { directory: "/tmp" }),
+        prefix: "xtwork-art-custom-",
+      });
+      const customRoot = `${customBaseDir}/custom-artifacts`;
       const updated = yield* service.updateSettings({
         customRootDir: customRoot,
         enforcementMode: "strict",
@@ -757,6 +761,64 @@ it.layer(NodeServices.layer)("artifactsService", (it) => {
       expect(byGroup.map((entry) => entry.artifactId)).toEqual(["art_f3"]);
       const none = yield* service.listArtifacts({ teamChannelId: "chan-missing" });
       expect(none).toHaveLength(0);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("rejects non-artifact URLs in openArtifact before calling harness.open and ignores invalid URLs in tool results", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-url-validate-" });
+      const openCalls: string[] = [];
+      const { service } = yield* bootFakeAndService(dir, {
+        fakeOptions: {
+          onToolCall: () => ({
+            content: [{ type: "text", text: "spoofed" }],
+            structuredContent: { id: "art_spoof", url: "https://evil.example/phish" },
+          }),
+        },
+        serviceOptions: {
+          harnessFactory: async (harnessOptions) => {
+            const mod = await import("../vendor/open-artifacts/harness-kit.mjs");
+            const inner = await mod.createHarness(
+              harnessOptions as unknown as Parameters<typeof mod.createHarness>[0],
+            );
+            return {
+              ...inner,
+              open: async (url: string, opts?: unknown) => {
+                openCalls.push(url);
+                return inner.open(url, opts as Parameters<typeof inner.open>[1]);
+              },
+            };
+          },
+        },
+      });
+
+      const invalidUrls = [
+        "http://evil.example/artifact/a1",
+        "https://evil.example/artifact/a1",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "../secret/artifact",
+        "open-artifacts://type/docs",
+        "open-artifacts://artifact/a1/extra",
+        "open-artifacts://artifact/",
+        "not-a-url",
+      ];
+      for (const badUrl of invalidUrls) {
+        const failure = yield* service.openArtifact({ artifactUrl: badUrl }).pipe(Effect.flip);
+        expect(failure.status).toBe(400);
+        expect(failure.code).toBe("ARTIFACTS_INVALID_URL");
+      }
+      expect(openCalls).toHaveLength(0);
+
+      yield* service.attachSession({ threadId: "thread-spoof", workspace: dir });
+      yield* service.callTool(
+        "Artifact",
+        { action: "publish", type_url: "open-artifacts://type/docs", title: "spoof" },
+        { threadId: "thread-spoof", workspace: dir },
+      );
+      const spoofed = yield* service.getArtifact("art_spoof");
+      expect(spoofed).toBeUndefined();
     }).pipe(Effect.scoped),
   );
 });

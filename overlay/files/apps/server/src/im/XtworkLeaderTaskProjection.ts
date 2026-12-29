@@ -54,6 +54,8 @@ export const MAX_REPORT_BACKOFF_MS = 60_000;
 export const DEFAULT_REPORT_POLL_INTERVAL_MS = 1_000;
 export const DEFAULT_STREAM_RECONNECT_DELAY_MS = 1_000;
 export const DEFAULT_RECONCILE_POLL_INTERVAL_MS = 2_000;
+export const DEFAULT_ARTIFACT_ENRICHMENT_TIMEOUT_MS = 1_500;
+export const MAX_CONCURRENT_ARTIFACT_ENRICHMENTS = 2;
 export const NO_PROJECT_TITLE = "无项目";
 const MAX_FALLBACK_SUMMARY_CHARS = 500;
 
@@ -449,33 +451,53 @@ export const resolveTaskDoneDeliverables = Effect.fnUntraced(function* (
     readonly summary?: string | null;
     readonly deliverables: readonly Deliverable[];
     readonly now?: number;
+    readonly timeoutMs?: number;
+    readonly onSettled?: () => void;
   },
 ) {
-  const result = yield* ensureTaskDeliverablesRegistered(service, {
-    taskId: input.taskId,
-    taskTitle: input.taskTitle,
-    threadId: input.threadId,
-    runId: input.runId,
-    workspace: input.workspace,
-    ...(input.projectId !== undefined && input.projectId !== null
-      ? { projectId: input.projectId }
-      : {}),
-    ...(input.summary !== undefined && input.summary !== null && input.summary.trim().length > 0
-      ? { summary: input.summary }
-      : {}),
-    deliverables: input.deliverables.map((deliverable) => ({
-      path: deliverable.path,
-      title: deliverable.title,
-      ...(deliverable.artifactUrl !== undefined ? { artifactUrl: deliverable.artifactUrl } : {}),
-      ...(deliverable.artifactType !== undefined ? { artifactType: deliverable.artifactType } : {}),
-    })),
-    ...(input.now !== undefined ? { now: DateTime.toDate(DateTime.makeUnsafe(input.now)) } : {}),
-  }).pipe(Effect.result);
-  if (result._tag === "Failure") {
+  const timeoutMs =
+    input.timeoutMs !== undefined && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
+      ? Math.floor(input.timeoutMs)
+      : DEFAULT_ARTIFACT_ENRICHMENT_TIMEOUT_MS;
+  const fiber = yield* Effect.forkDetach(
+    ensureTaskDeliverablesRegistered(service, {
+      taskId: input.taskId,
+      taskTitle: input.taskTitle,
+      threadId: input.threadId,
+      runId: input.runId,
+      workspace: input.workspace,
+      ...(input.projectId !== undefined && input.projectId !== null
+        ? { projectId: input.projectId }
+        : {}),
+      ...(input.summary !== undefined && input.summary !== null && input.summary.trim().length > 0
+        ? { summary: input.summary }
+        : {}),
+      deliverables: input.deliverables.map((deliverable) => ({
+        path: deliverable.path,
+        title: deliverable.title,
+        ...(deliverable.artifactUrl !== undefined ? { artifactUrl: deliverable.artifactUrl } : {}),
+        ...(deliverable.artifactType !== undefined ? { artifactType: deliverable.artifactType } : {}),
+      })),
+      ...(input.now !== undefined ? { now: DateTime.toDate(DateTime.makeUnsafe(input.now)) } : {}),
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          input.onSettled?.();
+        }),
+      ),
+    ),
+  );
+  const timed = yield* Fiber.join(fiber).pipe(
+    Effect.timeoutOption(Duration.millis(timeoutMs)),
+    Effect.result,
+  );
+  if (timed._tag === "Failure" || Option.isNone(timed.success)) {
+    yield* Effect.forkDetach(Fiber.interrupt(fiber));
     return null;
   }
+  const resolvedValue = timed.success.value;
   const deliverables: Deliverable[] = [];
-  for (const entry of result.success.deliverables as readonly unknown[]) {
+  for (const entry of resolvedValue.deliverables as readonly unknown[]) {
     if (typeof entry !== "object" || entry === null) continue;
     const record = entry as {
       readonly path?: unknown;
@@ -498,8 +520,8 @@ export const resolveTaskDoneDeliverables = Effect.fnUntraced(function* (
   return {
     deliverables,
     autoWrappedCount:
-      typeof (result.success as { readonly autoWrappedCount?: unknown }).autoWrappedCount === "number"
-        ? (result.success as { readonly autoWrappedCount: number }).autoWrappedCount
+      typeof (resolvedValue as { readonly autoWrappedCount?: unknown }).autoWrappedCount === "number"
+        ? (resolvedValue as { readonly autoWrappedCount: number }).autoWrappedCount
         : 0,
   };
 });
@@ -776,6 +798,7 @@ export interface TaskProjectionDeps {
   readonly reportPollIntervalMs?: number;
   readonly streamReconnectDelayMs?: number;
   readonly reconcilePollIntervalMs?: number;
+  readonly artifactEnrichmentTimeoutMs?: number;
 }
 
 export interface InsertReportInTxnInput {
@@ -861,8 +884,11 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
   const streamReconnectDelayMs = deps.streamReconnectDelayMs ?? DEFAULT_STREAM_RECONNECT_DELAY_MS;
   const reconcilePollIntervalMs =
     deps.reconcilePollIntervalMs ?? DEFAULT_RECONCILE_POLL_INTERVAL_MS;
+  const artifactEnrichmentTimeoutMs =
+    deps.artifactEnrichmentTimeoutMs ?? DEFAULT_ARTIFACT_ENRICHMENT_TIMEOUT_MS;
 
   const threadLocks = new Map<string, Semaphore.Semaphore>();
+  const inFlightEnrichments = new Set<string>();
   const projectTitleCache = new Map<string, string>();
   const reportConsumerLock = Semaphore.makeUnsafe(1);
   const sseSubscribers = new Map<string, Set<SseSubscriberEntry>>();
@@ -1576,6 +1602,14 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
             candidateBlockedReason.trim().length > 0;
           if (isExplicitNeedsUser) continue;
           const sourceFingerprint = stringifyJson(candidateDeliverables);
+          const enrichmentKey = `${initialTask.id}:${run.id}`;
+          if (
+            inFlightEnrichments.has(enrichmentKey) ||
+            inFlightEnrichments.size >= MAX_CONCURRENT_ARTIFACT_ENRICHMENTS
+          ) {
+            continue;
+          }
+          inFlightEnrichments.add(enrichmentKey);
           const resolved = yield* resolveTaskDoneDeliverables(artifactsService, {
             taskId: initialTask.id,
             taskTitle: initialTask.title,
@@ -1586,6 +1620,10 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
             summary: candidateSummary ?? extractFinalAssistantSummary(projection, run.id),
             deliverables: candidateDeliverables,
             now,
+            timeoutMs: artifactEnrichmentTimeoutMs,
+            onSettled: () => {
+              inFlightEnrichments.delete(enrichmentKey);
+            },
           });
           if (resolved !== null) {
             enrichedByRunId.set(run.id, {

@@ -20,6 +20,7 @@ import {
   evaluateWritePolicy,
   finalizeTurnWithEnforcer,
   isInsideRegisteredArtifactRoot,
+  resolveContainedWorkspaceFile,
   scanWorkspaceStrayDeliverables,
   synthesizeComparisonArtifact,
   triggerBoundedArtifactRepair,
@@ -277,24 +278,37 @@ describe("artifactsEnforcer classifier properties", () => {
       "/proj/outputs/report.md",
       "/proj/outputs/deck.pptx",
       "/proj/outputs/data.xlsx",
+      "/proj/outputs/data.csv",
+      "/proj/outputs/logo.svg",
       "/proj/outputs/page.html",
+      "/proj/report.pptx",
+      "/proj/report.docx",
+      "/proj/report.xlsx",
+      "/proj/page.htm",
       "/proj/demo.deck.html",
       "/proj/quarterly-report.html",
       "/proj/ops-dashboard.html",
     ];
     for (const target of blockedTargets) {
-      const verdict = evaluateWritePolicy({
-        toolName: "write",
-        filePath: target,
-        mode: "strict",
-        registeredArtifactRoots: [],
-      });
-      expect(verdict.allowed).toBe(false);
-      expect(verdict.reason).toContain("Artifact {action:'publish'");
+      for (const toolName of ["write", "edit", "multi_edit", "create_file", "write_file", "notebook_edit"]) {
+        const verdict = evaluateWritePolicy({
+          toolName,
+          filePath: target,
+          mode: "strict",
+          registeredArtifactRoots: [],
+        });
+        expect(verdict.allowed).toBe(false);
+        expect(verdict.reason).toContain("Artifact {action:'publish'");
+      }
     }
     const allowedTargets = [
       "/proj/outputs/code.ts",
       "/proj/src/report.html.md.ts",
+      "/proj/src/app.tsx",
+      "/proj/server/main.go",
+      "/proj/script.py",
+      "/proj/package.json",
+      "/proj/fix.patch",
       "/proj/README.md",
       "/proj/docs/guide.md",
     ];
@@ -327,6 +341,54 @@ describe("artifactsEnforcer classifier properties", () => {
       ).toBe(true);
     }
   });
+
+  it.prop(
+    "strict mode always blocks every raw deliverable extension outside registered artifact roots",
+    { input: intArbitrary },
+    ({ input }) => {
+      const exts = [".html", ".htm", ".csv", ".svg", ".pptx", ".docx", ".xlsx"] as const;
+      const ext = exts[Math.abs(input) % exts.length] ?? ".html";
+      const useOutputs = (input & 1) === 1;
+      const target = useOutputs ? `/proj/outputs/deliverable-${Math.abs(input)}${ext}` : `/proj/deliverable-${Math.abs(input)}${ext}`;
+      const verdict = evaluateWritePolicy({
+        toolName: "write",
+        filePath: target,
+        mode: "strict",
+        registeredArtifactRoots: ["/proj/.xtwork/artifacts/other"],
+      });
+      expect(verdict.allowed).toBe(false);
+    },
+    { arbitrary: { runs: 40, seed: "xtwork-artifacts-strict-deliverables" } },
+  );
+
+  it.prop(
+    "scanWorkspaceStrayDeliverables and resolveContainedWorkspaceFile always reject paths escaping workspace",
+    { input: intArbitrary },
+    ({ input }) => {
+      const escapes = [
+        "/etc/report.html",
+        "/etc/passwd",
+        "../outside.html",
+        "../../outputs/report.md",
+        "/workspace/project-evil/report.html",
+        "\\\\server\\share\\report.html",
+        "//server/share/report.html",
+        "\\\\?\\C:\\report.html",
+        "\\\\.\\pipe\\report.html",
+        "/workspace/project/sub/../../outside.csv",
+      ];
+      const candidate = escapes[Math.abs(input) % escapes.length] ?? "/etc/report.html";
+      expect(resolveContainedWorkspaceFile("/workspace/project", candidate)).toBeNull();
+      expect(
+        scanWorkspaceStrayDeliverables({
+          workspaceRoot: "/workspace/project",
+          registeredArtifactRoots: [],
+          candidateFiles: [candidate],
+        }),
+      ).toEqual([]);
+    },
+    { arbitrary: { runs: 40, seed: "xtwork-artifacts-containment-escape" } },
+  );
 });
 
 const fakeHostDeclaration = {
@@ -1059,6 +1121,171 @@ it.layer(NodeServices.layer)("artifactsEnforcer daemon convergence properties", 
         items: [],
       }).pipe(Effect.flip);
       expect(emptyFailure.status).toBe(400);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("symlink escaping workspace is always rejected across stray scan and task deliverable adoption", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const base = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-symlink-" });
+      const workspace = `${base}/project`;
+      const outside = `${base}/outside`;
+      yield* fs.makeDirectory(`${workspace}/outputs`, { recursive: true });
+      yield* fs.makeDirectory(outside, { recursive: true });
+      yield* fs.writeFileString(`${outside}/secret.html`, "<html>outside-secret</html>");
+      yield* fs.writeFileString(`${workspace}/outputs/safe.md`, "# 安全报告\n内容");
+      yield* fs.symlink(`${outside}/secret.html`, `${workspace}/escape.html`);
+      yield* fs.symlink(`${outside}/nonexistent.html`, `${workspace}/dangling.html`);
+      yield* fs.symlink(outside, `${workspace}/escape-dir`);
+
+      expect(resolveContainedWorkspaceFile(workspace, `${workspace}/escape.html`)).toBeNull();
+      expect(resolveContainedWorkspaceFile(workspace, `${workspace}/dangling.html`)).toBeNull();
+      expect(resolveContainedWorkspaceFile(workspace, `${workspace}/escape-dir/secret.html`)).toBeNull();
+      expect(resolveContainedWorkspaceFile(workspace, `${outside}/secret.html`)).toBeNull();
+      expect(resolveContainedWorkspaceFile(workspace, `${workspace}/outputs/safe.md`)).toBe(
+        `${workspace}/outputs/safe.md`,
+      );
+
+      const walked = scanWorkspaceStrayDeliverables({
+        workspaceRoot: workspace,
+        registeredArtifactRoots: [],
+      });
+      expect(walked).toEqual([`${workspace}/outputs/safe.md`]);
+
+      const candidateScan = scanWorkspaceStrayDeliverables({
+        workspaceRoot: workspace,
+        registeredArtifactRoots: [],
+        candidateFiles: [
+          "/etc/report.html",
+          `${outside}/secret.html`,
+          `${workspace}/escape.html`,
+          `${workspace}/dangling.html`,
+          `${workspace}/escape-dir/secret.html`,
+          `${workspace}/outputs/safe.md`,
+        ],
+      });
+      expect(candidateScan).toEqual([`${workspace}/outputs/safe.md`]);
+
+      const importedContents: string[] = [];
+      const adoptedFolders: string[] = [];
+      const home = `${base}/oa-home`;
+      let counter = 0;
+      const fake = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          startFakeDaemon({
+            home,
+            host: fakeHostDeclaration,
+            onToolCall: (name, args) => {
+              if (name === "Artifact" && args.action === "adopt") {
+                adoptedFolders.push(String(args.folder ?? ""));
+                return { isError: true, content: [{ type: "text", text: "not adoptable" }] };
+              }
+              if (name === "Artifact" && args.action === "publish") {
+                counter += 1;
+                const id = `art_sym${counter}`;
+                return {
+                  content: [{ type: "text", text: "published" }],
+                  structuredContent: { url: `open-artifacts://artifact/${id}`, id },
+                };
+              }
+              if (name === "Artifact" && args.action === "call" && args.name === "import") {
+                const callArgs = args.args as { content?: string } | undefined;
+                if (typeof callArgs?.content === "string") importedContents.push(callArgs.content);
+              }
+              return { content: [{ type: "text", text: "ok" }] };
+            },
+          }),
+        ),
+        (daemon) => Effect.promise(() => daemon.close()),
+      );
+      void fake;
+      const service = yield* Effect.acquireRelease(
+        makeService({ stateDir: base, homeDir: home, serverOrigin: "http://127.0.0.1:3999" }),
+        (s) => s.dispose(),
+      );
+      yield* service.attachSession({ threadId: "thread-sym", workspace });
+
+      yield* ensureTaskDeliverablesRegistered(service, {
+        taskId: "task-sym-1",
+        taskTitle: "symlink test",
+        threadId: "thread-sym",
+        runId: "run-sym-1",
+        workspace,
+        summary: "fallback summary",
+        deliverables: [
+          { path: `${workspace}/escape.html`, title: "escaped" },
+          { path: `${outside}/secret.html`, title: "outside" },
+        ],
+      });
+      expect(adoptedFolders).toEqual([]);
+      expect(importedContents.some((content) => content.includes("outside-secret"))).toBe(false);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("triggerBoundedArtifactRepair serializes concurrent callers so requestRepair runs at most once", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-race-repair-" });
+      const { service } = yield* bootHarness(dir, { checkBehavior: "fail" });
+      yield* service.attachSession({ threadId: "thread-race", workspace: dir });
+
+      const seedRecord: ArtifactRecord = {
+        artifactId: "art_race_concurrent_1",
+        artifactUrl: "open-artifacts://artifact/art_race_concurrent_1",
+        artifactType: "slides",
+        title: "并发修复测试",
+        rootPath: `${dir}/.xtwork/artifacts/race`,
+        workspaceRoot: dir,
+        projectId: null,
+        threadId: "thread-race",
+        runId: "run-race-1",
+        messageId: null,
+        teamChannelId: null,
+        teamMessageId: null,
+        leaderTaskId: null,
+        discussionGroupId: null,
+        sourceMode: "native_tool",
+        validationStatus: "failed",
+        validationSummary: null,
+        viewUrl: null,
+        thumbnailUrl: null,
+        createdAt: 1_000,
+        updatedAt: 1_000,
+      };
+      yield* service.recordArtifact(seedRecord);
+
+      const delayedService: ArtifactsService = {
+        ...service,
+        recordArtifact: (record) =>
+          Effect.promise(() => Promise.resolve()).pipe(
+            Effect.andThen(Effect.yieldNow),
+            Effect.andThen(service.recordArtifact(record)),
+          ),
+      };
+
+      let repairCalls = 0;
+      const requestRepair = () => {
+        repairCalls += 1;
+      };
+
+      const [first, second] = yield* Effect.all(
+        [
+          triggerBoundedArtifactRepair(delayedService, {
+            artifactId: "art_race_concurrent_1",
+            requestRepair,
+          }),
+          triggerBoundedArtifactRepair(delayedService, {
+            artifactId: "art_race_concurrent_1",
+            requestRepair,
+          }),
+        ],
+        { concurrency: "unbounded" },
+      );
+
+      expect(repairCalls).toBe(1);
+      const reasons = [first.reason, second.reason].sort();
+      expect(reasons).toEqual(["repair_limit_reached", "repair_triggered"]);
+      expect([first.repairTriggered, second.repairTriggered].filter(Boolean)).toHaveLength(1);
     }).pipe(Effect.scoped),
   );
 });

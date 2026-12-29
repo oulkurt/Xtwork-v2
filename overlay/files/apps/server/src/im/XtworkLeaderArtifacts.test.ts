@@ -1,21 +1,47 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
+  MessageId,
+  NodeId,
+  ProjectId,
+  ProviderInstanceId,
+  ProviderThreadId,
+  RunAttemptId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+  type OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import {
   OPEN_ARTIFACTS_BUILTIN_TYPES,
   isValidArtifactUrl,
   type ArtifactRecord,
 } from "@t3tools/shared/xtworkArtifacts";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import { startFakeDaemon } from "../vendor/open-artifacts/testing.mjs";
 import {
   ensureTaskDeliverablesRegistered,
   synthesizeComparisonArtifact,
 } from "../xtwork/artifactsEnforcer.ts";
-import { makeService, type ArtifactsService } from "../xtwork/artifactsService.ts";
+import {
+  ArtifactsServiceError,
+  makeService,
+  type ArtifactsService,
+} from "../xtwork/artifactsService.ts";
 import { imToolAllowed } from "./XtworkImMcp.ts";
-import { resolveTaskDoneDeliverables } from "./XtworkLeaderTaskProjection.ts";
+import { makeLeaderStore } from "./XtworkLeaderStore.ts";
+import {
+  makeLeaderTaskProjection,
+  resolveTaskDoneDeliverables,
+} from "./XtworkLeaderTaskProjection.ts";
+import { makeLeaderTaskQueue } from "./XtworkLeaderTaskQueue.ts";
 import {
   buildWorkThreadPrompt,
   sanitizeDeliverablesInput,
@@ -430,5 +456,191 @@ it.layer(NodeServices.layer)("Xtwork leader artifact registration", (it) => {
       expect(enriched?.artifactType).toBe("docs");
       expect(enriched?.artifactUrl !== undefined && isValidArtifactUrl(enriched.artifactUrl)).toBe(true);
     }).pipe(Effect.scoped),
+  );
+});
+
+describe("Xtwork leader projection artifact enrichment timeout", () => {
+  it.live("syncWorkThread completes promptly without losing task completion when artifacts daemon hangs", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const leaders = yield* makeLeaderStore();
+        const taskQueue = yield* makeLeaderTaskQueue({ leaders });
+        const now = 1_700_000_000_000;
+        const nowUtc = DateTime.makeUnsafe("2026-12-14T08:00:00.000Z");
+
+        const leader = yield* leaders.ensureDefaultLeader();
+        yield* sql`
+          INSERT INTO xtwork_leader_tasks (
+            id, leader_id, todo_item_id, title, description, project_id, status, tags_json,
+            thread_id, run_id, origin_leader_id, origin_thread_id, origin_run_id,
+            origin_request_message_id, origin_message_id, dispatch_group_id, dispatch_hash,
+            workspace_mode, revision, created_at, updated_at
+          ) VALUES (
+            'task-hang-1', ${leader.id}, NULL, '挂起守护进程容错', 'desc', 'proj-1', 'in_progress', '[]',
+            'thread-work-hang', 'run-hang-1', ${leader.id}, 'thread-origin-hang', 'run-origin-1',
+            'msg-req-1', 'msg-orig-1', 'dg-1', 'hash-1',
+            'write', 1, ${now}, ${now}
+          )
+        `;
+
+        let daemonCalls = 0;
+        const hangingArtifacts = {
+          getSettingsStatus: () =>
+            Effect.succeed({
+              effectiveRoot: "/tmp/ws-hang/.xtwork/artifacts",
+              platform: process.platform,
+            }),
+          listArtifacts: () => Effect.succeed([]),
+          callTool: () =>
+            Effect.sync(() => {
+              daemonCalls += 1;
+            }).pipe(
+              Effect.andThen(
+                Effect.tryPromise({
+                  try: () => new Promise<never>(() => undefined),
+                  catch: () =>
+                    new ArtifactsServiceError({
+                      status: 503,
+                      message: "hung",
+                    }),
+                }),
+              ),
+            ),
+          recordArtifact: () => Effect.void,
+          getArtifact: () => Effect.undefined,
+        } as unknown as ArtifactsService;
+
+        const tid = ThreadId.make("thread-work-hang");
+        const pid = ProjectId.make("proj-1");
+        const rid = RunId.make("run-hang-1");
+        const snapshotProjection = {
+          thread: {
+            id: tid,
+            projectId: pid,
+            title: "Work Thread",
+            providerInstanceId: ProviderInstanceId.make("pi"),
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("pi"),
+              model: "xtwork/standard",
+            },
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            worktreePath: "/tmp/ws-hang",
+            branch: null,
+            activeProviderThreadId: null,
+            lineage: {
+              rootThreadId: tid,
+              parentThreadId: null,
+              relationshipToParent: "root",
+            },
+            forkedFrom: null,
+            createdAt: nowUtc,
+            updatedAt: nowUtc,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+          runs: [
+            {
+              id: rid,
+              threadId: tid,
+              ordinal: 1,
+              providerInstanceId: ProviderInstanceId.make("pi"),
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("pi"),
+                model: "xtwork/standard",
+              },
+              providerThreadId: ProviderThreadId.make("pt-hang-1"),
+              userMessageId: MessageId.make("msg-u-hang-1"),
+              rootNodeId: NodeId.make("node-hang-1"),
+              activeAttemptId: RunAttemptId.make("att-hang-1"),
+              status: "completed",
+              requestedAt: nowUtc,
+              startedAt: nowUtc,
+              completedAt: nowUtc,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          ],
+          attempts: [],
+          nodes: [],
+          subagents: [],
+          providerSessions: [],
+          providerThreads: [],
+          providerTurns: [],
+          runtimeRequests: [],
+          messages: [],
+          plans: [],
+          turnItems: [
+            {
+              id: TurnItemId.make("ti-hang-1"),
+              threadId: tid,
+              runId: rid,
+              nodeId: NodeId.make("node-hang-1"),
+              providerThreadId: ProviderThreadId.make("pt-hang-1"),
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "completed",
+              title: null,
+              startedAt: nowUtc,
+              completedAt: nowUtc,
+              updatedAt: nowUtc,
+              type: "assistant_message",
+              phase: "final_answer",
+              messageId: MessageId.make("msg-a-hang-1"),
+              text: "任务已完成，结论摘要如下。",
+              streaming: false,
+            },
+          ],
+          checkpointScopes: [],
+          checkpoints: [],
+          contextHandoffs: [],
+          contextTransfers: [],
+          visibleTurnItems: [],
+          updatedAt: nowUtc,
+        } as unknown as OrchestrationV2ThreadProjection;
+
+        const projection = yield* makeLeaderTaskProjection({
+          leaders,
+          taskQueue,
+          artifacts: hangingArtifacts,
+          artifactEnrichmentTimeoutMs: 120,
+          projection: {
+            getThreadSnapshot: () =>
+              Effect.succeed({
+                schemaVersion: 1,
+                snapshotSequence: 5,
+                projection: snapshotProjection,
+              }),
+          },
+          now: () => now + 1000,
+        });
+
+        const startedAt = yield* Clock.currentTimeMillis;
+        const changed = yield* projection.syncWorkThread("thread-work-hang");
+        const elapsedMs = (yield* Clock.currentTimeMillis) - startedAt;
+
+        expect(changed).toBe(true);
+        expect(elapsedMs).toBeLessThan(500);
+        expect(daemonCalls).toBe(1);
+
+        const updatedTask = yield* taskQueue.getTask("task-hang-1");
+        expect(updatedTask?.status).toBe("done");
+        expect(updatedTask?.outcomeKind).toBe("completed");
+        expect(updatedTask?.resultSummary).toContain("任务已完成");
+
+        const reports = yield* projection.listReportsForTask("task-hang-1");
+        expect(reports.some((report) => report.reportKind === "completed")).toBe(true);
+      }),
+    ).pipe(
+      Effect.provide(
+        NodeSqliteClient.layer({ filename: ":memory:" }).pipe(Layer.provide(NodeServices.layer)),
+      ),
+    ),
   );
 });

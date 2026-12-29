@@ -207,6 +207,10 @@ export const layer = Layer.effectDiscard(
           (typeof record.file_path === "string" && record.file_path) ||
           (typeof record.filePath === "string" && record.filePath) ||
           (typeof record.path === "string" && record.path) ||
+          (typeof record.notebook_path === "string" && record.notebook_path) ||
+          (typeof record.notebookPath === "string" && record.notebookPath) ||
+          (typeof record.target_file === "string" && record.target_file) ||
+          (typeof record.targetFile === "string" && record.targetFile) ||
           undefined;
         const workspace =
           caller !== undefined ? artifacts.getAttachedWorkspace(caller.threadId) : undefined;

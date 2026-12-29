@@ -1,6 +1,13 @@
 // @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off globalJsonInEffect:off
-import { readdirSync, readFileSync, statSync, type Dirent } from "node:fs";
-import { isAbsolute as pathIsAbsolute, join as joinPath, resolve as resolvePath } from "node:path";
+import { lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from "node:fs";
+import {
+  dirname as dirnamePath,
+  isAbsolute as pathIsAbsolute,
+  join as joinPath,
+  relative as relativePath,
+  resolve as resolvePath,
+  sep as pathSep,
+} from "node:path";
 import {
   ARTIFACT_TYPE_META,
   DEFAULT_ARTIFACT_ENFORCEMENT_THRESHOLD_CHARS,
@@ -292,7 +299,31 @@ function meetsLengthThreshold(text: string, mode: ArtifactEnforcementMode): bool
 }
 
 function normalizeRootKey(root: string): string {
-  return root.replace(/\\/gu, "/").replace(/\/+$/u, "");
+  const slashed = root.replace(/\\/gu, "/");
+  const driveMatch = /^([a-zA-Z]:)(?:\/(.*))?$/u.exec(slashed);
+  const leadingSlash = driveMatch === null && slashed.startsWith("/");
+  const body = driveMatch !== null ? (driveMatch[2] ?? "") : slashed;
+  const parts: string[] = [];
+  for (const segment of body.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      if (parts.length > 0 && parts[parts.length - 1] !== "..") {
+        parts.pop();
+      } else if (!leadingSlash && driveMatch === null) {
+        parts.push("..");
+      }
+      continue;
+    }
+    parts.push(segment);
+  }
+  if (driveMatch !== null) {
+    const drive = driveMatch[1]!.toLowerCase();
+    return parts.length > 0 ? `${drive}/${parts.join("/")}` : drive;
+  }
+  if (leadingSlash) {
+    return `/${parts.join("/")}`;
+  }
+  return parts.join("/");
 }
 
 export function isInsideRegisteredArtifactRoot(
@@ -304,7 +335,7 @@ export function isInsideRegisteredArtifactRoot(
   for (const root of registeredArtifactRoots) {
     if (typeof root !== "string" || root.trim() === "") continue;
     const normalizedRoot = normalizeRootKey(root.trim());
-    if (normalizedRoot === "") continue;
+    if (normalizedRoot === "" || normalizedRoot === "/") continue;
     if (normalizedFile === normalizedRoot) return true;
     if (normalizedFile.startsWith(`${normalizedRoot}/`)) return true;
   }
@@ -312,23 +343,7 @@ export function isInsideRegisteredArtifactRoot(
 }
 
 function targetsRawDeliverable(filePath: string): boolean {
-  const fileKey = normalizeFileKey(filePath);
-  const base = baseNameOf(fileKey);
-  const underOutputs = isUnderOutputs(fileKey);
-
-  if (base.endsWith(".deck.html") || base === "deck.html") return true;
-  if (base.endsWith(".html") && (base.includes("report") || base.includes("dashboard"))) {
-    return true;
-  }
-  if (!underOutputs) return false;
-  return (
-    base.endsWith(".md") ||
-    base.endsWith(".pptx") ||
-    base.endsWith(".docx") ||
-    base.endsWith(".xlsx") ||
-    base.endsWith(".html") ||
-    base.endsWith(".htm")
-  );
+  return deliverableTypeForPath(filePath, false) !== null;
 }
 
 export function evaluateWritePolicy(input: WritePolicyInput): WritePolicyResult {
@@ -363,6 +378,156 @@ const STRAY_SCAN_MAX_DEPTH = 3;
 const STRAY_IMPORT_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_STRAY_ADOPTIONS_PER_TURN = 4;
 const TEXT_IMPORTABLE_EXTENSIONS = new Set([".html", ".htm", ".csv", ".md", ".svg"]);
+const UNC_OR_DEVICE_PATH_PATTERN = /^[\\/]{2}|^\\\?\?[\\/]/u;
+const WINDOWS_DRIVE_ABSOLUTE_PATTERN = /^[a-zA-Z]:[\\/]/u;
+
+function isUncOrDevicePath(value: string): boolean {
+  return UNC_OR_DEVICE_PATH_PATTERN.test(value);
+}
+
+export function isValidWorkspaceRootPath(workspaceRoot: string): boolean {
+  if (typeof workspaceRoot !== "string") return false;
+  const trimmed = workspaceRoot.trim();
+  if (trimmed === "" || trimmed.includes("\u0000")) return false;
+  if (isUncOrDevicePath(trimmed)) return false;
+  for (const segment of trimmed.split(/[\\/]+/u)) {
+    if (segment === "..") return false;
+  }
+  const isAbs = pathIsAbsolute(trimmed) || WINDOWS_DRIVE_ABSOLUTE_PATTERN.test(trimmed);
+  if (!isAbs) return false;
+  const stripped = trimmed.replace(/[\\/]+$/u, "");
+  if (stripped === "" || /^[a-zA-Z]:$/u.test(stripped)) return false;
+  return true;
+}
+
+function isPathStrictlyInsideRoot(rootDir: string, targetPath: string): boolean {
+  const rel = relativePath(rootDir, targetPath);
+  if (
+    rel === "" ||
+    rel === ".." ||
+    rel.startsWith(`..${pathSep}`) ||
+    rel.startsWith("../") ||
+    rel.startsWith("..\\")
+  ) {
+    return false;
+  }
+  if (pathIsAbsolute(rel) || WINDOWS_DRIVE_ABSOLUTE_PATTERN.test(rel)) {
+    return false;
+  }
+  return true;
+}
+
+function resolveBestEffortRealPath(targetPath: string): string {
+  let current = targetPath;
+  const missing: string[] = [];
+  for (let depth = 0; depth < 64; depth += 1) {
+    try {
+      const resolvedBase = realpathSync(current);
+      return missing.length === 0 ? resolvedBase : joinPath(resolvedBase, ...missing.reverse());
+    } catch {
+      const parent = dirnamePath(current);
+      if (parent === current) return targetPath;
+      const base = current.slice(parent.length).replace(/^[\\/]+/u, "");
+      if (base !== "") missing.push(base);
+      current = parent;
+    }
+  }
+  return targetPath;
+}
+
+function resolveContainedWorkspaceFileInternal(
+  workspaceRoot: string,
+  candidatePath: string,
+  options?: { readonly mustExist?: boolean },
+): { readonly displayPath: string; readonly realPath: string } | null {
+  if (typeof workspaceRoot !== "string" || typeof candidatePath !== "string") return null;
+  const trimmedRoot = workspaceRoot.trim();
+  const trimmedCandidate = candidatePath.trim();
+  if (trimmedRoot === "" || trimmedCandidate === "") return null;
+  if (trimmedRoot.includes("\u0000") || trimmedCandidate.includes("\u0000")) return null;
+  if (isUncOrDevicePath(trimmedRoot) || isUncOrDevicePath(trimmedCandidate)) return null;
+
+  const candidateWinDrive = /^([a-zA-Z]):[\\/]/u.exec(trimmedCandidate);
+  const rootWinDrive = /^([a-zA-Z]):[\\/]/u.exec(trimmedRoot);
+  if (candidateWinDrive !== null) {
+    if (
+      rootWinDrive === null ||
+      candidateWinDrive[1]!.toLowerCase() !== rootWinDrive[1]!.toLowerCase()
+    ) {
+      return null;
+    }
+  }
+
+  const normalizedRoot = resolvePath(trimmedRoot);
+  const resolvedCandidate = pathIsAbsolute(trimmedCandidate)
+    ? resolvePath(trimmedCandidate)
+    : resolvePath(normalizedRoot, trimmedCandidate);
+
+  if (!isPathStrictlyInsideRoot(normalizedRoot, resolvedCandidate)) {
+    return null;
+  }
+
+  let realRoot = normalizedRoot;
+  try {
+    realRoot = realpathSync(normalizedRoot);
+  } catch {
+    realRoot = resolveBestEffortRealPath(normalizedRoot);
+  }
+
+  let lstat: ReturnType<typeof lstatSync> | null = null;
+  try {
+    lstat = lstatSync(resolvedCandidate);
+  } catch (error) {
+    const code =
+      typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined;
+    if (code !== "ENOENT") return null;
+  }
+
+  if (lstat !== null) {
+    let realTarget: string;
+    try {
+      realTarget = realpathSync(resolvedCandidate);
+    } catch {
+      return null;
+    }
+    if (!isPathStrictlyInsideRoot(realRoot, realTarget)) {
+      return null;
+    }
+    try {
+      const targetStat = statSync(realTarget);
+      if (!targetStat.isFile()) return null;
+    } catch {
+      return null;
+    }
+    const relFromRealRoot = relativePath(realRoot, realTarget);
+    return {
+      displayPath: joinPath(normalizedRoot, relFromRealRoot),
+      realPath: realTarget,
+    };
+  }
+
+  if (options?.mustExist === true) {
+    return null;
+  }
+
+  const bestEffortReal = resolveBestEffortRealPath(resolvedCandidate);
+  if (!isPathStrictlyInsideRoot(realRoot, bestEffortReal)) {
+    return null;
+  }
+  const relFromRealRoot = relativePath(realRoot, bestEffortReal);
+  return {
+    displayPath: joinPath(normalizedRoot, relFromRealRoot),
+    realPath: bestEffortReal,
+  };
+}
+
+export function resolveContainedWorkspaceFile(
+  workspaceRoot: string,
+  candidatePath: string,
+  options?: { readonly mustExist?: boolean },
+): string | null {
+  return resolveContainedWorkspaceFileInternal(workspaceRoot, candidatePath, options)?.displayPath ?? null;
+}
 
 export function scanWorkspaceStrayDeliverables(options: {
   readonly workspaceRoot: string;
@@ -371,6 +536,8 @@ export function scanWorkspaceStrayDeliverables(options: {
   readonly sinceMs?: number;
   readonly isGitSourceOnly?: boolean;
 }): readonly string[] {
+  const workspaceRoot = typeof options.workspaceRoot === "string" ? options.workspaceRoot.trim() : "";
+  if (workspaceRoot === "") return [];
   const isGitSourceOnly = options.isGitSourceOnly === true;
   const isStray = (filePath: string): boolean => {
     if (typeof filePath !== "string" || filePath.trim() === "") return false;
@@ -381,13 +548,14 @@ export function scanWorkspaceStrayDeliverables(options: {
   if (options.candidateFiles !== undefined) {
     const matches = new Set<string>();
     for (const candidate of options.candidateFiles) {
-      if (isStray(candidate)) matches.add(candidate.trim());
+      if (typeof candidate !== "string") continue;
+      const contained = resolveContainedWorkspaceFile(workspaceRoot, candidate);
+      if (contained === null) continue;
+      if (isStray(contained)) matches.add(contained);
     }
     return [...matches].sort();
   }
 
-  const workspaceRoot = typeof options.workspaceRoot === "string" ? options.workspaceRoot.trim() : "";
-  if (workspaceRoot === "") return [];
   const matches = new Set<string>();
   const visit = (dir: string, depth: number): void => {
     if (depth > STRAY_SCAN_MAX_DEPTH) return;
@@ -399,22 +567,43 @@ export function scanWorkspaceStrayDeliverables(options: {
     }
     for (const entry of entries) {
       const fullPath = joinPath(dir, entry.name);
+      if (entry.isSymbolicLink()) {
+        const containedLink = resolveContainedWorkspaceFileInternal(workspaceRoot, fullPath, {
+          mustExist: true,
+        });
+        if (containedLink === null) continue;
+        if (!isStray(containedLink.displayPath)) continue;
+        if (options.sinceMs !== undefined) {
+          try {
+            const stat = statSync(containedLink.realPath);
+            if (stat.mtimeMs < options.sinceMs) continue;
+          } catch {
+            continue;
+          }
+        }
+        matches.add(containedLink.displayPath);
+        continue;
+      }
       if (entry.isDirectory()) {
         if (STRAY_SCAN_SKIP_DIRS.has(entry.name)) continue;
         visit(fullPath, depth + 1);
         continue;
       }
       if (!entry.isFile()) continue;
-      if (!isStray(fullPath)) continue;
+      const contained = resolveContainedWorkspaceFileInternal(workspaceRoot, fullPath, {
+        mustExist: true,
+      });
+      if (contained === null) continue;
+      if (!isStray(contained.displayPath)) continue;
       if (options.sinceMs !== undefined) {
         try {
-          const stat = statSync(fullPath);
+          const stat = statSync(contained.realPath);
           if (stat.mtimeMs < options.sinceMs) continue;
         } catch {
           continue;
         }
       }
-      matches.add(fullPath);
+      matches.add(contained.displayPath);
     }
   };
   visit(workspaceRoot, 0);
@@ -431,13 +620,17 @@ function resolveDeliverableImportFormat(filePath: string): string | null {
   return null;
 }
 
-function readDeliverableContent(filePath: string): string | null {
-  const format = resolveDeliverableImportFormat(filePath);
+function readDeliverableContent(workspaceRoot: string, filePath: string): string | null {
+  const contained = resolveContainedWorkspaceFileInternal(workspaceRoot, filePath, {
+    mustExist: true,
+  });
+  if (contained === null) return null;
+  const format = resolveDeliverableImportFormat(contained.displayPath);
   if (format === null) return null;
   try {
-    const stat = statSync(filePath);
+    const stat = statSync(contained.realPath);
     if (!stat.isFile() || stat.size > STRAY_IMPORT_MAX_BYTES) return null;
-    return readFileSync(filePath, "utf8");
+    return readFileSync(contained.realPath, "utf8");
   } catch {
     return null;
   }
@@ -494,6 +687,7 @@ function buildValidationReport(input: {
 }
 
 const repairAttemptsByArtifact = new Map<string, number>();
+const repairInFlight = new Set<string>();
 
 function effectiveRepairAttempt(artifact: ArtifactRecord, inputAttempt?: number): number {
   const persisted = parseArtifactValidationReport(artifact.validationSummary)?.repairAttempt ?? 0;
@@ -695,33 +889,43 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
         status === "failed" &&
         baseAttempt < MAX_ARTIFACT_REPAIR_TURNS &&
         input.requestRepair !== undefined &&
-        !repairRequested
+        !repairRequested &&
+        !repairInFlight.has(artifact.artifactId)
       ) {
         repairRequested = true;
+        repairInFlight.add(artifact.artifactId);
         const triggeredAttempt = baseAttempt + 1;
         noteRepairAttempt(artifact.artifactId, triggeredAttempt);
-        const repairedReport = buildValidationReport({
-          status,
-          summary,
-          checkedAt: nowMs,
-          repairAttempt: triggeredAttempt,
-        });
-        updatedRecord = {
-          ...updatedRecord,
-          validationSummary: JSON.stringify(repairedReport),
-          updatedAt: (input.now ?? new Date()).getTime(),
-        };
-        yield* service.recordArtifact(updatedRecord).pipe(Effect.ignore);
-        if (index >= 0) mutableArtifacts[index] = updatedRecord;
-        const requestRepair = input.requestRepair;
-        yield* Effect.promise(() =>
-          Promise.resolve(
-            requestRepair({
-              artifactId: artifact.artifactId,
-              artifactUrl: artifact.artifactUrl,
-              checkErrors: summary,
+        yield* Effect.gen(function* () {
+          const repairedReport = buildValidationReport({
+            status,
+            summary,
+            checkedAt: nowMs,
+            repairAttempt: triggeredAttempt,
+          });
+          updatedRecord = {
+            ...updatedRecord,
+            validationSummary: JSON.stringify(repairedReport),
+            updatedAt: (input.now ?? new Date()).getTime(),
+          };
+          yield* service.recordArtifact(updatedRecord).pipe(Effect.ignore);
+          if (index >= 0) mutableArtifacts[index] = updatedRecord;
+          const requestRepair = input.requestRepair!;
+          yield* Effect.promise(() =>
+            Promise.resolve(
+              requestRepair({
+                artifactId: artifact.artifactId,
+                artifactUrl: artifact.artifactUrl,
+                checkErrors: summary,
+              }),
+            ).catch(() => undefined),
+          );
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              repairInFlight.delete(artifact.artifactId);
             }),
-          ).catch(() => undefined),
+          ),
         );
       }
     }
@@ -743,7 +947,10 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
 
   const mode = service.getConfigSync().enforcementMode;
   const explicitWrittenFiles = Array.isArray(input.writtenFiles)
-    ? input.writtenFiles.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
+    ? input.writtenFiles
+        .filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
+        .map((entry) => resolveContainedWorkspaceFile(input.workspace, entry))
+        .filter((entry): entry is string => entry !== null)
     : [];
 
   let strayFiles: readonly string[] = [];
@@ -948,14 +1155,6 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
   } satisfies EnforcerTurnResult;
 });
 
-function isExistingFile(targetPath: string): boolean {
-  try {
-    return statSync(targetPath).isFile();
-  } catch {
-    return false;
-  }
-}
-
 function deriveTitle(text: string, artifactType: OpenArtifactType): string {
   const firstLine = text
     .split("\n")
@@ -983,8 +1182,11 @@ export const adoptOrImportDeliverable = Effect.fnUntraced(function* (
   artifactType: OpenArtifactType,
   title: string,
 ) {
+  const containedPath = resolveContainedWorkspaceFile(caller.workspace, filePath);
+  if (containedPath === null) return null;
+
   const adoptResult = yield* service
-    .callTool("Artifact", { action: "adopt", folder: filePath }, caller)
+    .callTool("Artifact", { action: "adopt", folder: containedPath }, caller)
     .pipe(Effect.orElseSucceed(() => null));
   const adoptIdentity = adoptResult !== null && adoptResult.isError !== true
     ? artifactIdentityFromResult(adoptResult)
@@ -1010,8 +1212,8 @@ export const adoptOrImportDeliverable = Effect.fnUntraced(function* (
     : null;
   if (publishIdentity === null) return null;
 
-  const content = readDeliverableContent(filePath);
-  const format = content !== null ? resolveDeliverableImportFormat(filePath) : null;
+  const content = readDeliverableContent(caller.workspace, containedPath);
+  const format = content !== null ? resolveDeliverableImportFormat(containedPath) : null;
   if (content !== null && format !== null) {
     yield* service
       .callTool(
@@ -1372,11 +1574,11 @@ export const ensureTaskDeliverablesRegistered = Effect.fnUntraced(function* (
       }
     }
 
-    const resolvedPath = pathIsAbsolute(deliverable.path)
-      ? deliverable.path
-      : resolvePath(input.workspace, deliverable.path);
+    const containedPath = resolveContainedWorkspaceFile(input.workspace, deliverable.path);
     const matched =
-      threadArtifacts.find((artifact) => artifactMatchesDeliverablePath(artifact, resolvedPath)) ??
+      (containedPath !== null
+        ? threadArtifacts.find((artifact) => artifactMatchesDeliverablePath(artifact, containedPath))
+        : undefined) ??
       threadArtifacts.find((artifact) => artifactMatchesTitle(artifact, deliverable.title));
     if (matched !== undefined) {
       const stamped = yield* stampLeaderTask(matched);
@@ -1388,13 +1590,24 @@ export const ensureTaskDeliverablesRegistered = Effect.fnUntraced(function* (
       continue;
     }
 
-    const fileType = deliverable.artifactType ?? deliverableTypeForPath(resolvedPath, false) ?? "docs";
-    const fileTitle = deliverable.title.trim() !== "" ? deliverable.title : deriveAdoptionTitle(resolvedPath, "", fileType);
+    const existingContainedPath = resolveContainedWorkspaceFile(input.workspace, deliverable.path, {
+      mustExist: true,
+    });
+    const typeSourcePath = existingContainedPath ?? containedPath ?? deliverable.path;
+    const fileType = deliverable.artifactType ?? deliverableTypeForPath(typeSourcePath, false) ?? "docs";
+    const fileTitle =
+      deliverable.title.trim() !== ""
+        ? deliverable.title
+        : deriveAdoptionTitle(typeSourcePath, "", fileType);
 
-    const existsOnDisk = isExistingFile(resolvedPath);
-
-    if (existsOnDisk) {
-      const adoption = yield* adoptOrImportDeliverable(service, caller, resolvedPath, fileType, fileTitle);
+    if (existingContainedPath !== null) {
+      const adoption = yield* adoptOrImportDeliverable(
+        service,
+        caller,
+        existingContainedPath,
+        fileType,
+        fileTitle,
+      );
       if (adoption !== null) {
         autoWrappedCount += 1;
         const rootPath = buildArtifactFolderPath(effectiveRoot, {
@@ -1644,103 +1857,126 @@ export const triggerBoundedArtifactRepair = Effect.fnUntraced(function* (
     readonly now?: Date;
   },
 ) {
-  const artifact = yield* service.getArtifact(input.artifactId).pipe(
-    Effect.mapError(
-      () =>
-        new ArtifactsServiceError({
-          status: 500,
-          message: "读取产物记录失败。",
-          code: "ARTIFACTS_REPAIR_LOOKUP_FAILED",
-        }),
-    ),
-  );
-  if (artifact === undefined) {
-    return { ok: false, artifact: null, repairTriggered: false, reason: "artifact_not_found" } as const;
+  const artifactId = input.artifactId;
+  if (
+    repairInFlight.has(artifactId) ||
+    (repairAttemptsByArtifact.get(artifactId) ?? 0) >= MAX_ARTIFACT_REPAIR_TURNS
+  ) {
+    const existing = yield* service
+      .getArtifact(artifactId)
+      .pipe(Effect.orElseSucceed(() => undefined));
+    if (existing === undefined) {
+      return { ok: false, artifact: null, repairTriggered: false, reason: "artifact_not_found" } as const;
+    }
+    return { ok: false, artifact: existing, repairTriggered: false, reason: "repair_limit_reached" } as const;
   }
 
-  const attempt = effectiveRepairAttempt(artifact);
-  if (attempt >= MAX_ARTIFACT_REPAIR_TURNS) {
-    return { ok: false, artifact, repairTriggered: false, reason: "repair_limit_reached" } as const;
-  }
-  if (ARTIFACT_TYPE_META[artifact.artifactType].supportsCheck !== true) {
-    return { ok: false, artifact, repairTriggered: false, reason: "check_not_supported" } as const;
-  }
-
-  const triggeredAttempt = attempt + 1;
-  noteRepairAttempt(artifact.artifactId, triggeredAttempt);
-  const nowMs = (input.now ?? new Date()).getTime();
-
-  const priorReport = parseArtifactValidationReport(artifact.validationSummary);
-  const seedSummary = priorReport?.summary ?? "";
-  const pendingReport = buildValidationReport({
-    status: "pending",
-    summary: seedSummary !== "" ? seedSummary : "repair_in_progress",
-    checkedAt: nowMs,
-    repairAttempt: triggeredAttempt,
-  });
-  let current: ArtifactRecord = {
-    ...artifact,
-    validationStatus: "pending",
-    validationSummary: JSON.stringify(pendingReport),
-    updatedAt: nowMs,
-  };
-  yield* service.recordArtifact(current).pipe(Effect.ignore);
-
-  if (input.requestRepair !== undefined) {
-    const requestRepair = input.requestRepair;
-    yield* Effect.promise(() =>
-      Promise.resolve(
-        requestRepair({
-          artifactId: artifact.artifactId,
-          artifactUrl: artifact.artifactUrl,
-          checkErrors: seedSummary,
-        }),
-      ).catch(() => undefined),
+  repairInFlight.add(artifactId);
+  return yield* Effect.gen(function* () {
+    const artifact = yield* service.getArtifact(artifactId).pipe(
+      Effect.mapError(
+        () =>
+          new ArtifactsServiceError({
+            status: 500,
+            message: "读取产物记录失败。",
+            code: "ARTIFACTS_REPAIR_LOOKUP_FAILED",
+          }),
+      ),
     );
-    return { ok: true, artifact: current, repairTriggered: true, reason: "repair_triggered" } as const;
-  }
+    if (artifact === undefined) {
+      return { ok: false, artifact: null, repairTriggered: false, reason: "artifact_not_found" } as const;
+    }
 
-  const caller: ArtifactToolCaller = {
-    threadId: artifact.threadId,
-    workspace: artifact.workspaceRoot,
-    ...(artifact.runId !== null && artifact.runId !== undefined ? { runId: artifact.runId } : {}),
-  };
-  const checkResult = yield* service
-    .callTool("Artifact", { action: "call", url: artifact.artifactUrl, name: "check" }, caller)
-    .pipe(Effect.orElseSucceed(() => null));
-  if (checkResult === null) {
+    const attempt = effectiveRepairAttempt(artifact);
+    if (attempt >= MAX_ARTIFACT_REPAIR_TURNS) {
+      return { ok: false, artifact, repairTriggered: false, reason: "repair_limit_reached" } as const;
+    }
+    if (ARTIFACT_TYPE_META[artifact.artifactType].supportsCheck !== true) {
+      return { ok: false, artifact, repairTriggered: false, reason: "check_not_supported" } as const;
+    }
+
+    const triggeredAttempt = attempt + 1;
+    noteRepairAttempt(artifact.artifactId, triggeredAttempt);
+    const nowMs = (input.now ?? new Date()).getTime();
+
+    const priorReport = parseArtifactValidationReport(artifact.validationSummary);
+    const seedSummary = priorReport?.summary ?? "";
+    const pendingReport = buildValidationReport({
+      status: "pending",
+      summary: seedSummary !== "" ? seedSummary : "repair_in_progress",
+      checkedAt: nowMs,
+      repairAttempt: triggeredAttempt,
+    });
+    let current: ArtifactRecord = {
+      ...artifact,
+      validationStatus: "pending",
+      validationSummary: JSON.stringify(pendingReport),
+      updatedAt: nowMs,
+    };
+    yield* service.recordArtifact(current).pipe(Effect.ignore);
+
+    if (input.requestRepair !== undefined) {
+      const requestRepair = input.requestRepair;
+      yield* Effect.promise(() =>
+        Promise.resolve(
+          requestRepair({
+            artifactId: artifact.artifactId,
+            artifactUrl: artifact.artifactUrl,
+            checkErrors: seedSummary,
+          }),
+        ).catch(() => undefined),
+      );
+      return { ok: true, artifact: current, repairTriggered: true, reason: "repair_triggered" } as const;
+    }
+
+    const caller: ArtifactToolCaller = {
+      threadId: artifact.threadId,
+      workspace: artifact.workspaceRoot,
+      ...(artifact.runId !== null && artifact.runId !== undefined ? { runId: artifact.runId } : {}),
+    };
+    const checkResult = yield* service
+      .callTool("Artifact", { action: "call", url: artifact.artifactUrl, name: "check" }, caller)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (checkResult === null) {
+      const report = buildValidationReport({
+        status: "warning",
+        summary: "check_call_failed",
+        checkedAt: nowMs,
+        repairAttempt: triggeredAttempt,
+      });
+      current = {
+        ...current,
+        validationStatus: "warning",
+        validationSummary: JSON.stringify(report),
+        updatedAt: nowMs,
+      };
+      yield* service.recordArtifact(current).pipe(Effect.ignore);
+      return { ok: true, artifact: current, repairTriggered: true, reason: "repair_triggered" } as const;
+    }
+    const summary = summarizeToolResult(checkResult);
+    const failed = toolResultSignalsFailure(checkResult);
+    const warning =
+      failed === false && /(^|[^a-z])(warn|warning|警告)([^a-z]|$)/u.test(summary.toLowerCase());
+    const status: ArtifactValidationStatus = failed ? "failed" : warning ? "warning" : "passed";
     const report = buildValidationReport({
-      status: "warning",
-      summary: "check_call_failed",
+      status,
+      summary,
       checkedAt: nowMs,
       repairAttempt: triggeredAttempt,
     });
     current = {
       ...current,
-      validationStatus: "warning",
+      validationStatus: status,
       validationSummary: JSON.stringify(report),
       updatedAt: nowMs,
     };
     yield* service.recordArtifact(current).pipe(Effect.ignore);
     return { ok: true, artifact: current, repairTriggered: true, reason: "repair_triggered" } as const;
-  }
-  const summary = summarizeToolResult(checkResult);
-  const failed = toolResultSignalsFailure(checkResult);
-  const warning =
-    failed === false && /(^|[^a-z])(warn|warning|警告)([^a-z]|$)/u.test(summary.toLowerCase());
-  const status: ArtifactValidationStatus = failed ? "failed" : warning ? "warning" : "passed";
-  const report = buildValidationReport({
-    status,
-    summary,
-    checkedAt: nowMs,
-    repairAttempt: triggeredAttempt,
-  });
-  current = {
-    ...current,
-    validationStatus: status,
-    validationSummary: JSON.stringify(report),
-    updatedAt: nowMs,
-  };
-  yield* service.recordArtifact(current).pipe(Effect.ignore);
-  return { ok: true, artifact: current, repairTriggered: true, reason: "repair_triggered" } as const;
+  }).pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        repairInFlight.delete(artifactId);
+      }),
+    ),
+  );
 });
