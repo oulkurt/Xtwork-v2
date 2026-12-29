@@ -7,6 +7,12 @@
 !ifndef XTWORK_INSTALL_MARKER
   !define XTWORK_INSTALL_MARKER ".xtwork-v2-install-marker"
 !endif
+!ifndef XTWORK_WEBVIEW2_MIN_MAJOR
+  !define XTWORK_WEBVIEW2_MIN_MAJOR 110
+!endif
+!ifndef XTWORK_WEBVIEW2_DOWNLOAD_URL
+  !define XTWORK_WEBVIEW2_DOWNLOAD_URL "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+!endif
 
 !macro XTWORK_DEFINE_DIR_GUARD UN
 Function ${UN}XtworkTrimTrailingSlash
@@ -285,9 +291,148 @@ verify_ok:
   Pop $0
 FunctionEnd
 
+Function XtworkParseMajorVersion
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  StrCpy $1 ""
+  StrCmp $0 "" major_invalid
+  StrCmp $0 "0.0.0.0" major_invalid
+  StrCpy $2 0
+major_loop:
+  StrCpy $3 $0 1 $2
+  StrCmp $3 "" major_end
+  StrCmp $3 "." major_end
+  StrCmp $3 "0" major_digit
+  StrCmp $3 "1" major_digit
+  StrCmp $3 "2" major_digit
+  StrCmp $3 "3" major_digit
+  StrCmp $3 "4" major_digit
+  StrCmp $3 "5" major_digit
+  StrCmp $3 "6" major_digit
+  StrCmp $3 "7" major_digit
+  StrCmp $3 "8" major_digit
+  StrCmp $3 "9" major_digit
+  Goto major_invalid
+major_digit:
+  StrCpy $1 "$1$3"
+  IntOp $2 $2 + 1
+  Goto major_loop
+major_end:
+  StrCmp $1 "" major_invalid
+  IntOp $0 $1 + 0
+  IntCmp $0 0 major_invalid major_invalid major_done
+major_invalid:
+  StrCpy $0 "0"
+major_done:
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+Function XtworkReadWebView2ChannelVersion
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  StrCpy $1 "SOFTWARE\Microsoft\EdgeUpdate\Clients\$0"
+  StrCpy $2 ""
+  StrCpy $3 0
+  SetRegView 32
+  ReadRegStr $4 HKLM $1 "pv"
+  Push $4
+  Call XtworkParseMajorVersion
+  Pop $5
+  IntCmp $5 $3 check_hklm64 check_hklm64 0
+  StrCpy $2 $4
+  StrCpy $3 $5
+check_hklm64:
+  SetRegView 64
+  ReadRegStr $4 HKLM $1 "pv"
+  Push $4
+  Call XtworkParseMajorVersion
+  Pop $5
+  IntCmp $5 $3 check_hkcu32 check_hkcu32 0
+  StrCpy $2 $4
+  StrCpy $3 $5
+check_hkcu32:
+  SetRegView 32
+  ReadRegStr $4 HKCU $1 "pv"
+  Push $4
+  Call XtworkParseMajorVersion
+  Pop $5
+  IntCmp $5 $3 check_hkcu64 check_hkcu64 0
+  StrCpy $2 $4
+  StrCpy $3 $5
+check_hkcu64:
+  SetRegView 64
+  ReadRegStr $4 HKCU $1 "pv"
+  Push $4
+  Call XtworkParseMajorVersion
+  Pop $5
+  IntCmp $5 $3 channel_done channel_done 0
+  StrCpy $2 $4
+  StrCpy $3 $5
+channel_done:
+  ClearErrors
+  SetRegView 32
+  StrCpy $0 $2
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+Function XtworkCheckWebView2Runtime
+  IfSilent wv2_done
+  Push $0
+  Push $1
+  StrCpy $0 ""
+  Push "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+  Call XtworkReadWebView2ChannelVersion
+  Pop $0
+  StrCmp $0 "" 0 wv2_found
+  Push "{2CD8A007-E189-409D-A2C8-9AF4EF3C72AA}"
+  Call XtworkReadWebView2ChannelVersion
+  Pop $0
+  StrCmp $0 "" 0 wv2_found
+  Push "{0D50BFEC-CD6A-4F9A-964C-C7416E3ACB10}"
+  Call XtworkReadWebView2ChannelVersion
+  Pop $0
+  StrCmp $0 "" 0 wv2_found
+  Push "{65C35B14-6C1D-4122-AC46-7148CC9D6497}"
+  Call XtworkReadWebView2ChannelVersion
+  Pop $0
+wv2_found:
+  Push $0
+  Call XtworkParseMajorVersion
+  Pop $1
+  IntCmp $1 0 wv2_missing wv2_missing 0
+  IntCmp $1 ${XTWORK_WEBVIEW2_MIN_MAJOR} wv2_pop_done 0 wv2_pop_done
+  MessageBox MB_YESNO|MB_ICONINFORMATION "检测到当前系统 Microsoft Edge WebView2 运行时版本较低（$0，建议 ${XTWORK_WEBVIEW2_MIN_MAJOR} 及以上）。$\r$\n$\r$\n小瞳 Work v2 已内置兼容支持，但仍建议更新 WebView2 运行时以获得最佳显示效果与稳定性。$\r$\n官方下载地址：${XTWORK_WEBVIEW2_DOWNLOAD_URL}$\r$\n$\r$\n是否立即打开微软官方页面下载更新？（选择「否」可继续安装）" IDYES wv2_open_download IDNO wv2_pop_done
+wv2_missing:
+  MessageBox MB_YESNO|MB_ICONEXCLAMATION "未检测到 Microsoft Edge WebView2 运行时，安装完成后应用界面可能无法打开。$\r$\n官方下载地址：${XTWORK_WEBVIEW2_DOWNLOAD_URL}$\r$\n$\r$\n是否立即打开微软官方页面下载安装 WebView2 运行时？（选择「否」仍可继续安装小瞳 Work v2）" IDYES wv2_open_download IDNO wv2_pop_done
+wv2_open_download:
+  ClearErrors
+  ExecShell "open" "${XTWORK_WEBVIEW2_DOWNLOAD_URL}"
+  IfErrors 0 wv2_pop_done
+  ClearErrors
+  MessageBox MB_OK|MB_ICONINFORMATION "无法自动打开浏览器，请手动访问以下地址下载 Microsoft Edge WebView2 运行时：$\r$\n$\r$\n${XTWORK_WEBVIEW2_DOWNLOAD_URL}"
+wv2_pop_done:
+  Pop $1
+  Pop $0
+wv2_done:
+FunctionEnd
+
 !macro customInit
   Push $0
-  IfSilent 0 xtwork_custom_init_ok
+  IfSilent 0 xtwork_custom_init_interactive
   Push "$INSTDIR"
   Call XtworkValidateInstallDir
   Pop $0
@@ -295,6 +440,8 @@ FunctionEnd
   Pop $0
   SetErrorLevel 5
   Abort
+xtwork_custom_init_interactive:
+  Call XtworkCheckWebView2Runtime
 xtwork_custom_init_ok:
   Pop $0
 !macroend

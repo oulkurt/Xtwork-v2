@@ -2068,3 +2068,40 @@ it("counts a missing post fetched on channel return before its late live echo", 
   await expect.element(page.getByText("3 条消息")).toBeVisible();
   expect(mark()).toEqual({ lastReadSeq: 3, messageCount: 3 });
 });
+
+it("keeps team management drawer clickable above backdrop at both wide and narrow viewports without relying on container queries", async () => {
+  mockTeam();
+  await using _screen = await renderTeam(1200, 900);
+
+  await button(/管理与成员/).click();
+  const drawer = document.querySelector<HTMLElement>('aside[aria-label="管理与成员"]');
+  expect(drawer).toBeTruthy();
+  expect(document.querySelector('[aria-hidden="true"].z-20')).toBeNull();
+
+  const wideTab = page.getByRole("tab", { name: "策略与连接" }).element();
+  const wideRect = wideTab.getBoundingClientRect();
+  const wideHit = document.elementFromPoint(
+    wideRect.left + wideRect.width / 2,
+    wideRect.top + wideRect.height / 2,
+  );
+  expect(wideTab.contains(wideHit)).toBe(true);
+
+  await page.viewport(768, 900);
+  await expect
+    .poll(() =>
+      document.querySelector<HTMLElement>('aside[aria-label="管理与成员"]')?.getAttribute("role"),
+    )
+    .toBe("dialog");
+  const backdrop = document.querySelector<HTMLElement>('[aria-hidden="true"].z-20');
+  expect(backdrop).toBeTruthy();
+  expect(getComputedStyle(drawer!).zIndex).toBe("30");
+  expect(getComputedStyle(backdrop!).zIndex).toBe("20");
+
+  const narrowTab = page.getByRole("tab", { name: "策略与连接" }).element();
+  const narrowRect = narrowTab.getBoundingClientRect();
+  const narrowHit = document.elementFromPoint(
+    narrowRect.left + narrowRect.width / 2,
+    narrowRect.top + narrowRect.height / 2,
+  );
+  expect(narrowTab.contains(narrowHit)).toBe(true);
+});

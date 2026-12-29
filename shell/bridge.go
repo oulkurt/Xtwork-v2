@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -25,6 +26,7 @@ type Desktop struct {
 	opening   bool
 
 	windowMu          sync.Mutex
+	webViewReady      atomic.Bool
 	trayMu            sync.Mutex
 	tray              *systemTrayHandle
 	trayLifecycle     trayLifecycle
@@ -86,8 +88,11 @@ func (d *Desktop) destroySystemTray() {
 }
 
 func (d *Desktop) RevealWindow() {
-	if d.server != nil && mygo.App.IsReady() {
+	if d.server != nil && d.webViewReady.Load() && mygo.App.IsReady() {
 		mygo.RunOnMain(func() {
+			if !d.webViewReady.Load() {
+				return
+			}
 			if win := d.currentWindow(); win != nil {
 				if !d.opening {
 					revealWindow(win)

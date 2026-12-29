@@ -107,11 +107,14 @@ func run() error {
 	mygo.App.OnQuit(func() {
 		desktop.destroySystemTray()
 	})
-	mygo.App.OnSecondInstance(func([]string, string) { desktop.RevealWindow() })
-	mygo.App.OnActivate(func(bool) { desktop.RevealWindow() })
-	mygo.App.OnNotificationClick(func(string) { desktop.RevealWindow() })
 
 	mygo.App.WhenReady(func() {
+		if !desktop.checkWebView2Runtime() {
+			return
+		}
+		mygo.App.OnSecondInstance(func([]string, string) { desktop.RevealWindow() })
+		mygo.App.OnActivate(func(bool) { desktop.RevealWindow() })
+		mygo.App.OnNotificationClick(func(string) { desktop.RevealWindow() })
 		desktop.initSystemTray(cfg.brand)
 		if desktop.currentWindow() == nil {
 			desktop.openWindow(cfg.brand)
@@ -159,6 +162,9 @@ func windowOptions(brand branding, goos string) mygo.WindowOptions {
 }
 
 func (d *Desktop) openWindow(brand branding) {
+	if !d.webViewReady.Load() {
+		return
+	}
 	startup := d.startupHint()
 	values := d.preloadInit(brand, mygo.App.PreferredLanguages())
 	values["startup"] = startup
