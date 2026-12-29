@@ -9,7 +9,6 @@ import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentThreadStatus } from "@t3tools/client-runtime/state/threads";
 import {
   ORCHESTRATION_V2_WS_METHODS,
-  TurnItemId,
   type EnvironmentId,
   type MessageId,
   type ProjectId,
@@ -48,28 +47,20 @@ import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 import { draftFanoutSelectionsAtom } from "./chatViewSend";
 import { armFreshSession, disarmFreshSession } from "./freshSessionArms";
 
-const pendingSendTurnItemRead = createEnvironmentRpcCommand(connectionAtomRuntime, {
-  label: "environment-data:orchestration:pending-send-turn-item-read",
-  tag: ORCHESTRATION_V2_WS_METHODS.getTurnItem,
+const pendingSendDeliveryStatusRead = createEnvironmentRpcCommand(connectionAtomRuntime, {
+  label: "environment-data:orchestration:pending-send-delivery-status-read",
+  tag: ORCHESTRATION_V2_WS_METHODS.getMessageDeliveryStatus,
   concurrency: { mode: "parallel" },
 });
 
-const pendingSendThreadProjectionRead = createEnvironmentRpcCommand(connectionAtomRuntime, {
-  label: "environment-data:orchestration:pending-send-thread-projection-read",
-  tag: ORCHESTRATION_V2_WS_METHODS.getThreadProjection,
-  concurrency: { mode: "parallel" },
-});
+const PENDING_RECHECK_DELAY_MS = 800;
 
 type SlotProbeOutcome = {
   readonly version: string;
-  readonly status: "verified-absent" | "failed";
+  readonly status: "verified-absent" | "pending" | "failed";
 };
 
 type RecordVerificationStatus = "checking" | "verified-absent" | "failed";
-
-function deriveUserTurnItemId(messageId: MessageId): TurnItemId {
-  return TurnItemId.make(`turn-item:message:${encodeURIComponent(String(messageId))}`);
-}
 
 function projectionHasMessageId(
   projection: Pick<ThreadStructure, "messages" | "runs"> | null | undefined,
@@ -186,18 +177,12 @@ export function usePendingSendRecoveryBanners(input: {
   );
   const quietThreadShells = useQuietThreadShells();
   const liveShellEnvironmentIds = useAtomValue(liveShellEnvironmentIdsAtom);
-  const readTurnItem = useAtomCommand(pendingSendTurnItemRead, {
+  const readDeliveryStatus = useAtomCommand(pendingSendDeliveryStatusRead, {
     reportFailure: false,
     reportDefect: false,
   });
-  const readThreadProjection = useAtomCommand(pendingSendThreadProjectionRead, {
-    reportFailure: false,
-    reportDefect: false,
-  });
-  const readTurnItemRef = useRef(readTurnItem);
-  readTurnItemRef.current = readTurnItem;
-  const readThreadProjectionRef = useRef(readThreadProjection);
-  readThreadProjectionRef.current = readThreadProjection;
+  const readDeliveryStatusRef = useRef(readDeliveryStatus);
+  readDeliveryStatusRef.current = readDeliveryStatus;
   const mountedRef = useRef(true);
   const inFlightProbesRef = useRef(new Map<string, string>());
   const [probeOutcomesBySlot, setProbeOutcomesBySlot] = useState<Record<string, SlotProbeOutcome>>(
@@ -212,6 +197,32 @@ export function usePendingSendRecoveryBanners(input: {
       inFlightProbesRef.current.clear();
     };
   }, []);
+
+  const hasPendingOutcome = Object.values(probeOutcomesBySlot).some(
+    (outcome) => outcome.status === "pending",
+  );
+  useEffect(() => {
+    if (!hasPendingOutcome) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setProbeOutcomesBySlot((previous) => {
+        let changed = false;
+        const next: Record<string, SlotProbeOutcome> = {};
+        for (const [key, value] of Object.entries(previous)) {
+          if (value.status === "pending") {
+            changed = true;
+          } else {
+            next[key] = value;
+          }
+        }
+        return changed ? next : previous;
+      });
+    }, PENDING_RECHECK_DELAY_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [hasPendingOutcome, probeOutcomesBySlot]);
 
   useEffect(() => {
     if (!persistedFanoutSelections || persistedFanoutSelections.length === 0) {
@@ -256,7 +267,7 @@ export function usePendingSendRecoveryBanners(input: {
     const probeVersion = buildProbeVersion(recordEnvId, targetThreadId, messageId, shellVersion);
     const outcome = probeOutcomesBySlot[slotKey];
     if (outcome?.version === probeVersion) {
-      return outcome.status;
+      return outcome.status === "pending" ? "checking" : outcome.status;
     }
     return "checking";
   };
@@ -362,7 +373,6 @@ export function usePendingSendRecoveryBanners(input: {
       targetThreadId: ThreadId,
       messageId: MessageId,
       slotKey: string,
-      checkQueuedProjectionWhenShellPresent: boolean,
       onConfirmed: () => void,
     ) => {
       if (!liveShellEnvironmentIds.has(recordEnvId)) {
@@ -378,33 +388,28 @@ export function usePendingSendRecoveryBanners(input: {
         return;
       }
       inFlightProbesRef.current.set(slotKey, probeVersion);
-      const runProbe = async (): Promise<"confirmed" | "verified-absent" | "failed"> => {
-        const itemResult = await readTurnItemRef.current({
-          environmentId: recordEnvId,
-          input: {
-            threadId: targetThreadId,
-            itemId: deriveUserTurnItemId(messageId),
-          },
-        });
-        if (itemResult._tag !== "Success") {
-          return "failed";
-        }
-        if (itemResult.value.item !== null) {
-          return "confirmed";
-        }
-        if (checkQueuedProjectionWhenShellPresent && shell !== null) {
-          const projectionResult = await readThreadProjectionRef.current({
+      const runProbe = async (): Promise<"confirmed" | "verified-absent" | "pending" | "failed"> => {
+        try {
+          const result = await readDeliveryStatusRef.current({
             environmentId: recordEnvId,
-            input: { threadId: targetThreadId },
+            input: {
+              threadId: targetThreadId,
+              messageId,
+            },
           });
-          if (projectionResult._tag !== "Success") {
+          if (result._tag !== "Success") {
             return "failed";
           }
-          if (projectionHasMessageId(projectionResult.value, messageId)) {
+          if (result.value.status === "confirmed") {
             return "confirmed";
           }
+          if (result.value.status === "pending") {
+            return "pending";
+          }
+          return "verified-absent";
+        } catch {
+          return "failed";
         }
-        return "verified-absent";
       };
       void runProbe()
         .then((outcome) => {
@@ -470,7 +475,6 @@ export function usePendingSendRecoveryBanners(input: {
             targetThreadId,
             record.messageId,
             record.id,
-            false,
             () => {
               const currentRecord = findPendingRecordById(record.id);
               if (!currentRecord) {
@@ -491,7 +495,6 @@ export function usePendingSendRecoveryBanners(input: {
             targetThreadId,
             record.messageId,
             record.id,
-            !record.isLocalDraftThread,
             () => {
               const currentRecord = findPendingRecordById(record.id);
               if (!currentRecord) {
@@ -518,7 +521,6 @@ export function usePendingSendRecoveryBanners(input: {
           record.targetThreadId,
           record.messageId,
           record.id,
-          false,
           () => {
             if (!findPendingRecordById(record.id)) {
               return;
@@ -535,7 +537,6 @@ export function usePendingSendRecoveryBanners(input: {
             target.targetThreadId,
             target.messageId,
             `${record.id}:${target.targetKey}`,
-            false,
             () => {
               const currentRecord = findPendingRecordById(record.id);
               if (
@@ -596,7 +597,14 @@ export function usePendingSendRecoveryBanners(input: {
   return recoverable.map((record) => {
     const verificationStatus = getRecordVerificationStatus(record);
     const hasText = record.draft.prompt.trim().length > 0;
-    const restoresMultiToNewDraft = record.kind === "multi" && isServerThread;
+    const targetEnvId = record.environmentId ?? environmentId;
+    const targetProjectId =
+      record.projectId ?? (targetEnvId === environmentId ? activeProjectId : null);
+    const targetContextMismatch =
+      targetEnvId !== environmentId ||
+      (record.projectId !== undefined && record.projectId !== activeProjectId);
+    const restoresMultiToNewDraft =
+      record.kind === "multi" && (isServerThread || targetContextMismatch);
     const title =
       record.kind === "multi"
         ? isEn
@@ -620,9 +628,6 @@ export function usePendingSendRecoveryBanners(input: {
         return;
       }
       if (restoresMultiToNewDraft) {
-        const targetEnvId = record.environmentId ?? environmentId;
-        const targetProjectId =
-          record.projectId ?? (targetEnvId === environmentId ? activeProjectId : null);
         const targetProject =
           targetProjectId !== null
             ? readProject(scopeProjectRef(targetEnvId, targetProjectId))
@@ -674,6 +679,20 @@ export function usePendingSendRecoveryBanners(input: {
           (result.record.pendingTargets ?? []).map((target) => target.modelSelection),
         );
         onNavigateToDraft(nextDraftId);
+        return;
+      }
+      if (targetContextMismatch) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "warning",
+            title: isEn
+              ? "Original environment or project changed"
+              : "原环境或原项目已变更",
+            description: isEn
+              ? "This unconfirmed send stays preserved here without switching environments or projects. Switch back to the original environment or copy its content."
+              : "已保留原待确认记录且不会静默切换到当前环境或项目；请切回原环境或原项目后再恢复，或先复制内容。",
+          }),
+        );
         return;
       }
       const result = useComposerDraftStore

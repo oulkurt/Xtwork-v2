@@ -11,7 +11,6 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
-  TurnItemId,
   WS_METHODS,
   type ModelSelection,
   type OrchestrationV2Command,
@@ -92,8 +91,10 @@ function acceptAttachmentUploads(): Disposable {
   };
 }
 
-function answerMissingTurnItems(): Disposable {
-  return answerRpc(ORCHESTRATION_V2_WS_METHODS.getTurnItem, () => Effect.succeed({ item: null }));
+function answerAbsentDeliveryStatus(): Disposable {
+  return answerRpc(ORCHESTRATION_V2_WS_METHODS.getMessageDeliveryStatus, () =>
+    Effect.succeed({ status: "absent" }),
+  );
 }
 
 function holdRpc<Input, Output>(
@@ -184,7 +185,7 @@ it("blocks sending unbound t3-context image markers while allowing normal markdo
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
   });
   const dispatched: OrchestrationV2Command[] = [];
-  using _turnItems = answerMissingTurnItems();
+  using _deliveryStatus = answerAbsentDeliveryStatus();
   using _dispatch = answerRpc(
     ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
     (command: OrchestrationV2Command) => {
@@ -277,7 +278,7 @@ it("keeps unconfirmed M1 separate from M2 without merging, restores M1 once comp
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
   });
   using _uploads = acceptAttachmentUploads();
-  using _turnItems = answerMissingTurnItems();
+  using _deliveryStatus = answerAbsentDeliveryStatus();
   let nextOutcome: "fail" | "succeed" = "fail";
   using dispatchHold = holdRpc<OrchestrationV2Command, { sequence: number }>(
     ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
@@ -421,7 +422,7 @@ it("preserves fresh-topic boundary on recovered unconfirmed send and dispatches 
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
   });
   const dispatched: OrchestrationV2Command[] = [];
-  using _turnItems = answerMissingTurnItems();
+  using _deliveryStatus = answerAbsentDeliveryStatus();
   using _dispatch = answerRpc(
     ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
     (command: OrchestrationV2Command) => {
@@ -577,7 +578,7 @@ it("tracks multi-model targets individually on partial ack and retains remaining
   appAtomRegistry.set(draftFanoutSelectionsAtom(routeKey), selections);
 
   let mode: "all-fail" | "partial" = "all-fail";
-  using _turnItems = answerMissingTurnItems();
+  using _deliveryStatus = answerAbsentDeliveryStatus();
   using launchHold = holdRpc<
     { readonly threadId: ThreadId },
     { threadId: ThreadId; sequence: number }
@@ -779,28 +780,24 @@ it("verifies multi-model targets strictly by messageId without cancelling siblin
   const msgOffShell = MessageId.make("msg-proj-off-shell");
   const msgMissing = MessageId.make("msg-proj-missing");
   const offShellThreadId = ThreadId.make("thread-not-in-shell");
-  const itemIdFor = (messageId: MessageId) =>
-    TurnItemId.make(`turn-item:message:${encodeURIComponent(String(messageId))}`);
   let releaseSecondProbe: (() => void) | null = null;
   const secondProbeGate = new Promise<void>((resolve) => {
     releaseSecondProbe = resolve;
   });
 
-  using _turnItemRpc = answerRpc(
-    ORCHESTRATION_V2_WS_METHODS.getTurnItem,
-    (input: { readonly threadId: ThreadId; readonly itemId: TurnItemId }) => {
-      if (input.threadId === threadConfirmedFirst.id && input.itemId === itemIdFor(msgFirst)) {
-        return Effect.succeed({ item: { id: input.itemId } });
+  using _deliveryStatusRpc = answerRpc(
+    ORCHESTRATION_V2_WS_METHODS.getMessageDeliveryStatus,
+    (input: { readonly threadId: ThreadId; readonly messageId: MessageId }) => {
+      if (input.threadId === threadConfirmedFirst.id && input.messageId === msgFirst) {
+        return Effect.succeed({ status: "confirmed" });
       }
-      if (input.threadId === threadConfirmedSecond.id && input.itemId === itemIdFor(msgSecond)) {
-        return Effect.promise(() => secondProbeGate).pipe(
-          Effect.as({ item: { id: input.itemId } }),
-        );
+      if (input.threadId === threadConfirmedSecond.id && input.messageId === msgSecond) {
+        return Effect.promise(() => secondProbeGate).pipe(Effect.as({ status: "confirmed" }));
       }
-      if (input.threadId === offShellThreadId && input.itemId === itemIdFor(msgOffShell)) {
-        return Effect.succeed({ item: { id: input.itemId } });
+      if (input.threadId === offShellThreadId && input.messageId === msgOffShell) {
+        return Effect.succeed({ status: "confirmed" });
       }
-      return Effect.succeed({ item: null });
+      return Effect.succeed({ status: "absent" });
     },
   );
 
@@ -919,9 +916,6 @@ it("blocks restore while remote side-chat verification is pending or failed, all
   });
 
   const sideMsgId = MessageId.make("msg-side-already-persisted");
-  const expectedSideItemId = TurnItemId.make(
-    `turn-item:message:${encodeURIComponent(String(sideMsgId))}`,
-  );
   let probeAttempt = 0;
   let releaseFirstAttempt: (() => void) | null = null;
   const firstAttemptGate = new Promise<void>((resolve) => {
@@ -933,14 +927,14 @@ it("blocks restore while remote side-chat verification is pending or failed, all
     releaseEmptyTurnCheck = resolve;
   });
   let checkEmptyTurn = false;
-  using _turnItemRpc = answerRpc(
-    ORCHESTRATION_V2_WS_METHODS.getTurnItem,
-    (input: { readonly threadId: ThreadId; readonly itemId: TurnItemId }) => {
+  using _deliveryStatusRpc = answerRpc(
+    ORCHESTRATION_V2_WS_METHODS.getMessageDeliveryStatus,
+    (input: { readonly threadId: ThreadId; readonly messageId: MessageId }) => {
       if (checkEmptyTurn && input.threadId === parentThread.id) {
-        return Effect.promise(() => emptyTurnCheckGate).pipe(Effect.as({ item: null }));
+        return Effect.promise(() => emptyTurnCheckGate).pipe(Effect.as({ status: "absent" }));
       }
-      if (input.threadId !== existingSideThread.id || input.itemId !== expectedSideItemId) {
-        return Effect.succeed({ item: null });
+      if (input.threadId !== existingSideThread.id || input.messageId !== sideMsgId) {
+        return Effect.succeed({ status: "absent" });
       }
       probeAttempt += 1;
       if (probeAttempt === 1) {
@@ -948,7 +942,7 @@ it("blocks restore while remote side-chat verification is pending or failed, all
           Effect.andThen(Effect.fail(new TestSendRpcError({ message: "temporary rpc error" }))),
         );
       }
-      return Effect.succeed({ item: { id: input.itemId } });
+      return Effect.succeed({ status: "confirmed" });
     },
   );
   using _dispatchRpc = answerRpc(
@@ -1023,7 +1017,7 @@ it("restores a migrated multi-model pending send from a server thread into an in
   using _environment = installFakeEnvironment([serverThreadB], {
     providers: [CODEX_PROVIDER, CLAUDE_PROVIDER],
   });
-  using _turnItems = answerMissingTurnItems();
+  using _deliveryStatus = answerAbsentDeliveryStatus();
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
@@ -1220,7 +1214,7 @@ it("blocks silent model fallback on recovered draft when original instance was d
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
   });
   const dispatched: OrchestrationV2Command[] = [];
-  using _turnItems = answerMissingTurnItems();
+  using _deliveryStatus = answerAbsentDeliveryStatus();
   using _dispatch = answerRpc(
     ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
     (command: OrchestrationV2Command) => {
@@ -1266,11 +1260,20 @@ it("blocks silent model fallback on recovered draft when original instance was d
   await userEvent.click(editor);
   await userEvent.keyboard("{Enter}");
   await expect
-    .element(page.getByText(/Original target model changed|原发送模型已变更，未自动发送/))
+    .element(
+      page.getByText(/The selected agent was removed or is unavailable|当前所选智能体已移除或不可用/),
+    )
     .toBeVisible();
   expect(dispatched.filter((cmd) => cmd.type === "message.dispatch")).toHaveLength(0);
 
-  await userEvent.click(page.getByRole("button", { name: /Use current model|改用当前模型/ }));
+  useComposerDraftStore.getState().setModelSelection(
+    scopeThreadRef(ENVIRONMENT_ID, thread.id),
+    {
+      instanceId: ProviderInstanceId.make(CODEX_PROVIDER.instanceId),
+      model: "gpt-5.4",
+    },
+    { explicit: true },
+  );
   expect(dispatched.filter((cmd) => cmd.type === "message.dispatch")).toHaveLength(0);
 
   await userEvent.click(editor);
@@ -1282,4 +1285,228 @@ it("blocks silent model fallback on recovered draft when original instance was d
       ),
     ).toBe(true),
   );
+});
+
+it("re-polls pending delivery status until confirmed or absent", async () => {
+  const thread = threadWithHistory("delivery-repoll-thread", 1);
+  const threadKey = scopedThreadKey(scopeThreadRef(ENVIRONMENT_ID, thread.id));
+  using _environment = installFakeEnvironment([thread]);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+
+  const msgBecomeConfirmed = MessageId.make("msg-pending-to-confirmed");
+  const msgBecomeAbsent = MessageId.make("msg-pending-to-absent");
+  const callsByMessage = new Map<MessageId, number>();
+
+  using _deliveryStatusRpc = answerRpc(
+    ORCHESTRATION_V2_WS_METHODS.getMessageDeliveryStatus,
+    (input: { readonly threadId: ThreadId; readonly messageId: MessageId }) => {
+      const count = (callsByMessage.get(input.messageId) ?? 0) + 1;
+      callsByMessage.set(input.messageId, count);
+      if (count === 1) {
+        return Effect.succeed({ status: "pending" });
+      }
+      if (input.messageId === msgBecomeConfirmed) {
+        return Effect.succeed({ status: "confirmed" });
+      }
+      return Effect.succeed({ status: "absent" });
+    },
+  );
+
+  useComposerDraftStore.setState({
+    pendingSendsByThreadKey: {
+      [threadKey]: [
+        {
+          id: "rec-pending-confirmed",
+          kind: "turn",
+          createdAt: "2026-03-17T19:12:28.000Z",
+          environmentId: ENVIRONMENT_ID,
+          projectId: PROJECT_ID,
+          targetThreadId: thread.id,
+          messageId: msgBecomeConfirmed,
+          draft: { prompt: "稍后确认的消息", attachments: [] },
+          recovered: true,
+        },
+        {
+          id: "rec-pending-absent",
+          kind: "turn",
+          createdAt: "2026-03-17T19:12:29.000Z",
+          environmentId: ENVIRONMENT_ID,
+          projectId: PROJECT_ID,
+          targetThreadId: thread.id,
+          messageId: msgBecomeAbsent,
+          draft: { prompt: "稍后确认缺失的消息", attachments: [] },
+          recovered: true,
+        },
+      ],
+    },
+  });
+
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+
+  await expect.element(page.getByTestId("pending-send-restore-rec-pending-confirmed")).toBeDisabled();
+  await expect.element(page.getByTestId("pending-send-restore-rec-pending-absent")).toBeDisabled();
+
+  await vi.waitFor(
+    () => {
+      const records = useComposerDraftStore.getState().pendingSendsByThreadKey[threadKey] ?? [];
+      expect(records.map((record) => record.id)).toEqual(["rec-pending-absent"]);
+    },
+    { timeout: 3000 },
+  );
+
+  const restoreAbsent = page.getByTestId("pending-send-restore-rec-pending-absent");
+  await expect.element(restoreAbsent, { timeout: 3000 }).toBeEnabled();
+  expect(callsByMessage.get(msgBecomeConfirmed)).toBeGreaterThanOrEqual(2);
+  expect(callsByMessage.get(msgBecomeAbsent)).toBeGreaterThanOrEqual(2);
+
+  await userEvent.click(restoreAbsent);
+  const editor = page.getByTestId("composer-editor");
+  await vi.waitFor(() =>
+    expect(editor.element().textContent ?? "").toContain("稍后确认缺失的消息"),
+  );
+});
+
+it("guards targetContextMismatch separately for single-model turns and multi-model fanout drafts", async () => {
+  const otherProjectId = ProjectId.make("project-other");
+  const missingProjectId = ProjectId.make("project-missing");
+  const draftId = DraftId.make("draft-context-mismatch");
+  const reservedThreadId = ThreadId.make("thread-context-mismatch");
+  using _environment = installFakeEnvironment([], {
+    providers: [CODEX_PROVIDER, CLAUDE_PROVIDER],
+    extraProjects: [{ id: otherProjectId, title: "other-project" }],
+  });
+  using _deliveryStatus = answerAbsentDeliveryStatus();
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+
+  const claudeTarget: ModelSelection = {
+    instanceId: ProviderInstanceId.make(CLAUDE_PROVIDER.instanceId),
+    model: "claude-opus-4-6",
+  };
+
+  useComposerDraftStore.setState({
+    draftThreadsByThreadKey: {
+      [draftId]: {
+        threadId: reservedThreadId,
+        environmentId: ENVIRONMENT_ID,
+        projectId: PROJECT_ID,
+        logicalProjectKey: `${ENVIRONMENT_ID}:${PROJECT_ID}`,
+        createdAt: "2026-03-17T19:12:28.000Z",
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        envMode: "local",
+        startFromOrigin: false,
+      },
+    },
+    logicalProjectDraftThreadKeyByLogicalProjectKey: {
+      [`${ENVIRONMENT_ID}:${PROJECT_ID}`]: draftId,
+    },
+    pendingSendsByThreadKey: {
+      [draftId]: [
+        {
+          id: "rec-single-mismatch",
+          kind: "turn",
+          createdAt: "2026-03-17T19:12:27.000Z",
+          environmentId: ENVIRONMENT_ID,
+          projectId: otherProjectId,
+          targetThreadId: ThreadId.make("thread-other-project"),
+          messageId: MessageId.make("msg-single-mismatch"),
+          draft: { prompt: "跨项目单模型消息", attachments: [] },
+          recovered: true,
+          verifiedAbsent: true,
+        },
+        {
+          id: "rec-multi-mismatch-unavailable",
+          kind: "multi",
+          createdAt: "2026-03-17T19:12:28.000Z",
+          environmentId: ENVIRONMENT_ID,
+          projectId: missingProjectId,
+          draft: { prompt: "不可用项目多模型消息", attachments: [] },
+          pendingTargets: [
+            {
+              targetKey: "t-missing-proj",
+              targetThreadId: ThreadId.make("thread-missing-proj"),
+              messageId: MessageId.make("msg-missing-proj"),
+              modelSelection: claudeTarget,
+            },
+          ],
+          recovered: true,
+          verifiedAbsent: true,
+        },
+        {
+          id: "rec-multi-mismatch-available",
+          kind: "multi",
+          createdAt: "2026-03-17T19:12:29.000Z",
+          environmentId: ENVIRONMENT_ID,
+          projectId: otherProjectId,
+          draft: { prompt: "可用跨项目多模型消息", attachments: [] },
+          pendingTargets: [
+            {
+              targetKey: "t-other-proj",
+              targetThreadId: ThreadId.make("thread-other-proj"),
+              messageId: MessageId.make("msg-other-proj"),
+              modelSelection: claudeTarget,
+            },
+          ],
+          recovered: true,
+          verifiedAbsent: true,
+        },
+      ],
+    },
+  });
+
+  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
+  appAtomRegistry.refresh(environmentShell.stateAtom(ENVIRONMENT_ID));
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+
+  await userEvent.click(page.getByTestId("pending-send-restore-rec-single-mismatch"));
+  await expect
+    .element(page.getByText(/Original environment or project changed|原环境或原项目已变更/))
+    .toBeVisible();
+  expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.prompt ?? "").toBe("");
+  expect(
+    useComposerDraftStore
+      .getState()
+      .pendingSendsByThreadKey[draftId]?.some((record) => record.id === "rec-single-mismatch"),
+  ).toBe(true);
+
+  await userEvent.click(page.getByTestId("pending-send-restore-rec-multi-mismatch-unavailable"));
+  await expect
+    .element(page.getByText(/Original environment or project unavailable|原环境或原项目当前不可用/))
+    .toBeVisible();
+  expect(router.state.location.pathname).toBe(`/draft/${draftId}`);
+  expect(
+    useComposerDraftStore
+      .getState()
+      .pendingSendsByThreadKey[draftId]?.some(
+        (record) => record.id === "rec-multi-mismatch-unavailable",
+      ),
+  ).toBe(true);
+
+  await userEvent.click(page.getByTestId("pending-send-restore-rec-multi-mismatch-available"));
+  await vi.waitFor(() => {
+    expect(router.state.location.pathname).toMatch(/^\/draft\//);
+    expect(router.state.location.pathname).not.toBe(`/draft/${draftId}`);
+  });
+  const nextDraftId = router.state.location.pathname.replace(/^\/draft\//, "") as DraftId;
+  const nextSession = useComposerDraftStore.getState().getDraftSession(nextDraftId);
+  expect(nextSession?.projectId).toBe(otherProjectId);
+  expect(nextSession?.runtimeMode).toBeNull();
+  const nextDraft = useComposerDraftStore.getState().getComposerDraft(nextDraftId);
+  expect(nextDraft?.prompt).toBe("可用跨项目多模型消息");
+  expect(nextDraft?.fanoutModelSelections).toEqual([claudeTarget]);
 });
