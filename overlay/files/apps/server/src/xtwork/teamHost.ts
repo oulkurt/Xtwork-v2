@@ -7,8 +7,7 @@ import { networkInterfaces } from "node:os";
 import { basename, extname, join } from "node:path";
 import type { Duplex } from "node:stream";
 import {
-  buildTeamInviteLink,
-  decodeBase64DataUrlBytes,
+  parseInlineImageDataUrl,
   isValidAvatarHash,
   TEAM_HEARTBEAT_INTERVAL_MS,
   TEAM_MAX_IMAGE_BYTES,
@@ -35,7 +34,6 @@ import { acceptTeamWsUpgrade, rejectWsUpgrade, type TeamWsConnection } from "./t
 const VIRTUAL_BRIDGE_PATTERN =
   /^(?:docker\d*|br-[0-9a-f]+|veth|virbr|vmnet|vboxnet|podman|cni|flannel|kube|bridge\d*|awdl\d*|llw\d*|anpi\d*|lo\d*)/iu;
 const TUNNEL_IFACE_PATTERN = /^(?:utun\d*|tun\d*|tap\d*|tailscale\d*|wg\d*)/iu;
-const SAFE_FILE_NAME_PATTERN = /^[a-zA-Z0-9._-]+$/u;
 const MAX_JSON_BODY_BYTES = 128 * 1024;
 const MAX_SUBMIT_BODY_BYTES = 72 * 1024 * 1024;
 
@@ -46,12 +44,14 @@ export interface TeamSubmitMessageInput {
   readonly attachments?: ReadonlyArray<TeamImageUploadInput> | undefined;
   readonly replyToId?: string | null | undefined;
   readonly quote?: string | null | undefined;
+  readonly sentAtTimeZone?: string | null | undefined;
   readonly askTeamAi?: boolean | undefined;
 }
 
 export interface TeamHostAiTurnInput {
   readonly channel: TeamChannel;
   readonly triggerMessage: TeamMessage;
+  readonly signal: AbortSignal;
   readonly emitDelta: (text: string, messageId: string, done: boolean) => void;
 }
 
@@ -142,8 +142,6 @@ function extensionForMimeType(mimeType: string): string {
       return ".gif";
     case "image/avif":
       return ".avif";
-    case "image/svg+xml":
-      return ".svg";
     default:
       return ".img";
   }
@@ -241,16 +239,8 @@ async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<Rec
   });
 }
 
-function buildInviteLandingHtml(input: {
-  readonly teamName: string;
-  readonly code: string;
-  readonly inviteLink: string;
-  readonly deepLink: string;
-}): string {
-  const safeTeam = escapeHtml(input.teamName);
-  const safeCode = escapeHtml(input.code);
-  const safeLink = escapeHtml(input.inviteLink);
-  const safeDeepLink = escapeHtml(input.deepLink);
+function buildInviteLandingHtml(teamName: string): string {
+  const safeTeam = escapeHtml(teamName);
   return [
     "<!doctype html>",
     '<html lang="zh-CN">',
@@ -274,15 +264,35 @@ function buildInviteLandingHtml(input: {
     '<main class="card">',
     `<h1>${safeTeam}</h1>`,
     "<p>打开小瞳 Work 桌面端，点击下方按钮或复制邀请链接加入团队。</p>",
-    safeCode ? `<div class="box" id="invite-link">${safeLink}</div>` : '<div class="box">向团队管理员索取单次邀请链接以加入。</div>',
-    '<div class="actions">',
-    safeCode ? `<a class="btn primary" href="${safeDeepLink}">在小瞳 Work 中打开</a>` : "",
-    safeCode ? '<button class="btn secondary" type="button" id="copy-btn">复制邀请链接</button>' : "",
+    '<div class="box" id="invite-link">向团队管理员索取单次邀请链接以加入。</div>',
+    '<div class="actions" id="actions" style="display:none">',
+    '<a class="btn primary" id="open-btn">在小瞳 Work 中打开</a>',
+    '<button class="btn secondary" type="button" id="copy-btn">复制邀请链接</button>',
     "</div>",
-    "</main>",
-    safeCode
-      ? "<script>(function(){var b=document.getElementById('copy-btn');var el=document.getElementById('invite-link');if(!b||!el)return;b.addEventListener('click',function(){if(navigator.clipboard){navigator.clipboard.writeText(el.textContent||'').then(function(){b.textContent='已复制';});}});})();</script>"
-      : "",
+    `<script>
+      const url = new URL(location.href);
+      const [fragment, ...hosts] = url.hash.slice(1).split(",");
+      const code = fragment || url.searchParams.get("code");
+      if (code) {
+        const primary = url.origin + url.pathname.replace(/\\/invite\\/?$/, "");
+        const hints = fragment ? hosts.map(host => "http://" + host) : (url.searchParams.get("lan") || "").split(",");
+        const urls = [primary, ...hints].filter(Boolean).join(",");
+        const link = document.getElementById("invite-link");
+        link.textContent = url.href;
+        document.getElementById("actions").style.display = "flex";
+        document.getElementById("open-btn").href = "xtwork-team://join?" + new URLSearchParams({code, urls});
+        const copy = document.getElementById("copy-btn");
+        copy.onclick = async () => {
+          try {
+            await navigator.clipboard.writeText(link.textContent);
+            copy.textContent = "已复制";
+          } catch {
+            window.getSelection().selectAllChildren(link);
+            copy.textContent = "已选中，请手动复制";
+          }
+        };
+      }
+    </script>`,
     "</body>",
     "</html>",
   ].join("\n");
@@ -300,12 +310,12 @@ export class TeamHost {
   private readonly onEvent: ((event: TeamWireEvent) => void) | undefined;
 
   private server: Server | null = null;
+  private stopping: Promise<void> | null = null;
   private boundPort = 0;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private readonly socketsByMember = new Map<string, Set<TeamWsConnection>>();
-  private readonly generatingChannels = new Set<string>();
+  private readonly activeTurns = new Map<string, { actor: string; controller: AbortController }>();
   private readonly channelQueues = new Map<string, Promise<void>>();
-  private readonly channelQueueDepth = new Map<string, number>();
 
   constructor(options: TeamHostOptions) {
     this.store = options.store;
@@ -344,11 +354,11 @@ export class TeamHost {
   }
 
   getGeneratingChannelIds(): ReadonlySet<string> {
-    return new Set(this.generatingChannels);
+    return new Set(this.activeTurns.keys());
   }
 
   isChannelGenerating(channelId: string): boolean {
-    return this.generatingChannels.has(channelId);
+    return this.activeTurns.has(channelId);
   }
 
   getMembersView(): TeamMembersView {
@@ -366,6 +376,7 @@ export class TeamHost {
   }
 
   async start(overridePort?: number): Promise<{ readonly port: number; readonly lanUrls: ReadonlyArray<string> }> {
+    if (this.stopping) await this.stopping;
     if (this.server !== null) {
       return { port: this.boundPort, lanUrls: this.getLanUrls() };
     }
@@ -417,26 +428,32 @@ export class TeamHost {
     return { port: this.boundPort, lanUrls: this.getLanUrls() };
   }
 
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    if (this.stopping) return this.stopping;
+    const server = this.server;
+    if (!server) return Promise.resolve();
+    this.server = null;
+    this.boundPort = 0;
     if (this.heartbeatTimer !== null) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
-    for (const sockets of this.socketsByMember.values()) {
-      for (const ws of [...sockets]) {
-        ws.close(1001, "Host shutting down");
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    this.stopping = Promise.resolve().then(async () => {
+      for (const { controller } of this.activeTurns.values()) controller.abort();
+      try {
+        await Promise.all(this.channelQueues.values());
+      } finally {
+        for (const sockets of this.socketsByMember.values()) {
+          for (const ws of [...sockets]) ws.close(1001, "Host shutting down");
+        }
+        this.socketsByMember.clear();
+        server.closeAllConnections();
+        await closed;
+        this.stopping = null;
       }
-    }
-    this.socketsByMember.clear();
-
-    const server = this.server;
-    this.server = null;
-    this.boundPort = 0;
-    if (server) {
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-      });
-    }
+    });
+    return this.stopping;
   }
 
   broadcast(event: TeamWireEvent): void {
@@ -464,7 +481,7 @@ export class TeamHost {
   notifyChannelsChanged(): void {
     this.broadcast({
       type: "team_channels_changed",
-      data: { channels: this.store.listChannels(this.generatingChannels) },
+      data: { channels: this.store.listChannels(this.getGeneratingChannelIds(), true) },
       timestamp: new Date().toISOString(),
     });
   }
@@ -489,18 +506,11 @@ export class TeamHost {
   }
 
   readStoredFile(rawName: string): { readonly bytes: Buffer; readonly mimeType: string } | null {
-    const safeName = basename(rawName);
-    if (
-      safeName !== rawName ||
-      !SAFE_FILE_NAME_PATTERN.test(safeName) ||
-      safeName.includes("..")
-    ) {
-      return null;
-    }
-    const fullPath = join(this.filesDir, safeName);
+    if (!this.store.isActiveTeamAttachmentFile(rawName)) return null;
+    const fullPath = join(this.filesDir, rawName);
     if (!existsSync(fullPath)) return null;
     const bytes = readFileSync(fullPath);
-    return { bytes, mimeType: mimeTypeForFileName(safeName) };
+    return { bytes, mimeType: mimeTypeForFileName(rawName) };
   }
 
   async waitForChannelIdle(channelId: string): Promise<void> {
@@ -521,6 +531,10 @@ export class TeamHost {
   }
 
   private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    if (this.stopping) {
+      rejectWsUpgrade(socket, 503, "Host shutting down");
+      return;
+    }
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     if (url.pathname !== "/ws/team") {
       rejectWsUpgrade(socket, 404, "WebSocket endpoint not found");
@@ -581,6 +595,7 @@ export class TeamHost {
     });
 
     ws.onClose(() => {
+      if (!this.isRunning()) return;
       const current = this.socketsByMember.get(member.id);
       if (current) {
         current.delete(ws);
@@ -594,6 +609,10 @@ export class TeamHost {
   }
 
   private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (this.stopping) {
+      sendJson(res, 503, { error: "Host shutting down" });
+      return;
+    }
     try {
       const method = (req.method ?? "GET").toUpperCase();
       const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
@@ -601,21 +620,7 @@ export class TeamHost {
 
       if (method === "GET" && (pathname === "/" || pathname === "/invite")) {
         const config = this.store.getHostConfig();
-        const code = (url.searchParams.get("code") ?? "").trim();
-        const lanParam = url.searchParams.get("lan") ?? "";
-        const lanUrls = lanParam
-          ? lanParam.split(",").map((entry) => entry.trim()).filter(Boolean)
-          : this.getLanUrls();
-        const deepLink = buildTeamInviteLink({ code, lanUrls, relayUrl: null });
-        const inviteLink = code
-          ? `${url.origin}${pathname}?${url.searchParams.toString()}`
-          : url.origin;
-        const html = buildInviteLandingHtml({
-          teamName: config.teamName,
-          code,
-          inviteLink,
-          deepLink,
-        });
+        const html = buildInviteLandingHtml(config.teamName);
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store",
@@ -742,7 +747,7 @@ export class TeamHost {
 
       if (method === "GET" && pathname === "/api/team/channels") {
         sendJson(res, 200, {
-          channels: this.store.listChannels(this.generatingChannels),
+          channels: this.store.listChannels(this.getGeneratingChannelIds(), true),
         });
         return;
       }
@@ -750,20 +755,25 @@ export class TeamHost {
       const messagesMatch = /^\/api\/team\/channels\/([^/]+)\/messages$/u.exec(pathname);
       if (method === "GET" && messagesMatch) {
         const channelId = decodeURIComponent(messagesMatch[1] ?? "");
-        const channel = this.store.getChannel(channelId, this.generatingChannels);
+        const channel = this.store.getChannel(channelId, this.getGeneratingChannelIds());
         if (!channel) {
           sendJson(res, 404, { error: "Channel not found" });
           return;
         }
-        const rawAfterSeq = url.searchParams.get("afterSeq");
-        const rawLimit = url.searchParams.get("limit");
-        const afterSeq = rawAfterSeq !== null ? Number.parseInt(rawAfterSeq, 10) : undefined;
-        const limit = rawLimit !== null ? Number.parseInt(rawLimit, 10) : undefined;
-        const messages = this.store.listMessages(channelId, {
-          afterSeq: Number.isInteger(afterSeq) ? afterSeq : undefined,
-          limit: Number.isInteger(limit) ? limit : undefined,
+        const query = (key: string) => url.searchParams.has(key) ? Number(url.searchParams.get(key)) : undefined;
+        const page = this.store.listMessagesPage(channelId, {
+          afterSeq: query("afterSeq"),
+          beforeSeq: query("beforeSeq"),
+          limit: query("limit"),
         });
-        sendJson(res, 200, { channelId, messages });
+        sendJson(res, 200, { channelId, ...page });
+        return;
+      }
+
+      const stopMatch = /^\/api\/team\/channels\/([^/]+)\/stop$/u.exec(pathname);
+      if (method === "POST" && stopMatch) {
+        const stopped = this.stopChannelGeneration(decodeURIComponent(stopMatch[1]!), member.id);
+        sendJson(res, 200, { stopped });
         return;
       }
 
@@ -810,7 +820,7 @@ export class TeamHost {
         }
         res.writeHead(200, {
           "Content-Type": file.mimeType,
-          "Cache-Control": "private, max-age=86400",
+          "Cache-Control": "private, no-store",
           "X-Content-Type-Options": "nosniff",
           "Content-Security-Policy": "default-src 'none'; sandbox",
           "Content-Length": String(file.bytes.length),
@@ -838,9 +848,14 @@ export class TeamHost {
     author: TeamAuthor,
     input: TeamSubmitMessageInput,
   ): TeamSubmitResult {
-    const channel = this.store.getChannel(channelId, this.generatingChannels);
+    if (this.stopping) throw new TeamHostHttpError(503, "Host shutting down");
+    const channel = this.store.getChannel(channelId, this.getGeneratingChannelIds());
     if (!channel) {
       throw new TeamHostHttpError(404, "Channel not found");
+    }
+
+    if (channel.archivedAt) {
+      throw new TeamHostHttpError(409, "Channel is archived", "CHANNEL_ARCHIVED");
     }
 
     const rawText = typeof input.text === "string" ? input.text : "";
@@ -858,6 +873,10 @@ export class TeamHost {
         ? input.replyToId.trim()
         : null;
 
+    if (replyToId && !this.store.getMessageInChannel(channelId, replyToId)) {
+      throw new TeamHostHttpError(400, "Reply target is not in this channel", "INVALID_REPLY");
+    }
+
     const rawImages = input.files ?? input.images ?? input.attachments ?? [];
     if (rawImages.length > TEAM_MAX_IMAGES_PER_POST) {
       throw new TeamHostHttpError(400, `At most ${TEAM_MAX_IMAGES_PER_POST} images are allowed per message`);
@@ -867,38 +886,26 @@ export class TeamHost {
       throw new TeamHostHttpError(400, "Message text or image attachment is required");
     }
 
-    const storedAttachments: Array<TeamAttachment> = [];
-    if (rawImages.length > 0) {
-      mkdirSync(this.filesDir, { recursive: true });
-      for (const item of rawImages) {
-        const decoded = decodeBase64DataUrlBytes(item.dataUrl);
-        if (!decoded) {
-          throw new TeamHostHttpError(400, "Only base64 image/* data URLs are supported");
-        }
-        if (decoded.byteLength > TEAM_MAX_IMAGE_BYTES) {
-          throw new TeamHostHttpError(413, `Image exceeds maximum size of ${TEAM_MAX_IMAGE_BYTES} bytes`);
-        }
-        const bytes = Buffer.from(decoded.base64, "base64");
-        if (bytes.length === 0 || bytes.length > TEAM_MAX_IMAGE_BYTES) {
-          throw new TeamHostHttpError(413, `Image exceeds maximum size of ${TEAM_MAX_IMAGE_BYTES} bytes`);
-        }
-        const id = `att_${randomBytes(10).toString("hex")}`;
-        const ext = extensionForMimeType(decoded.mimeType);
-        const fileName = `${id}${ext}`;
-        writeFileSync(join(this.filesDir, fileName), bytes);
-        const displayName =
-          typeof item.filename === "string" && item.filename.trim().length > 0
-            ? basename(item.filename.trim()).slice(0, 128)
-            : fileName;
-        storedAttachments.push({
-          id,
-          name: displayName,
-          mimeType: decoded.mimeType,
-          size: bytes.length,
-          url: `/api/team/files/${fileName}`,
-        });
+    const images = rawImages.map((item) => {
+      const decoded = parseInlineImageDataUrl(item.dataUrl, TEAM_MAX_IMAGE_BYTES);
+      if (!decoded.ok) throw new TeamHostHttpError(decoded.status, decoded.error);
+      if (item.mimeType.trim().toLowerCase() !== decoded.mimeType) {
+        throw new TeamHostHttpError(400, "Image MIME type does not match the data URL");
       }
-    }
+      return { decoded, filename: item.filename };
+    });
+    const storedAttachments = images.map(({ decoded, filename }): TeamAttachment => {
+      const id = `att_${randomBytes(10).toString("hex")}`;
+      const fileName = id + extensionForMimeType(decoded.mimeType);
+      writeFileSync(join(this.filesDir, fileName), decoded.base64, "base64");
+      return {
+        id,
+        name: filename?.trim() ? basename(filename.trim()).slice(0, 128) : fileName,
+        mimeType: decoded.mimeType,
+        size: decoded.byteLength,
+        url: `/api/team/files/${fileName}`,
+      };
+    });
 
     const policy = this.store.getPolicy();
     const counts = this.store.getHourlyAiCounts(author.memberId, channel.id);
@@ -920,7 +927,9 @@ export class TeamHost {
       attachments: storedAttachments,
       replyToId,
       quote: rawQuote,
+      sentAtTimeZone: input.sentAtTimeZone?.trim().replace(/[\r\n]/gu, "").slice(0, 100) || null,
     });
+    if (decision.answer) this.store.recordAiTrigger(author.memberId, channel.id);
 
     this.broadcast({
       type: "team_message_added",
@@ -930,7 +939,6 @@ export class TeamHost {
 
     let queued = false;
     if (decision.answer) {
-      this.store.recordAiTrigger(author.memberId, channel.id);
       queued = this.enqueueChannelAiTurn(channel, savedMessage);
     }
 
@@ -942,110 +950,87 @@ export class TeamHost {
     };
   }
 
-  private enqueueChannelAiTurn(channel: TeamChannel, triggerMessage: TeamMessage): boolean {
-    if (!this.onAskAi) {
-      return false;
+  stopChannelGeneration(channelId: string, actorMemberId: string): boolean {
+    const turn = this.activeTurns.get(channelId);
+    if (!turn) return false;
+    if (actorMemberId !== TEAM_ORGANIZER_ID && actorMemberId !== turn.actor) {
+      throw new TeamHostHttpError(403, "Only the organizer or the requesting member can stop this turn", "FORBIDDEN");
     }
-    const prevDepth = this.channelQueueDepth.get(channel.id) ?? 0;
-    const queued = prevDepth > 0;
-    this.channelQueueDepth.set(channel.id, prevDepth + 1);
+    turn.controller.abort();
+    this.store.recordAudit(actorMemberId, "ai_stopped", { channelId });
+    this.finishGeneration(channelId);
+    return true;
+  }
 
-    const prevPromise = this.channelQueues.get(channel.id) ?? Promise.resolve();
+  private finishGeneration(channelId: string): void {
+    if (!this.activeTurns.delete(channelId)) return;
+    this.broadcast({
+      type: "team_channel_generating",
+      data: { channelId, generating: false },
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  private enqueueChannelAiTurn(channel: TeamChannel, triggerMessage: TeamMessage): boolean {
     const onAskAi = this.onAskAi;
-
-    const nextPromise = prevPromise.then(async () => {
-      if (!this.generatingChannels.has(channel.id)) {
-        this.generatingChannels.add(channel.id);
+    if (!onAskAi) return false;
+    const channelId = channel.id;
+    const pending = this.channelQueues.get(channelId);
+    const next = (pending ?? Promise.resolve()).then(async () => {
+      if (!this.isRunning() || !this.store.getChannel(channelId)) return;
+      const controller = new AbortController();
+      const signal = controller.signal;
+      this.activeTurns.set(channelId, { actor: triggerMessage.author.memberId, controller });
+      this.broadcast({
+        type: "team_channel_generating",
+        data: { channelId, generating: true },
+        timestamp: new Date().toISOString(),
+      });
+      let assistantId = `tm_${randomBytes(10).toString("hex")}`;
+      const emitDelta = (text: string, messageId: string, done: boolean) => {
+        if (signal.aborted) return;
+        assistantId = messageId || assistantId;
         this.broadcast({
-          type: "team_channel_generating",
-          data: { channelId: channel.id, generating: true },
+          type: "team_message_delta",
+          data: { channelId, messageId: assistantId, text, done },
           timestamp: new Date().toISOString(),
         });
-      }
-      const defaultAssistantId = `tm_${randomBytes(10).toString("hex")}`;
+      };
       try {
-        const result = await onAskAi({
-          channel,
-          triggerMessage,
-          emitDelta: (text, messageId, done) => {
-            this.broadcast({
-              type: "team_message_delta",
-              data: {
-                channelId: channel.id,
-                messageId: messageId || defaultAssistantId,
-                text,
-                done,
-              },
-              timestamp: new Date().toISOString(),
-            });
-          },
-        });
-        const finalText =
-          typeof result === "string"
-            ? result.trim()
-            : typeof result === "object" && result !== null && typeof result.text === "string"
-              ? result.text.trim()
-              : "";
-        const finalId =
-          typeof result === "object" &&
-          result !== null &&
-          typeof result.messageId === "string" &&
-          result.messageId.trim().length > 0
-            ? result.messageId.trim()
-            : defaultAssistantId;
-
-        if (finalText.length > 0) {
-          this.broadcast({
-            type: "team_message_delta",
-            data: {
-              channelId: channel.id,
-              messageId: finalId,
-              text: finalText,
-              done: true,
-            },
-            timestamp: new Date().toISOString(),
+        let text: string;
+        try {
+          const result = await onAskAi({ channel, triggerMessage, signal, emitDelta });
+          if (signal.aborted) return;
+          text = (typeof result === "string" ? result : result?.text ?? "").trim();
+          if (typeof result === "object" && result?.messageId) assistantId = result.messageId;
+        } catch (error) {
+          if (signal.aborted) return;
+          this.store.recordAudit("assistant", "ai_turn_error", {
+            channelId,
+            triggerMessageId: triggerMessage.id,
+            error: error instanceof Error ? error.message : String(error),
           });
-          const assistantMessage = this.store.appendMessage({
-            id: finalId,
-            channelId: channel.id,
-            role: "assistant",
-            author: { memberId: "assistant", name: "小瞳", avatar: null },
-            text: finalText,
-            attachments: [],
-            replyToId: triggerMessage.id,
-            quote: null,
-          });
-          this.broadcast({
-            type: "team_message_added",
-            data: assistantMessage,
-            timestamp: new Date().toISOString(),
-          });
+          text = `小瞳未能完成回复，请联系主持人 ${this.store.getHostConfig().hostName} 检查服务后重试。`;
         }
-      } catch (err) {
-        const errMessage = err instanceof Error ? err.message : String(err);
-        this.store.recordAudit("assistant", "ai_turn_error", {
-          channelId: channel.id,
-          triggerMessageId: triggerMessage.id,
-          error: errMessage,
+        if (!text) return;
+        emitDelta(text, assistantId, true);
+        const message = this.store.appendMessage({
+          id: assistantId,
+          channelId,
+          role: "assistant",
+          author: { memberId: "assistant", name: "小瞳", avatar: null },
+          text,
+          replyToId: triggerMessage.id,
         });
+        this.broadcast({ type: "team_message_added", data: message, timestamp: new Date().toISOString() });
       } finally {
-        const remaining = (this.channelQueueDepth.get(channel.id) ?? 1) - 1;
-        if (remaining <= 0) {
-          this.channelQueueDepth.delete(channel.id);
-          this.generatingChannels.delete(channel.id);
-          this.broadcast({
-            type: "team_channel_generating",
-            data: { channelId: channel.id, generating: false },
-            timestamp: new Date().toISOString(),
-          });
-        } else {
-          this.channelQueueDepth.set(channel.id, remaining);
-        }
+        this.finishGeneration(channelId);
       }
+    }).finally(() => {
+      if (this.channelQueues.get(channelId) === next) this.channelQueues.delete(channelId);
     });
-
-    this.channelQueues.set(channel.id, nextPromise);
-    return queued;
+    this.channelQueues.set(channelId, next);
+    return pending !== undefined;
   }
 }
 
@@ -1068,7 +1053,10 @@ function parseImageUploadList(raw: unknown): ReadonlyArray<TeamImageUploadInput>
   return items;
 }
 
-function parseSubmitBody(body: Record<string, unknown>): TeamSubmitMessageInput {
+export function parseSubmitBody(body: Record<string, unknown>): TeamSubmitMessageInput {
+  if (body.replyToId != null && typeof body.replyToId !== "string") {
+    throw new TeamHostHttpError(400, "Invalid reply target", "INVALID_REPLY");
+  }
   const images =
     body.files !== undefined
       ? parseImageUploadList(body.files)
@@ -1080,7 +1068,7 @@ function parseSubmitBody(body: Record<string, unknown>): TeamSubmitMessageInput 
   return {
     text: typeof body.text === "string" ? body.text : "",
     files: images,
-    images,
+    sentAtTimeZone: typeof body.sentAtTimeZone === "string" ? body.sentAtTimeZone : null,
     replyToId: typeof body.replyToId === "string" ? body.replyToId : null,
     quote: typeof body.quote === "string" ? body.quote : null,
     askTeamAi: body.askTeamAi === true,

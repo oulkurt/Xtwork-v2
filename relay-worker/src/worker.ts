@@ -3,6 +3,7 @@ import {
   RELAY_SERVICE_NAME,
   normalizeTokenHash,
   parseRelayChannelPath,
+  relayRoomProof,
   sha256Hex,
 } from "./protocol.ts";
 import { TeamRelayRoom, type RelayEnv } from "./room.ts";
@@ -126,8 +127,10 @@ const worker: ExportedHandler<RelayEnv> = {
       if (request.method !== "GET") {
         return jsonResponse({ error: "Method not allowed" }, 405, corsHeaders);
       }
-      const tokenHash = normalizeTokenHash(url.searchParams.get("th"));
-      if (!tokenHash) {
+      const route = url.searchParams.get("th");
+      const proof = relayRoomProof(route);
+      const roomName = proof ? `v2:${proof}` : normalizeTokenHash(route);
+      if (!roomName) {
         return jsonResponse({ error: "Invalid or missing th parameter" }, 400, corsHeaders);
       }
       if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
@@ -138,17 +141,18 @@ const worker: ExportedHandler<RelayEnv> = {
           { Upgrade: "websocket" },
         );
       }
-      const roomId = env.TEAM_RELAY_ROOM.idFromName(tokenHash);
+      const roomId = env.TEAM_RELAY_ROOM.idFromName(roomName);
       const stub = env.TEAM_RELAY_ROOM.get(roomId);
-      const targetUrl = `${ROOM_INTERNAL_ORIGIN}/agent?th=${tokenHash}`;
+      const targetUrl = `${ROOM_INTERNAL_ORIGIN}/agent?th=${proof ? route : roomName}`;
       const response = await stub.fetch(createRoomForwardRequest(request, targetUrl));
       return withCorsHeaders(response, corsHeaders);
     }
 
     const parsedChannel = parseRelayChannelPath(url.pathname);
-    if (parsedChannel) {
-      const tokenHash = await sha256Hex(parsedChannel.code);
-      const roomId = env.TEAM_RELAY_ROOM.idFromName(tokenHash);
+    if (parsedChannel && parsedChannel.innerPath !== "/agent") {
+      const proof = relayRoomProof(parsedChannel.code);
+      const roomName = proof ? `v2:${proof}` : await sha256Hex(parsedChannel.code);
+      const roomId = env.TEAM_RELAY_ROOM.idFromName(roomName);
       const stub = env.TEAM_RELAY_ROOM.get(roomId);
       const targetUrl = `${ROOM_INTERNAL_ORIGIN}${parsedChannel.innerPath}${url.search}`;
       const response = await stub.fetch(createRoomForwardRequest(request, targetUrl));

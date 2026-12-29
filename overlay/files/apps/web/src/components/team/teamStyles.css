@@ -12,12 +12,12 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .xtwork-team-press:not([data-slot="button"]):not([aria-haspopup]):active:not(:disabled):not([aria-disabled="true"]) {
+  .xtwork-team-press:not([data-slot="button"]):not([aria-haspopup]):active:not(:disabled):not(
+      [aria-disabled="true"]
+    ) {
     scale: var(--xtwork-scale-press);
     transition-duration:
-      var(--xtwork-dur-press),
-      var(--xtwork-dur-hover-in),
-      var(--xtwork-dur-hover-in);
+      var(--xtwork-dur-press), var(--xtwork-dur-hover-in), var(--xtwork-dur-hover-in);
   }
 }
 
@@ -60,7 +60,9 @@
 
 @media (prefers-reduced-motion: reduce) {
   .xtwork-team-press:not([data-slot="button"]):not([aria-haspopup]) {
-    transition: background-color 120ms ease, border-color 120ms ease;
+    transition:
+      background-color 120ms ease,
+      border-color 120ms ease;
   }
 
   .xtwork-team-panel-enter {
@@ -70,5 +72,59 @@
   .xtwork-team-stream-cursor {
     animation: none;
     opacity: 0.7;
+  }
+}
+
+.xtwork-team-markdown {
+  & :is(p, li) {
+    white-space: pre-wrap;
+  }
+
+  & :is(h1, h2, h3, h4, h5, h6) {
+    font-weight: 600;
+    line-height: 1.4;
+    margin-block: 0.75em 0.3em;
+  }
+
+  & h1 {
+    font-size: 1.25em;
+  }
+  & h2 {
+    font-size: 1.15em;
+  }
+  & > :first-child {
+    margin-top: 0;
+  }
+  & ul {
+    list-style: disc;
+  }
+  & ol {
+    list-style: decimal;
+  }
+  & :is(ul, ol) {
+    padding-inline-start: 1.4em;
+  }
+
+  & blockquote {
+    border-inline-start: 3px solid var(--border);
+    padding-inline-start: 0.75rem;
+    color: var(--muted-foreground);
+  }
+
+  & :not(pre) > code {
+    padding: 0.1em 0.32em;
+    border-radius: 0.3rem;
+    background: var(--muted);
+    font-size: 0.92em;
+  }
+
+  & :is(th, td) {
+    border: 1px solid var(--border);
+    padding: 0.32rem 0.65rem;
+    max-width: 32rem;
+  }
+
+  & th {
+    background: var(--muted);
   }
 }

@@ -1,12 +1,13 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off cryptoRandomUUID:off
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import fs from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import {
   DEFAULT_TEAM_HOST_PORT,
   DEFAULT_TEAM_POLICY,
   DEFAULT_TEAM_RELAY_URL,
+  isLegacyRelayCode,
   isValidAvatarHash,
   matchesTeamMention,
   matchPolicyTopic,
@@ -16,6 +17,11 @@ import {
   TEAM_ORGANIZER_ID,
   TEAM_TOKEN_PREFIX,
   type TeamAttachment,
+  type TeamAuditEntry,
+  type TeamDraft,
+  type TeamMessageQuery,
+  type TeamMessagesResponse,
+  type TeamMembersView,
   type TeamAuthor,
   type TeamChannel,
   type TeamChannelKind,
@@ -28,6 +34,12 @@ import {
   type TeamSubmitResult,
 } from "../../../../packages/shared/src/xtworkTeam.ts";
 
+const TEAM_FILE_PREFIX = "/api/team/files/";
+
+function isTeamFileName(name: string): boolean {
+  return /^[a-zA-Z0-9._-]+$/u.test(name) && !name.includes("..") && name !== ".";
+}
+
 export interface TeamHostConfig {
   readonly enabled: boolean;
   readonly port: number;
@@ -39,6 +51,7 @@ export interface TeamHostConfig {
   readonly relayUrl: string;
   readonly relayCode: string | null;
   readonly relayToken: string | null;
+  readonly hostSecret: string;
 }
 
 export interface UpdateTeamHostConfigInput {
@@ -64,6 +77,7 @@ export interface TeamMembershipRecord {
   readonly avatar: string | null;
   readonly teamName: string;
   readonly joinedAt: string;
+  readonly revokedAt: string | null;
 }
 
 export interface AppendTeamMessageInput {
@@ -75,6 +89,7 @@ export interface AppendTeamMessageInput {
   readonly attachments?: ReadonlyArray<TeamAttachment> | undefined;
   readonly replyToId?: string | null | undefined;
   readonly quote?: string | null | undefined;
+  readonly sentAtTimeZone?: string | null | undefined;
   readonly createdAt?: string | undefined;
 }
 
@@ -108,6 +123,7 @@ type HostConfigRow = {
   relay_url: string;
   relay_code: string | null;
   relay_token: string | null;
+  host_secret: string;
 };
 
 type MemberRow = {
@@ -157,6 +173,7 @@ type MessageRow = {
   attachments_json: string;
   reply_to_id: string | null;
   quote: string | null;
+  sent_at_time_zone: string | null;
   created_at: string;
 };
 
@@ -170,24 +187,16 @@ type MembershipRow = {
   avatar: string | null;
   team_name: string;
   joined_at: string;
+  revoked_at: string | null;
 };
 
-type CachedChannelRow = {
-  id: string;
-  name: string;
-  kind: string;
-  linked_thread_id: string | null;
-  message_count: number;
-  last_message_seq: number;
-  last_message_at: string | null;
-  created_at: string;
-  archived_at: string | null;
-};
+export function isValidTeamPort(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 65535;
+}
 
-type AuditDetailRow = {
-  actor: string;
-  detail_json: string;
-};
+function relayCodeForSecret(secret: string): string {
+  return "r2_" + sha256Hex("xtwork-relay-v2:" + secret).slice(0, 32);
+}
 
 export function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
@@ -364,6 +373,7 @@ function mapMessageRow(row: MessageRow): TeamMessage {
     attachments: parseAttachmentsJson(row.attachments_json),
     replyToId: row.reply_to_id,
     quote: row.quote,
+    sentAtTimeZone: row.sent_at_time_zone,
     createdAt: row.created_at,
   };
 }
@@ -380,20 +390,8 @@ function mapHostConfigRow(row: HostConfigRow): TeamHostConfig {
     relayUrl: row.relay_url || DEFAULT_TEAM_RELAY_URL,
     relayCode: row.relay_code,
     relayToken: row.relay_token,
+    hostSecret: row.host_secret,
   };
-}
-
-function slugifyChannelId(name: string): string {
-  const cleaned = name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9\u4e00-\u9fff_-]+/gu, "-")
-    .replace(/^-+|-+$/gu, "")
-    .slice(0, 32);
-  if (cleaned.length > 0 && /^[a-z0-9_-]+$/u.test(cleaned)) {
-    return cleaned;
-  }
-  return `ch_${randomBytes(6).toString("hex")}`;
 }
 
 export class TeamStore {
@@ -402,7 +400,7 @@ export class TeamStore {
 
   constructor(stateDir: string) {
     this.dbPath = join(stateDir, "team.sqlite");
-    mkdirSync(dirname(this.dbPath), { recursive: true });
+    fs.mkdirSync(dirname(this.dbPath), { recursive: true });
     this.db = new DatabaseSync(this.dbPath);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
@@ -438,6 +436,8 @@ export class TeamStore {
         revoked_at TEXT,
         last_seen_at TEXT
       );
+
+      CREATE INDEX IF NOT EXISTS ix_team_members_token_hash ON team_members(token_hash);
 
       CREATE TABLE IF NOT EXISTS team_invites (
         code_hash TEXT PRIMARY KEY,
@@ -506,6 +506,23 @@ export class TeamStore {
         joined_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS team_cached_members (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        data_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS team_cached_policy (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        data_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS team_drafts (
+        channel_id TEXT PRIMARY KEY,
+        text TEXT NOT NULL,
+        reply_to_id TEXT,
+        created_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS team_cached_channels (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -537,6 +554,20 @@ export class TeamStore {
         ON team_cached_messages(channel_id, seq);
     `);
 
+    for (const [table, column, type] of [
+      ["team_host_config", "host_secret", "TEXT"],
+      ["team_messages", "sent_at_time_zone", "TEXT"],
+      ["team_cached_messages", "sent_at_time_zone", "TEXT"],
+      ["team_membership", "revoked_at", "TEXT"],
+      ["team_cached_channels", "synced_seq", "INTEGER NOT NULL DEFAULT 0"],
+    ] as const) {
+      const columns = this.db.prepare(`PRAGMA table_info(${table})`).all();
+      if (!columns.some((row) => row.name === column)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+      }
+    }
+
+    this.purgeOrphanMessages();
     this.db
       .prepare(
         `INSERT OR IGNORE INTO team_host_config (
@@ -544,6 +575,9 @@ export class TeamStore {
         ) VALUES (1, 0, ?, 'Organizer', 'My Team', 0, ?)`,
       )
       .run(DEFAULT_TEAM_HOST_PORT, DEFAULT_TEAM_RELAY_URL);
+    this.db.prepare("UPDATE team_host_config SET host_secret = ? WHERE host_secret IS NULL OR host_secret = ''")
+      .run(randomBytes(32).toString("hex"));
+    this.ensureRelayCode();
 
     this.db
       .prepare(
@@ -560,30 +594,15 @@ export class TeamStore {
     const row = this.db
       .prepare("SELECT * FROM team_host_config WHERE id = 1")
       .get() as HostConfigRow | undefined;
-    if (!row) {
-      return {
-        enabled: false,
-        port: DEFAULT_TEAM_HOST_PORT,
-        hostName: "Organizer",
-        teamName: "My Team",
-        emailLocalOnly: null,
-        avatarHash: null,
-        relayEnabled: false,
-        relayUrl: DEFAULT_TEAM_RELAY_URL,
-        relayCode: null,
-        relayToken: null,
-      };
-    }
+    if (!row) throw new Error("Missing team host configuration");
     return mapHostConfigRow(row);
   }
 
   updateHostConfig(patch: UpdateTeamHostConfigInput): TeamHostConfig {
     const current = this.getHostConfig();
     const nextEnabled = patch.enabled !== undefined ? patch.enabled : current.enabled;
-    const nextPort =
-      patch.port !== undefined && Number.isInteger(patch.port) && patch.port >= 0 && patch.port <= 65535
-        ? patch.port
-        : current.port;
+    if (patch.port !== undefined && !isValidTeamPort(patch.port)) throw new RangeError("Invalid team port");
+    const nextPort = patch.port ?? current.port;
     const nextHostName =
       typeof patch.hostName === "string" && patch.hostName.trim().length > 0
         ? patch.hostName.trim().slice(0, 64)
@@ -608,7 +627,8 @@ export class TeamStore {
     const normalizedRelay =
       patch.relayUrl !== undefined ? normalizeRelayServerUrl(patch.relayUrl) : null;
     const nextRelayUrl = normalizedRelay ?? current.relayUrl;
-    const nextRelayCode = patch.relayCode !== undefined ? patch.relayCode : current.relayCode;
+    const nextRelayCode = (patch.relayCode === undefined ? current.relayCode : patch.relayCode)?.trim()
+      || relayCodeForSecret(current.hostSecret);
     const nextRelayToken = patch.relayToken !== undefined ? patch.relayToken : current.relayToken;
 
     this.db
@@ -637,15 +657,17 @@ export class TeamStore {
 
   ensureRelayCode(): string {
     const current = this.getHostConfig();
-    if (current.relayCode && current.relayCode.length >= 12) {
-      return current.relayCode;
-    }
-    return this.regenerateRelayCode();
+    const existing = current.relayCode?.trim();
+    const relayCode = existing && isLegacyRelayCode(existing) ? existing : relayCodeForSecret(current.hostSecret);
+    if (current.relayCode !== relayCode) this.updateHostConfig({ relayCode });
+    return relayCode;
   }
 
   regenerateRelayCode(): string {
-    const relayCode = randomBytes(12).toString("base64url");
-    this.updateHostConfig({ relayCode });
+    const secret = randomBytes(32).toString("hex");
+    const relayCode = relayCodeForSecret(secret);
+    this.db.prepare("UPDATE team_host_config SET host_secret = ?, relay_code = ? WHERE id = 1")
+      .run(secret, relayCode);
     return relayCode;
   }
 
@@ -794,17 +816,10 @@ export class TeamStore {
       return null;
     }
     const candidateHash = sha256Hex(token);
-    const rows = this.db
-      .prepare("SELECT * FROM team_members WHERE status = 'active'")
-      .all() as MemberRow[];
-    let matched: MemberRow | null = null;
-    for (const row of rows) {
-      if (timingSafeHexEqual(row.token_hash, candidateHash)) {
-        matched = row;
-      }
-    }
-    if (!matched) return null;
-    return mapMemberRow(matched, onlineIds);
+    const row = this.db
+      .prepare("SELECT * FROM team_members WHERE token_hash = ? AND status = 'active'")
+      .get(candidateHash) as MemberRow | undefined;
+    return row && timingSafeHexEqual(row.token_hash, candidateHash) ? mapMemberRow(row, onlineIds) : null;
   }
 
   listMembers(onlineIds?: ReadonlySet<string>): ReadonlyArray<TeamMember> {
@@ -861,26 +876,23 @@ export class TeamStore {
   }
 
   ensureDefaultChannel(): TeamChannel {
-    const existing = this.getChannel("general");
-    if (existing) return existing;
-    return this.createChannel({ id: "general", name: "general", kind: "channel" });
+    return this.getChannel("general") ?? this.insertChannel("general", "general", "channel", null);
   }
 
   createChannel(input: {
     readonly name: string;
     readonly kind?: TeamChannelKind | undefined;
-    readonly id?: string | undefined;
     readonly linkedThreadId?: string | null | undefined;
   }): TeamChannel {
-    const trimmedName = input.name.trim().slice(0, 64);
+    const kind = input.kind === "thread" ? "thread" : "channel";
+    const id = (kind === "thread" ? "thr_" : "ch_") + randomBytes(12).toString("hex");
+    return this.insertChannel(id, input.name, kind, input.linkedThreadId ?? null);
+  }
+
+  private insertChannel(id: string, name: string, kind: TeamChannelKind, linkedThreadId: string | null): TeamChannel {
+    const trimmedName = name.trim().slice(0, 64);
     if (trimmedName.length === 0) {
       throw new Error("Channel name is required");
-    }
-    const kind: TeamChannelKind = input.kind === "thread" ? "thread" : "channel";
-    let id = input.id?.trim() || slugifyChannelId(trimmedName);
-    const conflict = this.db.prepare("SELECT id FROM team_channels WHERE id = ?").get(id);
-    if (conflict) {
-      id = `${id.slice(0, 20)}_${randomBytes(4).toString("hex")}`;
     }
     const createdAt = new Date().toISOString();
     this.db
@@ -888,13 +900,13 @@ export class TeamStore {
         `INSERT INTO team_channels (id, name, kind, linked_thread_id, created_at, archived_at)
          VALUES (?, ?, ?, ?, ?, NULL)`,
       )
-      .run(id, trimmedName, kind, input.linkedThreadId ?? null, createdAt);
+      .run(id, trimmedName, kind, linkedThreadId, createdAt);
     this.recordAudit(TEAM_ORGANIZER_ID, "channel_created", { channelId: id, name: trimmedName, kind });
     return {
       id,
       name: trimmedName,
       kind,
-      linkedThreadId: input.linkedThreadId ?? null,
+      linkedThreadId,
       messageCount: 0,
       lastMessageSeq: 0,
       lastMessageAt: null,
@@ -920,7 +932,7 @@ export class TeamStore {
     return row ? mapChannelRow(row, generatingIds) : null;
   }
 
-  listChannels(generatingIds?: ReadonlySet<string>): ReadonlyArray<TeamChannel> {
+  listChannels(generatingIds?: ReadonlySet<string>, includeArchived = false): ReadonlyArray<TeamChannel> {
     const rows = this.db
       .prepare(
         `SELECT c.*,
@@ -929,12 +941,93 @@ export class TeamStore {
                 MAX(m.created_at) AS last_message_at
          FROM team_channels c
          LEFT JOIN team_messages m ON m.channel_id = c.id
-         WHERE c.archived_at IS NULL
+         ${includeArchived ? "" : "WHERE c.archived_at IS NULL"}
          GROUP BY c.id
          ORDER BY CASE WHEN c.id = 'general' THEN 0 ELSE 1 END, c.created_at ASC`,
       )
       .all() as ChannelRow[];
     return rows.map((row) => mapChannelRow(row, generatingIds));
+  }
+
+  renameChannel(channelId: string, name: string): TeamChannel | null {
+    const trimmed = name.trim();
+    if (!trimmed || trimmed.length > 64) throw new RangeError("Invalid channel name");
+    const result = this.db.prepare("UPDATE team_channels SET name = ? WHERE id = ?").run(trimmed, channelId);
+    if (!result.changes) return null;
+    this.recordAudit(TEAM_ORGANIZER_ID, "channel_renamed", { channelId, name: trimmed });
+    return this.getChannel(channelId);
+  }
+
+  setChannelArchived(channelId: string, archived: boolean): TeamChannel | null {
+    const result = this.db.prepare("UPDATE team_channels SET archived_at = ? WHERE id = ?")
+      .run(archived ? new Date().toISOString() : null, channelId);
+    if (!result.changes) return null;
+    this.recordAudit(TEAM_ORGANIZER_ID, archived ? "channel_archived" : "channel_unarchived", { channelId });
+    return this.getChannel(channelId);
+  }
+
+  shareThreadAsChannel(input: {
+    readonly threadId: string;
+    readonly name: string;
+    readonly initialMessages: ReadonlyArray<Omit<AppendTeamMessageInput, "channelId">>;
+  }): TeamChannel {
+    return this.transaction(() => {
+      const shared = this.db.prepare("SELECT id FROM team_channels WHERE kind = 'thread' AND linked_thread_id = ?")
+        .get(input.threadId) as { id: string } | undefined;
+      if (shared) return this.getChannel(shared.id)!;
+      const channel = this.createChannel({
+        name: input.name,
+        kind: "thread",
+        linkedThreadId: input.threadId,
+      });
+      for (const message of input.initialMessages) {
+        this.appendMessage({ ...message, channelId: channel.id });
+      }
+      this.recordAudit(TEAM_ORGANIZER_ID, "thread_shared", { channelId: channel.id, threadId: input.threadId });
+      return this.getChannel(channel.id)!;
+    });
+  }
+
+  isActiveTeamAttachmentFile(fileName: string): boolean {
+    if (!isTeamFileName(fileName)) return false;
+    return Boolean(this.db.prepare(
+      `SELECT 1 FROM team_messages m
+       JOIN team_channels c ON c.id = m.channel_id
+       JOIN json_each(m.attachments_json) a
+       WHERE m.attachments_json <> '[]' AND a.type = 'object' AND json_extract(a.value, '$.url') = ?
+       LIMIT 1`,
+    ).get(TEAM_FILE_PREFIX + fileName));
+  }
+
+  unshareThreadChannel(channelId: string): boolean {
+    const files = this.transaction(() => {
+      const result = this.db.prepare("DELETE FROM team_channels WHERE id = ? AND kind = 'thread'").run(channelId);
+      if (!result.changes) return null;
+      const rows = this.db.prepare("DELETE FROM team_messages WHERE channel_id = ? RETURNING attachments_json")
+        .all(channelId);
+      const names = new Set<string>();
+      for (const row of rows) {
+        for (const { url } of parseAttachmentsJson(String(row.attachments_json))) {
+          if (!url.startsWith(TEAM_FILE_PREFIX)) continue;
+          const name = url.slice(TEAM_FILE_PREFIX.length);
+          if (isTeamFileName(name)) names.add(name);
+        }
+      }
+      this.db.prepare("DELETE FROM team_cached_channels WHERE id = ?").run(channelId);
+      this.db.prepare("DELETE FROM team_cached_messages WHERE channel_id = ?").run(channelId);
+      this.clearDraft(channelId);
+      this.recordAudit(TEAM_ORGANIZER_ID, "thread_unshared", { channelId });
+      return names;
+    });
+    if (!files) return false;
+    for (const name of files) {
+      if (!this.isActiveTeamAttachmentFile(name)) {
+        try {
+          fs.unlinkSync(join(dirname(this.dbPath), "team-files", name));
+        } catch {}
+      }
+    }
+    return true;
   }
 
   setChannelLinkedThread(channelId: string, linkedThreadId: string | null): void {
@@ -951,8 +1044,8 @@ export class TeamStore {
       .prepare(
         `INSERT INTO team_messages (
           id, channel_id, role, author_id, author_name, author_avatar,
-          text, attachments_json, reply_to_id, quote, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          text, attachments_json, reply_to_id, quote, created_at, sent_at_time_zone
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -966,6 +1059,7 @@ export class TeamStore {
         input.replyToId ?? null,
         input.quote ?? null,
         createdAt,
+        input.sentAtTimeZone ?? null,
       );
     return {
       seq: Number(result.lastInsertRowid),
@@ -981,6 +1075,7 @@ export class TeamStore {
       attachments,
       replyToId: input.replyToId ?? null,
       quote: input.quote ?? null,
+      sentAtTimeZone: input.sentAtTimeZone ?? null,
       createdAt,
     };
   }
@@ -992,27 +1087,38 @@ export class TeamStore {
     return row ? mapMessageRow(row) : null;
   }
 
-  listMessages(
+  getMessageInChannel(channelId: string, messageId: string, cached = false): TeamMessage | null {
+    const table = cached ? "team_cached_messages" : "team_messages";
+    const row = this.db.prepare(`SELECT * FROM ${table} WHERE channel_id = ? AND id = ?`)
+      .get(channelId, messageId) as MessageRow | undefined;
+    return row ? mapMessageRow(row) : null;
+  }
+
+  listMessages(channelId: string, options?: Pick<TeamMessageQuery, "afterSeq" | "limit">): ReadonlyArray<TeamMessage> {
+    return this.listMessagesPage(channelId, { afterSeq: options?.afterSeq ?? 0, limit: options?.limit ?? 200 }).messages;
+  }
+
+  listMessagesPage(channelId: string, options?: TeamMessageQuery): TeamMessagesResponse {
+    return this.queryMessages("team_messages", channelId, options);
+  }
+
+  private queryMessages(
+    table: "team_messages" | "team_cached_messages",
     channelId: string,
-    options?: { readonly afterSeq?: number | undefined; readonly limit?: number | undefined },
-  ): ReadonlyArray<TeamMessage> {
-    const afterSeq =
-      options?.afterSeq !== undefined && Number.isInteger(options.afterSeq) && options.afterSeq > 0
-        ? options.afterSeq
-        : 0;
-    const limit =
-      options?.limit !== undefined && Number.isInteger(options.limit) && options.limit > 0
-        ? Math.min(options.limit, 500)
-        : 200;
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM team_messages
-         WHERE channel_id = ? AND seq > ?
-         ORDER BY seq ASC
-         LIMIT ?`,
-      )
-      .all(channelId, afterSeq, limit) as MessageRow[];
-    return rows.map(mapMessageRow);
+    { afterSeq, beforeSeq, limit = 100 }: TeamMessageQuery = {},
+  ): TeamMessagesResponse {
+    const forward = afterSeq !== undefined;
+    const count = Number.isSafeInteger(limit) && limit > 0 ? Math.min(500, limit) : 100;
+    const bound = forward ? afterSeq : beforeSeq ?? Number.MAX_SAFE_INTEGER;
+    const rows = this.db.prepare(
+      `SELECT * FROM ${table} WHERE channel_id = ? AND seq ${forward ? ">" : "<"} ?
+       ORDER BY seq ${forward ? "ASC" : "DESC"} LIMIT ?`,
+    ).all(channelId, bound, count + 1) as MessageRow[];
+    const hasMore = rows.length > count;
+    if (hasMore) rows.pop();
+    if (!forward) rows.reverse();
+    const messages = rows.map(mapMessageRow);
+    return { messages, hasMore, oldestSeq: messages[0]?.seq ?? null, newestSeq: messages.at(-1)?.seq ?? null };
   }
 
   searchMessages(
@@ -1087,23 +1193,62 @@ export class TeamStore {
     nowMs = Date.now(),
   ): { readonly memberHourlyCount: number; readonly channelHourlyCount: number } {
     const sinceIso = new Date(nowMs - 60 * 60 * 1000).toISOString();
-    const rows = this.db
-      .prepare("SELECT actor, detail_json FROM team_audit WHERE action = 'ai_trigger' AND ts >= ?")
-      .all(sinceIso) as AuditDetailRow[];
-    let memberHourlyCount = 0;
-    let channelHourlyCount = 0;
-    for (const row of rows) {
-      if (row.actor === actorMemberId) {
-        memberHourlyCount += 1;
-      }
-      try {
-        const parsed = JSON.parse(row.detail_json) as { channelId?: unknown };
-        if (parsed.channelId === channelId) {
-          channelHourlyCount += 1;
-        }
-      } catch {}
-    }
-    return { memberHourlyCount, channelHourlyCount };
+    return {
+      memberHourlyCount: this.countAiTriggersInWindow(sinceIso, actorMemberId),
+      channelHourlyCount: this.countAiTriggersInWindow(sinceIso, undefined, channelId),
+    };
+  }
+
+  countAiTriggersInWindow(sinceIso: string, memberId?: string, channelId?: string): number {
+    const row = this.db.prepare(
+      `SELECT COUNT(*) AS count FROM team_audit WHERE action = 'ai_trigger' AND ts >= ?
+       AND (? IS NULL OR actor = ?) AND (? IS NULL OR json_extract(detail_json, '$.channelId') = ?)`,
+    ).get(sinceIso, memberId ?? null, memberId ?? null, channelId ?? null, channelId ?? null);
+    return Number(row!.count);
+  }
+
+  listAuditEntries(limit = 50): ReadonlyArray<TeamAuditEntry> {
+    const rows = this.db.prepare("SELECT id, ts, actor, action, detail_json FROM team_audit ORDER BY id DESC LIMIT ?")
+      .all(Math.max(1, Math.min(limit, 500))) as Array<Omit<TeamAuditEntry, "detail"> & { detail_json: string }>;
+    return rows.map(({ detail_json, ...entry }) => ({ ...entry, detail: JSON.parse(detail_json) }));
+  }
+
+  saveDraft(draft: TeamDraft): void {
+    this.db.prepare("INSERT OR REPLACE INTO team_drafts (channel_id, text, reply_to_id, created_at) VALUES (?, ?, ?, ?)")
+      .run(draft.channelId, draft.text, draft.replyToId, draft.createdAt);
+  }
+
+  getDraft(channelId?: string): TeamDraft | null {
+    const row = this.db.prepare(
+      `SELECT channel_id AS channelId, text, reply_to_id AS replyToId, created_at AS createdAt
+       FROM team_drafts WHERE ? IS NULL OR channel_id = ? ORDER BY rowid DESC LIMIT 1`,
+    ).get(channelId ?? null, channelId ?? null);
+    return row ? { ...row } as unknown as TeamDraft : null;
+  }
+
+  clearDraft(channelId?: string): void {
+    const target = channelId ?? this.getDraft()?.channelId;
+    if (target) this.db.prepare("DELETE FROM team_drafts WHERE channel_id = ?").run(target);
+  }
+
+  saveCachedMembers(view: TeamMembersView): void {
+    this.db.prepare("INSERT OR REPLACE INTO team_cached_members VALUES (1, ?)").run(JSON.stringify(view));
+  }
+
+  getCachedMembers(): TeamMembersView | null {
+    const row = this.db.prepare("SELECT data_json FROM team_cached_members WHERE id = 1").get();
+    if (!row) return null;
+    const view = JSON.parse(String(row.data_json)) as TeamMembersView;
+    return { ...view, members: view.members.map((member) => ({ ...member, online: false })) };
+  }
+
+  saveCachedPolicy(policy: TeamPolicy): void {
+    this.db.prepare("INSERT OR REPLACE INTO team_cached_policy VALUES (1, ?)").run(JSON.stringify(policy));
+  }
+
+  getCachedPolicy(): TeamPolicy | null {
+    const row = this.db.prepare("SELECT data_json FROM team_cached_policy WHERE id = 1").get();
+    return row ? JSON.parse(String(row.data_json)) as TeamPolicy : null;
   }
 
   getMembership(): TeamMembershipRecord | null {
@@ -1121,6 +1266,7 @@ export class TeamStore {
       avatar: row.avatar,
       teamName: row.team_name,
       joinedAt: row.joined_at,
+      revokedAt: row.revoked_at,
     };
   }
 
@@ -1129,8 +1275,8 @@ export class TeamStore {
       .prepare(
         `INSERT INTO team_membership (
           id, active_url, candidate_urls_json, token, member_id,
-          name, email_local_only, avatar, team_name, joined_at
-        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          name, email_local_only, avatar, team_name, joined_at, revoked_at
+        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           active_url = excluded.active_url,
           candidate_urls_json = excluded.candidate_urls_json,
@@ -1140,7 +1286,8 @@ export class TeamStore {
           email_local_only = excluded.email_local_only,
           avatar = excluded.avatar,
           team_name = excluded.team_name,
-          joined_at = excluded.joined_at`,
+          joined_at = excluded.joined_at,
+          revoked_at = excluded.revoked_at`,
       )
       .run(
         record.activeUrl,
@@ -1152,6 +1299,7 @@ export class TeamStore {
         record.avatar,
         record.teamName,
         record.joinedAt,
+        record.revokedAt,
       );
     return record;
   }
@@ -1177,23 +1325,56 @@ export class TeamStore {
       avatar: nextAvatar,
       teamName: patch.teamName !== undefined ? patch.teamName : current.teamName,
       joinedAt: patch.joinedAt !== undefined ? patch.joinedAt : current.joinedAt,
+      revokedAt: current.revokedAt,
     };
     return this.saveMembership(next);
   }
 
-  clearMembership(): void {
+  private transaction<A>(operation: () => A): A {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      this.db.exec("DELETE FROM team_membership;");
-      this.db.exec("DELETE FROM team_cached_channels;");
-      this.db.exec("DELETE FROM team_cached_messages;");
+      const result = operation();
       this.db.exec("COMMIT");
+      return result;
     } catch (error) {
-      try {
-        this.db.exec("ROLLBACK");
-      } catch {}
+      this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  private clearMemberCache(): void {
+    this.db.exec(`DELETE FROM team_cached_channels;
+      DELETE FROM team_cached_messages;
+      DELETE FROM team_cached_members;
+      DELETE FROM team_cached_policy;
+      DELETE FROM team_drafts;`);
+  }
+
+  clearMembership(): void {
+    this.transaction(() => {
+      this.db.exec("DELETE FROM team_membership");
+      this.clearMemberCache();
+    });
+  }
+
+  revokeMembership(): void {
+    this.transaction(() => {
+      this.db.prepare("UPDATE team_membership SET revoked_at = ? WHERE id = 1").run(new Date().toISOString());
+      this.clearMemberCache();
+    });
+  }
+
+  private purgeOrphanMessages(): void {
+    this.db.exec("DELETE FROM team_cached_messages WHERE channel_id NOT IN (SELECT id FROM team_cached_channels)");
+  }
+
+  getCachedChannelCreatedAt(channelId: string): string | null {
+    const row = this.db.prepare("SELECT created_at FROM team_cached_channels WHERE id = ?").get(channelId);
+    return row ? String(row.created_at) : null;
+  }
+
+  hasCachedChannel(channelId: string): boolean {
+    return this.getCachedChannelCreatedAt(channelId) !== null;
   }
 
   upsertCachedChannels(channels: ReadonlyArray<TeamChannel>): void {
@@ -1211,8 +1392,14 @@ export class TeamStore {
         last_message_at = COALESCE(excluded.last_message_at, team_cached_channels.last_message_at),
         archived_at = excluded.archived_at`,
     );
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    this.transaction(() => {
+      const removed = this.db.prepare(
+        `DELETE FROM team_cached_channels WHERE (id, created_at) NOT IN (
+           SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+         ) RETURNING id`,
+      ).all(JSON.stringify(channels.map(({ id, createdAt }) => [id, createdAt]))) as Array<{ id: string }>;
+      for (const channel of removed) this.clearDraft(channel.id);
+      this.purgeOrphanMessages();
       for (const ch of channels) {
         stmt.run(
           ch.id,
@@ -1226,13 +1413,7 @@ export class TeamStore {
           ch.archivedAt,
         );
       }
-      this.db.exec("COMMIT");
-    } catch (error) {
-      try {
-        this.db.exec("ROLLBACK");
-      } catch {}
-      throw error;
-    }
+    });
   }
 
   listCachedChannels(): ReadonlyArray<TeamChannel> {
@@ -1248,45 +1429,30 @@ export class TeamStore {
          GROUP BY c.id
          ORDER BY CASE WHEN c.id = 'general' THEN 0 ELSE 1 END, c.created_at ASC`,
       )
-      .all() as CachedChannelRow[];
-    return rows.map((row) => ({
-      id: row.id,
-      name: row.name,
-      kind: row.kind === "thread" ? "thread" : "channel",
-      linkedThreadId: row.linked_thread_id,
-      messageCount: Number(row.message_count ?? 0),
-      lastMessageSeq: Number(row.last_message_seq ?? 0),
-      lastMessageAt: row.last_message_at ?? null,
-      generating: false,
-      createdAt: row.created_at,
-      archivedAt: row.archived_at,
-    }));
+      .all() as ChannelRow[];
+    return rows.map((row) => mapChannelRow(row));
   }
 
-  upsertCachedMessages(messages: ReadonlyArray<TeamMessage>): void {
-    if (messages.length === 0) return;
+  upsertCachedMessages(messages: ReadonlyArray<TeamMessage>): ReadonlyArray<TeamMessage> {
+    if (messages.length === 0) return [];
+    const added: TeamMessage[] = [];
     const stmt = this.db.prepare(
       `INSERT INTO team_cached_messages (
         seq, id, channel_id, role, author_id, author_name, author_avatar,
-        text, attachments_json, reply_to_id, quote, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        seq = excluded.seq,
-        text = excluded.text,
-        attachments_json = excluded.attachments_json,
-        reply_to_id = excluded.reply_to_id,
-        quote = excluded.quote`,
+        text, attachments_json, reply_to_id, quote, created_at, sent_at_time_zone
+      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM team_cached_channels WHERE id = ?)
+      ON CONFLICT(id) DO NOTHING`,
     );
     const updateChannelStmt = this.db.prepare(
       `UPDATE team_cached_channels
        SET last_message_seq = MAX(last_message_seq, ?),
-           last_message_at = COALESCE(?, last_message_at)
+           last_message_at = CASE WHEN ? >= last_message_seq THEN ? ELSE last_message_at END
        WHERE id = ?`,
     );
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    this.transaction(() => {
       for (const msg of messages) {
-        stmt.run(
+        const inserted = stmt.run(
           msg.seq,
           msg.id,
           msg.channelId,
@@ -1299,46 +1465,31 @@ export class TeamStore {
           msg.replyToId,
           msg.quote,
           msg.createdAt,
+          msg.sentAtTimeZone ?? null,
+          msg.channelId,
         );
-        updateChannelStmt.run(msg.seq, msg.createdAt, msg.channelId);
+        if (!inserted.changes) continue;
+        added.push(msg);
+        updateChannelStmt.run(msg.seq, msg.seq, msg.createdAt, msg.channelId);
       }
-      this.db.exec("COMMIT");
-    } catch (error) {
-      try {
-        this.db.exec("ROLLBACK");
-      } catch {}
-      throw error;
-    }
+    });
+    return added;
   }
 
-  getCachedChannelMaxSeq(channelId: string): number {
-    const row = this.db
-      .prepare("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM team_cached_messages WHERE channel_id = ?")
-      .get(channelId) as { max_seq: number } | undefined;
-    return Number(row?.max_seq ?? 0);
+  getSyncedSeq(channelId: string): number {
+    return Number(this.db.prepare("SELECT synced_seq FROM team_cached_channels WHERE id = ?").get(channelId)?.synced_seq ?? 0);
   }
 
-  listCachedMessages(
-    channelId: string,
-    options?: { readonly afterSeq?: number | undefined; readonly limit?: number | undefined },
-  ): ReadonlyArray<TeamMessage> {
-    const afterSeq =
-      options?.afterSeq !== undefined && Number.isInteger(options.afterSeq) && options.afterSeq > 0
-        ? options.afterSeq
-        : 0;
-    const limit =
-      options?.limit !== undefined && Number.isInteger(options.limit) && options.limit > 0
-        ? Math.min(options.limit, 500)
-        : 200;
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM team_cached_messages
-         WHERE channel_id = ? AND seq > ?
-         ORDER BY seq ASC
-         LIMIT ?`,
-      )
-      .all(channelId, afterSeq, limit) as MessageRow[];
-    return rows.map(mapMessageRow);
+  markSynced(channelId: string, seq: number): void {
+    this.db.prepare("UPDATE team_cached_channels SET synced_seq = MAX(synced_seq, ?) WHERE id = ?").run(seq, channelId);
+  }
+
+  listCachedMessages(channelId: string, options?: Pick<TeamMessageQuery, "afterSeq" | "limit">): ReadonlyArray<TeamMessage> {
+    return this.listCachedMessagesPage(channelId, { afterSeq: options?.afterSeq ?? 0, limit: options?.limit ?? 200 }).messages;
+  }
+
+  listCachedMessagesPage(channelId: string, options?: TeamMessageQuery): TeamMessagesResponse {
+    return this.queryMessages("team_cached_messages", channelId, options);
   }
 
   searchCachedMessages(

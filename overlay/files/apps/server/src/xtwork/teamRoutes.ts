@@ -15,11 +15,9 @@ import * as Stream from "effect/Stream";
 import {
   TEAM_HEARTBEAT_INTERVAL_MS,
   type TeamChannelKind,
-  type TeamImageUploadInput,
-  type TeamPolicy,
 } from "../../../../packages/shared/src/xtworkTeam.ts";
 import { EnvironmentAuth, parseBearerToken } from "../auth/EnvironmentAuth.ts";
-import type { TeamSubmitMessageInput } from "./teamHost.ts";
+import { parseSubmitBody, TeamHostHttpError } from "./teamHost.ts";
 import {
   layer,
   makeTeamService,
@@ -55,21 +53,6 @@ function parseIntParam(raw: string | null): number | undefined {
   return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
-function parseImageInputs(raw: unknown): ReadonlyArray<TeamImageUploadInput> | undefined {
-  if (raw === undefined) return undefined;
-  if (!Array.isArray(raw)) return [];
-  const items: Array<TeamImageUploadInput> = [];
-  for (const entry of raw) {
-    if (!isRecord(entry)) continue;
-    items.push({
-      ...(typeof entry.filename === "string" ? { filename: entry.filename } : {}),
-      mimeType: typeof entry.mimeType === "string" ? entry.mimeType : "",
-      dataUrl: typeof entry.dataUrl === "string" ? entry.dataUrl : "",
-    });
-  }
-  return items;
-}
-
 const jsonResponse = (value: unknown, status = 200) =>
   HttpServerResponse.jsonUnsafe(value ?? {}, {
     status,
@@ -81,6 +64,7 @@ const errorResponse = (error: string, status: number, code?: string) =>
 
 const toTeamServiceError = (error: unknown): TeamServiceError => {
   if (Schema.is(TeamServiceError)(error)) return error;
+  if (error instanceof TeamHostHttpError) return new TeamServiceError({ status: error.status, message: error.message });
   const message = error instanceof Error ? error.message : String(error);
   return new TeamServiceError({ status: 500, message });
 };
@@ -187,6 +171,19 @@ export const serveTeam = Effect.fnUntraced(function* (service: TeamService) {
       );
     }
 
+    if (action === "shareable-threads") {
+      return yield* runPromiseRoute(() => service.listShareableThreads(), (threads) => jsonResponse({ threads }));
+    }
+
+    if (action === "audit") {
+      const limit = parseIntParam(url.searchParams.get("limit"));
+      return yield* runSyncRoute(() => service.listAuditEntries(limit), (entries) => jsonResponse({ entries }));
+    }
+
+    if (action === "drafts") {
+      return jsonResponse({ draft: service.getDraft(url.searchParams.get("channelId") ?? undefined) });
+    }
+
     if (action === "host/invites") {
       return yield* runSyncRoute(
         () => service.listInvites(),
@@ -218,10 +215,11 @@ export const serveTeam = Effect.fnUntraced(function* (service: TeamService) {
     const messagesMatch = /^channels\/([^/]+)\/messages$/u.exec(action);
     if (messagesMatch) {
       const channelId = decodeURIComponent(messagesMatch[1] ?? "");
+      const beforeSeq = parseIntParam(url.searchParams.get("beforeSeq"));
       const afterSeq = parseIntParam(url.searchParams.get("afterSeq"));
       const limit = parseIntParam(url.searchParams.get("limit"));
       return yield* runPromiseRoute(
-        () => service.getMessages(channelId, { afterSeq, limit }),
+        () => service.getMessages(channelId, { afterSeq, beforeSeq, limit }),
         (result) => jsonResponse(result),
       );
     }
@@ -246,7 +244,7 @@ export const serveTeam = Effect.fnUntraced(function* (service: TeamService) {
             status: 200,
             headers: {
               "content-type": file.mimeType,
-              "cache-control": "private, max-age=86400",
+              "cache-control": "private, no-store",
               "x-content-type-options": "nosniff",
               "content-security-policy": "default-src 'none'; sandbox",
             },
@@ -271,24 +269,36 @@ export const serveTeam = Effect.fnUntraced(function* (service: TeamService) {
     }
 
     if (action === "drafts") {
-      service.clearDraft();
+      service.clearDraft(url.searchParams.get("channelId") ?? undefined);
       return jsonResponse({ cleared: true });
     }
 
     return errorResponse("找不到团队协作操作。", 404);
   }
 
-  if (method === "POST") {
+  if (method === "POST" || method === "PATCH") {
     const isSubmit = /^channels\/[^/]+\/submit$/u.test(action);
-    const maxBodySize = isSubmit ? ByteSize.mebibytes(64) : ByteSize.kibibytes(256);
+    const maxBodySize = isSubmit ? ByteSize.mebibytes(72) : ByteSize.kibibytes(256);
     const rawBody = yield* request.json.pipe(
       Effect.provideService(HttpServerRequest.MaxBodySize, maxBodySize),
       Effect.option,
     );
     const body = Option.isSome(rawBody) && isRecord(rawBody.value) ? rawBody.value : {};
 
+    if (method === "PATCH") {
+      const match = /^channels\/([^/]+)$/u.exec(action);
+      if (!match) return errorResponse("找不到团队协作操作。", 404);
+      const name = asNonEmptyString(body.name);
+      if (!name) return errorResponse("缺少频道名称。", 400);
+      return yield* runSyncRoute(
+        () => service.renameChannel(decodeURIComponent(match[1]!), name),
+        (channel) => jsonResponse({ channel }),
+      );
+    }
+
     if (action === "host/enable") {
-      const port = typeof body.port === "number" && Number.isInteger(body.port) ? body.port : undefined;
+      const port = body.port;
+      if (port !== undefined && typeof port !== "number") return errorResponse("无效的端口号。", 400, "INVALID_PORT");
       const teamName = asNonEmptyString(body.teamName);
       const hostName = asNonEmptyString(body.hostName);
       const email =
@@ -370,18 +380,9 @@ export const serveTeam = Effect.fnUntraced(function* (service: TeamService) {
     }
 
     if (action === "policy") {
-      const patch: Partial<TeamPolicy> = {
-        ...(typeof body.mode === "string" ? { mode: body.mode as TeamPolicy["mode"] } : {}),
-        ...(Array.isArray(body.topics) ? { topics: body.topics as ReadonlyArray<string> } : {}),
-        ...(body.ratePerMemberPerHour !== undefined
-          ? { ratePerMemberPerHour: body.ratePerMemberPerHour as number | null }
-          : {}),
-        ...(body.ratePerChannelPerHour !== undefined
-          ? { ratePerChannelPerHour: body.ratePerChannelPerHour as number | null }
-          : {}),
-      };
+      if (Option.isNone(rawBody) || !isRecord(rawBody.value)) return errorResponse("无效的团队策略。", 400);
       return yield* runSyncRoute(
-        () => service.updatePolicy(patch),
+        () => service.updatePolicy(body),
         (policy) => jsonResponse({ policy }),
       );
     }
@@ -444,19 +445,37 @@ export const serveTeam = Effect.fnUntraced(function* (service: TeamService) {
       );
     }
 
+    if (action === "channels/share") {
+      const threadId = asNonEmptyString(body.threadId);
+      if (!threadId) return errorResponse("缺少会话 ID。", 400);
+      const name = asNonEmptyString(body.name);
+      if (body.name !== undefined && !name) return errorResponse("无效的频道名称。", 400);
+      return yield* runPromiseRoute(
+        () => service.shareThreadAsChannel({ threadId, name }),
+        (channel) => jsonResponse({ channel }),
+      );
+    }
+
+    const operation = /^channels\/([^/]+)\/(archive|unarchive|unshare|stop)$/u.exec(action);
+    if (operation) {
+      const channelId = decodeURIComponent(operation[1]!);
+      if (operation[2] === "stop") {
+        return yield* runPromiseRoute(() => service.stopChannelGeneration(channelId), (stopped) => jsonResponse({ stopped }));
+      }
+      if (operation[2] === "unshare") {
+        return yield* runSyncRoute(() => service.unshareThreadChannel(channelId), (unshared) => jsonResponse({ unshared }));
+      }
+      return yield* runSyncRoute(
+        () => service.setChannelArchived(channelId, operation[2] === "archive"),
+        (channel) => jsonResponse({ channel }),
+      );
+    }
+
     const submitMatch = /^channels\/([^/]+)\/submit$/u.exec(action);
     if (submitMatch) {
       const channelId = decodeURIComponent(submitMatch[1] ?? "");
-      const files = parseImageInputs(body.files ?? body.images ?? body.attachments);
-      const submitInput: TeamSubmitMessageInput = {
-        text: typeof body.text === "string" ? body.text : "",
-        ...(files !== undefined ? { files, images: files } : {}),
-        replyToId: typeof body.replyToId === "string" ? body.replyToId : null,
-        quote: typeof body.quote === "string" ? body.quote : null,
-        askTeamAi: body.askTeamAi === true,
-      };
       return yield* runPromiseRoute(
-        () => service.submitMessage(channelId, submitInput),
+        () => service.submitMessage(channelId, parseSubmitBody(body)),
         (result) => jsonResponse(result),
       );
     }
@@ -483,6 +502,7 @@ export const route = Layer.unwrap(
     Layer.mergeAll(
       HttpRouter.add("GET", "/api/xtwork/team/*", serveTeam(service)),
       HttpRouter.add("POST", "/api/xtwork/team/*", serveTeam(service)),
+      HttpRouter.add("PATCH", "/api/xtwork/team/*", serveTeam(service)),
       HttpRouter.add("DELETE", "/api/xtwork/team/*", serveTeam(service)),
     ),
   ),

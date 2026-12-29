@@ -1,6 +1,11 @@
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import { describe, expect, it } from "vite-plus/test";
+import { getActiveTeamService, makeTeamService, setActiveTeamService } from "../xtwork/teamService.ts";
 import {
   WORK_THREAD_FORBIDDEN_TOOLS,
+  runTeamTool,
   imToolAllowed,
   isNavigatorTaskTool,
   isNavigatorTool,
@@ -8,6 +13,64 @@ import {
 } from "./XtworkImMcp.ts";
 
 describe("XtworkImMcp policy exposure", () => {
+  it("denies team tools during listing and invocation for IM, protected, remote and team AI callers", async () => {
+    for (const tool of ["team__channels_list", "team__messages_read", "team__messages_search", "team__draft_stage"] as const) {
+      for (const listing of [true, false]) {
+        expect(imToolAllowed("desktop", tool, listing, false, false, "ordinary")).toBe(true);
+        expect(imToolAllowed("xtwork-im-dm-1", tool, listing, false, false, "ordinary")).toBe(false);
+        expect(imToolAllowed("xtwork-team-general", tool, listing, false, false, "ordinary")).toBe(false);
+        expect(imToolAllowed("desktop", tool, listing, true, false, "ordinary")).toBe(false);
+        expect(imToolAllowed("desktop", tool, listing, false, false, "protected")).toBe(false);
+        expect(imToolAllowed("desktop", tool, listing, false, false, "external")).toBe(false);
+        expect(imToolAllowed(undefined, tool, listing)).toBe(false);
+        expect(imToolAllowed("desktop", "team__send", listing, false)).toBe(false);
+      }
+      for (const scope of [
+        {}, { thread: { threadId: "desktop" } },
+        { thread: { threadId: "xtwork-team-general", providerSessionId: "s" } },
+        { thread: { threadId: "xtwork-im-dm-1", providerSessionId: "s" } },
+        { thread: { threadId: "desktop", providerSessionId: "s" }, client: {} },
+        { thread: { threadId: "desktop", providerSessionId: "s" }, protected: true },
+        { thread: { threadId: "desktop", providerSessionId: "s" }, imExecution: {} },
+      ]) {
+        await expect(Effect.runPromise(runTeamTool(scope, tool, {}))).rejects.toThrow(/Forbidden/u);
+      }
+    }
+  });
+
+  it("reads team messages and stages a persistent local draft without posting", async () => {
+    const fs = await Effect.runPromise(FileSystem.FileSystem.pipe(Effect.provide(NodeFileSystem.layer)));
+    const dir = await Effect.runPromise(fs.makeTempDirectory({ prefix: "xtwork-mcp-team-" }));
+    const service = makeTeamService({ stateDir: dir, bindHost: "127.0.0.1", defaultPort: 0 });
+    const scope = { thread: { threadId: "desktop", providerSessionId: "s" } };
+    const channelId = "general";
+    setActiveTeamService(service);
+    try {
+      expect(await Effect.runPromise(runTeamTool(scope, "team__channels_list", {}))).toEqual({ mode: "none", channels: [] });
+      await service.enableHost();
+      const other = service.createChannel({ name: "other" });
+      service.setChannelArchived(other.id, true);
+      const { message } = await service.submitMessage(channelId, { text: "release" });
+      expect(await Effect.runPromise(runTeamTool(scope, "team__channels_list", {}))).toMatchObject({
+        mode: "host", channels: [{ id: channelId }],
+      });
+      expect(await Effect.runPromise(runTeamTool(scope, "team__messages_read", { channelId, limit: 1 })))
+        .toMatchObject({ messages: [{ text: "release" }] });
+      expect(await Effect.runPromise(runTeamTool(scope, "team__messages_search", { query: "release" })))
+        .toMatchObject({ messages: [{ id: message.id }] });
+      const draft = { channelId, text: "Please review", replyToId: message.id };
+      await expect(Effect.runPromise(runTeamTool(scope, "team__draft_stage", { ...draft, send: true }))).rejects.toThrow();
+      expect(service.getDraft()).toBeNull();
+      expect(await Effect.runPromise(runTeamTool(scope, "team__draft_stage", draft))).toMatchObject({ draft });
+      expect(service.getStatus().draft).toMatchObject(draft);
+      expect((await service.getMessages(channelId)).messages).toHaveLength(1);
+    } finally {
+      await service.close();
+      await Effect.runPromise(fs.remove(dir, { recursive: true, force: true }));
+    }
+    expect(getActiveTeamService()).toBeNull();
+  });
+
   it("exposes controlled IM tools only inside IM threads", () => {
     expect(imToolAllowed("xtwork-im-dm-thread", "im__reply", true)).toBe(true);
     expect(imToolAllowed("xtwork-im-dm-thread", "im__native_policy", true)).toBe(false);

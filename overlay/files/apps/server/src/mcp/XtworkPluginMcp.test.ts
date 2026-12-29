@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import { HttpRouter } from "effect/http";
 import * as Layer from "effect/Layer";
+import * as XtworkImMcp from "../im/XtworkImMcp.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { XtworkPluginApprovals } from "./XtworkPluginApprovals.ts";
@@ -193,7 +194,7 @@ it.effect("rejects disabled tool inside handle even without visibilityLayer", ()
   }).pipe(Effect.scoped),
 );
 
-it.effect("does not hide external MCP tools via visibilityLayer on MCP tools/list", () =>
+it.effect("keeps external and built-in team tools visible through the plugin filter on MCP tools/list", () =>
   Effect.gen(function* () {
     const tools: PluginTool[] = [];
     const host = {
@@ -234,6 +235,7 @@ it.effect("does not hide external MCP tools via visibilityLayer on MCP tools/lis
         XtworkPluginMcp.layer,
         XtworkPluginMcp.visibilityLayer,
         externalToolLayer,
+        XtworkImMcp.layer,
       ),
     }).pipe(
       Layer.provide(Layer.succeed(XtworkPlugins, plugins)),
@@ -284,7 +286,11 @@ it.effect("does not hide external MCP tools via visibilityLayer on MCP tools/lis
     const body = (yield* Effect.promise(() => listRes.json())) as {
       result: { tools: Array<{ name: string }> };
     };
-    expect(body.result.tools.map((tool) => tool.name)).toContain("extmcp__demo__ping");
+    const names = body.result.tools.map((tool) => tool.name);
+    expect(names).toContain("extmcp__demo__ping");
+    expect(names.filter((name) => name.startsWith("team__")).sort()).toEqual([
+      "team__channels_list", "team__draft_stage", "team__messages_read", "team__messages_search",
+    ]);
   }).pipe(Effect.scoped),
 );
 

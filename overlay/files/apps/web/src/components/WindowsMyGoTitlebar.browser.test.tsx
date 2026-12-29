@@ -207,6 +207,7 @@ const SAMPLE_TEAM_MESSAGES: ReadonlyArray<TeamMessage> = [
     attachments: [],
     replyToId: null,
     quote: null,
+    sentAtTimeZone: null,
     createdAt: "2026-04-12T09:00:00.000Z",
   },
 ];
