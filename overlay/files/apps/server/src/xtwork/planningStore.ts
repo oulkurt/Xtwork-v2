@@ -667,12 +667,7 @@ export interface PlanningStore {
   readonly createPlanningTag: (input: CreatePlanningTagInput) => PlanningTag;
   readonly updatePlanningTag: (input: UpdatePlanningTagInput) => PlanningTag | undefined;
   readonly deletePlanningTag: (id: string) => boolean;
-  readonly listTodos: (query?: TodoListQuery) => Todo[];
   readonly getTodo: (id: string) => Todo | undefined;
-  readonly touchTodoSession: (todoId: string, sessionId: string) => void;
-  readonly createTodo: (input: CreateTodoInput) => Todo;
-  readonly updateTodo: (input: UpdateTodoInput) => Todo | undefined;
-  readonly deleteTodo: (id: string) => boolean;
   readonly listCalendarEvents: (query?: CalendarEventListQuery) => CalendarEvent[];
   readonly searchCalendarEvents: (query: string, limit?: number) => CalendarEvent[];
   readonly getCalendarEvent: (id: string) => CalendarEvent | undefined;
@@ -688,7 +683,6 @@ export interface PlanningStore {
   readonly deletePlanningReminder: (id: string) => boolean;
   readonly acknowledgePlanningReminder: (id: string) => PlanningReminder | undefined;
   readonly snoozePlanningReminder: (id: string, minutes: number) => PlanningReminder | undefined;
-  readonly getPlanningReminder: (id: string) => PlanningReminder | undefined;
   readonly listActivePlanningReminders: (now?: number) => ActivePlanningReminder[];
   readonly claimDuePlanningReminders: (now?: number) => ActivePlanningReminder[];
   readonly listPlanningSyncProfiles: () => PlanningSyncProfile[];
@@ -870,29 +864,6 @@ export function createPlanningStore(dbPath: string): PlanningStore {
     return result;
   };
 
-  const todoSessionLinksByTodo = (
-    todoIds: ReadonlyArray<string>,
-  ): Map<string, TodoSessionLink[]> => {
-    if (todoIds.length === 0) return new Map();
-    const { placeholders, params } = inClause(todoIds, "todoId");
-    const rows = db
-      .prepare(
-        `SELECT * FROM todo_session_links WHERE todo_id IN (${placeholders}) ORDER BY last_touched_at DESC`,
-      )
-      .all(params) as TodoSessionLinkRow[];
-    const result = new Map<string, TodoSessionLink[]>();
-    for (const row of rows) {
-      const list = result.get(row.todo_id) ?? [];
-      list.push({
-        sessionId: row.session_id,
-        firstTouchedAt: row.first_touched_at,
-        lastTouchedAt: row.last_touched_at,
-      });
-      result.set(row.todo_id, list);
-    }
-    return result;
-  };
-
   const nativeOriginsById = (
     connectionIds: ReadonlyArray<string | null>,
   ): Map<string, PlanningNativeOrigin> => {
@@ -928,36 +899,6 @@ export function createPlanningStore(dbPath: string): PlanningStore {
           canWrite: row.can_write === 1,
         }
       : undefined;
-  };
-
-  const hydrateTodos = (rows: ReadonlyArray<TodoRow>): Todo[] => {
-    const ids = rows.map((row) => row.id);
-    const groups = groupsById(
-      rows.map((row) => row.group_id),
-      "todo",
-    );
-    const tags = tagsByTarget("todo", ids);
-    const reminders = remindersByTarget("todo", ids);
-    const links = todoSessionLinksByTodo(ids);
-    const origins = nativeOriginsById(rows.map((row) => row.native_connection_id));
-    return rows.map((row) => ({
-      id: row.id,
-      title: row.title,
-      notes: row.notes ?? undefined,
-      status: row.status,
-      priority: row.priority,
-      dueAt: row.due_at ?? undefined,
-      groupId: row.group_id ?? undefined,
-      group: row.group_id ? groups.get(row.group_id) : undefined,
-      tags: tags.get(row.id) ?? [],
-      reminders: reminders.get(row.id) ?? [],
-      sessionLinks: links.get(row.id) ?? [],
-      workspaceId: row.workspace_id ?? undefined,
-      nativeOrigin: row.native_connection_id ? origins.get(row.native_connection_id) : undefined,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-      completedAt: row.completed_at ?? undefined,
-    }));
   };
 
   const hydrateCalendarEvents = (rows: ReadonlyArray<CalendarEventRow>): CalendarEvent[] => {
@@ -1120,39 +1061,6 @@ export function createPlanningStore(dbPath: string): PlanningStore {
     for (const input of inputs) {
       createPlanningReminderWithOrigin({ targetType, targetId, triggerAt: input.triggerAt }, origin);
     }
-  };
-
-  const syncTodoDueAtReminder = (todoId: string, dueAt: number | undefined, now: number): void => {
-    const reminders = getReminders("todo", todoId);
-    const defaults = reminders.filter((reminder) => reminder.origin === "todo_due_at");
-    if (dueAt === undefined) {
-      db.prepare(
-        "DELETE FROM planning_reminders WHERE target_type='todo' AND target_id=:todoId AND origin='todo_due_at' AND status='pending' AND snoozed_until IS NULL",
-      ).run({ todoId });
-      return;
-    }
-    const movable = defaults.find(
-      (reminder) => reminder.status === "pending" && reminder.snoozedUntil === undefined,
-    );
-    if (movable) {
-      db.prepare(
-        "UPDATE planning_reminders SET trigger_at=:triggerAt,last_notified_at=NULL,updated_at=:now WHERE id=:id AND status='pending'",
-      ).run({ id: movable.id, triggerAt: dueAt, now });
-      return;
-    }
-    if (
-      defaults.some((reminder) => reminder.status === "pending") ||
-      reminders.some((reminder) => reminder.status === "pending")
-    ) {
-      return;
-    }
-    createReminders("todo", todoId, [{ triggerAt: dueAt }], "todo_due_at");
-  };
-
-  const setTodoRemindersCompleted = (todoId: string, now: number): void => {
-    db.prepare(
-      "UPDATE planning_reminders SET status = 'completed', updated_at = :now WHERE target_type = 'todo' AND target_id = :todoId AND status = 'pending'",
-    ).run({ todoId, now });
   };
 
   const enqueuePlanningSync = (
@@ -1898,159 +1806,7 @@ export function createPlanningStore(dbPath: string): PlanningStore {
       };
       return Number(result.changes ?? 0) > 0;
     },
-    listTodos: (query = {}) => {
-      const where: string[] = [];
-      const params: Record<string, SQLInputValue> = {};
-      const limit = normalizeLimit(query.limit);
-      if (query.status) {
-        where.push("status = :status");
-        params.status = query.status;
-      }
-      if (query.dueBefore !== undefined) {
-        where.push("due_at IS NOT NULL AND due_at <= :dueBefore");
-        params.dueBefore = query.dueBefore;
-      }
-      if (limit) params.limit = limit;
-      const sql = `SELECT * FROM todos ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, due_at IS NULL, due_at, updated_at DESC ${limit ? "LIMIT :limit" : ""}`;
-      return hydrateTodos(db.prepare(sql).all(params) as TodoRow[]);
-    },
     getTodo,
-    touchTodoSession: (todoId, sessionId) => {
-      if (!sessionId || !getTodo(todoId)) return;
-      const now = Date.now();
-      db.prepare(
-        "INSERT INTO todo_session_links (todo_id, session_id, first_touched_at, last_touched_at) VALUES (:todoId, :sessionId, :now, :now) ON CONFLICT(todo_id, session_id) DO UPDATE SET last_touched_at = excluded.last_touched_at",
-      ).run({ todoId, sessionId, now });
-    },
-    createTodo: (input) => {
-      assertTimestamp(input.dueAt, "dueAt");
-      if (input.reminders) assertReminderInputs(input.reminders);
-      if (input.tagIds) assertTagIdsExist(input.tagIds);
-      const now = Date.now();
-      const todo = {
-        id: randomUUID(),
-        title: assertTitle(input.title, "Todo"),
-        notes: input.notes?.trim() || undefined,
-        status: "open" as const,
-        priority: input.priority ?? ("medium" as const),
-        dueAt: input.dueAt,
-        groupId: input.groupId,
-        workspaceId: input.workspaceId || undefined,
-        createdAt: now,
-        updatedAt: now,
-      };
-      if (todo.groupId && !getPlanningGroup(todo.groupId, "todo")) {
-        throw new Error("Todo 分组不存在");
-      }
-      withTransaction(() => {
-        db.prepare(
-          "INSERT INTO todos (id,title,notes,status,priority,due_at,group_id,workspace_id,created_at,updated_at,completed_at) VALUES (:id,:title,:notes,:status,:priority,:dueAt,:groupId,:workspaceId,:createdAt,:updatedAt,NULL)",
-        ).run({
-          id: todo.id,
-          title: todo.title,
-          notes: todo.notes ?? null,
-          status: todo.status,
-          priority: todo.priority,
-          dueAt: todo.dueAt ?? null,
-          groupId: todo.groupId ?? null,
-          workspaceId: todo.workspaceId ?? null,
-          createdAt: todo.createdAt,
-          updatedAt: todo.updatedAt,
-        });
-        if (input.tagIds !== undefined) replaceTags("todo", todo.id, input.tagIds);
-        if (input.reminders) createReminders("todo", todo.id, input.reminders, "manual");
-        else if (todo.dueAt) createReminders("todo", todo.id, [{ triggerAt: todo.dueAt }], "todo_due_at");
-        if (input.sessionId) {
-          db.prepare(
-            "INSERT INTO todo_session_links (todo_id, session_id, first_touched_at, last_touched_at) VALUES (:todoId, :sessionId, :now, :now) ON CONFLICT(todo_id, session_id) DO UPDATE SET last_touched_at = excluded.last_touched_at",
-          ).run({ todoId: todo.id, sessionId: input.sessionId, now });
-        }
-        enqueuePlanningSync("todo", todo.id, "upsert", now);
-      });
-      return getTodo(todo.id)!;
-    },
-    updateTodo: (input) => {
-      const old = getTodo(input.id);
-      if (!old) return undefined;
-      if (
-        input.expectedUpdatedAt !== undefined &&
-        (!Number.isFinite(input.expectedUpdatedAt) || input.expectedUpdatedAt <= 0)
-      ) {
-        throw new Error("expectedUpdatedAt 必须是有效时间戳");
-      }
-      if (input.expectedUpdatedAt !== undefined && input.expectedUpdatedAt !== old.updatedAt) {
-        throw new Error(PLANNING_CONFLICT_ERROR);
-      }
-      if (input.dueAt !== undefined && input.dueAt !== null) {
-        assertTimestamp(input.dueAt, "dueAt");
-      }
-      if (input.tagIds !== undefined) assertTagIdsExist(input.tagIds);
-      const status = input.status ?? old.status;
-      const updated = {
-        ...old,
-        title: input.title === undefined ? old.title : assertTitle(input.title, "Todo"),
-        notes: input.notes === undefined ? old.notes : input.notes.trim() || undefined,
-        priority: input.priority ?? old.priority,
-        dueAt: input.dueAt === undefined ? old.dueAt : (input.dueAt ?? undefined),
-        groupId: input.groupId === undefined ? old.groupId : (input.groupId ?? undefined),
-        workspaceId:
-          input.workspaceId === undefined ? old.workspaceId : (input.workspaceId ?? undefined),
-        status,
-        completedAt: status === "completed" ? (old.completedAt ?? Date.now()) : undefined,
-        updatedAt: Math.max(Date.now(), old.updatedAt + 1),
-      };
-      if (updated.groupId && !getPlanningGroup(updated.groupId, "todo")) {
-        throw new Error("Todo 分组不存在");
-      }
-      withTransaction(() => {
-        const params: Record<string, SQLInputValue> = {
-          id: updated.id,
-          title: updated.title,
-          notes: updated.notes ?? null,
-          status: updated.status,
-          priority: updated.priority,
-          dueAt: updated.dueAt ?? null,
-          groupId: updated.groupId ?? null,
-          workspaceId: updated.workspaceId ?? null,
-          updatedAt: updated.updatedAt,
-          completedAt: updated.completedAt ?? null,
-        };
-        if (input.expectedUpdatedAt !== undefined) {
-          params.expectedUpdatedAt = input.expectedUpdatedAt;
-        }
-        const result = db
-          .prepare(
-            `UPDATE todos SET title=:title,notes=:notes,status=:status,priority=:priority,due_at=:dueAt,group_id=:groupId,workspace_id=:workspaceId,updated_at=:updatedAt,completed_at=:completedAt WHERE id=:id${input.expectedUpdatedAt === undefined ? "" : " AND updated_at=:expectedUpdatedAt"}`,
-          )
-          .run(params) as { changes?: number | bigint };
-        if (Number(result.changes ?? 0) === 0) {
-          throw new Error(PLANNING_CONFLICT_ERROR);
-        }
-        if (input.tagIds !== undefined) replaceTags("todo", old.id, input.tagIds);
-        if (input.dueAt !== undefined && old.dueAt !== updated.dueAt) {
-          syncTodoDueAtReminder(old.id, updated.dueAt, updated.updatedAt);
-        }
-        if (status === "completed" && old.status !== "completed") {
-          setTodoRemindersCompleted(old.id, updated.updatedAt);
-        }
-        enqueuePlanningSync("todo", old.id, "upsert", Date.now());
-      });
-      return getTodo(old.id);
-    },
-    deleteTodo: (id) => {
-      if (!getTodo(id)) return false;
-      return withTransaction(() => {
-        enqueuePlanningSync("todo", id, "delete");
-        db.prepare("UPDATE calendar_events SET todo_id = NULL WHERE todo_id = :id").run({ id });
-        db.prepare("DELETE FROM planning_reminders WHERE target_type='todo' AND target_id=:id").run({
-          id,
-        });
-        const result = db.prepare("DELETE FROM todos WHERE id=:id").run({ id }) as {
-          changes?: number | bigint;
-        };
-        return Number(result.changes ?? 0) > 0;
-      });
-    },
     listCalendarEvents: (query = {}) => {
       const where: string[] = [];
       const params: Record<string, SQLInputValue> = {};
@@ -2214,7 +1970,6 @@ export function createPlanningStore(dbPath: string): PlanningStore {
         .run({ id, snoozedUntil: now + minutes * 60_000, now }) as { changes?: number | bigint };
       return Number(result.changes ?? 0) > 0 ? getReminder(id) : undefined;
     },
-    getPlanningReminder: getReminder,
     listActivePlanningReminders: (now = Date.now()) => {
       const rows = db
         .prepare(

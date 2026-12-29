@@ -210,10 +210,6 @@ function removeSourceAbortListener(sourceSignal: AbortSignal, listener: () => vo
   sourceSignal.removeEventListener("abort", listener);
 }
 
-function getListenerCaptureFlag(options?: boolean | AddEventListenerOptions | EventListenerOptions): boolean {
-  return typeof options === "boolean" ? options : Boolean(options?.capture);
-}
-
 let abortAnyInternalListenerDepth = 0;
 
 function trackedDependentAddEventListener(
@@ -959,10 +955,6 @@ function scheduleLongTimeout(callback: () => void, remainingMs: number): void {
   ) {
     (timer as { unref: () => void }).unref();
   }
-}
-
-export function hasInstalledWebCompatPolyfill(name: string): boolean {
-  return installedPolyfills.has(name);
 }
 
 export function installWebCompatPolyfills(target: object = globalThis): void {

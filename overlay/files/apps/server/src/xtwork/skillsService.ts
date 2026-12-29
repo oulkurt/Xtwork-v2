@@ -28,6 +28,7 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as ServerConfig from "../config.ts";
+import { forkParked, ServerActivation } from "../serverActivation.ts";
 import { ExternalLauncher } from "../process/externalLauncher.ts";
 import {
   SKILLS_CONFIG_FILENAME,
@@ -311,19 +312,34 @@ export const makeSkillsService = Effect.fnUntraced(function* (
       ),
     );
 
-  const initialConfig = yield* Effect.promise(() => readSkillsConfig(configPath));
-  const initialSuggestions = yield* Effect.promise(() => readSuggestionsStore(suggestionsPath));
+  const [initialConfig, initialSuggestions] = yield* Effect.promise(() =>
+    Promise.all([readSkillsConfig(configPath), readSuggestionsStore(suggestionsPath)]),
+  );
 
   let currentConfig: XtworkSkillsConfig = initialConfig;
   let suggestionsStore: SkillsSuggestionsStoreData = initialSuggestions;
-  let catalogState: SkillCatalogScanResult = yield* Effect.promise(() =>
-    scanSkillsCatalog({
+  let catalogLoaded = false;
+  let catalogState: SkillCatalogScanResult = {
+    snapshot: {
+      skills: [],
+      countsBySource: {
+        personal: 0,
+        bundled: 0,
+        "claude-code": 0,
+        "claude-plugins": 0,
+        codex: 0,
+        agents: 0,
+        workbuddy: 0,
+      },
+      enabledCount: 0,
+      totalCount: 0,
       personalDir,
-      bundledSkillsDir,
-      homeDir,
+      folders: [],
       config: currentConfig,
-    }),
-  );
+      warnings: [],
+    },
+    entriesById: new Map(),
+  };
 
   const collectEnabledEntries = (state: SkillCatalogScanResult): SkillCatalogEntry[] => {
     const enabled: SkillCatalogEntry[] = [];
@@ -335,10 +351,35 @@ export const makeSkillsService = Effect.fnUntraced(function* (
     return enabled;
   };
 
-  yield* Effect.tryPromise({
-    try: () => reconcileActiveSkillsFn(activeSkillsDir, collectEnabledEntries(catalogState)),
-    catch: (error) => mapCatalogError(error, "初始化技能目录映射失败。"),
-  }).pipe(Effect.ignore);
+  const loadInitialCatalogUnsafe = Effect.fnUntraced(function* () {
+    if (catalogLoaded) return;
+    const scanned = yield* Effect.promise(() =>
+      scanSkillsCatalog({
+        personalDir,
+        bundledSkillsDir,
+        homeDir,
+        config: currentConfig,
+      }),
+    );
+    catalogState = scanned;
+    catalogLoaded = true;
+    yield* Effect.tryPromise({
+      try: () => reconcileActiveSkillsFn(activeSkillsDir, collectEnabledEntries(scanned)),
+      catch: (error) => mapCatalogError(error, "初始化技能目录映射失败。"),
+    }).pipe(Effect.ignore);
+  });
+
+  const ensureCatalogLoaded = Effect.fnUntraced(function* () {
+    if (catalogLoaded) return;
+    yield* catalogLock.withPermits(1)(loadInitialCatalogUnsafe());
+  });
+
+  const activation = yield* ServerActivation;
+  if (activation !== undefined) {
+    yield* forkParked(ensureCatalogLoaded());
+  } else {
+    yield* loadInitialCatalogUnsafe();
+  }
 
   const scanAndReconcileUnsafe = Effect.fnUntraced(function* (config: XtworkSkillsConfig) {
     const nextState = yield* Effect.tryPromise({
@@ -357,10 +398,12 @@ export const makeSkillsService = Effect.fnUntraced(function* (
     });
     currentConfig = config;
     catalogState = nextState;
+    catalogLoaded = true;
     return nextState;
   });
 
   const getSnapshot = Effect.fnUntraced(function* () {
+    yield* ensureCatalogLoaded();
     return catalogState.snapshot;
   });
 
@@ -369,6 +412,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
   });
 
   const getSkillDetail = Effect.fnUntraced(function* (id: string) {
+    yield* ensureCatalogLoaded();
     const entry = catalogState.entriesById.get(id);
     if (entry === undefined) {
       return yield* new SkillsServiceError({
@@ -433,6 +477,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
   const setSkillEnabled = Effect.fnUntraced(function* (id: string, enabled: boolean) {
     const snapshot = yield* catalogLock.withPermits(1)(
       Effect.gen(function* () {
+        yield* loadInitialCatalogUnsafe();
         if (!catalogState.entriesById.has(id)) {
           return yield* new SkillsServiceError({
             status: 404,
@@ -513,6 +558,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
   const deleteSkill = Effect.fnUntraced(function* (id: string) {
     const snapshot = yield* catalogLock.withPermits(1)(
       Effect.gen(function* () {
+        yield* loadInitialCatalogUnsafe();
         const entry = catalogState.entriesById.get(id);
         if (entry === undefined) {
           return yield* new SkillsServiceError({
@@ -618,6 +664,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
     readonly targetSkillId?: string;
     readonly targetSkillPath?: string;
   }) {
+    yield* loadInitialCatalogUnsafe();
     const parsed = parseSkillFrontmatter(input.content);
     if (!parsed.ok) {
       return yield* new SkillsServiceError({
@@ -895,6 +942,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
   const acceptSuggestion = Effect.fnUntraced(function* (id: string, overrideContent?: string) {
     const result = yield* catalogLock.withPermits(1)(
       Effect.gen(function* () {
+        yield* loadInitialCatalogUnsafe();
         const existing = suggestionsStore.suggestions.find((item) => item.id === id);
         if (existing === undefined) {
           return yield* new SkillsServiceError({

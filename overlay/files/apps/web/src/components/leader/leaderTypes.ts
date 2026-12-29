@@ -505,8 +505,6 @@ export {
   type NavigatorRoleTemplateId,
 };
 
-export const LEADER_ROLE_TEMPLATES: readonly NavigatorRoleTemplate[] = NAVIGATOR_ROLE_TEMPLATES;
-
 export type LeaderApiError = Error & {
   readonly status: number;
   readonly code?: string;

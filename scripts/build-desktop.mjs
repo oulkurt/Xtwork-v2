@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { assertNoLeakedRuntimeBrand, assertNoLeakedUserVisibleBrand } from "./brandCatalog.mjs";
@@ -15,7 +15,7 @@ import {
   stripNpmPackageDocs,
   verifyExecutableBinaryHeader,
 } from "./desktop-packaging.mjs";
-import { brand, build, lock, overlay, readJson, root, run, t3 } from "./project.mjs";
+import { brand, build, lock, overlay, root, run, t3 } from "./project.mjs";
 import {
   WINDOWS_BUILD_EVIDENCE_FILENAME,
   buildSingleTargetR2UploadPlan,

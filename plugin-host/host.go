@@ -48,7 +48,9 @@ type host struct {
 	disabledIDs        map[string]bool
 	zone               string
 	loc                *time.Location
+	codecOnce          sync.Once
 	codec              *protocol.Codec
+	codecErr           error
 	audit              *auditStore
 	registry           registryFile
 	scheduleInterval   time.Duration
@@ -59,7 +61,7 @@ type host struct {
 
 	mu          sync.Mutex
 	catalog     []toolDescriptor
-	tools       map[string]toolEntry
+	tools       map[string]*toolEntry
 	plugins     []*pluginEntry
 	appearances []*appearanceEntry
 
@@ -157,11 +159,25 @@ type toolDescriptor struct {
 }
 
 type toolEntry struct {
-	plugin     *pluginEntry
-	workerName string
-	schema     *jsonschema.Schema
-	confirm    bool
-	descriptor toolDescriptor
+	plugin      *pluginEntry
+	qname       string
+	workerName  string
+	rawSchema   json.RawMessage
+	schemaOnce  sync.Once
+	schema      *jsonschema.Schema
+	schemaErr   error
+	confirm     bool
+	descriptor  toolDescriptor
+}
+
+func (t *toolEntry) validateInput(input any) error {
+	t.schemaOnce.Do(func() {
+		t.schema, t.schemaErr = compileInputSchema(t.qname, t.rawSchema)
+	})
+	if t.schemaErr != nil {
+		return t.schemaErr
+	}
+	return t.schema.Validate(input)
 }
 
 type request struct {
@@ -246,11 +262,6 @@ type contextResolveParams struct {
 	ID       string `json:"id"`
 }
 
-type contextSuggestParams struct {
-	PluginID string `json:"pluginId"`
-	Text     string `json:"text"`
-}
-
 type contextSearchItem struct {
 	PluginID    string          `json:"pluginId"`
 	Kind        string          `json:"kind"`
@@ -272,10 +283,6 @@ func newHostWithOptions(pluginsDir, dataDir, disabled, zone string, opts hostOpt
 		return nil, errors.New("invalid plugin time zone")
 	}
 	exe, err := os.Executable()
-	if err != nil {
-		return nil, err
-	}
-	codec, err := protocol.NewCodec()
 	if err != nil {
 		return nil, err
 	}
@@ -320,7 +327,6 @@ func newHostWithOptions(pluginsDir, dataDir, disabled, zone string, opts hostOpt
 		disabledIDs:        disabledMap,
 		zone:               zone,
 		loc:                pluginTimeZone(zone),
-		codec:              codec,
 		audit:              audit,
 		registry:           reg,
 		scheduleInterval:   scheduleInterval,
@@ -331,7 +337,7 @@ func newHostWithOptions(pluginsDir, dataDir, disabled, zone string, opts hostOpt
 		eventSink:          opts.onEvent,
 		brokerPending:      make(map[int64]chan brokerReply),
 		catalog:            []toolDescriptor{},
-		tools:              map[string]toolEntry{},
+		tools:              map[string]*toolEntry{},
 		plugins:            []*pluginEntry{},
 		appearances:        []*appearanceEntry{},
 		bgCtx:              bgCtx,
@@ -567,10 +573,6 @@ func buildAppearanceEntry(source, sourceDir, dir string, revision int, enabled b
 }
 
 func (h *host) buildFunctionalEntry(files fs.FS, pluginDir, source, sourceDir string, revision int, enabled bool, granted []string, folderPath string, manifest plugins.Manifest) (*pluginEntry, error) {
-	workerFiles, err := collectWorkerFiles(files)
-	if err != nil {
-		return nil, err
-	}
 	entry := &pluginEntry{
 		source:              source,
 		sourceDir:           sourceDir,
@@ -584,7 +586,7 @@ func (h *host) buildFunctionalEntry(files fs.FS, pluginDir, source, sourceDir st
 			PluginID:     manifest.ID,
 			API:          manifest.API,
 			Entry:        manifest.Worker,
-			Files:        workerFiles,
+			Files:        nil,
 			Capabilities: slices.Clone(granted),
 			TimeZone:     h.zone,
 			View:         len(manifest.Contributes.Views) > 0,
@@ -707,7 +709,7 @@ func (h *host) syncEntrySnapshotLocked(entry *pluginEntry, state, errMsg string)
 
 func (h *host) rebuildCatalogLocked() {
 	catalog := make([]toolDescriptor, 0)
-	tools := make(map[string]toolEntry)
+	tools := make(map[string]*toolEntry)
 	for _, plugin := range h.plugins {
 		if plugin.uninstalled {
 			continue
@@ -721,10 +723,6 @@ func (h *host) rebuildCatalogLocked() {
 			if _, exists := tools[qname]; exists {
 				continue
 			}
-			schema, err := compileInputSchema(qname, tool.InputSchema)
-			if err != nil {
-				continue
-			}
 			desc := toolDescriptor{
 				Name:        qname,
 				Title:       tool.Title,
@@ -734,10 +732,11 @@ func (h *host) rebuildCatalogLocked() {
 				ReadOnly:    tool.ReadOnly,
 				Surface:     tool.Surface,
 			}
-			tools[qname] = toolEntry{
+			tools[qname] = &toolEntry{
 				plugin:     plugin,
+				qname:      qname,
 				workerName: tool.Name,
-				schema:     schema,
+				rawSchema:  tool.InputSchema,
 				confirm:    tool.Confirm,
 				descriptor: desc,
 			}
@@ -1171,13 +1170,6 @@ func (h *host) dispatch(ctx context.Context, req request) response {
 			return resp
 		}
 		resp.Result, resp.Error = h.contextResolve(ctx, params)
-	case "context.suggest":
-		var params contextSuggestParams
-		if len(req.Params) > protocol.PluginPayloadLimit || json.Unmarshal(req.Params, &params) != nil {
-			resp.Error = wireError(protocol.CodeSchemaInvalid)
-			return resp
-		}
-		resp.Result, resp.Error = h.contextSuggest(ctx, params)
 	default:
 		resp.Error = wireError(protocol.CodeMethodNotSupported)
 	}
@@ -1754,7 +1746,7 @@ func (h *host) dispatchToolInvoke(ctx context.Context, raw json.RawMessage) (any
 		return nil, wireError(protocol.CodeCapabilityDenied)
 	}
 	input, err := jsonschema.UnmarshalJSON(bytes.NewReader(call.Input))
-	if err != nil || tool.schema.Validate(input) != nil {
+	if err != nil || tool.validateInput(input) != nil {
 		return nil, wireError(protocol.CodeSchemaInvalid)
 	}
 
@@ -1775,7 +1767,7 @@ func (h *host) dispatchToolInvoke(ctx context.Context, raw json.RawMessage) (any
 			return wireError(protocol.CodeCapabilityDenied)
 		}
 		if plugin.revision != initialRev {
-			if current.schema.Validate(input) != nil {
+			if current.validateInput(input) != nil {
 				return wireError(protocol.CodeSchemaInvalid)
 			}
 		}
@@ -1879,7 +1871,7 @@ func (h *host) dispatchViewCall(ctx context.Context, raw json.RawMessage) (any, 
 			return nil, wireError(protocol.CodePluginFailed)
 		}
 		input, err := jsonschema.UnmarshalJSON(bytes.NewReader(params.Input))
-		if err != nil || tool.schema.Validate(input) != nil {
+		if err != nil || tool.validateInput(input) != nil {
 			return nil, wireError(protocol.CodeSchemaInvalid)
 		}
 		methodName = tool.workerName
@@ -1893,7 +1885,7 @@ func (h *host) dispatchViewCall(ctx context.Context, raw json.RawMessage) (any, 
 				return wireError(protocol.CodePluginNotEnabled)
 			}
 			if plugin.revision != initialRev {
-				if current.schema.Validate(input) != nil {
+				if current.validateInput(input) != nil {
 					return wireError(protocol.CodeSchemaInvalid)
 				}
 			}
@@ -2133,14 +2125,6 @@ func (h *host) contextSearch(ctx context.Context, params contextSearchParams) (a
 	return results, nil
 }
 
-func parseContextItems(raw json.RawMessage, p *pluginEntry, fallbackKind string) []contextSearchItem {
-	defaultKind := fallbackKind
-	if defaultKind == "" && len(p.manifest.Contributes.ContextKinds) > 0 {
-		defaultKind = p.manifest.Contributes.ContextKinds[0].Kind
-	}
-	return parseContextItemsSnapshot(raw, p.manifest.ID, defaultKind)
-}
-
 func parseContextItemsSnapshot(raw json.RawMessage, pluginID, defaultKind string) []contextSearchItem {
 	type wireItem struct {
 		Kind        string          `json:"kind"`
@@ -2223,102 +2207,6 @@ func (h *host) contextResolve(ctx context.Context, params contextResolveParams) 
 	return raw, perr
 }
 
-func (h *host) contextSuggest(ctx context.Context, params contextSuggestParams) (any, *protocol.Error) {
-	h.mu.Lock()
-	var targets []*pluginEntry
-	if params.PluginID != "" {
-		p := h.findFunctionalLocked(params.PluginID)
-		if p == nil || !p.enabled || p.uninstalled {
-			h.mu.Unlock()
-			return nil, wireError(protocol.CodePluginNotEnabled)
-		}
-		if p.snapshot.State == "failed" {
-			h.mu.Unlock()
-			return nil, wireError(protocol.CodePluginFailed)
-		}
-		if !slices.Contains(p.grantedCapabilities, "context") || len(p.manifest.Contributes.ContextKinds) == 0 {
-			h.mu.Unlock()
-			return nil, wireError(protocol.CodeCapabilityDenied)
-		}
-		targets = []*pluginEntry{p}
-	} else {
-		for _, p := range h.plugins {
-			if !p.uninstalled && p.enabled && p.snapshot.State != "failed" && slices.Contains(p.grantedCapabilities, "context") && len(p.manifest.Contributes.ContextKinds) > 0 {
-				targets = append(targets, p)
-			}
-		}
-	}
-	h.mu.Unlock()
-
-	inputBytes, _ := json.Marshal(map[string]any{"text": params.Text})
-	if params.PluginID != "" {
-		p := targets[0]
-		raw, perr := h.invokePluginWithCheck(ctx, p, protocol.PluginInvokeRequest{
-			Kind:  "context",
-			Name:  "suggest",
-			Input: inputBytes,
-		}, false, func() *protocol.Error {
-			if !slices.Contains(p.grantedCapabilities, "context") || len(p.manifest.Contributes.ContextKinds) == 0 {
-				return wireError(protocol.CodeCapabilityDenied)
-			}
-			return nil
-		})
-		h.mu.Lock()
-		auditPluginID := p.manifest.ID
-		defaultKind := ""
-		if len(p.manifest.Contributes.ContextKinds) > 0 {
-			defaultKind = p.manifest.Contributes.ContextKinds[0].Kind
-		}
-		h.mu.Unlock()
-		h.audit.record(auditRecord{
-			TS:       h.now().UTC().Format(time.RFC3339Nano),
-			PluginID: auditPluginID,
-			Kind:     "context",
-			Name:     "suggest",
-			OK:       perr == nil,
-			Error:    errorCodeOf(perr),
-		})
-		if perr != nil {
-			return nil, perr
-		}
-		return parseContextItemsSnapshot(raw, auditPluginID, defaultKind), nil
-	}
-
-	results := make([]contextSearchItem, 0)
-	for _, p := range targets {
-		raw, perr := h.invokePluginWithCheck(ctx, p, protocol.PluginInvokeRequest{
-			Kind:  "context",
-			Name:  "suggest",
-			Input: inputBytes,
-		}, false, func() *protocol.Error {
-			if !slices.Contains(p.grantedCapabilities, "context") || len(p.manifest.Contributes.ContextKinds) == 0 {
-				return wireError(protocol.CodeCapabilityDenied)
-			}
-			return nil
-		})
-		h.mu.Lock()
-		auditPluginID := p.manifest.ID
-		defaultKind := ""
-		if len(p.manifest.Contributes.ContextKinds) > 0 {
-			defaultKind = p.manifest.Contributes.ContextKinds[0].Kind
-		}
-		h.mu.Unlock()
-		h.audit.record(auditRecord{
-			TS:       h.now().UTC().Format(time.RFC3339Nano),
-			PluginID: auditPluginID,
-			Kind:     "context",
-			Name:     "suggest",
-			OK:       perr == nil,
-			Error:    errorCodeOf(perr),
-		})
-		if perr != nil {
-			continue
-		}
-		results = append(results, parseContextItemsSnapshot(raw, auditPluginID, defaultKind)...)
-	}
-	return results, nil
-}
-
 func errorCodeOf(err *protocol.Error) string {
 	if err == nil {
 		return ""
@@ -2326,8 +2214,11 @@ func errorCodeOf(err *protocol.Error) string {
 	return string(err.Code)
 }
 
-func (h *host) invokePlugin(ctx context.Context, plugin *pluginEntry, req protocol.PluginInvokeRequest, approved bool) (json.RawMessage, *protocol.Error) {
-	return h.invokePluginWithCheck(ctx, plugin, req, approved, nil)
+func (h *host) ensureCodec() (*protocol.Codec, error) {
+	h.codecOnce.Do(func() {
+		h.codec, h.codecErr = protocol.NewCodec()
+	})
+	return h.codec, h.codecErr
 }
 
 func (h *host) invokePluginWithCheck(ctx context.Context, plugin *pluginEntry, req protocol.PluginInvokeRequest, approved bool, checkLocked func() *protocol.Error) (json.RawMessage, *protocol.Error) {
@@ -2365,7 +2256,22 @@ func (h *host) invokePluginWithCheck(ctx context.Context, plugin *pluginEntry, r
 	h.mu.Unlock()
 
 	if w == nil {
-		started, err := startWorker(ctx, h.executable, h.codec, plugin, h)
+		if len(plugin.load.Files) == 0 && plugin.load.Entry != "" {
+			workerFiles, collectErr := collectWorkerFiles(os.DirFS(plugin.dir))
+			if collectErr != nil {
+				fmt.Fprintln(os.Stderr, collectErr)
+				h.recordCrash(plugin, collectErr.Error())
+				return nil, wireError(protocol.CodePluginFailed)
+			}
+			plugin.load.Files = workerFiles
+		}
+		codec, codecErr := h.ensureCodec()
+		if codecErr != nil {
+			fmt.Fprintln(os.Stderr, codecErr)
+			h.recordCrash(plugin, codecErr.Error())
+			return nil, wireError(protocol.CodePluginFailed)
+		}
+		started, err := startWorker(ctx, h.executable, codec, plugin, h)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			h.recordCrash(plugin, err.Error())

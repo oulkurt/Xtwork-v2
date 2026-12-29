@@ -97,7 +97,7 @@ rl.on("line", (line) => {
     }) + "\\n");
     return;
   }
-  if (req.method === "context.search" || req.method === "context.suggest") {
+  if (req.method === "context.search") {
     process.stdout.write(JSON.stringify({
       id: req.id,
       result: [{ pluginId: "obsidian", kind: "obsidian-note", id: "a.md", label: "Note A", description: "a.md" }],
@@ -216,7 +216,6 @@ describe("XtworkPluginHost", () => {
       bodyBase64: Buffer.from("<h1>ok</h1>").toString("base64"),
     });
     await expect(host.searchContext({ query: "note" }, signal)).resolves.toHaveLength(1);
-    await expect(host.suggestContext({ text: "read note" }, signal)).resolves.toHaveLength(1);
     await expect(
       host.resolveContext({ pluginId: "obsidian", kind: "obsidian-note", id: "a.md" }, signal),
     ).resolves.toMatchObject({

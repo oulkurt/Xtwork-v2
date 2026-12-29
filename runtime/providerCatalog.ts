@@ -41,7 +41,6 @@ export {
 };
 
 export const PROVIDER_CATALOG_VERSION = "pi-1.10.0-v1" as const;
-export const PI_TARGET_VERSION = "1.10.0" as const;
 export const COMPANY_TEAM_CHANNEL_NAME = "小瞳 Work 团队模型";
 export const COMPANY_TEAM_BASE_URL = "https://llm-api.sci-it.com/v1";
 

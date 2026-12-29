@@ -83,10 +83,6 @@ function createMcpApiError(message: string, status: number, code?: string): McpA
   return error;
 }
 
-export function isMcpApiError(error: unknown): error is McpApiError {
-  return error instanceof Error && typeof Reflect.get(error, "status") === "number";
-}
-
 export function getMcpErrorMessage(error: unknown, fallback: string): string {
   return formatXtworkError(error, {
     lang: "zh",
@@ -138,17 +134,6 @@ function unwrapCatalogSnapshot(payload: unknown): XtworkMcpCatalogSnapshot {
     return record.snapshot;
   }
   throw createMcpApiError("MCP 服务器目录数据格式异常，请稍后重试。", 502, "INVALID_MCP_SNAPSHOT");
-}
-
-function unwrapServerSnapshot(payload: unknown): XtworkMcpServerSnapshot {
-  if (isServerSnapshot(payload)) {
-    return payload;
-  }
-  const record = asRecord(payload);
-  if (record && isServerSnapshot(record.server)) {
-    return record.server;
-  }
-  throw createMcpApiError("MCP 服务器数据格式异常，请稍后重试。", 502, "INVALID_MCP_SERVER");
 }
 
 function unwrapServerMutation(payload: unknown): McpServerMutationResponse {
@@ -227,14 +212,6 @@ function serverPath(id: string, suffix?: string): string {
 export async function fetchMcpCatalog(signal?: AbortSignal): Promise<XtworkMcpCatalogSnapshot> {
   const payload = await mcpRequest<unknown>("", signal ? { signal } : {});
   return unwrapCatalogSnapshot(payload);
-}
-
-export async function fetchMcpServer(
-  id: string,
-  signal?: AbortSignal,
-): Promise<XtworkMcpServerSnapshot> {
-  const payload = await mcpRequest<unknown>(serverPath(id), signal ? { signal } : {});
-  return unwrapServerSnapshot(payload);
 }
 
 export async function createMcpServer(
@@ -372,18 +349,6 @@ export async function readMcpResource(
     return payload as XtworkMcpResourceReadResult;
   }
   throw createMcpApiError("资源内容响应格式异常。", 502, "INVALID_MCP_RESOURCE");
-}
-
-export async function fetchMcpOAuthStatus(
-  id: string,
-  signal?: AbortSignal,
-): Promise<XtworkMcpOAuthState> {
-  const payload = await mcpRequest<unknown>(serverPath(id, "oauth/status"), signal ? { signal } : {});
-  const record = asRecord(payload);
-  if (record !== null && typeof record.status === "string") {
-    return payload as XtworkMcpOAuthState;
-  }
-  throw createMcpApiError("授权状态响应格式异常。", 502, "INVALID_MCP_OAUTH_STATUS");
 }
 
 export async function startMcpOAuth(

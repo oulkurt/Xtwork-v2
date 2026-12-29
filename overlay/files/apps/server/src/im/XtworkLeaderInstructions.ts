@@ -17,23 +17,6 @@ import type { LeaderRecord, LeaderStore } from "./XtworkLeaderStore.ts";
 
 export type LeaderInstructionUpdateStatus = "up_to_date" | "update_available" | "dismissed";
 
-export interface LeaderInstructionTemplateSpec {
-  readonly id: string;
-  readonly label: string;
-  readonly labelEn: string;
-  readonly latestVersion: number;
-  readonly previousTexts: readonly {
-    readonly version: number;
-    readonly text: string;
-  }[];
-  readonly currentText: string;
-  readonly currentTextEn: string;
-  readonly appendSnippet: string;
-  readonly appendSnippetEn: string;
-  readonly changelog: string;
-  readonly changelogEn: string;
-}
-
 export interface LeaderInstructionStateRecord {
   readonly leaderId: string;
   readonly templateId: string;
@@ -99,21 +82,6 @@ export function normalizeInstructionText(raw: string): string {
 export function hashInstructionText(raw: string): string {
   return createHash("sha256").update(normalizeInstructionText(raw), "utf8").digest("hex");
 }
-
-export const LEADER_INSTRUCTION_CATALOG: readonly LeaderInstructionTemplateSpec[] =
-  NAVIGATOR_ROLE_TEMPLATES.map((tpl) => ({
-    id: tpl.id,
-    label: tpl.label,
-    labelEn: tpl.labelEn,
-    latestVersion: CURRENT_NAVIGATOR_ROLE_VERSION,
-    previousTexts: [],
-    currentText: tpl.prompt,
-    currentTextEn: tpl.prompt,
-    appendSnippet: "",
-    appendSnippetEn: "",
-    changelog: "",
-    changelogEn: "",
-  }));
 
 export function evaluateLeaderInstructionUpdate(input: {
   readonly leader: Pick<LeaderRecord, "id" | "role">;

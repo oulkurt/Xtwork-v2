@@ -372,7 +372,6 @@ export interface Channel {
    * `OnboardingContext.reauthorize` and `OnboardingContext.adding`.
    */
   readonly reauthorize?: boolean;
-  inviteUrl?(bot: BotIdentity): string;
   /**
    * Its bots can be sent every message in their groups, not only those that `@` them
    * (given the `group_messages` permission).
@@ -382,7 +381,6 @@ export interface Channel {
   readonly trust?: Trust;
   /** False where nobody can message the bot directly. */
   readonly directMessages?: false;
-  claimUrl?(bot: BotIdentity, code: string): string;
   readonly builtin?: true;
 
   /** Start connecting a new bot. Yields progress until `succeeded` or `failed`. */
@@ -412,7 +410,6 @@ export interface ChannelConnection {
   setTyping(chat: ChatRef, typing: boolean): Promise<void>;
 
   download(attachment: InboundAttachment, toPath: string): Promise<void>;
-  messageUser?(userId: string, text: string): Promise<{ chat: string; platformId?: string } | undefined>;
   openDirect?(userId: string): Promise<string>;
   listMembers(chat: ChatRef): Promise<readonly Sender[]>;
   /** Permissions the owner can grant this bot on the platform, read live. Best effort; never throws. */
@@ -421,6 +418,21 @@ export interface ChannelConnection {
   profile?(userId: string): Promise<string | undefined>;
 
   close(): Promise<void>;
+}
+
+export function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted || ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /**

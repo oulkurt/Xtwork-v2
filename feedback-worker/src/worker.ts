@@ -1263,12 +1263,7 @@ const worker: ExportedHandler<Env> = {
         return jsonResponse({ error: error.message }, 503, corsHeaders);
       }
       if (error instanceof GithubApiError) {
-        const status =
-          error.status === 404 || error.status === 503
-            ? error.status
-            : error.status >= 400 && error.status < 500
-              ? 502
-              : 502;
+        const status = error.status === 404 || error.status === 503 ? error.status : 502;
         return jsonResponse({ error: error.message }, status, corsHeaders);
       }
       return jsonResponse({ error: "Internal server error" }, 500, corsHeaders);

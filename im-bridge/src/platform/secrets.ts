@@ -559,9 +559,14 @@ export function keychainSecrets(
     }
     if (manifest.kind === "chunks") {
       const { active } = manifest;
+      const parts = await Promise.all(
+        Array.from({ length: active.count }, (_, idx) =>
+          readRaw(chunkAccountName(ref, active, idx + 1)),
+        ),
+      );
       let joined = "";
-      for (let i = 1; i <= active.count; i++) {
-        const part = await readRaw(chunkAccountName(ref, active, i));
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i]!;
         if (part.status === "unavailable" || part.status === "denied") {
           return part;
         }
@@ -570,7 +575,7 @@ export function keychainSecrets(
             status: "unavailable",
             error: new SecretStoreUnavailableError(
               "SECRET_DECRYPT_FAILED",
-              `macOS Keychain chunk ${i}/${active.count} is missing for credential entry`,
+              `macOS Keychain chunk ${i + 1}/${active.count} is missing for credential entry`,
             ),
           };
         }

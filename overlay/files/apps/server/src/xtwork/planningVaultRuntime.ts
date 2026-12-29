@@ -61,11 +61,6 @@ export interface PlanningVaultRuntime {
     readonly kind: string;
     readonly id: string;
   }) => PluginContextResolved | null;
-  readonly suggestContext: (options: {
-    readonly pluginId?: string | undefined;
-    readonly text: string;
-    readonly limit?: number | undefined;
-  }) => PluginContextItem[];
   readonly start: () => void;
   readonly close: () => void;
 }
@@ -305,46 +300,6 @@ export function createPlanningVaultRuntime(options: {
         }
       }
       return null;
-    },
-    suggestContext: ({ pluginId, text, limit = 8 }) => {
-      const tokens = text
-        .trim()
-        .split(/\s+/)
-        .filter((token) => token.length >= 2)
-        .slice(0, 3);
-      const query = tokens[0] ?? text.trim();
-      const results: PluginContextItem[] = [];
-      const seen = new Set<string>();
-      const pushUnique = (item: PluginContextItem): void => {
-        const key = `${item.pluginId}:${item.kind}:${item.id}`;
-        if (seen.has(key)) return;
-        seen.add(key);
-        results.push(item);
-      };
-
-      if (!pluginId || pluginId === "obsidian") {
-        const latestFocus = vaultService.getLatestUserContext();
-        if (obsidianEnabled && latestFocus && latestFocus.focus.kind === "file") {
-          const rel = latestFocus.focus.relativePath;
-          if (rel.toLowerCase().endsWith(".md")) {
-            pushUnique({
-              pluginId: "obsidian",
-              kind: "obsidian-note",
-              id: rel,
-              label: rel.split("/").pop()?.replace(/\.md$/i, "") ?? rel,
-              description: `当前打开的笔记 (${latestFocus.displayName})`,
-              meta: { relativePath: rel, activeFocus: true },
-            });
-          }
-        }
-        if (query) {
-          for (const item of searchObsidianContext(query, limit)) pushUnique(item);
-        }
-      }
-      if (!pluginId || pluginId === "calendar") {
-        for (const item of searchCalendarContext(query, limit)) pushUnique(item);
-      }
-      return results.slice(0, limit);
     },
     start: () => {
       if (started) return;

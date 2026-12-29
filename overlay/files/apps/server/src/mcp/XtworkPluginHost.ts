@@ -383,20 +383,6 @@ export class XtworkPluginHost {
     return result as unknown as PluginContextResolved;
   }
 
-  async suggestContext(
-    params: {
-      readonly pluginId?: string;
-      readonly text: string;
-    },
-    signal: AbortSignal,
-  ): Promise<ReadonlyArray<PluginContextItem>> {
-    const result = await this.request("context.suggest", params, signal);
-    if (!Array.isArray(result)) {
-      throw new Error("The plugin host returned invalid context suggestions.");
-    }
-    return result as ReadonlyArray<PluginContextItem>;
-  }
-
   async close() {
     this.closed = true;
     if (this.connection !== undefined) {

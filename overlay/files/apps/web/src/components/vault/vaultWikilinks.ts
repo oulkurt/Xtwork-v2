@@ -36,21 +36,3 @@ export function resolveVaultWikiLink(
   const matches = notes.filter((file) => stem(file).endsWith(`/${note}`));
   return matches.length === 1 ? matches[0]! : null;
 }
-
-export interface ParsedWikiLink {
-  readonly raw: string;
-  readonly target: string;
-  readonly label: string;
-}
-
-export function extractWikiLinks(markdown: string): ParsedWikiLink[] {
-  const pattern = new RegExp("\\[\\[([^\\[\\]\\n|]+)(?:\\|([^\\[\\]\\n]+))?\\]\\]", "g");
-  const results: ParsedWikiLink[] = [];
-  for (const match of markdown.matchAll(pattern)) {
-    const target = (match[1] ?? "").trim();
-    if (!target) continue;
-    const label = (match[2] ?? "").trim() || target;
-    results.push({ raw: match[0], target, label });
-  }
-  return results;
-}

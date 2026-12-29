@@ -20,6 +20,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import { forkParked, ServerActivation } from "../serverActivation.ts";
 import {
   buildTeamInviteLink,
   DEFAULT_TEAM_RELAY_URL,
@@ -1435,7 +1436,14 @@ export const layer = Layer.effect(
       (instance) => Effect.promise(() => instance.close()),
     );
 
-    yield* Effect.promise(() => service.startFromPersistedState());
+    const activation = yield* ServerActivation;
+    if (activation !== undefined) {
+      yield* forkParked(
+        Effect.promise(() => service.startFromPersistedState()).pipe(Effect.ignore),
+      );
+    } else {
+      yield* Effect.promise(() => service.startFromPersistedState());
+    }
     setActiveTeamService(service);
     return service;
   }),

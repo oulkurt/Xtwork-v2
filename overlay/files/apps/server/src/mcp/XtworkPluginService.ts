@@ -11,6 +11,7 @@ import * as Stream from "effect/Stream";
 import { Headers, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { EnvironmentAuth, parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import { ServerConfig } from "../config.ts";
+import { forkParked, ServerActivation } from "../serverActivation.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { XtworkModelChannels } from "../xtwork/modelChannelsRoutes.ts";
 import { createPluginBroker } from "../xtwork/pluginBroker.ts";
@@ -214,7 +215,7 @@ export const layer = Layer.effect(
       ),
       (dispose) => Effect.sync(dispose),
     );
-    yield* Effect.tryPromise({
+    const initializePlugins = Effect.tryPromise({
       try: (signal) => host.listPlugins(signal),
       catch: pluginHostError,
     }).pipe(
@@ -235,7 +236,14 @@ export const layer = Layer.effect(
           planningVault.start();
         }),
       ),
+      Effect.asVoid,
     );
+    const activation = yield* ServerActivation;
+    if (activation !== undefined) {
+      yield* forkParked(initializePlugins);
+    } else {
+      yield* initializePlugins;
+    }
     return service;
   }),
 );
@@ -861,82 +869,6 @@ const contextResolveHandler = Effect.fn("XtworkPlugins.contextResolve")(function
   );
 });
 
-const contextSuggestHandler = Effect.fn("XtworkPlugins.contextSuggest")(function* (
-  plugins: XtworkPluginsValue,
-) {
-  const authResult = yield* authorizeRequest(true);
-  if (!authResult.ok) return authResult.response;
-  if (plugins.host === undefined && plugins.planningVault === undefined) {
-    return errorResponse("The plugin host is unavailable.", 503);
-  }
-  const body = yield* readJsonObject(authResult.request, 32);
-  if (Option.isNone(body) || typeof body.value.text !== "string") {
-    return errorResponse("Expected a JSON body with string text.", 400);
-  }
-  const text = body.value.text;
-  const pluginId =
-    typeof body.value.pluginId === "string" && body.value.pluginId.length > 0
-      ? body.value.pluginId
-      : undefined;
-  let limit: number | undefined;
-  if (body.value.limit !== undefined) {
-    if (
-      typeof body.value.limit !== "number" ||
-      !Number.isInteger(body.value.limit) ||
-      body.value.limit < 1 ||
-      body.value.limit > 50
-    ) {
-      return errorResponse("Invalid context suggest limit.", 400);
-    }
-    limit = body.value.limit;
-  }
-  const firstPartyItems =
-    plugins.planningVault !== undefined
-      ? plugins.planningVault.suggestContext({ pluginId, text, limit })
-      : [];
-  if (
-    plugins.planningVault !== undefined &&
-    (pluginId === "calendar" || pluginId === "obsidian")
-  ) {
-    return response(
-      { items: limit !== undefined ? firstPartyItems.slice(0, limit) : firstPartyItems },
-      200,
-    );
-  }
-  if (plugins.host === undefined) {
-    return response(
-      { items: limit !== undefined ? firstPartyItems.slice(0, limit) : firstPartyItems },
-      200,
-    );
-  }
-  const host = plugins.host;
-  return yield* Effect.tryPromise({
-    try: (signal) =>
-      host.suggestContext(
-        {
-          ...(pluginId !== undefined ? { pluginId } : {}),
-          text,
-        },
-        signal,
-      ),
-    catch: pluginHostError,
-  }).pipe(
-    Effect.match({
-      onFailure: pluginFailureResponse,
-      onSuccess: (items) => {
-        if (plugins.planningVault === undefined) {
-          return response({ items: limit !== undefined ? items.slice(0, limit) : items }, 200);
-        }
-        const hostOnly = items.filter(
-          (item) => item.pluginId !== "calendar" && item.pluginId !== "obsidian",
-        );
-        const merged = [...firstPartyItems, ...hostOnly];
-        return response({ items: limit !== undefined ? merged.slice(0, limit) : merged }, 200);
-      },
-    }),
-  );
-});
-
 const listApprovalsHandler = Effect.fn("XtworkPlugins.listApprovals")(function* (
   plugins: XtworkPluginsValue,
 ) {
@@ -1040,7 +972,6 @@ export const route = Layer.unwrap(
       HttpRouter.add("POST", "/api/xtwork/plugins/install", installPluginHandler(plugins)),
       HttpRouter.add("GET", "/api/xtwork/plugins/context/search", contextSearchHandler(plugins)),
       HttpRouter.add("POST", "/api/xtwork/plugins/context/resolve", contextResolveHandler(plugins)),
-      HttpRouter.add("POST", "/api/xtwork/plugins/context/suggest", contextSuggestHandler(plugins)),
       HttpRouter.add("GET", "/api/xtwork/plugins/approvals", listApprovalsHandler(plugins)),
       HttpRouter.add(
         "POST",

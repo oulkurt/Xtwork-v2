@@ -599,11 +599,6 @@ export function isLeaderPinnedThreadId(threadId: string | null | undefined): boo
   return directorySnapshot.pinnedThreadIds.has(threadId) || threadId.startsWith(LEADER_THREAD_ID_PREFIX);
 }
 
-export function getLeaderByPinnedThreadId(threadId: string | null | undefined): LeaderProfile | null {
-  if (!threadId) return null;
-  return directorySnapshot.leaderByPinnedThreadId.get(threadId) ?? null;
-}
-
 export function ensureLeaderDirectoryLoaded(): void {
   if (typeof window === "undefined" || !window.desktopBridge) return;
   if (!directorySnapshot.loaded && !leadersLoadPromise) {

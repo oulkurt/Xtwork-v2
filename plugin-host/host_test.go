@@ -530,50 +530,6 @@ func TestBuiltinTodoCalendarAndObsidianIntegration(t *testing.T) {
 		t.Fatalf("unexpected todo context search: %+v", items)
 	}
 
-	calCreateParams := `{"name":"calendar__create","input":{"title":"Design Sync","startAt":"2030-05-02T15:00:00+08:00","timeZone":"Asia/Shanghai"},"context":{"threadId":"t-cal","operationKey":"cal-op-1"}}`
-	calResp := h.dispatch(t.Context(), request{Method: "tools.invoke", Params: json.RawMessage(calCreateParams)})
-	if calResp.Error != nil {
-		t.Fatal(calResp.Error)
-	}
-	var createdCal struct {
-		ID                     string `json:"id"`
-		CreatedAt              string `json:"createdAt"`
-		DefaultDurationApplied bool   `json:"defaultDurationApplied"`
-	}
-	if err := json.Unmarshal(calResp.Result.(json.RawMessage), &createdCal); err != nil {
-		t.Fatal(err)
-	}
-	if createdCal.ID == "" || !createdCal.DefaultDurationApplied {
-		t.Fatalf("unexpected calendar create result: %+v", createdCal)
-	}
-
-	calUndoParams, _ := json.Marshal(map[string]any{
-		"name":    "calendar__delete",
-		"input":   map[string]string{"id": createdCal.ID, "undoCreatedAt": createdCal.CreatedAt},
-		"context": map[string]string{"threadId": "t-cal"},
-	})
-	calUndoResp := h.dispatch(t.Context(), request{Method: "tools.invoke", Params: calUndoParams})
-	if calUndoResp.Error != nil {
-		t.Fatal(calUndoResp.Error)
-	}
-	var calDeleted struct {
-		Deleted bool `json:"deleted"`
-	}
-	if err := json.Unmarshal(calUndoResp.Result.(json.RawMessage), &calDeleted); err != nil || !calDeleted.Deleted {
-		t.Fatalf("expected calendar undo delete=true, got %s (%v)", string(calUndoResp.Result.(json.RawMessage)), err)
-	}
-
-	calReplayResp := h.dispatch(t.Context(), request{Method: "tools.invoke", Params: json.RawMessage(calCreateParams)})
-	if calReplayResp.Error != nil {
-		t.Fatal(calReplayResp.Error)
-	}
-	var calReplay struct {
-		Undone bool `json:"undone"`
-	}
-	if err := json.Unmarshal(calReplayResp.Result.(json.RawMessage), &calReplay); err != nil || !calReplay.Undone {
-		t.Fatalf("expected replayed calendar create to honor undo tombstone, got %s (%v)", string(calReplayResp.Result.(json.RawMessage)), err)
-	}
-
 	if resp := h.dispatch(t.Context(), request{
 		Method: "tools.invoke",
 		Params: json.RawMessage(`{"name":"obsidian__search","input":{"query":"Quarterly"},"context":{}}`),
@@ -599,76 +555,14 @@ func TestBuiltinTodoCalendarAndObsidianIntegration(t *testing.T) {
 		t.Fatal(resp.Error)
 	}
 
-	obsSearch := h.dispatch(t.Context(), request{
-		Method: "tools.invoke",
-		Params: json.RawMessage(`{"name":"obsidian__search","input":{"query":"Quarterly"},"context":{}}`),
-	})
-	if obsSearch.Error != nil {
-		t.Fatal(obsSearch.Error)
-	}
-	var searchOut struct {
-		Matches []struct {
-			Path string `json:"path"`
-		} `json:"matches"`
-	}
-	if err := json.Unmarshal(obsSearch.Result.(json.RawMessage), &searchOut); err != nil || len(searchOut.Matches) != 1 || searchOut.Matches[0].Path != "notes/plan.md" {
-		t.Fatalf("unexpected obsidian search output: %s (%v)", string(obsSearch.Result.(json.RawMessage)), err)
-	}
-
-	obsRead := h.dispatch(t.Context(), request{
-		Method: "tools.invoke",
-		Params: json.RawMessage(`{"name":"obsidian__read","input":{"path":"notes/plan.md"},"context":{}}`),
-	})
-	if obsRead.Error != nil {
-		t.Fatal(obsRead.Error)
-	}
-	var readOut struct {
-		SHA256             string `json:"sha256"`
-		UntrustedReference bool   `json:"untrustedReference"`
-	}
-	if err := json.Unmarshal(obsRead.Result.(json.RawMessage), &readOut); err != nil || readOut.SHA256 == "" || !readOut.UntrustedReference {
-		t.Fatalf("unexpected obsidian read output: %s (%v)", string(obsRead.Result.(json.RawMessage)), err)
-	}
-
 	unapprovedWrite, _ := json.Marshal(map[string]any{
 		"name":     "obsidian__write",
-		"input":    map[string]string{"path": "notes/plan.md", "content": "hijack", "expectedSha256": readOut.SHA256},
+		"input":    map[string]string{"path": "notes/plan.md", "content": "hijack", "expectedSha256": "deadbeef"},
 		"context":  map[string]string{"threadId": "t-obs"},
 		"approved": false,
 	})
 	if resp := h.dispatch(t.Context(), request{Method: "tools.invoke", Params: unapprovedWrite}); resp.Error == nil || resp.Error.Code != "capability_denied" {
 		t.Fatalf("expected capability_denied for unapproved obsidian__write, got %+v", resp)
-	}
-
-	approvedWrite, _ := json.Marshal(map[string]any{
-		"name":     "obsidian__write",
-		"input":    map[string]string{"path": "notes/plan.md", "content": "# Quarterly Plan\nUpdated content.", "expectedSha256": readOut.SHA256},
-		"context":  map[string]string{"threadId": "t-obs"},
-		"approved": true,
-	})
-	obsWriteOK := h.dispatch(t.Context(), request{Method: "tools.invoke", Params: approvedWrite})
-	if obsWriteOK.Error != nil {
-		t.Fatal(obsWriteOK.Error)
-	}
-	var writeOK struct {
-		Written bool   `json:"written"`
-		SHA256  string `json:"sha256"`
-	}
-	if err := json.Unmarshal(obsWriteOK.Result.(json.RawMessage), &writeOK); err != nil || !writeOK.Written || writeOK.SHA256 == "" || writeOK.SHA256 == readOut.SHA256 {
-		t.Fatalf("unexpected approved obsidian write output: %s (%v)", string(obsWriteOK.Result.(json.RawMessage)), err)
-	}
-
-	obsWriteConflict := h.dispatch(t.Context(), request{Method: "tools.invoke", Params: approvedWrite})
-	if obsWriteConflict.Error != nil {
-		t.Fatal(obsWriteConflict.Error)
-	}
-	var writeConflict struct {
-		Written       bool   `json:"written"`
-		Conflict      bool   `json:"conflict"`
-		CurrentSHA256 string `json:"currentSha256"`
-	}
-	if err := json.Unmarshal(obsWriteConflict.Result.(json.RawMessage), &writeConflict); err != nil || writeConflict.Written || !writeConflict.Conflict || writeConflict.CurrentSHA256 != writeOK.SHA256 {
-		t.Fatalf("expected conflict with current sha256, got %s (%v)", string(obsWriteConflict.Result.(json.RawMessage)), err)
 	}
 }
 

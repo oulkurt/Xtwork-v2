@@ -123,16 +123,6 @@ func TestResolveInstalledWebView2VersionMatchesLiveFiles(t *testing.T) {
 	}
 }
 
-func TestSelectBestWebView2Version(t *testing.T) {
-	got := selectBestWebView2Version([]string{"", "0.0.0.0", "103.0.1264.37", "103.0.1264.99", "99.0.1.0"})
-	if got != "103.0.1264.99" {
-		t.Fatalf("selectBestWebView2Version = %q, want %q", got, "103.0.1264.99")
-	}
-	if got := selectBestWebView2Version([]string{"", "0.0.0.0", "bad"}); got != "" {
-		t.Fatalf("selectBestWebView2Version invalid = %q, want empty", got)
-	}
-}
-
 func TestEvaluateWebView2Runtime(t *testing.T) {
 	if res := evaluateWebView2Runtime("darwin", false, ""); res.status != webView2HealthOK {
 		t.Fatalf("darwin status = %q, want ok", res.status)

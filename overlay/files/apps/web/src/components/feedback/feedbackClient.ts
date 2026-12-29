@@ -37,13 +37,6 @@ function createFeedbackApiError(
   return error;
 }
 
-export function isFeedbackApiError(error: unknown): error is FeedbackApiError {
-  return (
-    error instanceof Error &&
-    typeof Reflect.get(error, "status") === "number"
-  );
-}
-
 export function getFeedbackErrorMessage(
   error: unknown,
   fallback: string,

@@ -249,10 +249,6 @@ func appendFallbackPathForOS(currentPath, fallbackDir, goos string) string {
 	return strings.Join(kept, sep)
 }
 
-func appendFallbackPath(currentPath, fallbackDir string) string {
-	return appendFallbackPathForOS(currentPath, fallbackDir, runtime.GOOS)
-}
-
 func isManagedBackendEnvKey(key, goos string) bool {
 	match := func(target string) bool {
 		if goos == "windows" {
@@ -273,12 +269,66 @@ func isManagedBackendEnvKey(key, goos string) bool {
 		match("XTWORK_DOCUMENTS_DIR")
 }
 
+type cachedShellEnv struct {
+	Path     string `json:"path"`
+	JavaHome string `json:"javaHome"`
+	MiseDiff string `json:"miseDiff"`
+}
+
+func readCachedShellEnv(dataDir string) cachedShellEnv {
+	if strings.TrimSpace(dataDir) == "" {
+		return cachedShellEnv{}
+	}
+	raw, err := os.ReadFile(filepath.Join(dataDir, "shell-env-cache.json"))
+	if err != nil {
+		return cachedShellEnv{}
+	}
+	var cached cachedShellEnv
+	if json.Unmarshal(raw, &cached) != nil {
+		return cachedShellEnv{}
+	}
+	return cached
+}
+
+func mergeCachedPathForOS(cachedPath, currentPath, goos string) string {
+	if strings.TrimSpace(cachedPath) == "" {
+		return currentPath
+	}
+	sep := pathListSeparatorForOS(goos)
+	seen := make(map[string]struct{})
+	merged := make([]string, 0, 16)
+	appendList := func(list string) {
+		for _, entry := range strings.Split(list, sep) {
+			cleaned := cleanPathEntryForOS(entry, goos)
+			if cleaned == "" {
+				continue
+			}
+			key := normalizePathKeyForOS(cleaned, goos)
+			if key == "" {
+				continue
+			}
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			merged = append(merged, cleaned)
+		}
+	}
+	appendList(cachedPath)
+	appendList(currentPath)
+	return strings.Join(merged, sep)
+}
+
 func buildBackendEnvironment(cfg config, environ []string, goos string) []string {
 	nodeBinDir := cfg.bundledNodeBinDir()
-	env := make([]string, 0, len(environ)+12)
+	cachedEnv := readCachedShellEnv(cfg.dataDir)
+	env := make([]string, 0, len(environ)+16)
 	var currentPath string
 	pathKey := "PATH"
 	hasPath := false
+	hasCompileCache := false
+	hasJavaHome := false
+	hasMiseDiff := false
 	pathSep := pathListSeparatorForOS(goos)
 	for _, pair := range environ {
 		key, value, _ := strings.Cut(pair, "=")
@@ -302,8 +352,19 @@ func buildBackendEnvironment(cfg config, environ []string, goos string) []string
 			}
 		case isManagedBackendEnvKey(key, goos):
 		default:
+			if key == "NODE_COMPILE_CACHE" || (goos == "windows" && strings.EqualFold(key, "NODE_COMPILE_CACHE")) {
+				hasCompileCache = strings.TrimSpace(value) != ""
+			} else if key == "JAVA_HOME" || (goos == "windows" && strings.EqualFold(key, "JAVA_HOME")) {
+				hasJavaHome = strings.TrimSpace(value) != ""
+			} else if key == "__MISE_DIFF" {
+				hasMiseDiff = strings.TrimSpace(value) != ""
+			}
 			env = append(env, pair)
 		}
+	}
+	if cachedEnv.Path != "" {
+		currentPath = mergeCachedPathForOS(cachedEnv.Path, currentPath, goos)
+		hasPath = true
 	}
 	if nodeBinDir != "" {
 		if goos == "windows" {
@@ -315,6 +376,15 @@ func buildBackendEnvironment(cfg config, environ []string, goos string) []string
 		)
 	} else if hasPath {
 		env = append(env, pathKey+"="+currentPath)
+	}
+	if !hasJavaHome && strings.TrimSpace(cachedEnv.JavaHome) != "" {
+		env = append(env, "JAVA_HOME="+strings.TrimSpace(cachedEnv.JavaHome))
+	}
+	if !hasMiseDiff && cachedEnv.Path != "" && strings.TrimSpace(cachedEnv.MiseDiff) != "" {
+		env = append(env, "__MISE_DIFF="+cachedEnv.MiseDiff)
+	}
+	if !hasCompileCache && strings.TrimSpace(cfg.dataDir) != "" {
+		env = append(env, "NODE_COMPILE_CACHE="+filepath.Join(cfg.dataDir, "node-compile-cache"))
 	}
 	env = append(env,
 		"T3CODE_TELEMETRY_ENABLED=false",

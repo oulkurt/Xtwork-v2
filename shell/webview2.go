@@ -170,22 +170,6 @@ func compareWebView2Versions(a, b []int) int {
 	return 0
 }
 
-func selectBestWebView2Version(candidates []string) string {
-	best := ""
-	var bestParts []int
-	for _, candidate := range candidates {
-		parts, ok := parseWebView2Version(candidate)
-		if !ok {
-			continue
-		}
-		if best == "" || compareWebView2Versions(parts, bestParts) > 0 {
-			best = strings.TrimSpace(candidate)
-			bestParts = parts
-		}
-	}
-	return best
-}
-
 func evaluateWebView2Runtime(goos string, available bool, installedVersion string) webView2Assessment {
 	if goos != "windows" {
 		return webView2Assessment{status: webView2HealthOK}
@@ -217,9 +201,7 @@ func (d *Desktop) checkWebView2Runtime() bool {
 		d.webViewReady.Store(true)
 		return true
 	}
-	assessment := evaluateWebView2Runtime(runtime.GOOS, mygo.WebViewAvailable(), detectWindowsWebView2Version())
-	switch assessment.status {
-	case webView2HealthMissing:
+	if !mygo.WebViewAvailable() {
 		d.webViewReady.Store(false)
 		log.Printf("Microsoft Edge WebView2 Runtime is missing; download at %s", webView2DownloadURL)
 		res, err := mygo.Dialog.Message(mygo.MessageOptions{
@@ -250,14 +232,18 @@ func (d *Desktop) checkWebView2Runtime() bool {
 		}
 		mygo.App.Quit()
 		return false
-	case webView2HealthOutdated:
-		log.Printf(
-			"Microsoft Edge WebView2 Runtime %s is older than recommended Chromium %d; built-in compatibility polyfills active (update: %s)",
-			assessment.version,
-			webView2RecommendedMajor,
-			webView2DownloadURL,
-		)
 	}
 	d.webViewReady.Store(true)
+	go func() {
+		assessment := evaluateWebView2Runtime(runtime.GOOS, true, detectWindowsWebView2Version())
+		if assessment.status == webView2HealthOutdated {
+			log.Printf(
+				"Microsoft Edge WebView2 Runtime %s is older than recommended Chromium %d; built-in compatibility polyfills active (update: %s)",
+				assessment.version,
+				webView2RecommendedMajor,
+				webView2DownloadURL,
+			)
+		}
+	}()
 	return true
 }

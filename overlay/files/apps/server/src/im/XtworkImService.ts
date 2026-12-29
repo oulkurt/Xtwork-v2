@@ -1216,10 +1216,10 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
   }
 
   if (mentions) {
-    yield* mentions.reconcileStaleMentions().pipe(Effect.ignore);
+    yield* forkParked(mentions.reconcileStaleMentions().pipe(Effect.ignore));
   }
   if (taskQueue) {
-    yield* taskQueue.reconcileStaleTasks().pipe(Effect.ignore);
+    yield* forkParked(taskQueue.reconcileStaleTasks().pipe(Effect.ignore));
   }
   const scheduledTaskGuard = yield* makeScheduledTaskGuard().pipe(
     Effect.orElseSucceed(() => undefined),

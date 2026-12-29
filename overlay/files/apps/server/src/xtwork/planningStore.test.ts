@@ -54,17 +54,10 @@ describe("planningStore", () => {
       expect(store.listPlanningGroups("calendar")).toHaveLength(1);
 
       expect(() =>
-        store.createTodo({ title: "错误 Todo", groupId: calendarGroup.id }),
-      ).toThrow(/Todo 分组不存在/);
-      expect(() =>
         store.createCalendarEvent({ title: "错误日程", startAt: now, groupId: todoGroup.id }),
       ).toThrow(/日程分组不存在/);
 
       const tagged = store.createPlanningTag({ name: "重要", color: "#ef4444" });
-      expect(() =>
-        store.createTodo({ title: "不应部分创建", tagIds: [tagged.id, "missing-tag"] }),
-      ).toThrow(/标签不存在/);
-      expect(store.listTodos().some((todo) => todo.title === "不应部分创建")).toBe(false);
 
       expect(() =>
         store.createCalendarEvent({
@@ -76,71 +69,6 @@ describe("planningStore", () => {
       expect(store.listCalendarEvents().some((event) => event.title === "不应部分创建的日程")).toBe(
         false,
       );
-
-      const todo = store.createTodo({
-        title: "稳定 Todo",
-        groupId: todoGroup.id,
-        tagIds: [tagged.id],
-      });
-      expect(() =>
-        store.updateTodo({
-          id: todo.id,
-          title: "不应写入",
-          tagIds: ["missing-tag"],
-          expectedUpdatedAt: todo.updatedAt,
-        }),
-      ).toThrow(/标签不存在/);
-      const unchangedTodo = store.getTodo(todo.id);
-      expect(unchangedTodo?.title).toBe("稳定 Todo");
-      expect(unchangedTodo?.tags.map((tag) => tag.id)).toEqual([tagged.id]);
-
-      const dueAt = now + 2 * 60 * 60 * 1_000;
-      const snoozedTodo = store.createTodo({ title: "推迟提醒", dueAt });
-      const defaultReminder = store
-        .getTodo(snoozedTodo.id)
-        ?.reminders.find((item) => item.origin === "todo_due_at");
-      expect(defaultReminder).toBeDefined();
-      const snoozed = store.snoozePlanningReminder(defaultReminder!.id, 10);
-      expect(snoozed?.origin).toBe("manual");
-      store.updateTodo({
-        id: snoozedTodo.id,
-        dueAt: null,
-        expectedUpdatedAt: snoozedTodo.updatedAt,
-      });
-      expect(
-        store.getTodo(snoozedTodo.id)?.reminders.some((item) => item.id === defaultReminder!.id),
-      ).toBe(true);
-
-      const movedTodo = store.createTodo({ title: "手动改期提醒", dueAt: dueAt + 60_000 });
-      const movedDefault = store
-        .getTodo(movedTodo.id)
-        ?.reminders.find((item) => item.origin === "todo_due_at");
-      expect(movedDefault).toBeDefined();
-      const manuallyMoved = store.updatePlanningReminder(movedDefault!.id, dueAt + 90 * 60_000);
-      expect(manuallyMoved?.origin).toBe("manual");
-      store.updateTodo({
-        id: movedTodo.id,
-        dueAt: dueAt + 3 * 60 * 60 * 1_000,
-        expectedUpdatedAt: movedTodo.updatedAt,
-      });
-      expect(
-        store.getTodo(movedTodo.id)?.reminders.find((item) => item.id === movedDefault!.id)
-          ?.triggerAt,
-      ).toBe(dueAt + 90 * 60_000);
-
-      const firstTodoUpdate = store.updateTodo({
-        id: todo.id,
-        title: "Todo 新版本",
-        expectedUpdatedAt: todo.updatedAt,
-      });
-      expect(firstTodoUpdate?.title).toBe("Todo 新版本");
-      expect(() =>
-        store.updateTodo({
-          id: todo.id,
-          title: "Todo 旧版本",
-          expectedUpdatedAt: todo.updatedAt,
-        }),
-      ).toThrow(PLANNING_CONFLICT_ERROR);
 
       const calendarEvent = store.createCalendarEvent({
         title: "稳定日程",
@@ -164,18 +92,9 @@ describe("planningStore", () => {
       ).toThrow(PLANNING_CONFLICT_ERROR);
 
       expect(store.deletePlanningGroup("todo", todoGroup.id)).toBe(true);
-      expect(store.getTodo(todo.id)?.groupId).toBeUndefined();
       expect(store.getCalendarEvent(calendarEvent.id)?.groupId).toBe(calendarGroup.id);
       expect(store.deletePlanningGroup("calendar", calendarGroup.id)).toBe(true);
       expect(store.getCalendarEvent(calendarEvent.id)?.groupId).toBeUndefined();
-
-      const linkedEvent = store.createCalendarEvent({
-        title: "关联 Todo 的日程",
-        startAt: now,
-        todoId: todo.id,
-      });
-      expect(store.deleteTodo(todo.id)).toBe(true);
-      expect(store.getCalendarEvent(linkedEvent.id)?.todoId).toBeUndefined();
 
       const externalTodoLinked = store.createCalendarEvent({
         title: "关联插件 Todo 的日程",

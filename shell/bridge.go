@@ -27,6 +27,7 @@ type Desktop struct {
 
 	windowMu          sync.Mutex
 	webViewReady      atomic.Bool
+	bootProtocolReady atomic.Bool
 	trayMu            sync.Mutex
 	tray              *systemTrayHandle
 	trayLifecycle     trayLifecycle

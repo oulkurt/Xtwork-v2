@@ -893,10 +893,6 @@ export class OAuthTokenManager {
     return this.secretRefStates.get(record.config.secretRef)?.cache as T | undefined;
   }
 
-  getAccountGeneration(channelId: string): number {
-    return this.fence.generation(channelId);
-  }
-
   private resolveBinding(
     channelId: string,
     opts: GetValidCredentialsOptions,

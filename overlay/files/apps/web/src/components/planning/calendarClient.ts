@@ -146,25 +146,6 @@ export interface PlanningNativeSyncConflict {
   readonly detectedAt: number;
 }
 
-export interface ElectronDataSourceInfo {
-  readonly sourceDir: string;
-  readonly label: string;
-  readonly planningDbPath?: string;
-  readonly planningDbError?: string;
-  readonly planningDbErrorCode?: string;
-  readonly calendarEventCount: number;
-  readonly calendarGroupCount: number;
-  readonly tagCount: number;
-  readonly calendarReminderCount: number;
-  readonly vaultConfigPath?: string;
-  readonly vaultRootPath?: string;
-  readonly vaultDisplayName?: string;
-  readonly vaultInboxPath?: string;
-  readonly vaultAllowAgentWrites?: boolean;
-  readonly vaultRootOutsideSourceDir?: boolean;
-  readonly vaultRequiresManualSelection?: boolean;
-}
-
 export interface ElectronCalendarImportResult {
   readonly sourceDir: string;
   readonly groupsImported: number;
@@ -561,16 +542,6 @@ export async function triggerPlanningNativeSync(): Promise<void> {
     method: "POST",
     body: {},
   });
-}
-
-export async function listElectronImportSources(
-  customDir?: string,
-): Promise<ElectronDataSourceInfo[]> {
-  const qs = customDir ? `?sourceDir=${encodeURIComponent(customDir)}` : "";
-  const data = await requestCalendarJson<{ readonly sources: ElectronDataSourceInfo[] }>(
-    `/api/xtwork/calendar/import-electron/sources${qs}`,
-  );
-  return data.sources ?? [];
 }
 
 export async function importElectronCalendarData(

@@ -24,6 +24,7 @@ import {
   isFirstPartyPlanningVaultTool,
 } from "../xtwork/planningVaultMcp.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import { forkParked, ServerActivation } from "../serverActivation.ts";
 import { isPluginToolName, isRecord, type PluginTool } from "./XtworkPluginHost.ts";
 import {
   pluginHostError,
@@ -524,6 +525,11 @@ export const layer = Layer.effectDiscard(
       (dispose) => Effect.sync(dispose),
     );
 
-    yield* syncTools();
+    const activation = yield* ServerActivation;
+    if (activation !== undefined) {
+      yield* forkParked(syncTools());
+    } else {
+      yield* syncTools();
+    }
   }),
 );

@@ -104,13 +104,3 @@ export function splitFrontmatterAndBody(documentValue: string): {
     newline,
   };
 }
-
-export function joinFrontmatterAndBody(
-  frontmatterBlock: string,
-  body: string,
-  newline = "\n",
-): string {
-  if (!frontmatterBlock) return body;
-  if (!body) return `${frontmatterBlock}${newline}`;
-  return `${frontmatterBlock}${newline}${newline}${body}`;
-}

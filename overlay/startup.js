@@ -13,13 +13,21 @@
 
   let poster;
   let video;
+  let playbackTimer = 0;
   function showMedia() {
     if (poster) return;
     poster = new Image();
     poster.alt = "";
     poster.src = "/xtwork-startup.webp";
     shell.append(poster);
-    syncPlayback();
+    if (startup.early) {
+      syncPlayback();
+    } else {
+      playbackTimer = window.setTimeout(() => {
+        playbackTimer = 0;
+        syncPlayback();
+      }, 200);
+    }
   }
 
   function onboarding(event) {
@@ -29,6 +37,10 @@
   }
 
   function stop() {
+    if (playbackTimer) {
+      clearTimeout(playbackTimer);
+      playbackTimer = 0;
+    }
     if (!video) return;
     poster.hidden = false;
     const player = video;

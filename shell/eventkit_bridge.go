@@ -32,10 +32,11 @@ type eventKitBridge struct {
 	mu      sync.RWMutex
 	backend *backend
 
-	notifyCh chan struct{}
-	cancel   context.CancelFunc
-	done     chan struct{}
-	stopOnce sync.Once
+	notifyCh      chan struct{}
+	cancel        context.CancelFunc
+	done          chan struct{}
+	stopOnce      sync.Once
+	subscribeOnce sync.Once
 }
 
 type eventKitCommandRequest struct {
@@ -82,13 +83,6 @@ func startEventKitBridge(parent context.Context, driver eventKitDriver) (*eventK
 	}()
 	go bridge.forwardChangesLoop(ctx)
 
-	_ = driver.SubscribeChanges(func() {
-		select {
-		case bridge.notifyCh <- struct{}{}:
-		default:
-		}
-	})
-
 	return bridge, nil
 }
 
@@ -99,6 +93,16 @@ func (b *eventKitBridge) attachBackend(srv *backend) {
 	b.mu.Lock()
 	b.backend = srv
 	b.mu.Unlock()
+	b.subscribeOnce.Do(func() {
+		go func() {
+			_ = b.driver.SubscribeChanges(func() {
+				select {
+				case b.notifyCh <- struct{}{}:
+				default:
+				}
+			})
+		}()
+	})
 }
 
 func (b *eventKitBridge) stop() {
