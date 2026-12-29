@@ -638,6 +638,149 @@ describe("webCompatPolyfills (Chromium 103 simulation)", () => {
     expect(addSignalReads).toBe(1);
     etSource.abort();
 
+    class PrivateRequestInit {
+      #method = "POST";
+      #signal: AbortSignal;
+      constructor(signal: AbortSignal) {
+        this.#signal = signal;
+      }
+      get method() {
+        return this.#method;
+      }
+      get signal() {
+        return this.#signal;
+      }
+    }
+    const privSource = new AbortController();
+    const privReq = new Request(
+      "https://example.com/private",
+      new PrivateRequestInit(AbortSignal.any([privSource.signal])),
+    );
+    expect(privReq.method).toBe("POST");
+    const clonedFromExisting = new Request("https://example.com/from-req", privReq);
+    expect(clonedFromExisting.method).toBe("POST");
+    await expect(
+      fetch("https://example.com/from-req", privReq).then((r) => {
+        privSource.abort();
+        return r.text();
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+
+    let depOptReads = 0;
+    const depSrc = new AbortController();
+    const depSig = AbortSignal.any([depSrc.signal]);
+    depSig.addEventListener(
+      "abort",
+      () => {},
+      {
+        get signal() {
+          depOptReads += 1;
+          return new AbortController().signal;
+        },
+      },
+    );
+    expect(depOptReads).toBe(1);
+    depSrc.abort();
+
+    const dedupTarget = new EventTarget();
+    const dedupSource = new AbortController();
+    let dedupHits = 0;
+    const dedupFn = () => {
+      dedupHits += 1;
+    };
+    dedupTarget.addEventListener("dedup", dedupFn, {
+      once: true,
+      signal: AbortSignal.any([dedupSource.signal]),
+    });
+    dedupTarget.addEventListener("dedup", dedupFn);
+    dedupTarget.dispatchEvent(new Event("dedup"));
+    expect(dedupHits).toBe(1);
+    dedupTarget.dispatchEvent(new Event("dedup"));
+    expect(dedupHits).toBe(1);
+
+    let reverseDedupHits = 0;
+    const reverseDedupFn = () => {
+      reverseDedupHits += 1;
+    };
+    dedupTarget.addEventListener("dedup-rev", reverseDedupFn, { once: true });
+    dedupTarget.addEventListener("dedup-rev", reverseDedupFn, {
+      once: true,
+      signal: AbortSignal.any([dedupSource.signal]),
+    });
+    dedupTarget.dispatchEvent(new Event("dedup-rev"));
+    expect(reverseDedupHits).toBe(1);
+    dedupTarget.dispatchEvent(new Event("dedup-rev"));
+    expect(reverseDedupHits).toBe(1);
+
+    const optOnceCtrl = new AbortController();
+    let optOnceRemoveCalls = 0;
+    const origOptOnceRemove = optOnceCtrl.signal.removeEventListener.bind(optOnceCtrl.signal);
+    optOnceCtrl.signal.removeEventListener = (...args: Parameters<AbortSignal["removeEventListener"]>) => {
+      optOnceRemoveCalls += 1;
+      return origOptOnceRemove(...args);
+    };
+    const depOnceSig = AbortSignal.any([dedupSource.signal]);
+    let depOnceHits = 0;
+    depOnceSig.addEventListener(
+      "abort",
+      () => {
+        depOnceHits += 1;
+      },
+      { signal: optOnceCtrl.signal, once: true },
+    );
+    depOnceSig.dispatchEvent(new Event("abort"));
+    expect(depOnceHits).toBe(1);
+    expect(optOnceRemoveCalls).toBe(1);
+
+    const nonConfigOpts = { signal: AbortSignal.any([dedupSource.signal]) } as AddEventListenerOptions;
+    Object.defineProperty(nonConfigOpts, "once", { value: 1, writable: false, configurable: false });
+    Object.defineProperty(nonConfigOpts, "capture", { value: 0, writable: false, configurable: false });
+    let nonConfigHits = 0;
+    dedupTarget.addEventListener(
+      "non-config",
+      () => {
+        nonConfigHits += 1;
+      },
+      nonConfigOpts,
+    );
+    dedupTarget.dispatchEvent(new Event("non-config"));
+    dedupTarget.dispatchEvent(new Event("non-config"));
+    expect(nonConfigHits).toBe(1);
+    dedupSource.abort();
+
+    const tempReqSource = new AbortController();
+    const tempReqSignal = new Request("https://example.com/temp-sig", {
+      signal: AbortSignal.any([tempReqSource.signal]),
+    }).signal;
+    const tempReqBody = fetch("https://example.com/temp-sig", { signal: tempReqSignal }).then((r) =>
+      r.text(),
+    );
+    tempReqSource.abort();
+    expect(tempReqSignal.aborted).toBe(true);
+    await expect(tempReqBody).rejects.toMatchObject({ name: "AbortError" });
+
+    const oldReqSource = new AbortController();
+    const ordinarySource = new AbortController();
+    const oldReq = new Request("https://example.com/override-sig", {
+      signal: AbortSignal.any([oldReqSource.signal]),
+    });
+    const replacedReq = new Request(oldReq, { signal: ordinarySource.signal });
+    oldReqSource.abort();
+    expect(replacedReq.signal.aborted).toBe(false);
+    ordinarySource.abort();
+    expect(replacedReq.signal.aborted).toBe(true);
+
+    const byobStream = new ReadableStream({
+      type: "bytes",
+      pull(controller) {
+        controller.enqueue(new Uint8Array([9, 8, 7, 6]));
+        controller.close();
+      },
+    });
+    const byobReader = byobStream.getReader({ mode: "byob" });
+    const byobChunk = await byobReader.read(new Uint8Array(8));
+    expect(Array.from(byobChunk.value ?? [])).toEqual([9, 8, 7, 6]);
+
     const c1 = new AbortController();
     const c2 = new AbortController();
     const combined = AbortSignal.any([c1.signal, c2.signal]);

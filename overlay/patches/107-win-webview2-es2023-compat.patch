@@ -108,6 +108,19 @@ index b6f422c5..d3ecfd1a 100644
  import { showBootError } from "./lib/bootError";
  
  // Shared dev chunks need the React refresh preamble first. Catch failures before React mounts.
+diff --git a/apps/web/src/bundledDev.test.ts b/apps/web/src/bundledDev.test.ts
+index 1a2b3c4d..5e6f7a8b 100644
+--- a/apps/web/src/bundledDev.test.ts
++++ b/apps/web/src/bundledDev.test.ts
+@@ -26,7 +26,7 @@ it("initializes React refresh before a shared UI chunk runs in bundled dev", asy
+   try {
+     await NodeFSP.mkdir(NodePath.join(root, "src/lib"), { recursive: true });
+     await NodeFSP.writeFile(NodePath.join(root, "package.json"), '{"type":"module"}');
+-    for (const file of ["index.html", "src/bootstrap.ts", "src/lib/bootError.ts"]) {
++    for (const file of ["index.html", "src/bootstrap.ts", "src/lib/bootError.ts", "src/lib/webCompatPolyfills.ts"]) {
+       await NodeFSP.copyFile(new URL(`../${file}`, import.meta.url), NodePath.join(root, file));
+     }
+     await NodeFSP.writeFile(
 diff --git a/apps/web/src/components/files/AttachmentFilePreview.browser.test.tsx b/apps/web/src/components/files/AttachmentFilePreview.browser.test.tsx
 index 078e36f6..1a2b3c4d 100644
 --- a/apps/web/src/components/files/AttachmentFilePreview.browser.test.tsx

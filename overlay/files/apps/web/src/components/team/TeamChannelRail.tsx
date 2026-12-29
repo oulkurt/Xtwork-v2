@@ -141,6 +141,7 @@ function ChannelEditor({
 }
 
 export function TeamChannelRail({
+  compact = false,
   channels,
   active,
   marks,
@@ -153,6 +154,7 @@ export function TeamChannelRail({
   onUnshare,
   onProfile,
 }: {
+  compact?: boolean;
   channels: readonly TeamChannel[];
   active: TeamChannel | undefined;
   marks: TeamReadMarks;
@@ -335,37 +337,41 @@ export function TeamChannelRail({
 
   return (
     <>
-      <div className="flex shrink-0 items-center gap-1.5 border-b border-border/60 bg-muted/20 px-3 py-1.5 @[720px]:hidden">
-        <Button
-          ref={toggle}
-          size="icon-xs"
-          variant="ghost"
-          aria-label={expanded ? "收起频道与搜索" : "展开频道与搜索"}
-          aria-expanded={expanded}
-          onClick={() => (expanded ? closePanel() : setExpanded(true))}
-        >
-          {expanded ? <XIcon /> : <SearchIcon />}
-        </Button>
-        {expanded ? (
-          <span className="text-xs font-medium">频道与消息搜索</span>
-        ) : (
-          <>
-            <div
-              aria-label="快速切换频道"
-              className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto py-0.5"
-            >
-              {live.map((channel) => link(channel, true))}
-            </div>
-            {host && add}
-          </>
-        )}
-      </div>
+      {compact && (
+        <div className="flex shrink-0 items-center gap-1.5 border-b border-border/60 bg-muted/20 px-3 py-1.5">
+          <Button
+            ref={toggle}
+            size="icon-xs"
+            variant="ghost"
+            aria-label={expanded ? "收起频道与搜索" : "展开频道与搜索"}
+            aria-expanded={expanded}
+            onClick={() => (expanded ? closePanel() : setExpanded(true))}
+          >
+            {expanded ? <XIcon /> : <SearchIcon />}
+          </Button>
+          {expanded ? (
+            <span className="text-xs font-medium">频道与消息搜索</span>
+          ) : (
+            <>
+              <div
+                aria-label="快速切换频道"
+                className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto py-0.5"
+              >
+                {live.map((channel) => link(channel, true))}
+              </div>
+              {host && add}
+            </>
+          )}
+        </div>
+      )}
       <aside
         ref={nav}
         aria-label="团队频道"
         className={cn(
-          "min-h-0 shrink-0 flex-col overflow-hidden border-border/60 bg-muted/15 @max-[720px]:max-h-[48%] @max-[720px]:border-b @[720px]:flex @[720px]:w-60 @[720px]:border-r",
-          expanded ? "flex" : "hidden",
+          "min-h-0 shrink-0 flex-col overflow-hidden border-border/60 bg-muted/15",
+          compact
+            ? cn("max-h-[48%] border-b", expanded ? "flex" : "hidden")
+            : "flex w-60 border-r",
         )}
         onKeyDown={(event) => {
           if (event.key !== "Escape" || event.nativeEvent.isComposing || event.defaultPrevented)

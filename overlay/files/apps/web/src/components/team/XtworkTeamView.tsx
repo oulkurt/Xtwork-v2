@@ -234,7 +234,9 @@ function TeamWorkspace({
   const [drawer, setDrawer] = useState<TeamDrawerMode | null>(
     showInvites && host ? "members" : null,
   );
-  const [narrow, setNarrow] = useState(false);
+  const [rootWidth, setRootWidth] = useState(1200);
+  const narrow = rootWidth < 960;
+  const compactRail = rootWidth < 720;
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLElement | null>(null);
   const reply = useRef<TeamReply>(null);
@@ -406,9 +408,12 @@ function TeamWorkspace({
 
   useLayoutEffect(() => {
     const node = root.current!;
-    setNarrow(node.getBoundingClientRect().width < 960);
+    const syncWidth = (width: number) => {
+      if (width > 0) setRootWidth(width);
+    };
+    syncWidth(node.getBoundingClientRect().width);
     const observer = new ResizeObserver(([entry]) => {
-      if (entry) setNarrow(entry.contentRect.width < 960);
+      if (entry) syncWidth(entry.contentRect.width);
     });
     observer.observe(node);
     return () => observer.disconnect();
@@ -452,10 +457,10 @@ function TeamWorkspace({
               <UsersIcon className="size-4 shrink-0 text-muted-foreground" />
               <h1 className="truncate text-sm font-semibold">{teamName}</h1>
             </div>
-            <div className="hidden min-w-0 items-center gap-2 @[640px]:flex">
+            <div className={cn("min-w-0 items-center gap-2", rootWidth >= 640 ? "flex" : "hidden")}>
               <TeamStatusBadge pill={summary.primary} />
               {summary.secondary && (
-                <span className="hidden min-w-0 @[940px]:inline-flex">
+                <span className={cn("min-w-0", rootWidth >= 940 ? "inline-flex" : "hidden")}>
                   <TeamStatusBadge pill={summary.secondary} />
                 </span>
               )}
@@ -463,7 +468,12 @@ function TeamWorkspace({
           </div>
           <div className="flex shrink-0 items-center gap-1.5 [-webkit-app-region:no-drag]">
             {!connected && (
-              <span className="hidden items-center gap-1 text-xs text-amber-700 @[720px]:inline-flex dark:text-amber-300">
+              <span
+                className={cn(
+                  "items-center gap-1 text-xs text-amber-700 dark:text-amber-300",
+                  rootWidth >= 720 ? "inline-flex" : "hidden",
+                )}
+              >
                 <Loader2Icon className="size-3 motion-safe:animate-spin" />
                 同步中
               </span>
@@ -506,7 +516,12 @@ function TeamWorkspace({
               )}
               <span>{host ? "管理与成员" : "团队信息"}</span>
               {members && (
-                <span className="hidden rounded bg-muted px-1 font-mono text-[10.5px] tabular-nums @[520px]:inline-flex">
+                <span
+                  className={cn(
+                    "rounded bg-muted px-1 font-mono text-[10.5px] tabular-nums",
+                    rootWidth >= 520 ? "inline-flex" : "hidden",
+                  )}
+                >
                   {online}/{roster.length + 1}
                 </span>
               )}
@@ -516,11 +531,15 @@ function TeamWorkspace({
       </div>
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <div
-          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden @[720px]:flex-row"
+          className={cn(
+            "flex min-h-0 min-w-0 flex-1 overflow-hidden",
+            compactRail ? "flex-col" : "flex-row",
+          )}
           inert={overlay}
         >
           {!summary.revoked && (
             <TeamChannelRail
+              compact={compactRail}
               threads={threads}
               channels={data.channels}
               active={active}
@@ -536,7 +555,12 @@ function TeamWorkspace({
           )}
           <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
             {active && (
-              <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border/60 px-3 @[720px]:h-12 @[720px]:px-6">
+              <div
+                className={cn(
+                  "flex shrink-0 items-center gap-2 border-b border-border/60",
+                  compactRail ? "h-10 px-3" : "h-12 px-6",
+                )}
+              >
                 {active.kind === "thread" ? (
                   <MessageSquareIcon className="size-4 shrink-0 text-muted-foreground" />
                 ) : (
