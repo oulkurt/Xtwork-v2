@@ -312,3 +312,44 @@ func TestNotificationSubscriberExponentialBackoff(t *testing.T) {
 		t.Fatalf("expected exponential backoff gaps (>=15ms, >=30ms, >=60ms), got %v, %v, %v", gap1, gap2, gap3)
 	}
 }
+
+func TestDesktopNotificationSubscriberStartAndImmediateWaitNoRace(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth/token":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"access_token":"tok","expires_in":3600}`)
+		case pluginEventsPath:
+			w.Header().Set("Content-Type", "text/event-stream")
+			<-r.Context().Done()
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	for range 25 {
+		ctx, cancel := context.WithCancel(context.Background())
+		desktop := &Desktop{
+			server: &backend{
+				origin: srv.URL,
+				secret: "secret",
+				name:   "Desktop Test",
+			},
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			desktop.startNotificationSubscriber(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			cancel()
+			desktop.waitNotifications()
+		}()
+		wg.Wait()
+		desktop.startNotificationSubscriber(context.Background())
+		desktop.waitNotifications()
+	}
+}

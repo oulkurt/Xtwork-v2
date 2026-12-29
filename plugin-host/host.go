@@ -1140,7 +1140,12 @@ func (h *host) dispatch(ctx context.Context, req request) response {
 			resp.Error = wireError(protocol.CodeSchemaInvalid)
 			return resp
 		}
-		resp.Result = h.audit.query(params.PluginID, params.Limit)
+		records, err := h.audit.query(params.PluginID, params.Limit)
+		if err != nil {
+			resp.Error = failure(protocol.CodeInternalError, "audit_unavailable")
+			return resp
+		}
+		resp.Result = records
 	case "tools.list":
 		h.mu.Lock()
 		resp.Result = append([]toolDescriptor(nil), h.catalog...)

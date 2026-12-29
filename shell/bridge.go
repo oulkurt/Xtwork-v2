@@ -39,6 +39,8 @@ type Desktop struct {
 	candidate         *mygo.Update
 	notifyShow        func(mygo.NotificationOptions) error
 	notifySupported   func() bool
+	notifyMu          sync.Mutex
+	notifyStopped     bool
 	notifyWg          sync.WaitGroup
 	voiceMuteSet      func(bool)
 	voiceEarconPlay   func(string) error

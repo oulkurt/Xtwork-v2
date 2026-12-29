@@ -87,7 +87,7 @@ func (d *Desktop) awaitBackend(ctx context.Context, bridge *eventKitBridge) {
 				win.Page().LoadURL(d.server.origin + "/")
 			}
 			bridge.attachBackend(d.server)
-			go d.startNotificationSubscriber(ctx)
+			d.startNotificationSubscriber(ctx)
 		})
 	}
 }

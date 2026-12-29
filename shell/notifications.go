@@ -106,11 +106,17 @@ func newNotificationSubscriber(d *Desktop) *notificationSubscriber {
 }
 
 func (d *Desktop) startNotificationSubscriber(ctx context.Context) {
-	if d.server == nil {
+	if d.server == nil || ctx.Err() != nil {
+		return
+	}
+	d.notifyMu.Lock()
+	if d.notifyStopped {
+		d.notifyMu.Unlock()
 		return
 	}
 	sub := newNotificationSubscriber(d)
 	d.notifyWg.Add(1)
+	d.notifyMu.Unlock()
 	go func() {
 		defer d.notifyWg.Done()
 		sub.run(ctx)
@@ -118,6 +124,9 @@ func (d *Desktop) startNotificationSubscriber(ctx context.Context) {
 }
 
 func (d *Desktop) waitNotifications() {
+	d.notifyMu.Lock()
+	d.notifyStopped = true
+	d.notifyMu.Unlock()
 	d.notifyWg.Wait()
 }
 

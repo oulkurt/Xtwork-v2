@@ -92,13 +92,13 @@ func (a *auditStore) record(rec auditRecord) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	_ = a.appendLine(rec)
 	if a.loaded {
 		a.records = append(a.records, rec)
 		if len(a.records) > maxAuditMemory {
 			a.records = a.records[len(a.records)-maxAuditMemory:]
 		}
 	}
-	_ = a.appendLine(rec)
 }
 
 func (a *auditStore) appendLine(rec auditRecord) error {
@@ -156,9 +156,9 @@ func (a *auditStore) compactLocked() error {
 	return os.Rename(tmp.Name(), a.filename)
 }
 
-func (a *auditStore) query(pluginID string, limit int) []auditRecord {
+func (a *auditStore) query(pluginID string, limit int) ([]auditRecord, error) {
 	if a == nil {
-		return []auditRecord{}
+		return []auditRecord{}, nil
 	}
 	if limit <= 0 {
 		limit = 50
@@ -168,7 +168,9 @@ func (a *auditStore) query(pluginID string, limit int) []auditRecord {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	_ = a.ensureLoadedLocked()
+	if err := a.ensureLoadedLocked(); err != nil {
+		return nil, err
+	}
 	result := make([]auditRecord, 0, min(limit, len(a.records)))
 	for i := len(a.records) - 1; i >= 0 && len(result) < limit; i-- {
 		rec := a.records[i]
@@ -177,5 +179,5 @@ func (a *auditStore) query(pluginID string, limit int) []auditRecord {
 		}
 		result = append(result, rec)
 	}
-	return result
+	return result, nil
 }

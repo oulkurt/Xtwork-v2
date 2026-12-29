@@ -55,6 +55,19 @@ func backendLogPath(dataDir string) string {
 	return filepath.Join(dataDir, "backend.log")
 }
 
+func newDesktopBootstrap(cfg config, port int, secret string, shellEnvPrepared bool) desktopBootstrap {
+	return desktopBootstrap{
+		Mode:                     "desktop",
+		NoBrowser:                true,
+		Port:                     port,
+		Home:                     cfg.dataDir,
+		Host:                     "127.0.0.1",
+		Secret:                   secret,
+		TailscaleServePort:       443,
+		ShellEnvironmentPrepared: shellEnvPrepared,
+	}
+}
+
 func startBackend(parent context.Context, cfg config) (*backend, error) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -78,10 +91,7 @@ func startBackend(parent context.Context, cfg config) (*backend, error) {
 	go func() {
 		defer close(done)
 		defer log.Close()
-		bootstrap := desktopBootstrap{
-			Mode: "desktop", NoBrowser: true, Port: port, Home: cfg.dataDir, Host: "127.0.0.1",
-			Secret: secret, TailscaleServePort: 443, ShellEnvironmentPrepared: true,
-		}
+		bootstrap := newDesktopBootstrap(cfg, port, secret, false)
 		superviseBackend(ctx, cfg, bootstrap, origin, log, ready)
 	}()
 	return &backend{origin: origin, secret: secret, name: cfg.brand.DisplayName, cancel: cancel, done: done, ready: ready}, nil
@@ -91,6 +101,8 @@ func superviseBackend(ctx context.Context, cfg config, bootstrap desktopBootstra
 	var started bool
 	backoff := 500 * time.Millisecond
 	for ctx.Err() == nil {
+		env, shellEnvPrepared := cfg.backendEnvironmentWithPrepared()
+		bootstrap.ShellEnvironmentPrepared = shellEnvPrepared
 		bootstrap.Token = bootstrapToken(bootstrap.Secret, time.Now())
 		var data bytes.Buffer
 		if err := json.NewEncoder(&data).Encode(bootstrap); err != nil {
@@ -102,7 +114,7 @@ func superviseBackend(ctx context.Context, cfg config, bootstrap desktopBootstra
 		cmd.Dir = filepath.Join(cfg.dataDir, "workspace")
 		cmd.Stdin = &data
 		cmd.Stdout, cmd.Stderr = log, log
-		cmd.Env = cfg.backendEnvironment()
+		cmd.Env = env
 		releaseEventKitBootstrap := attachEventKitBootstrap(cmd, cfg)
 		err := runBackend(ctx, cmd, origin, releaseEventKitBootstrap, func() {
 			if !started {

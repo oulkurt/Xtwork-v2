@@ -319,9 +319,10 @@ func mergeCachedPathForOS(cachedPath, currentPath, goos string) string {
 	return strings.Join(merged, sep)
 }
 
-func buildBackendEnvironment(cfg config, environ []string, goos string) []string {
+func buildBackendEnvironmentWithPrepared(cfg config, environ []string, goos string) ([]string, bool) {
 	nodeBinDir := cfg.bundledNodeBinDir()
 	cachedEnv := readCachedShellEnv(cfg.dataDir)
+	cachedPathValid := mergeCachedPathForOS(cachedEnv.Path, "", goos) != ""
 	env := make([]string, 0, len(environ)+16)
 	var currentPath string
 	pathKey := "PATH"
@@ -362,7 +363,7 @@ func buildBackendEnvironment(cfg config, environ []string, goos string) []string
 			env = append(env, pair)
 		}
 	}
-	if cachedEnv.Path != "" {
+	if cachedPathValid {
 		currentPath = mergeCachedPathForOS(cachedEnv.Path, currentPath, goos)
 		hasPath = true
 	}
@@ -380,7 +381,7 @@ func buildBackendEnvironment(cfg config, environ []string, goos string) []string
 	if !hasJavaHome && strings.TrimSpace(cachedEnv.JavaHome) != "" {
 		env = append(env, "JAVA_HOME="+strings.TrimSpace(cachedEnv.JavaHome))
 	}
-	if !hasMiseDiff && cachedEnv.Path != "" && strings.TrimSpace(cachedEnv.MiseDiff) != "" {
+	if !hasMiseDiff && cachedPathValid && strings.TrimSpace(cachedEnv.MiseDiff) != "" {
 		env = append(env, "__MISE_DIFF="+cachedEnv.MiseDiff)
 	}
 	if !hasCompileCache && strings.TrimSpace(cfg.dataDir) != "" {
@@ -418,9 +419,19 @@ func buildBackendEnvironment(cfg config, environ []string, goos string) []string
 			}
 		}
 	}
+	return env, cachedPathValid
+}
+
+func buildBackendEnvironment(cfg config, environ []string, goos string) []string {
+	env, _ := buildBackendEnvironmentWithPrepared(cfg, environ, goos)
 	return env
 }
 
+func (cfg config) backendEnvironmentWithPrepared() ([]string, bool) {
+	return buildBackendEnvironmentWithPrepared(cfg, os.Environ(), runtime.GOOS)
+}
+
 func (cfg config) backendEnvironment() []string {
-	return buildBackendEnvironment(cfg, os.Environ(), runtime.GOOS)
+	env, _ := cfg.backendEnvironmentWithPrepared()
+	return env
 }

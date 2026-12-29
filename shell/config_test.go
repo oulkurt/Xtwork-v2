@@ -1,9 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -130,5 +132,75 @@ func TestNormalizeBrandingUsesFormalStageDefault(t *testing.T) {
 	custom := normalizeBranding(branding{Name: "小瞳 Work", DisplayName: "小瞳 Work v2", StageLabel: "Beta"})
 	if custom.DisplayName != "小瞳 Work v2" || custom.StageLabel != "Beta" {
 		t.Fatalf("expected explicit branding fields preserved, got %+v", custom)
+	}
+}
+
+func TestShellEnvironmentPreparedDependsOnValidCache(t *testing.T) {
+	freshDir := t.TempDir()
+	freshCfg := config{
+		resources: t.TempDir(),
+		dataDir:   freshDir,
+		brandFile: filepath.Join(t.TempDir(), "brand.json"),
+	}
+	_, freshPrepared := buildBackendEnvironmentWithPrepared(freshCfg, []string{"PATH=/usr/bin:/bin"}, "darwin")
+	if freshPrepared {
+		t.Fatal("expected shellEnvironmentPrepared=false when shell-env-cache.json is missing")
+	}
+	freshBootstrap := newDesktopBootstrap(freshCfg, 3000, "secret", freshPrepared)
+	if freshBootstrap.ShellEnvironmentPrepared {
+		t.Fatal("expected bootstrap ShellEnvironmentPrepared=false without cache")
+	}
+	encodedFresh, err := json.Marshal(freshBootstrap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encodedFresh), "shellEnvironmentPrepared") {
+		t.Fatalf("expected shellEnvironmentPrepared omitted on fresh install, got %s", string(encodedFresh))
+	}
+
+	for name, content := range map[string]string{
+		"empty-path":      `{"path":"   "}`,
+		"separators-only": `{"path":":::"}`,
+		"invalid-json":    `{broken`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "shell-env-cache.json"), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := config{dataDir: dir}
+			_, prepared := buildBackendEnvironmentWithPrepared(cfg, []string{"PATH=/usr/bin:/bin"}, "darwin")
+			if prepared {
+				t.Fatalf("expected shellEnvironmentPrepared=false for %s cache", name)
+			}
+		})
+	}
+
+	cachedDir := t.TempDir()
+	cachePayload := `{"path":"/opt/homebrew/bin:/usr/local/bin","javaHome":"/Library/Java/Home","miseDiff":"diff-token"}`
+	if err := os.WriteFile(filepath.Join(cachedDir, "shell-env-cache.json"), []byte(cachePayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cachedCfg := config{
+		resources: t.TempDir(),
+		dataDir:   cachedDir,
+		brandFile: filepath.Join(t.TempDir(), "brand.json"),
+	}
+	cachedEnv, cachedPrepared := buildBackendEnvironmentWithPrepared(cachedCfg, []string{"PATH=/usr/bin:/bin"}, "darwin")
+	if !cachedPrepared {
+		t.Fatal("expected shellEnvironmentPrepared=true when valid shell-env-cache.json exists")
+	}
+	cachedBootstrap := newDesktopBootstrap(cachedCfg, 3000, "secret", cachedPrepared)
+	if !cachedBootstrap.ShellEnvironmentPrepared {
+		t.Fatal("expected bootstrap ShellEnvironmentPrepared=true with valid cache")
+	}
+	if gotPath := envValue(cachedEnv, "PATH"); !strings.HasPrefix(gotPath, "/opt/homebrew/bin:/usr/local/bin") {
+		t.Fatalf("expected cached PATH prepended, got %q", gotPath)
+	}
+	if gotJava := envValue(cachedEnv, "JAVA_HOME"); gotJava != "/Library/Java/Home" {
+		t.Fatalf("expected cached JAVA_HOME preserved, got %q", gotJava)
+	}
+	if gotMise := envValue(cachedEnv, "__MISE_DIFF"); gotMise != "diff-token" {
+		t.Fatalf("expected cached __MISE_DIFF preserved, got %q", gotMise)
 	}
 }
