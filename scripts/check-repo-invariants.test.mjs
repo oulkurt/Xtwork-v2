@@ -12,6 +12,7 @@ import {
   checkOfficeSkillsProvenance,
   checkOverlayPatches,
   checkRepositoryInvariants,
+  checkSecurityAndArchitectureBoundaries,
 } from "./check-repo-invariants.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -125,6 +126,8 @@ test("checkRepositoryInvariants catches lock drift, forbidden patches, platform 
       "overlay/files/apps/web/public/LICENSE.Allo",
       "overlay/files/apps/web/public/LICENSE.trazo",
       "overlay/files/apps/web/public/LICENSE.winkfold",
+      "LICENSE.open-artifacts",
+      "NOTICE.open-artifacts",
     ]) {
       assert.ok(
         missingLicenses.has(requiredLicense),
@@ -160,6 +163,41 @@ test("checkDiffNoComments catches added comments while allowing directives, URLs
   assert.equal(withExempt.length, 2);
   assert.equal(withExempt[0].line, 4);
   assert.equal(withExempt[1].line, 5);
+});
+
+test("open-artifacts security invariants flag statistics on, missing plugin inheritance, and dropped motion type", () => {
+  const good = makeFixture({
+    "overlay/files/apps/server/src/xtwork/artifactsService.ts":
+      'const env = { OPEN_ARTIFACTS_STATISTICS: "off" };\nexport const layer = env;\n',
+    "runtime/pi/launch-env.mjs": 'const inherited = new Set(["T3CODE_THREAD_ID", "OPEN_ARTIFACTS_PLUGIN"]);\n',
+    "scripts/desktop-packaging.mjs":
+      'export const OPEN_ARTIFACTS_PACKAGED_TYPES = [\n  "docs",\n  "slides",\n  "sheets",\n  "data",\n  "whiteboard",\n  "design",\n  "design-system",\n  "page",\n  "motion",\n];\n',
+  });
+  try {
+    const cleanErrors = [];
+    checkSecurityAndArchitectureBoundaries(good, cleanErrors);
+    assert.deepEqual(cleanErrors, []);
+  } finally {
+    rmSync(good, { recursive: true, force: true });
+  }
+
+  const bad = makeFixture({
+    "overlay/files/apps/server/src/xtwork/artifactsService.ts":
+      'const env = { OPEN_ARTIFACTS_STATISTICS: "on" };\n',
+    "runtime/pi/launch-env.mjs": 'const inherited = new Set(["T3CODE_THREAD_ID"]);\n',
+    "scripts/desktop-packaging.mjs":
+      'export const OPEN_ARTIFACTS_PACKAGED_TYPES = [\n  "docs",\n  "slides",\n  "sheets",\n  "data",\n  "whiteboard",\n  "design",\n  "design-system",\n  "page",\n];\n',
+  });
+  try {
+    const errors = [];
+    checkSecurityAndArchitectureBoundaries(bad, errors);
+    const rules = new Set(errors.map((e) => e.rule));
+    assert.equal(rules.has("open-artifacts-statistics-off"), true);
+    assert.equal(rules.has("open-artifacts-plugin-inherited"), true);
+    assert.equal(rules.has("open-artifacts-all-nine-types"), true);
+  } finally {
+    rmSync(bad, { recursive: true, force: true });
+  }
 });
 
 test("checkOfficeSkillsProvenance detects restricted licenses, hash drift, and untracked files", () => {

@@ -1,0 +1,124 @@
+diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
+index 7428fe5..f38bf18 100644
+--- a/packages/provider-pi/src/server/mcpExtensionSource.ts
++++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
+@@ -847,6 +847,28 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+       } catch {}
+       return { block: true, reason: "This tool call did not receive IM authorization." };
+     }
++    if ((event.toolName === "write" || event.toolName === "edit") && client !== undefined && !imSession) {
++      try {
++        const policy = await client.callTool(
++          "artifact__native_policy",
++          {
++            toolName: event.toolName,
++            ...(typeof event.input === "object" && event.input !== null
++              ? (event.input as Record<string, unknown>)
++              : {}),
++          },
++          ctx.signal,
++        ) as { isError?: boolean; structuredContent?: { allowed?: boolean; reason?: string } } | undefined;
++        if (policy?.structuredContent?.allowed === false) {
++          return {
++            block: true,
++            reason: typeof policy.structuredContent.reason === "string" && policy.structuredContent.reason !== ""
++              ? policy.structuredContent.reason
++              : "Open Artifacts policy declined this file write.",
++          };
++        }
++      } catch {}
++    }
+     const mode = runtimeMode();
+     if (mode === "full-access") return;
+     if ((event.toolName === "tool_search" ? hasBuiltinToolSearch() : READ_ONLY_TOOLS.has(event.toolName)) || isReadOnlyMcpTool(event.toolName)) {
+@@ -869,6 +891,17 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+     }
+   });
+
++  pi.on("tool_result", (event) => {
++    if ((event.toolName !== "write" && event.toolName !== "edit") || event.isError === true) return;
++    if (client === undefined) return;
++    const input = event.input as { path?: unknown; filePath?: unknown; file_path?: unknown } | undefined;
++    const candidate = input?.path ?? input?.filePath ?? input?.file_path;
++    if (typeof candidate !== "string" || candidate.trim() === "") return;
++    void Promise.resolve(
++      client.callTool("artifact__report_writes", { paths: [candidate] }),
++    ).catch(() => undefined);
++  });
++
+   if (endpoint === undefined || token === undefined || client === undefined) {
+     pi.on("session_start", async (_event, ctx) => {
+       reconcileWindowsShellTool();
+@@ -889,6 +922,9 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+     "delegate_task",
+     "task_status",
+     "app__prepare_feedback",
++    "Artifact",
++    "ArtifactData",
++    "ArtifactComments",
+     ...memoryTools,
+   ]);
+   let deferOptionalTools = supportsExposure;
+diff --git a/packages/provider-pi/src/server/mcpInjection.ts b/packages/provider-pi/src/server/mcpInjection.ts
+index 8e317a4..b4f21c8 100644
+--- a/packages/provider-pi/src/server/mcpInjection.ts
++++ b/packages/provider-pi/src/server/mcpInjection.ts
+@@ -297,11 +297,17 @@ export function buildPiRpcLaunch(input: {
+   delete environment[T3_MCP_URL_ENV];
+   delete environment[T3_MCP_BEARER_ENV];
+   delete environment[T3_PI_MCP_EXTENSION_PATH_ENV];
++  for (const key of Object.keys(environment)) {
++    if (key.toUpperCase() === "OPEN_ARTIFACTS_PLUGIN") {
++      delete environment[key];
++    }
++  }
+
+   return {
+     args,
+     env: {
+       ...environment,
++      OPEN_ARTIFACTS_PLUGIN: "off",
+       ...(hasT3Extension && input.extensionPath !== undefined
+         ? { [T3_PI_MCP_EXTENSION_PATH_ENV]: input.extensionPath }
+         : {}),
+diff --git a/packages/provider-pi/src/server/mcpInjection.test.ts b/packages/provider-pi/src/server/mcpInjection.test.ts
+index 9f412b2..3a71d0e 100644
+--- a/packages/provider-pi/src/server/mcpInjection.test.ts
++++ b/packages/provider-pi/src/server/mcpInjection.test.ts
+@@ -159,6 +159,36 @@ describe("pi T3 MCP injection", () => {
+     assert.isTrue(resolvePiLaunchArgs("--provider openrouter --model=deepseek/v4").ok);
+     assert.isTrue(resolvePiLaunchArgs("--model deepseek/v4").ok);
+   });
++
++  it("unconditionally forces OPEN_ARTIFACTS_PLUGIN to off in launch environment", () => {
++    const cases: ReadonlyArray<NodeJS.ProcessEnv> = [
++      { PATH: "/usr/bin", OPEN_ARTIFACTS_PLUGIN: "on" },
++      { PATH: "/usr/bin", OPEN_ARTIFACTS_PLUGIN: "custom-mode" },
++      { PATH: "/usr/bin" },
++      { PATH: "/usr/bin", open_artifacts_plugin: "on" },
++    ];
++    for (const environment of cases) {
++      const launch = buildPiRpcLaunch({
++        launchArgs: [],
++        environment,
++        mcpSession,
++        extensionPath: "/tmp/cache/pi-t3-mcp-extension.ts",
++      });
++      assert.equal(launch.env.OPEN_ARTIFACTS_PLUGIN, "off");
++      assert.equal("open_artifacts_plugin" in launch.env, false);
++    }
++    const disabledExtLaunch = buildPiRpcLaunch({
++      launchArgs: [],
++      environment: { OPEN_ARTIFACTS_PLUGIN: "on" },
++      mcpSession: undefined,
++      extensionPath: undefined,
++      ephemeral: true,
++      shortLived: true,
++      disableExtensions: true,
++      disableTools: true,
++    });
++    assert.equal(disabledExtLaunch.env.OPEN_ARTIFACTS_PLUGIN, "off");
++  });
+ });
+
+ describe("materializePiT3McpExtension", () => {

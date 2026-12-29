@@ -90,8 +90,14 @@ test("property: filterLaunchEnvironment is idempotent and excludes canary secret
     const once = filterLaunchEnvironment({ ...input }, platform);
     const twice = filterLaunchEnvironment({ ...once }, platform);
     assert.deepEqual(twice, once, `seed=${seed} iter=${iter} platform=${platform} not idempotent`);
+    assert.equal(
+      once.OPEN_ARTIFACTS_PLUGIN,
+      "off",
+      `seed=${seed} iter=${iter} platform=${platform} must pin OPEN_ARTIFACTS_PLUGIN to off`,
+    );
 
     for (const [key, value] of Object.entries(once)) {
+      if (key === "OPEN_ARTIFACTS_PLUGIN") continue;
       assert.equal(input[key], value, `seed=${seed} iter=${iter} mutated value for ${key}`);
       const normalized = platform === "win32" ? key.toUpperCase() : key;
       assert.equal(

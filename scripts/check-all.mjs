@@ -61,6 +61,7 @@ const steps = [
       "scripts/fetch-diag.test.mjs",
       "kubai-icons-kit/kubai-icons-kit.test.mjs",
       "brand-assets-kit/brand-assets-kit.test.mjs",
+      "open-artifacts-kit/open-artifacts-kit.test.mjs",
     ],
     cwd: repoRoot,
   },

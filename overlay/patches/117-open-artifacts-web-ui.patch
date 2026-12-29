@@ -1,0 +1,301 @@
+diff --git a/apps/web/src/closedViewStore.ts b/apps/web/src/closedViewStore.ts
+index 2578922..2879799 100644
+--- a/apps/web/src/closedViewStore.ts
++++ b/apps/web/src/closedViewStore.ts
+@@ -85,6 +85,15 @@ const isClosedViewEntry = (entry: unknown): entry is ClosedViewEntry => {
+       );
+     case "side-chat":
+       return typeof surface.threadId === "string" && surface.id === `side-chat:${surface.threadId}`;
++    case "artifact":
++      return (
++        typeof surface.artifactId === "string" &&
++        typeof surface.artifactUrl === "string" &&
++        typeof surface.title === "string" &&
++        typeof surface.artifactType === "string" &&
++        surface.id === `artifact:${surface.artifactId}` &&
++        (surface.viewUrl === undefined || typeof surface.viewUrl === "string")
++      );
+     case "pull-request":
+       return (
+         typeof surface.projectId === "string" &&
+diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/components/RightPanelTabs.tsx
+index adac6b2..384e033 100644
+--- a/apps/web/src/components/RightPanelTabs.tsx
++++ b/apps/web/src/components/RightPanelTabs.tsx
+@@ -117,6 +117,7 @@ import { resolvePullRequestState } from "./pullRequest/pullRequestPresentation";
+ import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
+ import { observeResize } from "~/lib/observeResize";
+ import { surfaceShortcutKey } from "~/lib/surfaceShortcutKey";
++import { ArtifactTypeIcon } from "./artifacts/XtworkArtifactCard";
+
+ export interface RightPanelTabsProps {
+   mode: PreviewPanelMode;
+@@ -668,6 +669,8 @@ function surfaceTitle(
+       return surface.title ?? surface.target?.name ?? resolve(msg("Device"));
+     case "side-chat":
+       return resolve(msg("Side chat"));
++    case "artifact":
++      return surface.title;
+     case "preview": {
+       const snapshot = surface.resourceId ? sessions[surface.resourceId] : null;
+       if (!snapshot || snapshot.navStatus._tag === "Idle") return resolve(msg("Browser"));
+@@ -760,6 +763,8 @@ function SurfaceIcon({
+       return <IssueSurfaceIcon surface={surface} environmentId={environmentId} />;
+     case "side-chat":
+       return <SideChatTabIcon environmentId={environmentId} threadId={surface.threadId} />;
++    case "artifact":
++      return <ArtifactTypeIcon artifactType={surface.artifactType} className="size-3 shrink-0" />;
+     case "device":
+       return surface.target?.platform === "ios" ? (
+         <AppleIcon className="size-3 shrink-0" />
+diff --git a/apps/web/src/components/chat/RightPanelSurfaceContent.tsx b/apps/web/src/components/chat/RightPanelSurfaceContent.tsx
+index a31e59d..658e0d5 100644
+--- a/apps/web/src/components/chat/RightPanelSurfaceContent.tsx
++++ b/apps/web/src/components/chat/RightPanelSurfaceContent.tsx
+@@ -47,6 +47,9 @@ const DevicePanel = lazy(() =>
+   import("../device/DevicePanel").then((module) => ({ default: module.DevicePanel })),
+ );
+ const FilePreviewPanel = lazy(() => import("../files/FilePreviewPanel"));
++const ArtifactPanel = lazy(() =>
++  import("../artifacts/ArtifactPanel").then((module) => ({ default: module.ArtifactPanel })),
++);
+
+ type RightPanelTerminalProps = Omit<
+   PersistentThreadTerminalPanelProps,
+@@ -258,6 +261,19 @@ export function RightPanelSurfaceContent(props: {
+           />
+         </Suspense>
+       );
++    case "artifact":
++      return (
++        <Suspense fallback={null}>
++          <ArtifactPanel
++            key={surface.id}
++            surface={surface}
++            threadRef={threadRef}
++            environmentId={props.environmentId}
++            visible={visible}
++            onClose={() => onCloseSurface(surface)}
++          />
++        </Suspense>
++      );
+     case "files":
+     case "file": {
+       const files = props.files;
+diff --git a/apps/web/src/components/chat/TimelineAssistantRows.tsx b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+index 6befb51..fc52e38 100644
+--- a/apps/web/src/components/chat/TimelineAssistantRows.tsx
++++ b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+@@ -25,6 +25,7 @@ import { captureAssistantMessageOpening } from "~/lib/assistantTextSelection";
+ import { responseContextRecord } from "~/lib/composerContextRecords";
+ import { Button } from "../ui/button";
+ import { ProposedPlanCard } from "./ProposedPlanCard";
++import { ThreadRunArtifactCards } from "../artifacts/XtworkArtifactCard";
+ import { HtmlRenderFrame } from "./HtmlRenderFrame";
+ import { McpAppFrame } from "./McpAppFrame";
+ import { checkpointFileTotals } from "@t3tools/client-runtime/state/thread-checkpoints";
+@@ -206,6 +207,11 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
+             ) : null}
+           </div>
+         ) : null}
++        <ThreadRunArtifactCards
++          threadRef={ctx.threadRef}
++          runId={row.projectedItem?.item.runId ?? null}
++          messageId={row.message.id}
++        />
+         {ctx.onOpenTurnDiff ? (
+           <AssistantChangedFilesSection
+             turnSummary={row.assistantTurnDiffSummary}
+diff --git a/apps/web/src/components/settings/SettingsPanels.tsx b/apps/web/src/components/settings/SettingsPanels.tsx
+index 554981c..99acc97 100644
+--- a/apps/web/src/components/settings/SettingsPanels.tsx
++++ b/apps/web/src/components/settings/SettingsPanels.tsx
+@@ -122,6 +122,7 @@ import { BackgroundActivitySettingsRow } from "./BackgroundActivitySettings";
+ import { AdvancedSettings } from "./AdvancedSettings";
+ import { PullRequestLinksOpenInAppSetting } from "./IntegrationsSettings";
+ import { StorageCleanupSections } from "./StorageSettings";
++import { ArtifactSettingsSection } from "../artifacts/ArtifactSettingsSection";
+ import { XtworkScratchDirectoryRow } from "./XtworkScratchDirectoryRow";
+ import { XtworkLegacyImportSection } from "./XtworkLegacyImportSection";
+ import { UpdateTrackSwitchDialog } from "./UpdateTrackSwitchDialog";
+@@ -718,6 +719,7 @@ export function GeneralSettingsPanel() {
+       <SettingsSection id="no-project-workspace" title={gt("No project workspace")}>
+         <XtworkScratchDirectoryRow />
+       </SettingsSection>
++      <ArtifactSettingsSection />
+       <XtworkLegacyImportSection sectionId="legacy-import" showCalendarAndVaultActions={false} />
+       <SettingsSection id="notifications" title={gt("Notifications")}>
+         <NotificationSettings />
+diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
+index 2c8bfdf..2e85854 100644
+--- a/apps/web/src/components/settings/settingsSearch.ts
++++ b/apps/web/src/components/settings/settingsSearch.ts
+@@ -309,6 +309,38 @@ export const SETTINGS_SEARCH_ITEMS = [
+       msg("no project scratch default workspace folder directory path drive disk outputs work tmp 无项目 默认目录 文件夹 盘符 产物"),
+     ],
+   },
++  {
++    id: "artifact-storage-root",
++    title: msg("Artifact 存储根目录"),
++    to: "/settings/general",
++    searchTerms: [
++      msg("artifact storage root directory folder path drive non-c disk 产物 存储 根目录 文件夹 盘符 非系统盘"),
++    ],
++  },
++  {
++    id: "artifact-project-overrides",
++    title: msg("Artifact 项目覆盖目录"),
++    to: "/settings/general",
++    searchTerms: [
++      msg("artifact project override directory per project storage 产物 项目 覆盖 目录 独立"),
++    ],
++  },
++  {
++    id: "artifact-enforcement-mode",
++    title: msg("Artifact 产物强制策略"),
++    to: "/settings/general",
++    searchTerms: [
++      msg("artifact enforcement balanced strict policy loose files 产物 强制 策略 平衡 严格 散装"),
++    ],
++  },
++  {
++    id: "artifact-runtime-status",
++    title: msg("Artifact 内置产物类型与状态"),
++    to: "/settings/general",
++    searchTerms: [
++      msg("artifact types docs slides sheets data whiteboard design system page motion daemon status 产物 类型 文档 演示 表格 白板 设计 服务 状态"),
++    ],
++  },
+   {
+     id: "legacy-import",
+     title: msg("从旧版小瞳 Work 导入"),
+diff --git a/apps/web/src/reopenClosedView.ts b/apps/web/src/reopenClosedView.ts
+index 2a4d8a3..cbe29b3 100644
+--- a/apps/web/src/reopenClosedView.ts
++++ b/apps/web/src/reopenClosedView.ts
+@@ -164,6 +164,15 @@ export async function reopenClosedView(
+     case "side-chat":
+       panels.openSideChat(ref, surface.threadId);
+       break;
++    case "artifact":
++      panels.openArtifact(ref, {
++        artifactId: surface.artifactId,
++        artifactUrl: surface.artifactUrl,
++        title: surface.title,
++        artifactType: surface.artifactType,
++        ...(surface.viewUrl === undefined ? {} : { viewUrl: surface.viewUrl }),
++      });
++      break;
+     default:
+       panels.open(ref, surface.kind);
+   }
+diff --git a/apps/web/src/rightPanelStore.ts b/apps/web/src/rightPanelStore.ts
+index da7ca64..d823450 100644
+--- a/apps/web/src/rightPanelStore.ts
++++ b/apps/web/src/rightPanelStore.ts
+@@ -25,6 +25,7 @@ const RIGHT_PANEL_KINDS = [
+   "pull-requests",
+   "issue",
+   "side-chat",
++  "artifact",
+ ] as const;
+ export type RightPanelKind = (typeof RIGHT_PANEL_KINDS)[number];
+
+@@ -96,7 +97,16 @@ export type RightPanelSurface =
+       key: string;
+       url?: string;
+     }
+-  | { id: `side-chat:${string}`; kind: "side-chat"; threadId: ThreadId };
++  | { id: `side-chat:${string}`; kind: "side-chat"; threadId: ThreadId }
++  | {
++      id: `artifact:${string}`;
++      kind: "artifact";
++      artifactId: string;
++      artifactUrl: string;
++      title: string;
++      artifactType: string;
++      viewUrl?: string;
++    };
+
+ const RIGHT_PANEL_STORAGE_KEY = "t3code:right-panel-state:v2";
+ const RIGHT_PANEL_STORAGE_VERSION = 15;
+@@ -154,9 +164,13 @@ interface RightPanelStoreState {
+   ) => boolean;
+   open: (
+     ref: ScopedThreadRef,
+-    kind: Exclude<RightPanelKind, "file" | "terminal" | "pull-request" | "issue" | "side-chat">,
++    kind: Exclude<
++      RightPanelKind,
++      "file" | "terminal" | "pull-request" | "issue" | "side-chat" | "artifact"
++    >,
+   ) => void;
+   openSideChat: (ref: ScopedThreadRef, threadId: ThreadId) => void;
++  openArtifact: (ref: ScopedThreadRef, target: ArtifactSurfaceTarget) => void;
+   openDevice: (ref: ScopedThreadRef, target: DeviceTabTarget, automatic?: boolean) => void;
+   renameDevice: (ref: ScopedThreadRef, surfaceId: string, title: string) => void;
+   openBrowser: (ref: ScopedThreadRef, tabId: string | null) => void;
+@@ -221,7 +235,10 @@ interface RightPanelStoreState {
+   toggleVisibility: (ref: ScopedThreadRef) => void;
+   toggle: (
+     ref: ScopedThreadRef,
+-    kind: Exclude<RightPanelKind, "file" | "terminal" | "pull-request" | "issue" | "side-chat">,
++    kind: Exclude<
++      RightPanelKind,
++      "file" | "terminal" | "pull-request" | "issue" | "side-chat" | "artifact"
++    >,
+   ) => void;
+   setThreadPanelOpen: (
+     ref: ScopedThreadRef,
+@@ -246,7 +263,7 @@ const DEFAULT_THREAD_PANEL_VISIBILITY: ThreadPanelVisibility = {
+ const singletonSurface = (
+   kind: Exclude<
+     RightPanelKind,
+-    "file" | "preview" | "terminal" | "pull-request" | "issue" | "side-chat"
++    "file" | "preview" | "terminal" | "pull-request" | "issue" | "side-chat" | "artifact"
+   >,
+ ): RightPanelSurface => {
+   switch (kind) {
+@@ -297,6 +314,28 @@ const terminalSurface = (terminalId: string): RightPanelSurface => ({
+
+ export type PullRequestSurface = Extract<RightPanelSurface, { kind: "pull-request" }>;
+
++export interface ArtifactSurfaceTarget {
++  artifactId: string;
++  artifactUrl: string;
++  title: string;
++  artifactType: string;
++  viewUrl?: string;
++}
++
++function artifactSurface(target: ArtifactSurfaceTarget): RightPanelSurface {
++  return {
++    id: `artifact:${target.artifactId}`,
++    kind: "artifact",
++    artifactId: target.artifactId,
++    artifactUrl: target.artifactUrl,
++    title: target.title,
++    artifactType: target.artifactType,
++    ...(typeof target.viewUrl === "string" && target.viewUrl.length > 0
++      ? { viewUrl: target.viewUrl }
++      : {}),
++  };
++}
++
+ export function pullRequestSurfaceId(target: {
+   environmentId?: string;
+   projectId: string;
+@@ -822,6 +861,14 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
+             upsertSurface(current, { id: `side-chat:${threadId}`, kind: "side-chat", threadId }),
+           ),
+         ),
++      openArtifact: (ref, target) =>
++        set((state) =>
++          userAction(state, scopedThreadKey(ref), (current) => {
++            const surface = artifactSurface(target);
++            const replaced = current.surfaces.filter((entry) => entry.id !== surface.id);
++            return upsertSurface({ ...current, surfaces: replaced }, surface);
++          }),
++        ),
+       renameDevice: (ref, surfaceId, title) =>
+         set((state) =>
+           userAction(state, scopedThreadKey(ref), (current) => ({

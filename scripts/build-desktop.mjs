@@ -4,16 +4,20 @@ import { createReadStream } from "node:fs";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { assertNoLeakedRuntimeBrand, assertNoLeakedUserVisibleBrand } from "./brandCatalog.mjs";
 import {
   bundleImBridge,
+  isOpenArtifactsKitInstalled,
   parseDesktopTargetArg,
   precompressStaticClient,
   pruneBundledPiRuntime,
   pruneServerNodeModules,
+  stageOpenArtifactsRuntime,
   stageWindowsNodeDistribution,
   stripNpmPackageDocs,
   verifyExecutableBinaryHeader,
+  verifyPackedOpenArtifactsRuntime,
 } from "./desktop-packaging.mjs";
 import { brand, build, lock, overlay, root, run, t3 } from "./project.mjs";
 import {
@@ -243,6 +247,30 @@ run("go", ["build", "-trimpath", "-ldflags=-s -w", "-o", join(pluginHost, target
 cpSync(join(root, "plugin-host", "THIRD_PARTY_NOTICES"), join(pluginHost, "THIRD_PARTY_NOTICES"));
 cpSync(join(root, "plugins"), join(resources, "plugins"), { recursive: true });
 
+const openArtifactsKitDir = join(root, "open-artifacts-kit");
+if (!isOpenArtifactsKitInstalled(root)) {
+  run("npm", ["ci", "--no-audit", "--no-fund"], { cwd: openArtifactsKitDir });
+}
+const harnessKitEntry = join(openArtifactsKitDir, "dist", "harness-kit.mjs");
+if (!existsSync(harnessKitEntry)) {
+  run(process.execPath, [join(openArtifactsKitDir, "build.mjs")], { cwd: openArtifactsKitDir });
+}
+if (!existsSync(harnessKitEntry)) {
+  throw new Error(`Open Artifacts harness-kit bundle missing at ${harnessKitEntry}`);
+}
+const { packRuntime: openArtifactsPackRuntime } = await import(pathToFileURL(harnessKitEntry).href);
+if (typeof openArtifactsPackRuntime !== "function") {
+  throw new Error(`Open Artifacts harness-kit bundle at ${harnessKitEntry} does not export packRuntime`);
+}
+const openArtifactsStaging = stageOpenArtifactsRuntime({
+  repoRoot: root,
+  resourcesDir: resources,
+  packRuntimeFn: openArtifactsPackRuntime,
+});
+console.log(
+  `[open-artifacts] Packed runtime (${openArtifactsStaging.report?.types?.length ?? 0} types, ${openArtifactsStaging.report?.files ?? 0} files) into ${openArtifactsStaging.runtimeDir}`,
+);
+
 if (isMac) {
   const eventKitDir = join(resources, "eventkit");
   mkdirSync(eventKitDir, { recursive: true });
@@ -411,6 +439,7 @@ verifyExecutableBinaryHeader(packagedHostBin, target);
 if (!existsSync(packagedPiBin) || !existsSync(join(appResources, "server", "dist", "bin.mjs"))) {
   throw new Error(`Packaged desktop entry points missing under ${appResources}`);
 }
+verifyPackedOpenArtifactsRuntime(join(appResources, "open-artifacts"));
 if (hasImBridge) {
   const packagedBridge = join(appResources, "im-bridge");
   if (!existsSync(join(packagedBridge, "dist", "main.js")) || !existsSync(join(packagedBridge, "THIRD_PARTY_NOTICES"))) {

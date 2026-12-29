@@ -1,0 +1,113 @@
+diff --git a/apps/server/src/mcp/McpHttpServer.ts b/apps/server/src/mcp/McpHttpServer.ts
+index 343d8d3..2d8ebd6 100644
+--- a/apps/server/src/mcp/McpHttpServer.ts
++++ b/apps/server/src/mcp/McpHttpServer.ts
+@@ -98,7 +98,9 @@ import { isProtectedXtworkThread, resolveXtworkNavigatorCallerRole, XtworkIm } f
+ import * as XtworkPluginMcp from "./XtworkPluginMcp.ts";
+ import * as XtworkFeedbackMcp from "../xtwork/feedbackMcp.ts";
+ import * as XtworkExternalMcp from "../xtwork/mcpExternalProjection.ts";
++import * as XtworkArtifactsMcp from "../xtwork/artifactsMcp.ts";
+ import { isExternalMcpToolName } from "@t3tools/shared/xtworkMcp";
++import { isOpenArtifactsToolName } from "@t3tools/shared/xtworkArtifacts";
+ import { isPluginToolName } from "./XtworkPluginHost.ts";
+
+ const mcpResourceMetadataUrl = (request: HttpServerRequest.HttpServerRequest) =>
+@@ -1414,6 +1416,8 @@ export const layerXtworkTools = Layer.mergeAll(
+   XtworkExternalMcp.visibilityLayer,
+   XtworkFeedbackMcp.layer,
+   XtworkFeedbackMcp.visibilityLayer,
++  XtworkArtifactsMcp.layer,
++  XtworkArtifactsMcp.visibilityLayer,
+   XtworkImMcp.layer,
+   McpServer.visibility(({ method, target }) =>
+     Effect.serviceOption(McpInvocationContext.McpInvocationContext).pipe(
+@@ -1475,6 +1479,8 @@ const layerDeferredListing = McpServer.visibility(
+       if (isPluginToolName(target)) return providerSessionId !== undefined;
+       if (isExternalMcpToolName(target)) return providerSessionId !== undefined;
+       if (XtworkImMcp.isNavigatorTool(target)) return providerSessionId !== undefined;
++      if (target.startsWith("artifact__")) return false;
++      if (isOpenArtifactsToolName(target)) return true;
+       if (headers[MCP_TOOL_EXPOSURE_HEADER] !== "deferred" || providerSessionId === undefined) {
+         return target !== McpToolExposure.TOOL_SEARCH;
+       }
+diff --git a/apps/server/src/server.ts b/apps/server/src/server.ts
+index 117ce12..b978b6a 100644
+--- a/apps/server/src/server.ts
++++ b/apps/server/src/server.ts
+@@ -101,6 +101,8 @@ import * as XtworkProviderProvisioner from "./xtwork/providerProvisioner.ts";
+ import * as XtworkModelChannels from "./xtwork/modelChannelsRoutes.ts";
+ import * as XtworkFeedbackRoutes from "./xtwork/feedbackRoutes.ts";
+ import * as XtworkFeedbackService from "./xtwork/feedbackService.ts";
++import * as XtworkArtifactsService from "./xtwork/artifactsService.ts";
++import * as XtworkArtifactsRoutes from "./xtwork/artifactsRoutes.ts";
+ import * as XtworkTeamRoutes from "./xtwork/teamRoutes.ts";
+ import * as XtworkTeamService from "./xtwork/teamService.ts";
+ import * as XtworkMcpRoutes from "./xtwork/mcpRoutes.ts";
+@@ -624,12 +626,23 @@ const layerScheduledTaskWebhookOrigin = Layer.effect(
+   }),
+ );
+
++const openArtifactsRuntimeDir = process.env.XTWORK_OPEN_ARTIFACTS_RUNTIME_DIR?.trim();
++const layerXtworkArtifacts = Layer.effect(
++  XtworkArtifactsService.XtworkArtifacts,
++  XtworkArtifactsService.makeService(
++    openArtifactsRuntimeDir !== undefined && openArtifactsRuntimeDir !== ""
++      ? { runtimeDir: openArtifactsRuntimeDir }
++      : undefined,
++  ),
++);
++
+ const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
+   Layer.provide(UsageLimitSources.layerResetFallback),
+   Layer.provide(layerScheduledTaskWebhookOrigin),
+   Layer.provide(ProviderUsageAnalytics.layer),
+   Layer.provide(layerCheckpointStore),
+   Layer.provide(layerGitWorkflow),
++  Layer.provide(layerXtworkArtifacts),
+   Layer.provide(
+     RunFinalizationService.layerObserver.pipe(
+       Layer.provide(ProjectionStoreV2.layer),
+@@ -647,7 +660,11 @@ const layerOrchestrationApplication = Layer.merge(
+
+ const layerThreadSettlementWorker = Layer.effectDiscard(
+   ThreadSettlementService.make.pipe(Effect.flatMap((service) => service.start())),
+-).pipe(Layer.provide(layerPullRequestService), Layer.provide(ProjectionStoreV2.layer));
++).pipe(
++  Layer.provide(layerPullRequestService),
++  Layer.provide(ProjectionStoreV2.layer),
++  Layer.provide(layerXtworkArtifacts),
++);
+
+ const layerIdleCompactionWorker = Layer.effectDiscard(
+   IdleCompactionService.make.pipe(Effect.flatMap((service) => service.start())),
+@@ -903,6 +916,7 @@ const layerMakeRoutes = Layer.mergeAll(
+     XtworkProviderProvisioner.route,
+     XtworkModelChannels.route,
+     XtworkFeedbackRoutes.route,
++    XtworkArtifactsRoutes.route,
+     XtworkTeamRoutes.route,
+     XtworkMcpRoutes.route,
+     XtworkSkillsRoutes.route,
+@@ -966,6 +980,7 @@ const layerMakeRoutes = Layer.mergeAll(
+   Layer.provide(ServerHttp.layerHttpCompression),
+ ).pipe(
+   Layer.provide(XtworkFeedbackService.layer),
++  Layer.provide(layerXtworkArtifacts),
+   Layer.provide(XtworkTeamService.layer),
+   Layer.provide(XtworkMcpRoutes.layer),
+   Layer.provide(XtworkSkillsRoutes.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
+diff --git a/packages/shared/package.json b/packages/shared/package.json
+index f3678cc..691d990 100644
+--- a/packages/shared/package.json
++++ b/packages/shared/package.json
+@@ -155,6 +155,10 @@
+       "types": "./src/xtworkFeedback.ts",
+       "import": "./src/xtworkFeedback.ts"
+     },
++    "./xtworkArtifacts": {
++      "types": "./src/xtworkArtifacts.ts",
++      "import": "./src/xtworkArtifacts.ts"
++    },
+     "./xtworkMcp": {
+       "types": "./src/xtworkMcp.ts",
+       "import": "./src/xtworkMcp.ts"

@@ -101,7 +101,7 @@ describe("xtworkSkills constants and guards", () => {
         agents: true,
         claudePlugins: true,
       },
-      disabledSkillIds: [],
+      disabledSkillIds: ["bundled:guizang-ppt-skill"],
       extraction: {
         enabled: false,
         minToolCalls: 5,
@@ -130,6 +130,17 @@ describe("normalizeXtworkSkillsConfig", () => {
     expect(normalizeXtworkSkillsConfig("invalid")).toEqual(DEFAULT_XTWORK_SKILLS_CONFIG);
     expect(normalizeXtworkSkillsConfig([])).toEqual(DEFAULT_XTWORK_SKILLS_CONFIG);
     expect(normalizeXtworkSkillsConfig({})).toEqual(DEFAULT_XTWORK_SKILLS_CONFIG);
+  });
+
+  it("defaults disabledSkillIds to the guizang ppt skill only when omitted or undefined", () => {
+    expect(normalizeXtworkSkillsConfig({}).disabledSkillIds).toEqual(["bundled:guizang-ppt-skill"]);
+    expect(
+      normalizeXtworkSkillsConfig({ disabledSkillIds: undefined }).disabledSkillIds,
+    ).toEqual(["bundled:guizang-ppt-skill"]);
+  });
+
+  it("preserves an explicit empty disabledSkillIds array that re-enables the skill", () => {
+    expect(normalizeXtworkSkillsConfig({ disabledSkillIds: [] }).disabledSkillIds).toEqual([]);
   });
 
   it("clamps minToolCalls, deduplicates disabledSkillIds, and defaults missing folder flags", () => {

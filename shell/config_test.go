@@ -110,6 +110,29 @@ func TestBackendEnvironmentPreservesExplicitDocumentsDir(t *testing.T) {
 	}
 }
 
+func TestBackendEnvironmentOpenArtifactsRuntimeDir(t *testing.T) {
+	t.Setenv("XTWORK_OPEN_ARTIFACTS_RUNTIME_DIR", "")
+	resources := t.TempDir()
+	cfg := config{
+		resources: resources,
+		dataDir:   filepath.Join(t.TempDir(), "Xtwork-v2"),
+		brandFile: filepath.Join(t.TempDir(), "brand.json"),
+	}
+	inherited := []string{"XTWORK_OPEN_ARTIFACTS_RUNTIME_DIR=/host-controlled-override"}
+	env, _ := buildBackendEnvironmentWithPrepared(cfg, inherited, "darwin")
+	if got := envValue(env, "XTWORK_OPEN_ARTIFACTS_RUNTIME_DIR"); got != "" {
+		t.Fatalf("expected inherited XTWORK_OPEN_ARTIFACTS_RUNTIME_DIR stripped, got %q", got)
+	}
+	if err := os.MkdirAll(filepath.Join(resources, "open-artifacts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env, _ = buildBackendEnvironmentWithPrepared(cfg, inherited, "darwin")
+	want := filepath.Join(resources, "open-artifacts")
+	if got := envValue(env, "XTWORK_OPEN_ARTIFACTS_RUNTIME_DIR"); got != want {
+		t.Fatalf("expected XTWORK_OPEN_ARTIFACTS_RUNTIME_DIR=%q injected when resources/open-artifacts exists, got %q", want, got)
+	}
+}
+
 func TestPlatformResourceBinNames(t *testing.T) {
 	win := platformResourceBinNames("windows")
 	if win.node != "node.exe" || win.pi != "pi.cmd" || win.pluginHost != "xtwork-plugin-host.exe" {

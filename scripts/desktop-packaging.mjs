@@ -596,3 +596,116 @@ export async function bundleImBridge(imStagingDir, imDestDir, { t3Root }) {
   );
   cpSync(join(imStagingDir, "THIRD_PARTY_NOTICES"), join(imDestDir, "THIRD_PARTY_NOTICES"));
 }
+
+export const OPEN_ARTIFACTS_PACKAGED_TYPES = [
+  "docs",
+  "slides",
+  "sheets",
+  "data",
+  "whiteboard",
+  "design",
+  "design-system",
+  "page",
+  "motion",
+];
+
+export function isOpenArtifactsKitInstalled(repoRoot) {
+  const kitDir = join(repoRoot, "open-artifacts-kit");
+  const manifest = readJsonIfExists(join(kitDir, "package.json"));
+  if (!manifest || typeof manifest.dependencies !== "object" || manifest.dependencies === null) {
+    return false;
+  }
+  const deps = manifest.dependencies;
+  const esbuildDir = join(kitDir, "node_modules", "esbuild");
+  const harnessKitManifest = readJsonIfExists(
+    join(kitDir, "node_modules", "@openartifactsai", "harness-kit", "package.json"),
+  );
+  const cliManifest = readJsonIfExists(
+    join(kitDir, "node_modules", "@openartifactsai", "cli", "package.json"),
+  );
+  if (!existsSync(esbuildDir)) return false;
+  if (!harnessKitManifest || harnessKitManifest.version !== deps["@openartifactsai/harness-kit"]) {
+    return false;
+  }
+  if (!cliManifest || cliManifest.version !== deps["@openartifactsai/cli"]) {
+    return false;
+  }
+  return true;
+}
+
+export function verifyPackedOpenArtifactsRuntime(runtimeDir) {
+  if (!existsSync(runtimeDir)) {
+    throw new Error(`Packed Open Artifacts runtime directory is missing: ${runtimeDir}`);
+  }
+  const daemonEntry = join(runtimeDir, "vendor", "open-artifacts.mjs");
+  if (!existsSync(daemonEntry)) {
+    throw new Error(`Packed Open Artifacts daemon entry is missing: ${daemonEntry}`);
+  }
+  const runtimeMetaPath = join(runtimeDir, "vendor", "runtime.json");
+  const runtimeMeta = readJsonIfExists(runtimeMetaPath);
+  if (!runtimeMeta || runtimeMeta.packed !== true || typeof runtimeMeta.version !== "string" || runtimeMeta.version.length === 0) {
+    throw new Error(`Packed Open Artifacts runtime metadata is invalid or missing: ${runtimeMetaPath}`);
+  }
+  const missingTypes = [];
+  for (const type of OPEN_ARTIFACTS_PACKAGED_TYPES) {
+    const manifestPath = join(runtimeDir, "vendor", "artifact-types", type, "artifact-type.json");
+    if (!existsSync(manifestPath)) {
+      missingTypes.push(type);
+    }
+  }
+  if (missingTypes.length > 0) {
+    throw new Error(
+      `Packed Open Artifacts runtime at ${runtimeDir} is missing artifact types: ${missingTypes.join(", ")}`,
+    );
+  }
+  return {
+    runtimeDir,
+    version: runtimeMeta.version,
+    types: [...OPEN_ARTIFACTS_PACKAGED_TYPES],
+  };
+}
+
+export function resolveOpenArtifactsRuntimeSourceDir(repoRoot, runtimeSourceDir) {
+  const candidates = [
+    runtimeSourceDir,
+    process.env.XTWORK_OPEN_ARTIFACTS_CLI_DIR,
+    join(repoRoot, "open-artifacts-kit", "node_modules", "@openartifactsai", "cli"),
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate !== "" && existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+export function stageOpenArtifactsRuntime({
+  repoRoot,
+  resourcesDir,
+  runtimeSourceDir,
+  packRuntimeFn,
+}) {
+  mkdirSync(resourcesDir, { recursive: true });
+  for (const file of ["LICENSE.open-artifacts", "NOTICE.open-artifacts"]) {
+    cpSync(join(repoRoot, file), join(resourcesDir, file));
+  }
+  const runtimeDir = join(resourcesDir, "open-artifacts");
+  const sourceDir = resolveOpenArtifactsRuntimeSourceDir(repoRoot, runtimeSourceDir);
+  if (sourceDir === null) {
+    throw new Error(
+      `Open Artifacts runtime source directory not found; run npm ci in open-artifacts-kit so @openartifactsai/cli is installed`,
+    );
+  }
+  if (typeof packRuntimeFn !== "function") {
+    throw new Error(
+      `Open Artifacts packRuntime function is unavailable; rebuild open-artifacts-kit before packaging`,
+    );
+  }
+  const packed = packRuntimeFn({
+    from: sourceDir,
+    to: runtimeDir,
+    types: OPEN_ARTIFACTS_PACKAGED_TYPES,
+  });
+  verifyPackedOpenArtifactsRuntime(runtimeDir);
+  return { packed: true, runtimeDir, report: packed };
+}

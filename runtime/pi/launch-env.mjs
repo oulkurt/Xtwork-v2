@@ -19,11 +19,16 @@ export function filterLaunchEnvironment(env, platform = process.platform) {
   const isWindows = platform === "win32";
   for (const name of Object.keys(env)) {
     const key = isWindows ? name.toUpperCase() : name;
+    if (key === "OPEN_ARTIFACTS_PLUGIN") {
+      delete env[name];
+      continue;
+    }
     const allowed =
       inherited.has(key) ||
       key.startsWith("LC_") ||
       (isWindows && windowsInherited.has(key));
     if (!allowed) delete env[name];
   }
+  env.OPEN_ARTIFACTS_PLUGIN = "off";
   return env;
 }

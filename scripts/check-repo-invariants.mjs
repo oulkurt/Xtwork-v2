@@ -29,6 +29,8 @@ const REQUIRED_LICENSE_FILES = [
   "overlay/files/apps/web/public/LICENSE.Allo",
   "overlay/files/apps/web/public/LICENSE.trazo",
   "overlay/files/apps/web/public/LICENSE.winkfold",
+  "LICENSE.open-artifacts",
+  "NOTICE.open-artifacts",
 ];
 
 function walkFiles(dir, predicate) {
@@ -541,6 +543,49 @@ export function checkSecurityAndArchitectureBoundaries(rootDir, errors) {
     const rel = relative(rootDir, full).replaceAll("\\", "/");
     if (/"net\/http"|"net"/.test(content)) {
       pushError(errors, "plugin-host-no-network", rel, "plugin-host must remain stdio-only with no network imports");
+    }
+  }
+
+  const artifactsServiceRel = "overlay/files/apps/server/src/xtwork/artifactsService.ts";
+  const artifactsServicePath = join(rootDir, artifactsServiceRel);
+  if (existsSync(artifactsServicePath)) {
+    const content = readFileSync(artifactsServicePath, "utf8");
+    if (!/OPEN_ARTIFACTS_STATISTICS[^;\n]*"off"/.test(content)) {
+      pushError(
+        errors,
+        "open-artifacts-statistics-off",
+        artifactsServiceRel,
+        'artifactsService must pin OPEN_ARTIFACTS_STATISTICS to "off"',
+      );
+    }
+  }
+
+  const launchEnvRel = "runtime/pi/launch-env.mjs";
+  const launchEnvPath = join(rootDir, launchEnvRel);
+  if (existsSync(launchEnvPath)) {
+    const content = readFileSync(launchEnvPath, "utf8");
+    if (!content.includes("OPEN_ARTIFACTS_PLUGIN")) {
+      pushError(
+        errors,
+        "open-artifacts-plugin-inherited",
+        launchEnvRel,
+        "launch-env.mjs must inherit OPEN_ARTIFACTS_PLUGIN so plugin disablement passes through",
+      );
+    }
+  }
+
+  const desktopPackagingRel = "scripts/desktop-packaging.mjs";
+  const desktopPackagingPath = join(rootDir, desktopPackagingRel);
+  if (existsSync(desktopPackagingPath)) {
+    const content = readFileSync(desktopPackagingPath, "utf8");
+    const typesMatch = content.match(/OPEN_ARTIFACTS_PACKAGED_TYPES\s*=\s*\[([\s\S]*?)\]/);
+    if (!typesMatch || !typesMatch[1].includes('"motion"')) {
+      pushError(
+        errors,
+        "open-artifacts-all-nine-types",
+        desktopPackagingRel,
+        'OPEN_ARTIFACTS_PACKAGED_TYPES must include "motion" so all nine artifact types are packaged',
+      );
     }
   }
 }

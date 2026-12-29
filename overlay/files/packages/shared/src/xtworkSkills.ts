@@ -115,7 +115,7 @@ export const DEFAULT_XTWORK_SKILLS_CONFIG: XtworkSkillsConfig = {
     agents: true,
     claudePlugins: true,
   },
-  disabledSkillIds: [],
+  disabledSkillIds: ["bundled:guizang-ppt-skill"],
   extraction: {
     enabled: false,
     minToolCalls: DEFAULT_SKILL_EXTRACTION_MIN_TOOL_CALLS,
@@ -303,10 +303,14 @@ export function normalizeXtworkSkillsConfig(raw: unknown): XtworkSkillsConfig {
         : DEFAULT_XTWORK_SKILLS_CONFIG.folders.claudePlugins,
   };
 
+  const rawDisabledSkillIds =
+    record === null || record.disabledSkillIds === undefined
+      ? DEFAULT_XTWORK_SKILLS_CONFIG.disabledSkillIds
+      : record.disabledSkillIds;
   const disabledSkillIds: string[] = [];
-  if (Array.isArray(record?.disabledSkillIds)) {
+  if (Array.isArray(rawDisabledSkillIds)) {
     const seen = new Set<string>();
-    for (const entry of record.disabledSkillIds) {
+    for (const entry of rawDisabledSkillIds) {
       if (typeof entry !== "string") continue;
       const trimmed = entry.trim();
       if (trimmed.length === 0 || seen.has(trimmed)) continue;

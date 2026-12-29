@@ -1,19 +1,232 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import {
+  OPEN_ARTIFACTS_PACKAGED_TYPES,
+  isOpenArtifactsKitInstalled,
   parseDesktopTargetArg,
   precompressStaticClient,
   pruneBundledPiRuntime,
   pruneServerNodeModules,
   resolveDesktopTarget,
+  resolveOpenArtifactsRuntimeSourceDir,
+  stageOpenArtifactsRuntime,
   stageWindowsNodeDistribution,
   stripNpmPackageDocs,
   verifyExecutableBinaryHeader,
+  verifyPackedOpenArtifactsRuntime,
 } from "./desktop-packaging.mjs";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+function writeFakePackedRuntime(targetDir, types = OPEN_ARTIFACTS_PACKAGED_TYPES) {
+  mkdirSync(join(targetDir, "vendor"), { recursive: true });
+  writeFileSync(join(targetDir, "vendor", "open-artifacts.mjs"), "export {};\n");
+  writeFileSync(
+    join(targetDir, "vendor", "runtime.json"),
+    JSON.stringify({ version: "0.40.4", packed: true, types }),
+  );
+  for (const type of types) {
+    const typeDir = join(targetDir, "vendor", "artifact-types", type);
+    mkdirSync(typeDir, { recursive: true });
+    writeFileSync(join(typeDir, "artifact-type.json"), JSON.stringify({ id: type }));
+  }
+}
+
+test("OPEN_ARTIFACTS_PACKAGED_TYPES includes all nine artifact types including motion", () => {
+  assert.deepEqual(OPEN_ARTIFACTS_PACKAGED_TYPES, [
+    "docs",
+    "slides",
+    "sheets",
+    "data",
+    "whiteboard",
+    "design",
+    "design-system",
+    "page",
+    "motion",
+  ]);
+  assert.equal(OPEN_ARTIFACTS_PACKAGED_TYPES.length, 9);
+  assert.equal(OPEN_ARTIFACTS_PACKAGED_TYPES.includes("motion"), true);
+});
+
+test("stageOpenArtifactsRuntime throws when runtime source or packRuntimeFn is missing", () => {
+  const savedEnv = process.env.XTWORK_OPEN_ARTIFACTS_CLI_DIR;
+  delete process.env.XTWORK_OPEN_ARTIFACTS_CLI_DIR;
+  const dir = mkdtempSync(join(tmpdir(), "xtwork-oa-stage-"));
+  try {
+    const repoRoot = join(dir, "repo");
+    const resourcesDir = join(dir, "resources");
+    mkdirSync(repoRoot, { recursive: true });
+    writeFileSync(join(repoRoot, "LICENSE.open-artifacts"), "Apache-2.0");
+    writeFileSync(join(repoRoot, "NOTICE.open-artifacts"), "notices");
+
+    let packCalls = 0;
+    assert.throws(
+      () =>
+        stageOpenArtifactsRuntime({
+          repoRoot,
+          resourcesDir,
+          runtimeSourceDir: join(dir, "missing-cli"),
+          packRuntimeFn: () => {
+            packCalls += 1;
+            return { types: [], files: 0 };
+          },
+        }),
+      /Open Artifacts runtime source directory not found/,
+    );
+    assert.equal(packCalls, 0);
+
+    const existingCli = join(dir, "present-cli");
+    mkdirSync(existingCli, { recursive: true });
+    assert.throws(
+      () =>
+        stageOpenArtifactsRuntime({
+          repoRoot,
+          resourcesDir,
+          runtimeSourceDir: existingCli,
+          packRuntimeFn: null,
+        }),
+      /packRuntime function is unavailable/,
+    );
+  } finally {
+    if (savedEnv === undefined) {
+      delete process.env.XTWORK_OPEN_ARTIFACTS_CLI_DIR;
+    } else {
+      process.env.XTWORK_OPEN_ARTIFACTS_CLI_DIR = savedEnv;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("stageOpenArtifactsRuntime fails hard when packed output is incomplete", () => {
+  const dir = mkdtempSync(join(tmpdir(), "xtwork-oa-incomplete-"));
+  try {
+    const repoRoot = join(dir, "repo");
+    const resourcesDir = join(dir, "resources");
+    const runtimeSourceDir = join(dir, "cli");
+    mkdirSync(repoRoot, { recursive: true });
+    mkdirSync(runtimeSourceDir, { recursive: true });
+    writeFileSync(join(repoRoot, "LICENSE.open-artifacts"), "Apache-2.0");
+    writeFileSync(join(repoRoot, "NOTICE.open-artifacts"), "notices");
+
+    assert.throws(
+      () =>
+        stageOpenArtifactsRuntime({
+          repoRoot,
+          resourcesDir,
+          runtimeSourceDir,
+          packRuntimeFn: ({ to }) => {
+            writeFakePackedRuntime(
+              to,
+              OPEN_ARTIFACTS_PACKAGED_TYPES.filter((type) => type !== "motion"),
+            );
+            return { types: [], files: 1 };
+          },
+        }),
+      /missing artifact types: motion/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("stageOpenArtifactsRuntime invokes packRuntimeFn with all nine types and verifies packed layout", () => {
+  const dir = mkdtempSync(join(tmpdir(), "xtwork-oa-pack-"));
+  try {
+    const repoRoot = join(dir, "repo");
+    const resourcesDir = join(dir, "resources");
+    const runtimeSourceDir = join(dir, "cli");
+    mkdirSync(repoRoot, { recursive: true });
+    mkdirSync(runtimeSourceDir, { recursive: true });
+    writeFileSync(join(repoRoot, "LICENSE.open-artifacts"), "Apache-2.0");
+    writeFileSync(join(repoRoot, "NOTICE.open-artifacts"), "notices");
+    writeFileSync(join(runtimeSourceDir, "package.json"), '{"name":"@openartifactsai/cli"}');
+
+    const calls = [];
+    const packRuntimeFn = (options) => {
+      calls.push(options);
+      writeFakePackedRuntime(options.to, options.types);
+      return { types: options.types, files: 42, bytes: 1024 };
+    };
+    const result = stageOpenArtifactsRuntime({
+      repoRoot,
+      resourcesDir,
+      runtimeSourceDir,
+      packRuntimeFn,
+    });
+
+    assert.equal(result.packed, true);
+    assert.equal(result.runtimeDir, join(resourcesDir, "open-artifacts"));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].from, runtimeSourceDir);
+    assert.equal(calls[0].to, join(resourcesDir, "open-artifacts"));
+    assert.deepEqual(calls[0].types, OPEN_ARTIFACTS_PACKAGED_TYPES);
+    assert.equal(calls[0].types.length, 9);
+    for (const type of ["docs", "slides", "sheets", "data", "whiteboard", "design", "design-system", "page", "motion"]) {
+      assert.equal(calls[0].types.includes(type), true);
+    }
+    assert.equal(existsSync(join(resourcesDir, "LICENSE.open-artifacts")), true);
+    assert.equal(existsSync(join(resourcesDir, "NOTICE.open-artifacts")), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("stageOpenArtifactsRuntime packs the real @openartifactsai/cli runtime with all nine types", async (t) => {
+  const harnessKitEntry = join(REPO_ROOT, "open-artifacts-kit", "dist", "harness-kit.mjs");
+  const cliDir = join(REPO_ROOT, "open-artifacts-kit", "node_modules", "@openartifactsai", "cli");
+  if (!existsSync(harnessKitEntry) || !existsSync(cliDir)) {
+    t.skip("open-artifacts-kit not prepared");
+    return;
+  }
+  assert.equal(isOpenArtifactsKitInstalled(REPO_ROOT), true);
+  const { packRuntime } = await import(pathToFileURL(harnessKitEntry).href);
+  const dir = mkdtempSync(join(tmpdir(), "xtwork-oa-real-pack-"));
+  try {
+    const resourcesDir = join(dir, "resources");
+    const result = stageOpenArtifactsRuntime({
+      repoRoot: REPO_ROOT,
+      resourcesDir,
+      packRuntimeFn: packRuntime,
+    });
+    assert.equal(result.packed, true);
+    assert.ok(result.report.files > 0);
+    assert.deepEqual([...result.report.types].sort(), [...OPEN_ARTIFACTS_PACKAGED_TYPES].sort());
+    const verified = verifyPackedOpenArtifactsRuntime(result.runtimeDir);
+    assert.equal(verified.version, "0.40.4");
+    assert.deepEqual(verified.types, OPEN_ARTIFACTS_PACKAGED_TYPES);
+    assert.equal(existsSync(join(result.runtimeDir, "vendor", "open-artifacts.mjs")), true);
+    assert.equal(existsSync(join(resourcesDir, "LICENSE.open-artifacts")), true);
+    assert.equal(existsSync(join(resourcesDir, "NOTICE.open-artifacts")), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveOpenArtifactsRuntimeSourceDir prefers an explicit dir and returns null when nothing exists", () => {
+  const savedEnv = process.env.XTWORK_OPEN_ARTIFACTS_CLI_DIR;
+  delete process.env.XTWORK_OPEN_ARTIFACTS_CLI_DIR;
+  const dir = mkdtempSync(join(tmpdir(), "xtwork-oa-resolve-"));
+  try {
+    const repoRoot = join(dir, "repo");
+    const explicit = join(dir, "explicit-cli");
+    mkdirSync(explicit, { recursive: true });
+    assert.equal(resolveOpenArtifactsRuntimeSourceDir(repoRoot, explicit), explicit);
+    assert.equal(resolveOpenArtifactsRuntimeSourceDir(repoRoot, join(dir, "nope")), null);
+    assert.equal(resolveOpenArtifactsRuntimeSourceDir(repoRoot, undefined), null);
+  } finally {
+    if (savedEnv === undefined) {
+      delete process.env.XTWORK_OPEN_ARTIFACTS_CLI_DIR;
+    } else {
+      process.env.XTWORK_OPEN_ARTIFACTS_CLI_DIR = savedEnv;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("stripNpmPackageDocs removes docs, man, changelogs, and markdown while keeping licenses and runtime JS", () => {
   const dir = mkdtempSync(join(tmpdir(), "xtwork-npm-strip-"));
