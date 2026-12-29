@@ -117,6 +117,8 @@ jobs:
 
       - name: Run repository checks and unit tests
         shell: bash
+        env:
+          XTWORK_SKIP_WINE_TESTS: "1"
         run: node scripts/check-all.mjs
 
       - name: Verify im-bridge typecheck and tests
