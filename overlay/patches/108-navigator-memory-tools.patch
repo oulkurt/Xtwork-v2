@@ -1,0 +1,65 @@
+diff --git a/apps/server/src/mcp/McpHttpServer.ts b/apps/server/src/mcp/McpHttpServer.ts
+index 99980ff3..343d8d31 100644
+--- a/apps/server/src/mcp/McpHttpServer.ts
++++ b/apps/server/src/mcp/McpHttpServer.ts
+@@ -1391,5 +1391,5 @@ export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE,
+
+ /** Every tool the T3 MCP server advertises. AgentContextBudget.test.ts measures this set. */
+-export const layerTools = Layer.mergeAll(
++const layerStandardTools = Layer.mergeAll(
+   layerPreviewToolkit,
+   layerOrchestratorToolkit,
+@@ -1406,4 +1406,7 @@ export const layerTools = Layer.mergeAll(
+   layerHtmlToolkit,
+   layerMessageToolkit,
++);
++
++export const layerXtworkTools = Layer.mergeAll(
+   XtworkPluginMcp.layer,
+   XtworkPluginMcp.visibilityLayer,
+@@ -1441,4 +1444,6 @@ export const layerTools = Layer.mergeAll(
+ );
+
++export const layerTools = Layer.merge(layerStandardTools, layerXtworkTools);
++
+ const layerToolExposure = Layer.effect(
+   McpToolExposure.McpToolExposure,
+diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
+index 2347109d..7428fe55 100644
+--- a/packages/provider-pi/src/server/mcpExtensionSource.ts
++++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
+@@ -2,4 +2,5 @@
+ import { T3_CODE_ORCHESTRATION_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
+ import { RUNTIME_ENVIRONMENT_FORMATTER_SOURCE } from "@t3tools/provider-core/server/runtimeEnvironment";
++import { NAVIGATOR_MEMORY_TOOLS } from "@t3tools/shared/xtworkMcp";
+
+ export const PI_T3_MCP_EXTENSION_FILENAME = "pi-t3-mcp-extension.ts";
+@@ -883,4 +884,5 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+   // bridge as the credential owner: mcp.json overrides native registrations.
+   const supportsExposure = "registerMcpServer" in pi && typeof pi.registerMcpServer === "function";
++  const memoryTools = new Set<string>(${JSON.stringify(Object.values(NAVIGATOR_MEMORY_TOOLS))});
+   const directTools = new Set([
+     "orchestrator_capabilities",
+@@ -888,4 +890,5 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+     "task_status",
+     "app__prepare_feedback",
++    ...memoryTools,
+   ]);
+   let deferOptionalTools = supportsExposure;
+@@ -972,11 +975,9 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+     const required = [
+       ...(hasToolSearch && !readOnlyWorkThread ? ["tool_search"] : []),
+-      ...(readOnlyWorkThread
+-        ? catalog
+-            .filter((tool) => READ_ONLY_WORK_THREAD_BRIDGE_TOOLS.has(tool.name))
+-            .map((tool) => "mcp__t3-code__" + tool.name)
+-        : ctx.model?.api === "openai-completions"
+-          ? catalog.map((tool) => "mcp__t3-code__" + tool.name)
+-          : []),
++      ...catalog
++        .filter(({ name }) => readOnlyWorkThread
++          ? READ_ONLY_WORK_THREAD_BRIDGE_TOOLS.has(name)
++          : ctx.model?.api === "openai-completions" || memoryTools.has(name))
++        .map(({ name }) => "mcp__t3-code__" + name),
+     ];
+     const missing = required.filter((name) => !active.includes(name));

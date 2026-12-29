@@ -19,12 +19,19 @@
 ### 双轨记忆入口
 1. **静默自动记忆（无感记录）**：
    - `ProviderTurnStartService.ts` 通过 `resolveXtworkNavigatorTurnContext(threadId)` 为桌面端领航员对话注入角色设定、预算内结构化记忆 JSON 与静默记忆规则。
-   - `XtworkImMcp.ts` 注册 `navigator__memory_list`、`navigator__memory_save`、`navigator__memory_update`、`navigator__memory_forget` 四个 MCP 工具，仅在领航员专属对话（`pinnedThreadId`）或受保护 IM 回合中可见；普通对话完全不可见。
+   - 在领航员对话里说“请记住我喜欢简短的中文回复”，模型通过 `navigator__memory_save` 保存偏好，成功后才能确认已记住。模型可通过 `navigator__memory_list` 查询已有条目，用 `navigator__memory_update` 或 `navigator__memory_forget` 更正或删除自己的条目。
    - 受保护 IM 群聊回合强制 fail-closed，绝不回退读取或修改 `private` 记忆。
    - 模型通过 `navigator__memory_save` 记下偏好或事实时，对话底部 `LeaderThreadCards` 会展示轻量的“默默记住了”回执，方便随时查看或管理。
 2. **显式锁定记忆（`记住：` / `Remember:` 与面板管理）**：
    - 在领航员对话中输入以 `记住：`、`记住:` 或 `Remember:` 开头的消息时，前端拦截并直接写入 `owner: "user"` 锁定记忆（不消耗模型回合），同时弹出回执。
    - 在领航员头部“设置”抽屉内的 `LeaderMemoryPanel` 中，可查看字符预算进度条、直接新增、内联编辑（Enter 保存 / Esc 取消）或删除记忆。
+
+### 工具可见性与会话复用
+
+- `XtworkImMcp.ts` 根据 `NAVIGATOR_MEMORY_TOOLS` 注册四个内置工具。总主管、其他领航员的专属对话、可写工作线程和旧版任务线程可使用所属领航员的记忆。受保护 IM 回合按当前会话范围访问。普通对话、外部 MCP 客户端和只读工作线程均不能列出或调用这些工具。
+- 内置工具和插件工具都使用双下划线分隔名称。0.2.2 的插件过滤器把领航员工具当作未启用的插件，导致 `tools/list` 和 `tools/call` 同时被拦截。现在 `XtworkPluginMcp.ts` 按内置注册表排除领航员工具，插件同步也不能覆盖同名工具。列出和调用仍须通过领航员角色检查。
+- 内置 Pi 只激活服务端已授权返回的记忆工具。模型可直接调用 `mcp__t3-code__navigator__memory_save` 等工具，无需先搜索。恢复旧对话的工具列表或切换模型后，扩展会重新检查激活状态。写入仍遵循现有审批设置。
+- 普通对话转为领航员、切换总主管或解除绑定后，下一回合会按新角色重新建立提供方会话，保留原生对话历史，重新获取有权使用的工具。
 
 ## 2. 跨对话 `@领航员` 路由
 
@@ -71,5 +78,5 @@
 
 ## 5. 上游补丁与 Phase 2 边界
 
-- 上游补丁集中在 `overlay/patches/055-navigator-bot-upgrade.patch`，仅挂载服务端 3 个钩子与前端 8 个薄接入点。
+- `055-navigator-bot-upgrade.patch` 接入对话和界面，`067-chief-navigator-orchestration.patch` 接入角色权限，`108-navigator-memory-tools.patch` 接入 Pi 工具激活与 MCP 注册层的集成测试。
 - Phase 2（待办驱动后台任务队列、跨领航员交接与阻塞唤醒）已落地于独立表 `xtwork_leader_tasks`，详见 [navigator-task-queue.md](./navigator-task-queue.md)。

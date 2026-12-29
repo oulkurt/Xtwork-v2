@@ -1230,6 +1230,13 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     : undefined;
 
   if (leaders) {
+    const pinnedRole = (threadId: string) => {
+      const pinned = leaders.getLeaderByPinnedThreadSync(threadId);
+      if (!pinned || pinned.status === "archived") return "ordinary";
+      return leaders.getPrimaryLeaderIdSync() === pinned.id
+        ? "primary_navigator"
+        : "specialist_navigator";
+    };
     const hook: XtworkPolicyHook = {
       isProtectedThread: leaders.isProtectedThreadSync,
       isLeaderPinnedThread: (threadId) => {
@@ -1257,13 +1264,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           }
           return "legacy_task_thread";
         }
-        const pinned = leaders.getLeaderByPinnedThreadSync(threadId);
-        if (pinned && pinned.status !== "archived") {
-          return leaders.getPrimaryLeaderIdSync() === pinned.id
-            ? "primary_navigator"
-            : "specialist_navigator";
-        }
-        return "ordinary";
+        return pinnedRole(threadId);
       },
       resolveNavigatorTurnContext: (threadId) =>
         Effect.gen(function* () {
@@ -1305,7 +1306,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
             }),
             scope: "private",
             budget,
-            allowSilentAutoMemory: true,
+            allowSilentAutoMemory: !(boundTask?.isWorkThread && boundTask.workspaceMode === "read"),
           });
         }).pipe(Effect.orElseSucceed(() => "")),
       verifyWorkThreadTurnStart: (input) =>
@@ -1378,19 +1379,14 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           return { allowed: true, workspaceMode: task.workspaceMode };
         }),
       resolveProviderPolicy: (threadId, runId, resumingNativeThreadId) => {
-        if (leaders.isProtectedThreadSync(threadId) || isImThread(threadId)) {
-          return leaders.resolveProviderPolicySync(threadId, runId, resumingNativeThreadId);
-        }
+        const policy = leaders.resolveProviderPolicySync(threadId, runId, resumingNativeThreadId);
+        if (policy.protected) return policy;
         const boundTask = taskQueue?.getTaskBindingByThreadSync(threadId);
         if (boundTask?.isWorkThread && boundTask.workspaceMode === "read") {
-          return {
-            protected: false,
-            policyDigest: READ_ONLY_WORK_THREAD_POLICY_DIGEST,
-            failClosed: false,
-            policyChanged: false,
-          };
+          return { ...policy, policyDigest: READ_ONLY_WORK_THREAD_POLICY_DIGEST };
         }
-        return leaders.resolveProviderPolicySync(threadId, runId, resumingNativeThreadId);
+        const role = pinnedRole(threadId);
+        return role === "ordinary" ? policy : { ...policy, policyDigest: `xtwork:${role}` };
       },
       hasPersistedRunPolicy: leaders.hasRunPolicySync,
       bindRunPolicyInTxn: (commandId, threadId, runId) =>
