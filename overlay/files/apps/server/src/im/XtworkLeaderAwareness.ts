@@ -56,7 +56,7 @@ const NEEDS_YOU_PHASES = new Set<AgentAwarenessPhase>(["waiting_for_input", "wai
  * - Pre-filters threads via `evaluateThreadAccess(..., action: "status_read")` BEFORE counting,
  *   paging, or returning titles/blockers.
  * - Never exposes raw `ImApprovals.details` or approval actions in `status_read` output.
- * - Produces zero "read / delivered" side effects (unlike `t3_thread_read`).
+ * - Produces zero "read / delivered" side effects (unlike `thread_read`).
  */
 export function buildScopedAwareness(input: {
   readonly caller: TurnExecutionContext;

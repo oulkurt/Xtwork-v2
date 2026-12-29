@@ -220,7 +220,7 @@ export type NavigatorMcpCallerRole =
 export const WORK_THREAD_FORBIDDEN_TOOLS: ReadonlySet<string> = new Set([
   "delegate_task",
   "create_threads",
-  "t3_thread_launch",
+  "thread_launch",
   "schedule_task",
   "navigator__task_dispatch",
   "navigator__task_continue",

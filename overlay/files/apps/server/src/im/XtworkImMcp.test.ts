@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import { describe, expect, it } from "vite-plus/test";
+import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import { getActiveTeamService, makeTeamService, setActiveTeamService } from "../xtwork/teamService.ts";
 import {
   WORK_THREAD_FORBIDDEN_TOOLS,
@@ -135,7 +136,8 @@ describe("XtworkImMcp policy exposure", () => {
     }
     expect(check("work_thread", "delegate_task", false)).toBe(false);
     expect(check("work_thread", "create_threads", false)).toBe(false);
-    expect(check("work_thread", "t3_thread_launch", false)).toBe(false);
+    expect(check("work_thread", ProjectToolkit.tools.thread_launch.name, true)).toBe(false);
+    expect(check("work_thread", ProjectToolkit.tools.thread_launch.name, false)).toBe(false);
     expect(check("work_thread", "schedule_task", false)).toBe(false);
 
     expect(check("specialist_navigator", "navigator__workspace_list")).toBe(false);

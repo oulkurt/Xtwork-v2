@@ -191,6 +191,22 @@ const RUNTIME_BRAND_LEAKS = [
   "proma-coach",
 ];
 
+export function buildMcpToolRenamer(declarations, historyNames = []) {
+  const names = new Set();
+  const renames = new Set(historyNames);
+  for (const [, original] of declarations.matchAll(/\bTool\.make\(\s*["'](\w+)["']/gu)) {
+    const name = original.replace(/^t3_/u, "");
+    if (names.has(name)) throw new Error(`Duplicate built-in MCP tool name: ${name}`);
+    names.add(name);
+    if (original !== name) renames.add(name);
+  }
+  if (!names.size) throw new Error("No built-in MCP tool declarations found");
+  return (source) => source.replace(
+    /\b(mcp__t3[-_]code(?:[-_]direct)?__)?t3_(\w+)\b/gu,
+    (match, namespace, tool) => renames.has(tool) ? (namespace ?? "") + tool : match,
+  );
+}
+
 export function replaceBrandString(value, brandName) {
   return value
     .replaceAll(SOURCE_BRAND, () => brandName)

@@ -11,9 +11,22 @@ import {
   assertNoLeakedUserVisibleBrand,
   brandTranslationCatalog,
   buildBrandedMessageKeys,
+  buildMcpToolRenamer,
   gtHashSource,
 } from "./brandCatalog.mjs";
 import { readJson, root, t3 } from "./project.mjs";
+
+test("renames only declared built-in MCP tools, including provider-qualified calls", () => {
+  const declarations = 'Tool.make("t3_thread_read", {})\nTool.make("delegate_task", {})';
+  const rename = buildMcpToolRenamer(declarations);
+  assert.equal(rename(declarations), 'Tool.make("thread_read", {})\nTool.make("delegate_task", {})');
+  assert.equal(rename("tools.t3_thread_read.name"), "tools.thread_read.name");
+  assert.equal(rename("mcp__t3-code__t3_thread_read"), "mcp__t3-code__thread_read");
+  assert.equal(rename("mcp__t3_code_direct__t3_thread_read"), "mcp__t3_code_direct__thread_read");
+  const untouched = "mcp__other__t3_thread_read extmcp__demo__t3_thread_read t3_thread_id t3_thread_read_total";
+  assert.equal(rename(untouched), untouched);
+  assert.throws(() => buildMcpToolRenamer(declarations + '\nTool.make("thread_read", {})'), /Duplicate.*thread_read/);
+});
 
 test("gtHashSource matches ICU strings, JSX strings, and JSX array/object entries", () => {
   const enCatalog = JSON.parse(

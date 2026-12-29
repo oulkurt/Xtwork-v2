@@ -1301,7 +1301,7 @@ describe("legacy Xiaotong Work conversation parser and importer", () => {
   });
 
   it.effect(
-    "enforces legacy boundary in t3_thread_read pagination and t3_thread_search without restricting UI or normal threads",
+    "enforces legacy boundary in thread_read pagination and thread_search without restricting UI or normal threads",
     () =>
       Effect.gen(function* () {
         const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-mcp-read-"));

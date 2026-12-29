@@ -53,6 +53,8 @@ import { setActiveXtworkPolicyHook, type XtworkPolicyHook } from "../im/XtworkIm
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
+import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
+import { ThreadToolkit } from "../mcp/toolkits/thread/tools.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as ContextHandoffService from "../orchestration-v2/ContextHandoffService.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -253,6 +255,32 @@ const mcpTestClient = McpSchema.McpServerClient.of({
     clientInfo: { name: "m1c-gate2-test", version: "1.0.0" },
   },
   getClient: Effect.die("unused"),
+});
+
+it("keeps delegation and history skills aligned with their registered MCP tools", () => {
+  const skillTools = (skill: string) => {
+    const path = new URL(`../../../../../../runtime/pi/skills/${skill}/SKILL.md`, import.meta.url);
+    const markdown = NodeFS.readFileSync(path, "utf8");
+    return new Set(Array.from(markdown.matchAll(/`(\w+_\w+)`/gu), ([, name]) => name));
+  };
+  const { tools } = OrchestratorToolkit;
+  expect(skillTools("agent-collaboration")).toEqual(
+    new Set([
+      tools.orchestrator_capabilities.name,
+      tools.delegate_task.name,
+      tools.task_status.name,
+      tools.task_cancel.name,
+      tools.background_wait.name,
+      tools.thread_read.name,
+    ]),
+  );
+  expect(skillTools("session-cleaner")).toEqual(
+    new Set([
+      tools.thread_list.name,
+      ThreadToolkit.tools.thread_search.name,
+      tools.thread_read.name,
+    ]),
+  );
 });
 
 describe("M1c-Gate 2 integration: deterministic routing, workspace contract, cancel, recovery, and IM hard-deny", () => {
@@ -724,6 +752,7 @@ describe("M1c-Gate 2 integration: deterministic routing, workspace contract, can
           Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
             namedProjectsRoot: "/tmp/xtwork-m1c-scratch-test/projects",
             scratchRoot: Effect.succeedSome(scratchRoot),
+            allScratchRoots: Effect.succeed([scratchRoot]),
             isScratchProject: (id) => Effect.succeed(id === scratchProjectId),
           }),
           Layer.mock(GitVcsDriver.GitVcsDriver)({
@@ -1164,6 +1193,8 @@ describe("M1c-Gate 2 integration: deterministic routing, workspace contract, can
     "injects Coding Agent delegation instructions in ProviderTurnStartService ONLY on desktop xtworkPi turns when mode === 'provider'",
     () =>
       Effect.gen(function* () {
+        const scratchRoot = "/tmp/xtwork-scratch/scratch";
+        const scratchThreadDir = `${scratchRoot}/2026-11-25-turn`;
         const runTurnScenario = (options: {
           readonly threadId: ThreadId;
           readonly codingAgent:
@@ -1225,7 +1256,7 @@ describe("M1c-Gate 2 integration: deterministic routing, workspace contract, can
                 modelSelection: { instanceId: PI_INSTANCE_ID, model: "xtwork/standard" },
                 runtimeMode: "full-access" as const,
                 interactionMode: "default" as const,
-                worktreePath: "/tmp/xtwork-scratch/scratch/2026-11-25-turn",
+                worktreePath: scratchThreadDir,
                 branch: null,
                 activeProviderThreadId: providerThreadId,
                 lineage: { parentThreadId: null, relationshipToParent: null, sideChat: false },
@@ -1317,12 +1348,13 @@ describe("M1c-Gate 2 integration: deterministic routing, workspace contract, can
                       Effect.succeedSome({
                         id: projectId,
                         title: "No project",
-                        workspaceRoot: "/tmp/xtwork-scratch/scratch",
+                        workspaceRoot: scratchRoot,
                       } as unknown as Project),
                   }),
                   Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
                     namedProjectsRoot: "/tmp/xtwork-scratch/projects",
-                    scratchRoot: Effect.succeedSome("/tmp/xtwork-scratch/scratch"),
+                    scratchRoot: Effect.succeedSome(scratchRoot),
+                    allScratchRoots: Effect.succeed([scratchRoot]),
                     isScratchProject: () => Effect.succeed(true),
                   }),
                   Layer.mock(ProviderAuthService.ProviderAuthService)({}),
@@ -1356,7 +1388,7 @@ describe("M1c-Gate 2 integration: deterministic routing, workspace contract, can
                   Layer.mock(RuntimePolicy.RuntimePolicyV2)({
                     resolve: () =>
                       Effect.succeed({
-                        cwd: "/tmp/xtwork-scratch/scratch/2026-11-25-turn",
+                        cwd: scratchThreadDir,
                         runtimeMode: "full-access",
                         interactionMode: "default",
                       } as never),
@@ -2244,6 +2276,7 @@ describe("M1c-Gate 2 integration: deterministic routing, workspace contract, can
             Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
               namedProjectsRoot: NodePath.join(tmpRoot, "projects"),
               scratchRoot: Effect.succeedSome(realScratchRoot),
+              allScratchRoots: Effect.succeed([realScratchRoot]),
               // Intentionally false for symlink project to prove realpathSync canonicalization catches it!
               isScratchProject: () => Effect.succeed(false),
             }),
