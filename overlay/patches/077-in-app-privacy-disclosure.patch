@@ -8,7 +8,7 @@ index 8b20e93..5e4c4c1 100644
    "/settings/open-source-licenses": msg("Open source licenses"),
 +  "/settings/privacy": msg("Data & privacy"),
  };
- 
+
  function settingsBreadcrumbLabel(pathname: string): string | null {
 diff --git a/apps/web/src/components/settings/SettingsScopeSentence.tsx b/apps/web/src/components/settings/SettingsScopeSentence.tsx
 index 5c55b47..87591ff 100644
@@ -20,7 +20,7 @@ index 5c55b47..87591ff 100644
    "/settings/about",
 +  "/settings/privacy",
  ]);
- 
+
  interface SettingsScopeMenuProps {
 diff --git a/apps/web/src/components/settings/SettingsSidebarNav.tsx b/apps/web/src/components/settings/SettingsSidebarNav.tsx
 index 945d7d9..4da0f38 100644
@@ -32,7 +32,7 @@ index 945d7d9..4da0f38 100644
    "/settings/open-source-licenses": "/settings/about",
 +  "/settings/privacy": "/settings/about",
  };
- 
+
  // Attached only to the highlighted result, so it runs whenever the highlight lands on a row.
 diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
 index 30990c8..2c8bfdf 100644

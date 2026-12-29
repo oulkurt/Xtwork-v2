@@ -31,7 +31,7 @@ index eca9204e..78584916 100644
 @@ -1123,6 +1123,37 @@ it.effect(
    },
  );
- 
+
 +it.effect("uses the default xiaotong prefix for a new worktree when branchNamePrefix is not customized", () => {
 +  const harness = makeHarness({
 +    generateBranchName: (input) =>
@@ -216,7 +216,7 @@ index 9dc56d7a..01c53104 100644
 @@ -496,6 +496,24 @@ describe("resolveProjectProviderInstanceEnabled", () => {
    });
  });
- 
+
 +describe("branchNamePrefix defaults and overrides", () => {
 +  it("defaults omitted branchNamePrefix to xiaotong while preserving explicit values including empty and t3", () => {
 +    const projectId = "project-a" as ProjectId;
@@ -260,9 +260,9 @@ index e454a989..9a757356 100644
 +import { DEFAULT_SERVER_SETTINGS, SourceControlProviderKind } from "@t3tools/contracts";
  import type { VcsStatusRemoteResult, VcsStatusResult } from "@t3tools/contracts";
  import { describe, expect, it } from "vite-plus/test";
- 
+
 @@ -230,9 +230,13 @@ describe("parseOriginUrlFromGitConfig", () => {
- 
+
  describe("isTemporaryWorktreeBranch", () => {
    it("matches generated temporary worktree refs", () => {
 +    expect(WORKTREE_BRANCH_PREFIX).toBe("xiaotong");
@@ -273,10 +273,10 @@ index e454a989..9a757356 100644
 +    expect(isTemporaryWorktreeBranch("t3/deadbeef")).toBe(true);
 +    expect(isTemporaryWorktreeBranch("t3-deadbeef")).toBe(true);
    });
- 
+
    it("normalizes a UUID-shaped random callback to the canonical 8-hex form", () => {
 @@ -397,6 +401,9 @@ describe("resolveAutoFeatureBranchName", () => {
- 
+
  describe("formatGeneratedBranchName", () => {
    it.each([
 +    ["xiaotong", "xiaotong/add-search"],
@@ -290,9 +290,9 @@ index 7ef56875..93375f17 100644
 --- a/packages/shared/src/git.ts
 +++ b/packages/shared/src/git.ts
 @@ -11,12 +11,12 @@ import * as Result from "effect/Result";
- 
+
  import { foldLatinDiacritics } from "./path.ts";
- 
+
 -export const WORKTREE_BRANCH_PREFIX = "t3";
 +export const WORKTREE_BRANCH_PREFIX = "xiaotong";
  const TEMP_WORKTREE_HEX_TOKEN = "[0-9a-f]{8}";
@@ -302,7 +302,7 @@ index 7ef56875..93375f17 100644
 -  `^(?:${WORKTREE_BRANCH_PREFIX}[-/]${TEMP_WORKTREE_HEX_TOKEN}|t3code(?:[-/]${TEMP_WORKTREE_HEX_TOKEN}|\\/${TEMP_WORKTREE_UUID_V4_TOKEN}))$`,
 +  `^(?:(?:${WORKTREE_BRANCH_PREFIX}|t3)[-/]${TEMP_WORKTREE_HEX_TOKEN}|t3code(?:[-/]${TEMP_WORKTREE_HEX_TOKEN}|\\/${TEMP_WORKTREE_UUID_V4_TOKEN}))$`,
  );
- 
+
  export function sanitizeBranchFragment(raw: string): string {
 diff --git a/packages/shared/src/paletteSearch.test.ts b/packages/shared/src/paletteSearch.test.ts
 index c2fcbeba..049ab979 100644
@@ -328,7 +328,7 @@ index c2fcbeba..049ab979 100644
 +      scoreThreadSearch("connect xiaotong-abcd1234", { ...xiaotongFlat, projectTitle: "connect" }, NOW),
 +    ).not.toBeNull();
    });
- 
+
    it("reads letters and numbers typed together, without forgiving typos in numbers", () => {
 diff --git a/packages/shared/src/paletteSearch.ts b/packages/shared/src/paletteSearch.ts
 index a2de064c..d0a5341e 100644
@@ -341,7 +341,7 @@ index a2de064c..d0a5341e 100644
 -  `^(?:(?:${WORKTREE_BRANCH_PREFIX}|t3code)/(?=\\S)|${WORKTREE_BRANCH_PREFIX}-(?=[0-9a-f]{8}$))`,
 +  `^(?:(?:${WORKTREE_BRANCH_PREFIX}|t3|t3code)/(?=\\S)|(?:${WORKTREE_BRANCH_PREFIX}|t3)-(?=[0-9a-f]{8}$))`,
  );
- 
+
  // The flat prefix anywhere in a query, while its hex is still being typed, so
  // "t3-abcd" and "connect t3-abcd1234" still reach the stripped branch field.
  const FLAT_BRANCH_QUERY_PREFIX_PATTERN = new RegExp(
@@ -349,4 +349,4 @@ index a2de064c..d0a5341e 100644
 +  `(^| )(?:${WORKTREE_BRANCH_PREFIX}|t3)-(?=[0-9a-f]{1,8}(?: |$))`,
    "g",
  );
- 
+

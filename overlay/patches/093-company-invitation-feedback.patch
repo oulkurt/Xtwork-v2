@@ -156,7 +156,7 @@ index a521bb81..e2b1a619 100644
        }
        return;
      }
- 
+
 -    if (pastedContext) return;
 -    if (badgeAvailable && files.length === 0 && isCompanyInvitation(plainText, event.clipboardData)) {
 +    if (explicitPastedContext) return;
@@ -262,7 +262,7 @@ diff --git a/apps/web/src/components/composerInlineTokenPaste.ts b/apps/web/src/
 @@ -24,6 +24,23 @@ export function readPastedPlainText(clipboardData: Pick<DataTransfer, "getData">
    return clipboardData.getData("text/plain").replace(/\r\n?/g, "\n");
  }
- 
+
 +export function hasExplicitPastedComposerContext(
 +  clipboardData: Pick<DataTransfer, "getData">,
 +): boolean {

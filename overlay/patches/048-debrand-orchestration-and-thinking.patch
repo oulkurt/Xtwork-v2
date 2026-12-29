@@ -10,7 +10,7 @@ index 0a340a0f..523d0731 100644
 +const T3_INSTRUCTIONS_BODY = /<workspace_instructions>\n[\s\S]*?\n<\/workspace_instructions>/u;
  const EMAIL = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/giu;
  const TOKEN = /\b(?:sk-|gho_|ghp_|xai-|vercel_)[A-Za-z0-9_-]{8,}\b/gu;
- 
+
 @@ -214,7 +214,7 @@ function normalizeOutboundFrame(frame: Record<string, unknown>, runtimeInstructi
                    ...part,
                    text: part.text.replace(
@@ -27,10 +27,10 @@ index 4d017e68..b0236612 100644
 @@ -205,7 +205,7 @@ function wireToEntries(wire: ReadonlyArray<WireMessage>): {
    return { entries, droppedFrames };
  }
- 
+
 -const T3_INSTRUCTIONS_BODY = /<t3_code_instructions>\n[\s\S]*?\n<\/t3_code_instructions>/u;
 +const T3_INSTRUCTIONS_BODY = /<workspace_instructions>\n[\s\S]*?\n<\/workspace_instructions>/u;
- 
+
  function normalizeOutboundFrame(frame: Record<string, unknown>, runtimeInstructions: string) {
    const params = isRecord(frame.params) ? frame.params : undefined;
 @@ -242,7 +242,7 @@ function normalizeOutboundFrame(frame: Record<string, unknown>, runtimeInstructi
@@ -49,7 +49,7 @@ index 28299b5a..95edcafe 100644
 @@ -214,7 +214,7 @@ function wireToEntries(wire: ReadonlyArray<WireMessage>): {
    return { entries, droppedFrames };
  }
- 
+
 -const T3_INSTRUCTIONS_BODY = /<t3_code_instructions>\n[\s\S]*?\n<\/t3_code_instructions>/u;
 +const T3_INSTRUCTIONS_BODY = /<workspace_instructions>\n[\s\S]*?\n<\/workspace_instructions>/u;
  // A turn on another model sends its own runtime info, which the filter below
@@ -122,7 +122,7 @@ index 4fbec456..3d5363e1 100644
 @@ -182,7 +182,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
        Effect.gen(function* () {
          const { printed, warnings } = yield* runConnect(deadPid, { portFreed: true });
- 
+
 -        assert.include(printed, "T3 Connect is disabled locally.");
 +        assert.match(printed, /Connect is disabled locally\./);
          assert.notInclude(warnings.join("\n"), "Restart that server");
@@ -130,7 +130,7 @@ index 4fbec456..3d5363e1 100644
      );
 @@ -236,7 +236,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
          const { requests, printed, warnings } = yield* runConnect(process.pid);
- 
+
          assert.deepEqual(requests, ["POST /api/connect/unlink"]);
 -        assert.include(printed, "T3 Connect is disabled locally.");
 +        assert.match(printed, /Connect is disabled locally\./);
@@ -153,7 +153,7 @@ index 255dae18..62e1c531 100644
 @@ -460,7 +460,7 @@ describe("t3 pair", () => {
            ),
          );
- 
+
 -        assert.include(String(error), "No running T3 Code server found.");
 +        assert.match(String(error), /No running .+ server found\./);
          assert.notInclude(String(error), sharedHome);
@@ -166,7 +166,7 @@ index 7066ccee..7fa28cf7 100644
 @@ -42,14 +42,14 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))((it) =>
            return yield* describeRunningServer(statePath, current);
          });
- 
+
 -      assert.include(yield* describeRunningServer(statePath, installed), "No T3 Code server");
 +      assert.match(yield* describeRunningServer(statePath, installed), /No .+ server/);
        assert.include(yield* running(installed), "loaded this policy.");
@@ -206,7 +206,7 @@ index b5d3394f..b20b366e 100644
 +      assert.match(error.message, /^Example Corp manages .+ updates\.$/);
      }),
    );
- 
+
 @@ -173,9 +173,9 @@ it.layer(NodeServices.layer)("t3 update under a managed policy", (it) => {
          { channel: "stable", requestedVersion: "1.2.0-nightly.20261028.1" },
        );
@@ -224,7 +224,7 @@ index 4c7da755..739f6957 100644
 --- a/apps/server/src/cloud/CloudLink.test.ts
 +++ b/apps/server/src/cloud/CloudLink.test.ts
 @@ -374,7 +374,7 @@ it.effect("unlinks on startup and refuses to link when the policy turns Connect
- 
+
        const applyError = yield* link.applyRelayConfig({} as never).pipe(Effect.flip);
        const mintError = yield* link.mintCredential({} as never).pipe(Effect.flip);
 -      assert.equal(applyError.message, "Example Corp's policy does not allow T3 Connect.");
@@ -373,7 +373,7 @@ index 1d7eb4bb..4c6da68c 100644
 +          ),
 +        ),
        });
- 
+
        const diagnostics = yield* Effect.service(ProcessDiagnostics.ProcessDiagnostics).pipe(
 diff --git a/apps/server/src/mcp/McpHttpServer.test.ts b/apps/server/src/mcp/McpHttpServer.test.ts
 index 5f9f8fec..3a11f99e 100644
@@ -392,7 +392,7 @@ index 5f9f8fec..3a11f99e 100644
 +      if (discovered.result.serverInfo?.name !== undefined) {
 +        expect(discovered.result.serverInfo.name).toBe(McpHttpServer.MCP_SERVER_DISPLAY_NAME);
 +      }
- 
+
        const toolsResponse = yield* httpClient.post("/mcp", {
          headers: {
 @@ -1242,9 +1245,15 @@ it.effect("answers 2026-07-28 discovery and keeps 2025-06-18 as the initialize f
@@ -419,7 +419,7 @@ index 07f7e690..b1a4076e 100644
 @@ -1374,9 +1374,11 @@ export const layerInProcessMcpServer = McpServer.middleware<{
    { global: true },
  ).pipe(Layer.provideMerge(McpServer.McpServer.layer));
- 
+
 +export const MCP_SERVER_DISPLAY_NAME = "T3 Code";
 +
  export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE, RR>) =>
@@ -468,7 +468,7 @@ index 629a5352..71c7aac7 100644
 +  .annotate(Tool.Title, "Update thread metadata")
    .annotate(Tool.Destructive, true)
    .annotate(Tool.Idempotent, false);
- 
+
 @@ -290,7 +290,7 @@ const ThreadSendTool = Tool.make("t3_thread_send", {
    failureMode: "return",
    dependencies: sendDependencies,
@@ -477,7 +477,7 @@ index 629a5352..71c7aac7 100644
 +  .annotate(Tool.Title, "Send to a thread")
    .annotate(Tool.Destructive, true)
    .annotate(Tool.OpenWorld, true);
- 
+
 @@ -303,7 +303,7 @@ const ThreadWaitTool = Tool.make("t3_thread_wait", {
    failureMode: "return",
    dependencies,
@@ -494,7 +494,7 @@ index 629a5352..71c7aac7 100644
 -  .annotate(Tool.Title, "Interrupt a T3 thread")
 +  .annotate(Tool.Title, "Interrupt a thread")
    .annotate(Tool.Destructive, true);
- 
+
  const EnvironmentLinksTool = Tool.make("t3_environment_links", {
 diff --git a/apps/server/src/orchestration-v2/Adapters/AcpAdapterV2.test.ts b/apps/server/src/orchestration-v2/Adapters/AcpAdapterV2.test.ts
 index 6f78d606..f4cf5e51 100644
@@ -521,9 +521,9 @@ index 6f78d606..f4cf5e51 100644
 +      assert.include(promptTexts[1] ?? "", "Workspace interaction mode: Default");
        assert.equal(watchedSessions.length, 2);
        assert.equal(watchedSessions[0], watchedSessions[1]);
- 
+
 @@ -2530,17 +2530,17 @@ describe("AcpAdapterV2", () => {
- 
+
          const command = yield* runTurn(0, defaultPolicy, "/compact");
          assert.isTrue(command.prompt.startsWith("/compact"));
 -        assert.notInclude(command.prompt, "<t3_code_instructions>");
@@ -546,7 +546,7 @@ index 6f78d606..f4cf5e51 100644
          assert.notInclude(
            firstDefault.methods,
 @@ -2553,14 +2553,14 @@ describe("AcpAdapterV2", () => {
- 
+
          const planPolicy = policy("plan");
          const firstPlan = yield* runTurn(4, planPolicy, "Plan this change.");
 -        assert.include(firstPlan.prompt, "T3 Code interaction mode: Plan");
@@ -586,14 +586,14 @@ index b5cd8624..9b29d3e9 100644
      assert.notInclude(JSON.stringify(logged), "secret-claude-token");
 @@ -890,8 +890,8 @@ describe("ClaudeAdapterV2 device instructions", () => {
    });
- 
+
    it("leaves the device block out without device access or without T3 tools", () => {
 -    assert.notInclude(append({ mcp: true, deviceToolsAvailable: false }), "## T3 Code devices");
 -    assert.notInclude(append({ mcp: false, deviceToolsAvailable: true }), "## T3 Code devices");
 +    assert.notInclude(append({ mcp: true, deviceToolsAvailable: false }), "## Workspace devices");
 +    assert.notInclude(append({ mcp: false, deviceToolsAvailable: true }), "## Workspace devices");
    });
- 
+
    it("gives native subagents the device block only in a session with device access", async () => {
 diff --git a/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.test.ts b/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.test.ts
 index bbeb39ae..719b742b 100644
@@ -648,12 +648,12 @@ index a2ad18b4..07597688 100644
  import type { ProviderReplayGate } from "@t3tools/provider-testing/replayGate";
 +import { CODEX_CLIENT_TITLE } from "../../provider/CodexProvider.ts";
  import * as CodexAdapterV2 from "./CodexAdapterV2.ts";
- 
+
  const DEFAULT_CODEX_SETTINGS = Schema.decodeSync(CodexSettings)({});
 @@ -151,6 +152,37 @@ export function layer(input: {
    return layerRegistry;
  }
- 
+
 +export function upgradeLegacyCodexInitializeClientTitle<T extends ProviderReplayTranscript>(
 +  transcript: T,
 +): T {
@@ -706,13 +706,13 @@ index 55576ea5..eda748e3 100644
  import { materializeReplayTranscriptWorkspace } from "@t3tools/provider-testing/replayTranscript";
  import { makeMuseAdapterV2 } from "@t3tools/provider-muse/server";
 +import { upgradeLegacyRuntimeBrandText } from "../testkit/ReplayRuntimeInstructions.ts";
- 
+
  export const MUSE_PROVIDER_KIND = "muse";
  export const MUSE_MSP_REPLAY_PROTOCOL = "muse.msp-jsonl";
 @@ -461,6 +462,65 @@ export const materializeMuseReplayWorkspace = Effect.fn("materializeMuseReplayWo
    },
  );
- 
+
 +function upgradeLegacyMuseReplayTranscript<T extends ProviderReplayTranscript>(
 +  transcript: T,
 +): T {
@@ -820,13 +820,13 @@ index 000176e3..018edbf2 100644
  } from "./OpenCodeAdapterV2.testkit.ts";
  import * as OpenCode2Adapter from "@t3tools/provider-opencode/server/v2/adapter";
 +import { OPENCODE_TEXT_GENERATION_TITLE_PREFIX } from "@t3tools/provider-opencode/server/v2/textGeneration";
- 
+
  export const OPENCODE2_HTTP_PROTOCOL = "opencode2-http.sse" as const;
  const BASE_URL = "http://opencode2.replay";
 @@ -217,6 +218,35 @@ const replayHttpClient = (
      ),
    );
- 
+
 +function upgradeLegacyOpenCodeSessionCreateTitle(
 +  transcript: ProviderReplayTranscript,
 +): ProviderReplayTranscript {
@@ -921,7 +921,7 @@ index 4b980e87..ec54aa5f 100644
 +  "Note: the server restarted, and this background work was cancelled before it finished. It will not report back on its own, so resume or restart what you still need and wait for its result:",
    "- subagent: Background subagent test (id a2995bfced8019363; resume it with SendMessage to 'a2995bfced8019363')",
  ].join("\n");
- 
+
 diff --git a/apps/server/src/orchestration-v2/testkit/ReplayRuntimeInstructions.ts b/apps/server/src/orchestration-v2/testkit/ReplayRuntimeInstructions.ts
 index e594a5ab..bb402496 100644
 --- a/apps/server/src/orchestration-v2/testkit/ReplayRuntimeInstructions.ts
@@ -959,7 +959,7 @@ index e594a5ab..bb402496 100644
 @@ -222,6 +237,51 @@ export function materializeReplayTranscriptRuntimeInstructions(
    };
  }
- 
+
 +const LEGACY_ACP_INSTRUCTIONS_WRAPPER =
 +  /^<t3_code_instructions>([\s\S]*?)<\/t3_code_instructions>/u;
 +
@@ -1020,7 +1020,7 @@ index b8112d21..07c87d8c 100644
 +    prompts.map((frame) => promptText(frame).startsWith("<workspace_instructions>")),
      [true, true],
    );
- 
+
 diff --git a/apps/server/src/peer/PeerLinks.test.ts b/apps/server/src/peer/PeerLinks.test.ts
 index 855e7e29..42b77176 100644
 --- a/apps/server/src/peer/PeerLinks.test.ts
@@ -1048,7 +1048,7 @@ index 855e7e29..42b77176 100644
 +        caller: `${PeerLinks.PEER_LINK_CLIENT_BRAND} · Laptop`,
 +        modes: "auto/default",
 +      });
- 
+
        // A refusal keeps the peer's reason.
        const notFound = yield* probe(a, undefined, "refuse").pipe(Effect.flip);
 @@ -241,7 +247,10 @@ it.effect(
@@ -1094,11 +1094,11 @@ index 6fddf407..25983fbd 100644
 @@ -81,6 +81,7 @@ export interface ResolvedPeerLink {
    readonly token: string;
  }
- 
+
 +export const PEER_LINK_CLIENT_BRAND = "T3 Code";
  export const LINKED_ENVIRONMENTS_OFF =
    "Linked environments is off on this machine. Turn it on in Settings → Labs.";
- 
+
 @@ -525,7 +526,7 @@ const make = Effect.gen(function* () {
          message: `${peer.label} runs a T3 Code version that cannot keep a linked agent's limits. Update it, then link again.`,
        });
@@ -1114,7 +1114,7 @@ index db714e86..22a20c2e 100644
 +++ b/apps/server/src/preview/PreviewBrowser.test.ts
 @@ -172,7 +172,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("PreviewBrowser",
        const error = yield* browser.executable.pipe(Effect.flip);
- 
+
        expect(error._tag).toBe("PreviewBrowserInstallError");
 -      expect(error.message).toMatch(/^T3 could not install its headless browser: .+ Try again\.$/);
 +      expect(error.message).toMatch(/^.+ could not install its headless browser: .+ Try again\.$/);
@@ -1146,7 +1146,7 @@ index 45ea557b..7cc4c58f 100644
  import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
 -import { makeCodexChatGptAuth } from "./CodexChatGptAuth.ts";
 +import { CODEX_AGENT_NAME_HINT, makeCodexChatGptAuth } from "./CodexChatGptAuth.ts";
- 
+
  const assertSameCallback = (actual: string | null, expected: string | null) => {
    const left = new URL(actual!);
 @@ -601,7 +601,7 @@ it.effect(
@@ -1191,7 +1191,7 @@ index 44517428..c28f5449 100644
 +      .filter(([key]) => key.startsWith("workspace_orchestration_"))
        .map(([, entry]) => entry.value)
        .join("\n");
- 
+
 @@ -70,15 +70,15 @@ describe("Codex orchestration context", () => {
  describe("Codex device context", () => {
    it("adds the shared device block only when the session holds device access", () => {
@@ -1200,14 +1200,14 @@ index 44517428..c28f5449 100644
 -        ?.value ?? "";
 +      buildCodexAdditionalContext({ model: "gpt-6.1-sol" }, { browser: true, device })
 +        .workspace_tools?.value ?? "";
- 
+
      NodeAssert.ok(tools(true).includes(T3_CODE_DEVICE_TOOL_INSTRUCTIONS));
      NodeAssert.ok(!tools(true).includes("ToolSearch"));
 -    NodeAssert.ok(!tools(false).includes("## T3 Code devices"));
 +    NodeAssert.ok(!tools(false).includes("## Workspace devices"));
    });
  });
- 
+
  function runtimeInstructions(runtime: Parameters<typeof buildCodexAdditionalContext>[0]) {
 -  return buildCodexAdditionalContext(runtime).t3_code_runtime!.value;
 +  return buildCodexAdditionalContext(runtime).workspace_runtime!.value;
@@ -1357,7 +1357,7 @@ index faa35bb4..55743f0b 100644
 -  assert.notInclude(context, "runs inside T3 Code");
 +  assert.notInclude(context, "## This session runs inside");
  });
- 
+
  it("in-app context warns the agent off its own server and points at the clone in progress", () => {
 @@ -56,7 +56,7 @@ it("in-app context warns the agent off its own server and points at the clone in
    });
@@ -1391,7 +1391,7 @@ index d0882a5d..ac4e66e4 100644
 @@ -1,12 +1,14 @@
 -import type { SVGProps } from "react";
 +import type { ImgHTMLAttributes } from "react";
- 
+
 -export function T3Wordmark(props: SVGProps<SVGSVGElement>) {
 +import { cn } from "~/lib/utils";
 +
@@ -1421,11 +1421,11 @@ index ed6c4b92..cf3658fe 100644
 +import { BUILTIN_MCP_SERVER_DISPLAY_NAME } from "@t3tools/shared/t3McpToolPresentation";
  import { describe, expect, it, vi } from "vite-plus/test";
  import { userEvent } from "vite-plus/test/browser";
- 
+
 +import { APP_VERSION } from "~/branding";
  import "~/index.css";
  import { act, fakeTimers, render } from "../../../test/render";
- 
+
 @@ -17,6 +20,18 @@ addEventListener("message", (event) => {
    } else if (message?.method === "ui/resource-teardown" && !answered) {
      answered = true;
@@ -1597,7 +1597,7 @@ index c0893c2d..f2217f3b 100644
 @@ -425,12 +427,14 @@ export function McpAppFrame(props: {
      // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Each new document needs the call.
    }, [toolCall, src, documentGeneration]);
- 
+
 +  const displayServer =
 +    resolveT3McpServerDisplayName(app.server, { threadId: props.threadId }) ?? app.server;
    if (closed) {
@@ -1611,7 +1611,7 @@ index c0893c2d..f2217f3b 100644
          </span>
          <Button
 @@ -450,11 +454,9 @@ export function McpAppFrame(props: {
- 
+
    const fullscreen = displayMode === "fullscreen";
    return (
 -    // Preserve inline row height during fullscreen to prevent timeline jumps.
@@ -1706,7 +1706,7 @@ index 6f364912..7ed196ef 100644
  import { T, useGT } from "gt-react";
  import { ListTreeIcon } from "lucide-react";
  import { useState } from "react";
- 
+
 +import { m } from "../../i18n/messages";
  import { orchestrationEnvironment } from "../../state/orchestration";
  import { useEnvironmentQuery } from "../../state/query";
@@ -1725,7 +1725,7 @@ index 6f364912..7ed196ef 100644
 @@ -93,7 +98,10 @@ function NativeChildWorkContent(props: {
    );
  }
- 
+
 -function NativeChild(props: { readonly child: OrchestrationV2NativeChildWork }) {
 +function NativeChild(props: {
 +  readonly child: OrchestrationV2NativeChildWork;
@@ -1746,7 +1746,7 @@ index 6f364912..7ed196ef 100644
 @@ -123,7 +131,18 @@ function NativeChild(props: { readonly child: OrchestrationV2NativeChildWork })
    );
  }
- 
+
 -function NativeChildStep(props: { readonly step: OrchestrationV2NativeChildStep }) {
 +function formatNativeChildToolName(name: string, threadId: ThreadId): string {
 +  return (
@@ -1780,12 +1780,12 @@ index b452c1ae..85ac87de 100644
 +++ b/apps/web/src/components/mcp/mcpApps.test.ts
 @@ -1,20 +1,21 @@
  import { describe, expect, it } from "vite-plus/test";
- 
+
 +import { APP_BASE_NAME } from "~/branding";
  import { MCP_APPS, mcpHandoffAction } from "./mcpApps";
- 
+
  const MCP_URL = "https://prod-a1.t3coderelay.com/mcp?x=1&y=two words";
- 
+
  describe("MCP app links", () => {
 -  it("fill in T3 Code and the encoded URL", () => {
 +  it("fill in the product name and the encoded URL", () => {
@@ -1802,7 +1802,7 @@ index b452c1ae..85ac87de 100644
 +    expect(claude.searchParams.get("connectorName")).toBe(APP_BASE_NAME);
      expect(claude.searchParams.get("connectorUrl")).toBe(MCP_URL);
    });
- 
+
 diff --git a/apps/web/src/components/mcp/mcpApps.ts b/apps/web/src/components/mcp/mcpApps.ts
 index 6430eeb2..f05c305f 100644
 --- a/apps/web/src/components/mcp/mcpApps.ts
@@ -1810,10 +1810,10 @@ index 6430eeb2..f05c305f 100644
 @@ -9,6 +9,7 @@ import openClawLogo from "./logos/openclaw.png";
  import pokeLogo from "./logos/poke.png";
  import { msg } from "gt-react";
- 
+
 +import { APP_BASE_NAME } from "~/branding";
  import { m, type MessageResolver } from "~/i18n/messages";
- 
+
  /** How the Connect step hands T3 Code's MCP URL to an app. Every `link` is https. */
 @@ -54,7 +55,8 @@ export const MCP_APPS: readonly McpApp[] = [
      logo: pokeLogo,
@@ -1846,7 +1846,7 @@ index 5615fa30..26918723 100644
 -  expect(pageText()).not.toContain("Set up T3 Connect");
 +  await vi.waitFor(() => expect(pageText()).toMatch(/Could not check .+ Connect\./));
 +  expect(pageText()).not.toMatch(/Set up .+ Connect/);
- 
+
    state.linkError = null;
    await act(async () =>
 @@ -781,7 +781,7 @@ it("says the phone is set up only once this computer is shared with the signed-i
@@ -1855,7 +1855,7 @@ index 5615fa30..26918723 100644
    // Signed in, but "Not now" on the share step left this computer unreachable.
 -  await vi.waitFor(() => expect(pageText()).toContain("Set up T3 Connect"));
 +  await vi.waitFor(() => expect(pageText()).toMatch(/Set up .+ Connect/));
- 
+
    const share = (reachability: EnvironmentCloudLinkStateResult["reachability"]) =>
      act(async () =>
 @@ -807,10 +807,10 @@ it("says the phone is set up only once this computer is shared with the signed-i
@@ -1865,7 +1865,7 @@ index 5615fa30..26918723 100644
 -  await vi.waitFor(() => expect(pageText()).toContain("Check T3 Connect"));
 +  await vi.waitFor(() => expect(pageText()).toMatch(/Check .+ Connect/));
    expect(pageText()).not.toContain("Your phone can reach this computer.");
- 
+
    await share({ status: "reachable", checkedAt, readyConnections: 4, protocol: "quic" });
    await vi.waitFor(() => expect(pageText()).toContain("Your phone can reach this computer."));
 -  expect(pageText()).not.toContain("Check T3 Connect");
@@ -1877,10 +1877,10 @@ index 987c4c09..39d3fe6c 100644
 +++ b/apps/web/src/components/ui/standalone-page.tsx
 @@ -1,10 +1,9 @@
  import type { ReactNode } from "react";
- 
+
 -import { T3Wordmark } from "../T3Wordmark";
 +import { APP_BASE_NAME } from "../../branding";
- 
+
  export function StandalonePage({ children }: { readonly children: ReactNode }) {
    return (
 -    // The page owns scrolling because root cannot scroll; safe centering keeps oversized cards top-aligned.
@@ -2090,7 +2090,7 @@ index 53697f82..3000f6bb 100644
 +    expect(foreignEntries.map((entry) => entry.kind)).toEqual(["work", "work"]);
 +  });
  });
- 
+
  describe("HTML renders in the timeline", () => {
 diff --git a/apps/web/src/session-logic.ts b/apps/web/src/session-logic.ts
 index 482c9275..dc81801d 100644
@@ -2206,7 +2206,7 @@ index c69340f3..b12b5012 100644
 +    expect(diagnosis?.headline).toMatch(/^.+ Connect returned an error$/);
      expect(diagnosis?.steps.join(" ")).not.toContain("this device");
    });
- 
+
 diff --git a/packages/client-runtime/src/connection/errors.test.ts b/packages/client-runtime/src/connection/errors.test.ts
 index ba397c19..0458267f 100644
 --- a/packages/client-runtime/src/connection/errors.test.ts
@@ -2238,7 +2238,7 @@ index e8dd244e..cc3fee58 100644
 -    expect(connectionRouteLabel(RELAY)).toBe("T3 Connect");
 +    expect(connectionRouteLabel(RELAY)).toMatch(/Connect$/);
    });
- 
+
    it("knows which addresses reach the same machine on every network", () => {
 @@ -226,7 +226,11 @@ describe("learned routes", () => {
        reported: [tailscale, mesh],
@@ -2250,7 +2250,7 @@ index e8dd244e..cc3fee58 100644
 +      "VPN",
 +      expect.stringMatching(/Connect$/),
 +    ]);
- 
+
      const corrected = mergeLearnedRoutes({
        entry: entryWithRoutes(relayOnly, first),
 @@ -235,7 +239,11 @@ describe("learned routes", () => {
@@ -2272,7 +2272,7 @@ index fb1d79e9..fea6a0b8 100644
 +++ b/packages/client-runtime/src/mcpApps/host.test.ts
 @@ -1,6 +1,11 @@
  import { describe, expect, it } from "vite-plus/test";
- 
+
 -import { makeMcpAppHost, McpAppHostRefusal, type McpAppHostContext } from "./host.ts";
 +import {
 +  MCP_APP_HOST_NAME,
@@ -2280,7 +2280,7 @@ index fb1d79e9..fea6a0b8 100644
 +  McpAppHostRefusal,
 +  type McpAppHostContext,
 +} from "./host.ts";
- 
+
  const app = {
    attachmentId: "thread-1-app",
 @@ -86,6 +91,7 @@ describe("makeMcpAppHost", () => {
@@ -2298,7 +2298,7 @@ index 0010945f..f18175d2 100644
 @@ -5,6 +5,8 @@ import * as Predicate from "effect/Predicate";
  import * as Result from "effect/Result";
  import * as Schema from "effect/Schema";
- 
+
 +export const MCP_APP_HOST_NAME = "t3-code";
 +
  const MAX_MESSAGE_BYTES = 256 * 1024;
@@ -2320,7 +2320,7 @@ index 41d7327a..dc30f5ce 100644
 @@ -221,9 +221,9 @@ describe("createManagedRelayQueryManager", () => {
        const readFiber = yield* session.readClerkToken().pipe(Effect.flip, Effect.forkChild);
        yield* TestClock.adjust("12 seconds");
- 
+
 -      expect((yield* Fiber.join(readFiber)).message).toBe(
 -        "Timed out obtaining the T3 Connect session token.",
 -      );
@@ -2337,7 +2337,7 @@ index c7a6f043..3d43a889 100644
 @@ -2,7 +2,12 @@ import { describe, expect, it } from "vite-plus/test";
  import { ThreadId, TurnItemId, type OrchestrationV2TurnItem } from "@t3tools/contracts";
  import * as DateTime from "effect/DateTime";
- 
+
 -import { isJsonToolText, turnItemOutputImages, turnItemOutputText } from "./itemDetail.ts";
 +import {
 +  isJsonToolText,
@@ -2345,13 +2345,13 @@ index c7a6f043..3d43a889 100644
 +  turnItemOutputImages,
 +  turnItemOutputText,
 +} from "./itemDetail.ts";
- 
+
  describe("isJsonToolText", () => {
    it.each([
 @@ -23,7 +28,10 @@ describe("isJsonToolText", () => {
    });
  });
- 
+
 -function toolItem(output: unknown): OrchestrationV2TurnItem {
 +function toolItem(
 +  output: unknown,
@@ -2405,11 +2405,11 @@ index f79cd14c..e548f01a 100644
 +++ b/packages/client-runtime/src/work-log/presentation.test.ts
 @@ -1,15 +1,18 @@
  import { describe, expect, it } from "vite-plus/test";
- 
+
  import { ThreadId, TurnItemId, type OrchestrationV2TurnItem } from "@t3tools/contracts";
 +import { BUILTIN_MCP_SERVER_DISPLAY_NAME } from "@t3tools/shared/t3McpToolPresentation";
  import * as DateTime from "effect/DateTime";
- 
+
  import {
    resolveWorkEntryToolPresentation,
 +  summarizeToolGroup,
@@ -2419,7 +2419,7 @@ index f79cd14c..e548f01a 100644
    workEntryDisplayIndicatesToolFailure,
  } from "./presentation.js";
 +import { extractToolActivityPresentation } from "./toolPresentation.ts";
- 
+
  function commandItem(
    fields: Partial<Extract<OrchestrationV2TurnItem, { type: "command_execution" }>> = {},
 @@ -196,6 +199,12 @@ describe("resolveWorkEntryToolPresentation", () => {
@@ -2513,7 +2513,7 @@ index a838bc97..3ed85084 100644
 @@ -138,6 +140,13 @@ export function normalizeCompactToolLabel(value: string): string {
    return value.replace(/\s+(?:complete|completed)\s*$/i, "").trim();
  }
- 
+
 +function workEntryServerMatchOptions(
 +  entry: Pick<WorkLogPresentationEntry, "structuredPayload">,
 +): T3McpServerMatchOptions | undefined {
@@ -2533,7 +2533,7 @@ index a838bc97..3ed85084 100644
 +    ? entry.toolTitle
 +    : entry.label;
  }
- 
+
  function workEntryToolInput(
 @@ -266,6 +277,7 @@ export function resolveWorkEntryToolPresentation(
    const definition = resolveT3McpToolDefinition(
@@ -2696,9 +2696,9 @@ index ff6a9ab0..fd57e08a 100644
 @@ -1,4 +1,5 @@
  import { describe, expect, it } from "@effect/vitest";
 +import { BUILTIN_MCP_SERVER_DISPLAY_NAME } from "@t3tools/shared/t3McpToolPresentation";
- 
+
  import { extractToolActivityPresentation } from "./toolPresentation.ts";
- 
+
 @@ -77,4 +78,53 @@ describe("extractToolActivityPresentation", () => {
        }),
      ).toEqual({});
@@ -2766,7 +2766,7 @@ index b9b4d464..940717ba 100644
 @@ -96,14 +97,17 @@ function activityIcon(value: unknown): ToolActivityIcon | undefined {
    return undefined;
  }
- 
+
 -function activitySource(value: unknown): ToolActivitySource | undefined {
 +function activitySource(value: unknown, threadId?: string): ToolActivitySource | undefined {
    const source = asRecord(value);
@@ -2802,7 +2802,7 @@ index 832d66f0..1c5b147d 100644
  import { describe, expect, it } from "@effect/vitest";
 +import { BUILTIN_MCP_SERVER_DISPLAY_NAME } from "@t3tools/shared/t3McpToolPresentation";
  import { mcpToolPresentation } from "./mcpToolPresentation.ts";
- 
+
  describe("mcpToolPresentation", () => {
 @@ -20,4 +21,59 @@ describe("mcpToolPresentation", () => {
        toolSource: { key: "mcp:weather", name: "weather", kind: "integration" },
@@ -2875,7 +2875,7 @@ index c8f4dbc0..2781d521 100644
 +  resolveT3McpServerDisplayName,
 +  resolveT3McpToolDefinition,
 +} from "@t3tools/shared/t3McpToolPresentation";
- 
+
  export function normalizeMcpText(value: unknown, maxLength = 160): string | undefined {
    if (typeof value !== "string") return undefined;
 @@ -27,6 +30,8 @@ export function mcpToolPresentation(input: {
@@ -2912,13 +2912,13 @@ index c8dd21cc..09a64943 100644
 --- a/packages/provider-core/src/server/orchestrationInstructions.test.ts
 +++ b/packages/provider-core/src/server/orchestrationInstructions.test.ts
 @@ -41,7 +41,7 @@ describe("T3 device instructions", () => {
- 
+
    it("reach OpenCode and Cursor only when the session holds device access", () => {
      assert.include(t3OrchestrationSystemPrompt(true, true), T3_CODE_DEVICE_TOOL_INSTRUCTIONS);
 -    assert.notInclude(t3OrchestrationSystemPrompt(true, false), "## T3 Code devices");
 +    assert.notInclude(t3OrchestrationSystemPrompt(true, false), "## Workspace devices");
      assert.isUndefined(t3OrchestrationSystemPrompt(false, true));
- 
+
      const firstRun = (hasDeviceTools: boolean) =>
 @@ -53,7 +53,10 @@ describe("T3 device instructions", () => {
          deviceInstructionsDelivered: false,
@@ -2929,7 +2929,7 @@ index c8dd21cc..09a64943 100644
 +    assert.include(firstRun(true), "## Agent coordination");
 +    assert.notInclude(firstRun(false), "## Workspace devices");
 +    assert.notInclude(firstRun(false), "T3 Code orchestration");
- 
+
      const laterRun = (deviceInstructionsDelivered: boolean) =>
        t3OrchestrationPrompt({
 @@ -76,10 +79,15 @@ describe("T3 device instructions", () => {
@@ -2954,15 +2954,15 @@ index 4ce08d71..8b0d3276 100644
 --- a/packages/provider-core/src/server/orchestrationInstructions.ts
 +++ b/packages/provider-core/src/server/orchestrationInstructions.ts
 @@ -2,9 +2,9 @@ import type { ProviderInteractionMode } from "@t3tools/contracts";
- 
+
  // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
  export const T3_CODE_ORCHESTRATION_SECTIONS: ReadonlyArray<string> = [
 -  `## T3 Code orchestration
 +  `## Agent coordination
- 
+
 -Ordinary coding tasks need no T3 tools.
 +Ordinary coding tasks need no workspace tools.
- 
+
  - Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude \`Agent\`, \`run_in_background:false\`; Codex \`spawn_agent\`, then wait). Use \`delegate_task\` for another provider's model, user-asked settings, a separate checkout (\`isolation:"worktree"\`), or \`delegate_task\` by name. A native type on another provider's model counts too. Background agent: \`delegate_task\`, never a background \`Agent\`. Workflow only when asked.
  - Call \`orchestrator_capabilities\` once per thread, before the first \`delegate_task\`. Again only after an error or a user-named provider change. Settings go in \`target.options\`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in \`task\`.
 @@ -13,11 +13,11 @@ Ordinary coding tasks need no T3 tools.
@@ -2977,42 +2977,42 @@ index 4ce08d71..8b0d3276 100644
 -- T3 tools may load late. Try the name once before you call it absent.`,
 +- Workspace tools may load late. Try the name once before you call it absent.`,
    `### Visuals and preview
- 
+
  - Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to \`html_preview\`, then \`html_render\`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a \`.png\` file and its path, never \`html_render\`.
 @@ -31,14 +31,14 @@ ${T3_CODE_ORCHESTRATION_SECTIONS.join("\n\n")}
- 
+
  export const T3_CODE_BROWSER_TOOL_INSTRUCTIONS = `
- 
+
 -## T3 Code browser
 +## Workspace browser
- 
+
  When browser work was asked, \`preview_*\` is the browser you share with the user: \`preview_status\` first, then \`preview_open\` if no tab can be automated. Prefer snapshot locators over coordinates. Switch browsers only if the tools are absent or \`preview_open\` says unsupported, the user asks, or two preview calls fail on one step. Then quote the error and switch.
  `;
- 
+
  const T3_CODE_DEVICE_TOOLS = ["device_list", "device_open", "device_screenshot", "device_close"];
- 
+
 -const deviceToolInstructions = (loadTools: string) => `## T3 Code devices
 +const deviceToolInstructions = (loadTools: string) => `## Workspace devices
- 
+
  When a task needs an iOS Simulator or Android Emulator, on this machine or on an SSH device host such as a remote Mac, use the device tools so the user can watch it in the Device panel.${loadTools}
  1. Call \`device_list\` unless you already have the device's \`hostId\` and \`id\`.
 @@ -57,13 +57,13 @@ export const T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH = deviceToolInstr
- 
+
  // ACP only: some ACP agents accept the injected MCP server but never expose
  // its tools, so they need the terminal transport other harnesses never use.
 -const T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS = `ACP fallback: if the T3 tools are absent and \`T3_ACP_MCP_NODE\` is present, call them through the terminal: \`ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" \${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'\` (\`T3_ACP_MCP_ENTRYPOINT\` is unset for a standalone executable). Delegate with \`acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'\`.`;
 +const T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS = `ACP fallback: if the workspace tools are absent and \`T3_ACP_MCP_NODE\` is present, call them through the terminal: \`ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" \${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'\` (\`T3_ACP_MCP_ENTRYPOINT\` is unset for a standalone executable). Delegate with \`acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'\`.`;
- 
+
 -const T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS = `## T3 Code interaction mode: Default
 +const T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS = `## Workspace interaction mode: Default
- 
+
  Prefer making reasonable assumptions and carrying out the user's request. Ask a concise question only when a missing user decision would materially change the result. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.`;
- 
+
 -const T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS = `## T3 Code interaction mode: Plan
 +const T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS = `## Workspace interaction mode: Plan
- 
+
  Investigate with read-only actions and do not edit files or otherwise execute the implementation. Resolve discoverable facts before asking questions. When the requirements are decision complete, return a concrete implementation plan and do not start implementing it. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.`;
- 
+
 @@ -101,7 +101,7 @@ export function t3AcpPromptWithInstructions(input: {
          ]
        : []),
@@ -3020,16 +3020,16 @@ index 4ce08d71..8b0d3276 100644
 -  return `<t3_code_instructions>\n${instructions.join("\n\n")}\n</t3_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
 +  return `<workspace_instructions>\n${instructions.join("\n\n")}\n</workspace_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
  }
- 
+
  const orchestrationInstructions = (hasDeviceTools: boolean) =>
 @@ -110,7 +110,7 @@ const orchestrationInstructions = (hasDeviceTools: boolean) =>
      : T3_CODE_ORCHESTRATION_INSTRUCTIONS;
- 
+
  function prependT3OrchestrationInstructions(prompt: string, instructions: string): string {
 -  return `<t3_code_orchestration_instructions>${instructions.trim()}</t3_code_orchestration_instructions>\n\n<user_request>\n${prompt}\n</user_request>`;
 +  return `<agent_coordination_instructions>${instructions.trim()}</agent_coordination_instructions>\n\n<user_request>\n${prompt}\n</user_request>`;
  }
- 
+
  /** For providers whose instructions ride on the prompt, so a compacted conversation loses them. */
 diff --git a/packages/provider-core/src/server/textGenerationPrompts.ts b/packages/provider-core/src/server/textGenerationPrompts.ts
 index 7726ab9c..afaadede 100644
@@ -3043,7 +3043,7 @@ index 7726ab9c..afaadede 100644
 +  return `Generate a title that will help the user recognize this thread weeks later.
  Return JSON with keys title and needsRefinement.
  Set needsRefinement to true only if the subject is still unknown, such as an unresolved link, "fix this", or an unexplained attachment. Otherwise set it to false.
- 
+
 @@ -423,7 +423,7 @@ function regenerateThreadTitlePrompt(
    projectTitle: string | undefined,
    hasInstructions: boolean,
@@ -3052,7 +3052,7 @@ index 7726ab9c..afaadede 100644
 +  return `Regenerate the title for an existing thread so the user can recognize it weeks later.
  The previous title was ${JSON.stringify(previousTitle)}.
  Return JSON with keys title and needsRefinement. Set needsRefinement to false.
- 
+
 diff --git a/packages/provider-cursor/src/server/adapter.test.ts b/packages/provider-cursor/src/server/adapter.test.ts
 index 919e5f3d..0ea51cff 100644
 --- a/packages/provider-cursor/src/server/adapter.test.ts
@@ -3236,7 +3236,7 @@ index bb1bb3b9..20633737 100644
  import {
    MAX_TOOL_OUTPUT_IMAGES,
 @@ -36,8 +40,16 @@ type ToolItemBase = Omit<
- 
+
  function openCodeToolProjectionKind(
    toolName: string,
 +  options?: T3McpServerMatchOptions,
@@ -3255,7 +3255,7 @@ index bb1bb3b9..20633737 100644
      return "dynamic_tool";
 @@ -114,10 +126,14 @@ function nativeReadOutput(output: string): string {
  }
- 
+
  /** OpenCode's shell tool succeeds when the command exits non-zero. */
 -export function openCodeCommandFailed(toolName: string, completedMetadata: unknown): boolean {
 +export function openCodeCommandFailed(
@@ -3349,13 +3349,13 @@ index 64c82937..7559157a 100644
 --- a/packages/provider-opencode/src/server/v2/textGeneration.ts
 +++ b/packages/provider-opencode/src/server/v2/textGeneration.ts
 @@ -17,6 +17,8 @@ import * as TextGenerationOperations from "@t3tools/provider-core/server/textGen
- 
+
  const isTextGenerationError = Schema.is(TextGenerationError);
- 
+
 +export const OPENCODE_TEXT_GENERATION_TITLE_PREFIX = "T3 Code";
 +
  const GENERATION_TIMEOUT = "3 minutes";
- 
+
  // Free models refuse denied read/shell permissions; ask and reject requests as they arrive.
 @@ -120,7 +122,7 @@ const runOnServer = Effect.fn("Opencode2TextGeneration.runOnServer")(function* (
    // either request can stall while the event stream stays connected.
@@ -3479,7 +3479,7 @@ index 8045b30a..309c5fed 100644
 @@ -435,6 +439,14 @@ function piApprovalRequestKind(title: string): "command" | "file-change" {
      : "command";
  }
- 
+
 +function piApprovalDisplayTitle(rawTitle: string): string {
 +  const toolName = /^Allow (\S+)\?$/.exec(rawTitle)?.[1];
 +  if (toolName === undefined) return rawTitle;
@@ -3490,7 +3490,7 @@ index 8045b30a..309c5fed 100644
 +
  /** Pi 1.4.0 rejects prompts with this when they race a compaction it already started. */
  const PI_COMPACTING_PROMPT_REJECTION = "Cannot submit a prompt while compaction is in progress";
- 
+
 @@ -1892,7 +1904,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
            nativeRequestId,
          });
@@ -3524,7 +3524,7 @@ index 98ef74bb..799cfd92 100644
 --- a/packages/provider-pi/src/server/mcpBridge.testkit.ts
 +++ b/packages/provider-pi/src/server/mcpBridge.testkit.ts
 @@ -7,6 +7,7 @@ import { PI_T3_MCP_EXTENSION_SOURCE } from "./mcpExtensionSource.ts";
- 
+
  interface RegisteredTool {
    readonly name: string;
 +  readonly label?: string;
@@ -3586,7 +3586,7 @@ index 6a909f4e..9429885c 100644
 +    );
 +  });
  });
- 
+
  describe("Pi project trust", () => {
 @@ -147,7 +175,10 @@ describe("Pi MCP tool results", () => {
        const output = await bridge.tools[0]!.execute("image", {});
@@ -3639,13 +3639,13 @@ index 6a909f4e..9429885c 100644
 +      assert.equal(confirmations.length, 7);
      },
    );
- 
+
 diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
 index 814e8c8a..b34c66c0 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.ts
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
 @@ -43,9 +43,10 @@ type JsonRpcResponse = {
- 
+
  type McpTool = {
    readonly name: string;
 +  readonly title?: string;
@@ -3655,10 +3655,10 @@ index 814e8c8a..b34c66c0 100644
 +  readonly annotations?: { readonly title?: string; readonly readOnlyHint?: boolean };
    readonly outputSchema?: Record<string, unknown>;
  };
- 
+
 @@ -374,6 +375,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
      pi.getAllTools().some((tool) => tool.name === "tool_search" && BUILTIN_TOOL_SEARCH_PATHS.has(tool.sourceInfo?.path ?? ""));
- 
+
    const readOnlyMcpTools = new Set<string>();
 +  const mcpToolLabels = new Map<string, string>();
    const isReadOnlyMcpTool = (name: string) => {
@@ -3676,7 +3676,7 @@ index 814e8c8a..b34c66c0 100644
 +      return { block: true, reason: \`\${displayName || event.toolName} was declined in T3 Code.\` };
      }
    });
- 
+
    if (endpoint === undefined || token === undefined || client === undefined) {
      pi.on("session_start", async (_event, ctx) => {
        ctx.ui.notify(
@@ -3725,7 +3725,7 @@ index 814e8c8a..b34c66c0 100644
 +      ctx.ui.notify(\`Workspace tools unavailable: \${message}\`, "warning");
      }
    });
- 
+
 @@ -551,7 +561,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
      const sections = event.systemPromptOptions?.sections;
      if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
@@ -3777,7 +3777,7 @@ index 4d30e497..053915ee 100644
 +++ b/packages/shared/src/t3McpToolPresentation.test.ts
 @@ -1,7 +1,11 @@
  import { describe, expect, it } from "vite-plus/test";
- 
+
  import {
 +  BUILTIN_MCP_SERVER_DISPLAY_NAME,
    T3_MCP_TOOL_NAMES,
@@ -3868,7 +3868,7 @@ index 4d30e497..053915ee 100644
 +    expect(resolveT3McpFallbackToolLabel("todo__create")).toBeNull();
 +  });
  });
- 
+
  describe("resolveT3McpToolDefinition", () => {
 diff --git a/packages/shared/src/t3McpToolPresentation.ts b/packages/shared/src/t3McpToolPresentation.ts
 index e0339e4f..89679e99 100644
@@ -3877,7 +3877,7 @@ index e0339e4f..89679e99 100644
 @@ -106,6 +106,192 @@ const T3_MCP_SERVER_ALIASES = new Set([
    "t3_code_direct",
  ]);
- 
+
 +export const BUILTIN_MCP_SERVER_DISPLAY_NAME = "T3 Code";
 +
 +export interface T3McpServerMatchOptions {
@@ -4107,7 +4107,7 @@ index e0339e4f..89679e99 100644
 @@ -411,42 +597,67 @@ const toolNameCache = new Map<string, string | null>();
  const TOOL_NAME_CACHE_LIMIT = 10_000;
  const TOOL_NAME_CACHE_MAX_KEY_LENGTH = 256;
- 
+
 -function resolveT3McpToolName(value: string): string | null {
 -  if (value.length > TOOL_NAME_CACHE_MAX_KEY_LENGTH) return parseT3McpToolName(value);
 -  const cached = toolNameCache.get(value);
@@ -4134,7 +4134,7 @@ index e0339e4f..89679e99 100644
 +  }
 +  return parseT3McpToolName(value, expectedOpenCodeServerId);
  }
- 
+
 -// ACP tool prefixes vary; match loosely but require a known display-name entry.
 -function parseT3McpToolName(value: string): string | null {
 +function parseT3McpToolName(
@@ -4154,7 +4154,7 @@ index e0339e4f..89679e99 100644
        ? tool
        : null;
    }
- 
+
 -  const namespaceMatch =
 -    /^(?<server>t3[-_]code[-_]direct|t3-code|t3_code|t3code)(?:[.:/]|\s*·\s*)(?<tool>.+)$/i.exec(
 -      label,
@@ -4169,7 +4169,7 @@ index e0339e4f..89679e99 100644
 +      ? tool
 +      : null;
    }
- 
+
 -  const prefixed = /^(?:mcp[-_]{1,2})?t3[-_ ]?code(?:__|[-_.:/ ])(?<tool>.+)$/i.exec(label);
 +  const prefixed =
 +    /^(?:mcp[-_]{1,2})?(?:t3-code-direct|t3_code_direct|t3[-_ ]?code)(?:__|[.:/ ]|_)(?<tool>.+)$/i.exec(
@@ -4194,7 +4194,7 @@ index e0339e4f..89679e99 100644
 @@ -454,8 +665,11 @@ function parseT3McpToolName(value: string): string | null {
    return longest;
  }
- 
+
 -export function resolveT3McpToolId(toolName: string | null | undefined): string | null {
 -  const name = toolName == null ? null : resolveT3McpToolName(toolName);
 +export function resolveT3McpToolId(
@@ -4204,7 +4204,7 @@ index e0339e4f..89679e99 100644
 +  const name = toolName == null ? null : resolveT3McpToolName(toolName, options);
    return name !== null && Object.hasOwn(T3_MCP_TOOLS, name) ? name : null;
  }
- 
+
 @@ -479,8 +693,9 @@ const ACTION_TOOLS: Readonly<Record<string, (action: string) => string | undefin
  export function resolveT3McpToolDefinition(
    toolName: string | null | undefined,
@@ -4247,14 +4247,14 @@ index a630e136..76a589e0 100644
 @@ -1,7 +1,11 @@
  import { mFallback, msg } from "gt-i18n";
  import type { MFunctionType } from "gt-i18n/types";
- 
+
 -import { resolveT3McpToolDefinition, type T3McpToolPresentation } from "./t3McpToolPresentation.ts";
 +import {
 +  resolveT3McpToolDefinition,
 +  type T3McpServerMatchOptions,
 +  type T3McpToolPresentation,
 +} from "./t3McpToolPresentation.ts";
- 
+
  // Same English as each tool's displayName; a name missing here shows as authored.
  const DISPLAY_NAMES: ReadonlyMap<string, string> = new Map([
 @@ -31,15 +35,15 @@ const DISPLAY_NAMES: ReadonlyMap<string, string> = new Map([
@@ -4305,7 +4305,7 @@ index 0c8d7c4a..b0bdc333 100644
 --- a/packages/shared/src/toolOutput.ts
 +++ b/packages/shared/src/toolOutput.ts
 @@ -204,11 +204,12 @@ const OPENCODE_CODE_MODE_TOOL_NAME = "execute";
- 
+
  export function htmlRenderFromToolItem(item: {
    readonly toolName: string | null | undefined;
 +  readonly threadId?: string | null | undefined;
@@ -4402,16 +4402,16 @@ index df243823..ee9ca03f 100644
 @@ -90,7 +90,7 @@ const ASKPASS_WINDOWS_LAUNCHER_SCRIPT = `@echo off\r
  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0ssh-askpass.ps1" %*\r
  `;
- 
+
 -const ASKPASS_WINDOWS_SCRIPT = `# Invoked by ssh via SSH_ASKPASS (through ssh-askpass.cmd) when T3 Code re-runs\r
 +const ASKPASS_WINDOWS_SCRIPT = `\uFEFF# Invoked by ssh via SSH_ASKPASS (through ssh-askpass.cmd) when T3 Code re-runs\r
  # ssh with a cached password from the renderer's in-app prompt. We never expose\r
  # a native dialog here - if T3_SSH_AUTH_SECRET is missing, that's a caller bug\r
  # and we fail loudly.\r
 @@ -150,10 +150,16 @@ const ensureSshAskpassHelpers = Effect.fn("ssh/auth.ensureSshAskpassHelpers")(fu
- 
+
    yield* fs.makeDirectory(path.dirname(descriptor.launcherPath), { recursive: true });
- 
+
 +  const encoder = new TextEncoder();
    for (const file of descriptor.files) {
      const existing = yield* fs.exists(file.path);

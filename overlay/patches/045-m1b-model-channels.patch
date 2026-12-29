@@ -32,7 +32,7 @@ index afc9518b..fc4f117f 100644
 +).pipe(
 +  Layer.provide(XtworkModelChannels.layer),
 +);
- 
+
  const layerMakeServer = Layer.unwrap(
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
 index a15da677..91767e16 100644
@@ -73,13 +73,13 @@ index 6de02124..c49a1140 100644
  import { useAtomCommand } from "../../state/use-atom-command";
  import { RefreshIcon } from "../ui/refresh-icon";
 +import { isXtworkZeroChannelStatus, XtworkZeroChannelBanner } from "./XtworkZeroChannelBanner";
- 
+
  function getIncompatibleVersion(status: ServerProvider) {
    const compatibility = status.compatibilityAdvisory;
 @@ -172,6 +173,16 @@ export const ProviderStatusBanner = memo(function ProviderStatusBanner({
      return null;
    }
- 
+
 +  if (isXtworkZeroChannelStatus(status)) {
 +    return (
 +      <XtworkZeroChannelBanner

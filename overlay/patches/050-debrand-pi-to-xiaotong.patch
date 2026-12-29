@@ -29,7 +29,7 @@ index 93825830..2ada1d0d 100644
 +  pi: "小瞳 Agent",
    muse: "Muse Code",
  };
- 
+
 diff --git a/apps/mobile/src/lib/modelOptions.ts b/apps/mobile/src/lib/modelOptions.ts
 index b1cb2e5b..9c5a93ed 100644
 --- a/apps/mobile/src/lib/modelOptions.ts
@@ -42,7 +42,7 @@ index b1cb2e5b..9c5a93ed 100644
 +  if (provider.driver === "pi") return "小瞳 Agent";
    return provider.instanceId;
  }
- 
+
 diff --git a/apps/web/src/components/onboarding/WelcomePage.tsx b/apps/web/src/components/onboarding/WelcomePage.tsx
 index 5c1b4218..d6420b18 100644
 --- a/apps/web/src/components/onboarding/WelcomePage.tsx
@@ -87,7 +87,7 @@ index 6d5ac4f3..cacdda9f 100644
 --- a/packages/provider-pi/src/client.ts
 +++ b/packages/provider-pi/src/client.ts
 @@ -5,18 +5,21 @@ import { PiSettings } from "./settings.ts";
- 
+
  export const piClient = defineProviderClient({
    driverKind: ProviderDriverKind.make("pi"),
 -  label: "Pi",
@@ -126,7 +126,7 @@ index 309c5fed..9e7e5dd0 100644
 +  "小瞳 Agent started agent work outside an active T3 turn. The session was stopped to prevent invisible tool execution.";
  const SETTLE_PROBE_MAX_ATTEMPTS = 3;
  const SETTLE_PROBE_RETRY_DELAY = Duration.millis(100);
- 
+
 @@ -691,17 +691,17 @@
            if (pendingPromptResponsesDrained !== null)
              yield* Deferred.fail(
@@ -617,7 +617,7 @@ index 309c5fed..9e7e5dd0 100644
          : Effect.succeed(entryId);
 @@ -4532,12 +4532,12 @@
  }
- 
+
  function piExtensionDisplayName(extensionPath: string | undefined): string {
 -  if (extensionPath === undefined) return "Pi extension";
 +  if (extensionPath === undefined) return "小瞳 Agent extension";
@@ -628,7 +628,7 @@ index 309c5fed..9e7e5dd0 100644
 -  return name.length === 0 ? "Pi extension" : name;
 +  return name.length === 0 ? "小瞳 Agent extension" : name;
  }
- 
+
  function piThreadSnapshot(
 @@ -4723,7 +4723,7 @@
              new ProviderAdapterDriverCreateError({
@@ -772,7 +772,7 @@ index 3c562b46..4cfefab0 100644
 +      assert.include(snapshot.message ?? "", `小瞳 Agent ${MINIMUM_PI_VERSION} or newer`);
      }).pipe(Effect.provide(NodeServices.layer)),
    );
- 
+
 @@ -215,7 +215,7 @@ describe("PiProvider", () => {
        versionDelay: "Infinity",
        status: "error",
@@ -814,7 +814,7 @@ index 86a8e63d..770fcff6 100644
 +++ b/packages/provider-pi/src/server/status.ts
 @@ -52,7 +52,7 @@
  } from "./commands.ts";
- 
+
  const PI_PRESENTATION = {
 -  displayName: "Pi",
 +  displayName: "小瞳 Agent",
@@ -822,7 +822,7 @@ index 86a8e63d..770fcff6 100644
    supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
    reportsContextWindow: true,
 @@ -70,7 +70,7 @@
- 
+
  const PI_DEFAULT_MODEL: ServerProviderModel = {
    slug: "default",
 -  name: "Pi default",
@@ -878,7 +878,7 @@ index 86a8e63d..770fcff6 100644
      });
    }
 @@ -463,7 +463,7 @@
- 
+
    if (Result.isFailure(versionResult)) {
      const error = versionResult.failure;
 -    yield* Effect.logWarning("Pi CLI health check failed.", { errorTag: error._tag });
@@ -984,7 +984,7 @@ index 6c977eee..cde4cbe9 100644
 +++ b/packages/provider-pi/src/server/textGeneration.test.ts
 @@ -128,7 +128,7 @@ it.effect("names the model and the disabled extensions when Pi cannot load it",
        .pipe(Effect.flip);
- 
+
      assert.equal(error._tag, "TextGenerationError");
 -    assert.include(error.detail, "Pi rejected model 'demo/demo-model'");
 +    assert.include(error.detail, "小瞳 Agent rejected model 'demo/demo-model'");
@@ -993,7 +993,7 @@ index 6c977eee..cde4cbe9 100644
      assert.isUndefined(pi.received.find((record) => record["type"] === "prompt"));
 @@ -195,7 +195,10 @@ it.effect("reports Pi's turn error when the reply is empty", () =>
      const error = yield* generateCommitMessage([failedTurn]).pipe(Effect.flip);
- 
+
      assert.equal(error._tag, "TextGenerationError");
 -    assert.equal(error.detail, "Pi could not generate text: the model provider returned HTTP 401.");
 +    assert.equal(
@@ -1002,11 +1002,11 @@ index 6c977eee..cde4cbe9 100644
 +    );
    }),
  );
- 
+
 @@ -205,7 +208,10 @@ it.effect("keeps Pi's raw error text out of the error", () =>
        failedTurnWith("Invalid API key sk-test-SECRET123"),
      ]).pipe(Effect.flip);
- 
+
 -    assert.equal(error.detail, "Pi could not generate text: the model provider reported an error.");
 +    assert.equal(
 +      error.detail,
@@ -1018,12 +1018,12 @@ index 6c977eee..cde4cbe9 100644
 @@ -228,7 +234,7 @@ it.effect("drops an earlier error once a later attempt succeeds", () =>
        { type: "message_end", message: { role: "assistant", stopReason: "stop" } },
      ]).pipe(Effect.flip);
- 
+
 -    assert.equal(error.detail, "Pi returned empty output.");
 +    assert.equal(error.detail, "小瞳 Agent returned empty output.");
    }),
  );
- 
+
 @@ -268,7 +274,7 @@ it.effect.each([
        });
        if (version === "0.84.2") {
@@ -1046,7 +1046,7 @@ index dbc80cdf..b0bc6098 100644
 +    ? "小瞳 Agent could not generate text: the model provider reported an error."
 +    : `小瞳 Agent could not generate text: the model provider returned HTTP ${status}.`;
  };
- 
+
  export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* (
 @@ -51,7 +51,7 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function*
          if (version === null || compareSemverVersions(version, MINIMUM_PI_VERSION) < 0) {
@@ -1114,7 +1114,7 @@ index dbc80cdf..b0bc6098 100644
                }),
          ),
 @@ -180,6 +181,6 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function*
- 
+
    return TextGenerationOperations.fromRunner(
      "PiTextGeneration",
 -    TextGenerationOperations.withoutInvestigation("Pi", runPiJson),
@@ -1186,7 +1186,7 @@ index 9b016051..46cb396c 100644
 +    return `小瞳 Agent RPC ${this.operation} failed${this.detail === undefined ? "" : `: ${this.detail}`}.`;
    }
  }
- 
+
 @@ -38,7 +38,7 @@
    },
  ) {
@@ -1195,7 +1195,7 @@ index 9b016051..46cb396c 100644
 +    return `小瞳 Agent RPC ${this.operation} failed: timed out after ${this.timeoutMs}ms.`;
    }
  }
- 
+
 diff --git a/packages/provider-pi/src/server/adapter.test.ts b/packages/provider-pi/src/server/adapter.test.ts
 index 05ae9ca5..be549f0b 100644
 --- a/packages/provider-pi/src/server/adapter.test.ts

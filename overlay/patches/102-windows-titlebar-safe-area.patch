@@ -4,13 +4,13 @@ index 05170cdd..d2ab7bd3 100644
 +++ b/apps/web/src/appInit.tsx
 @@ -268,7 +268,7 @@ export function startAppServices(): AppRouter {
    const router = getRouter(isElectron ? createHashHistory() : createBrowserHistory());
- 
+
    if (isElectron) {
 -    syncDocumentElectronPlatformClasses(navigator.platform);
 +    syncDocumentElectronPlatformClasses();
      syncDocumentWindowControlsOverlayClass();
    }
- 
+
 diff --git a/apps/web/src/components/AppRouteModal.tsx b/apps/web/src/components/AppRouteModal.tsx
 index 6e96cdc5..91bbdc5a 100644
 --- a/apps/web/src/components/AppRouteModal.tsx
@@ -56,13 +56,13 @@ index d47f2f4e..8369650c 100644
  import {
 @@ -82,7 +83,7 @@ function readViewportWidth(): number {
  let windowFullscreenSnapshot: boolean | null = null;
- 
+
  function macosDesktopBridge() {
 -  if (!isElectron || !isMacPlatform(navigator.platform)) return null;
 +  if (!isElectron || !isMacDesktopPlatform()) return null;
    return window.desktopBridge ?? null;
  }
- 
+
 @@ -432,7 +433,7 @@ export function AppSidebarLayout({
    const pathname = useLocation({ select: (location) => location.pathname });
    const panelAnimationsSuppressed = usePanelNavigationSuppression(pathname);
@@ -147,9 +147,9 @@ index 5efe1863..d83f78b1 100644
  import { T } from "gt-react";
 -import { type CSSProperties, type ReactNode } from "react";
 +import { type ReactNode } from "react";
- 
+
  import { Sheet, SheetHeader, SheetPopup, SheetTitle } from "./ui/sheet";
- 
+
 @@ -23,13 +23,7 @@ export function RightPanelSheet(props: {
          side="right"
          showCloseButton={false}
@@ -301,7 +301,7 @@ index 4bf43a7b..a3c9c381 100644
 @@ -189,22 +196,34 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
    }
  }
- 
+
 +html.electron-windows {
 +  --desktop-window-right-resize-inset: 0px;
 +  --workspace-native-controls-top: max(
@@ -340,12 +340,12 @@ index 4bf43a7b..a3c9c381 100644
 -  --workspace-controls-right: var(--xtwork-window-controls-right);
 -  --workspace-native-controls-inset: var(--xtwork-window-controls-right);
  }
- 
+
  /* The font tokens are declared outside the inline theme so utilities reference
 @@ -1424,10 +1443,6 @@ html[data-xtwork-surface-frame] [data-slot="composer-shell"] {
    }
  }
- 
+
 -[data-xtwork-window-drag-strip] {
 -  display: none;
 -}
@@ -356,7 +356,7 @@ index 4bf43a7b..a3c9c381 100644
 @@ -1876,10 +1891,6 @@ body {
    padding-right: var(--desktop-window-right-resize-inset);
  }
- 
+
 -.electron-windows {
 -  --desktop-window-right-resize-inset: 6px;
 -}
@@ -375,13 +375,13 @@ index 9b2e90e6..ae52cdcb 100644
 -// macOS has no overlay API; traffic lights stay inside this topbar at every zoom level.
 -const MACOS_TITLEBAR_HEIGHT = 52;
 +const DESKTOP_DEFAULT_TITLEBAR_HEIGHT = 52;
- 
+
  interface WindowControlsOverlayLike {
    readonly visible: boolean;
 @@ -21,6 +20,17 @@ interface NavigatorWithWindowControlsOverlay extends Navigator {
    readonly windowControlsOverlay?: WindowControlsOverlayLike;
  }
- 
+
 +interface MyGoEventHost {
 +  readonly on?: (
 +    event: string,
@@ -399,7 +399,7 @@ index 9b2e90e6..ae52cdcb 100644
 @@ -29,21 +39,138 @@ function getWindowControlsOverlay(): WindowControlsOverlayLike | null {
    return (navigator as NavigatorWithWindowControlsOverlay).windowControlsOverlay ?? null;
  }
- 
+
 -/** Height of the native caption strip drawn over the page, or 0 when the window has none. */
 +export function getDesktopPlatform(): string {
 +  const bridgePlatform =
@@ -493,7 +493,7 @@ index 9b2e90e6..ae52cdcb 100644
 +  }
 +  return 0;
  }
- 
+
  export function onWindowControlsOverlayGeometryChange(listener: () => void): () => void {
 +  const disposers: Array<() => void> = [];
    const overlay = getWindowControlsOverlay();
@@ -541,10 +541,10 @@ index 9b2e90e6..ae52cdcb 100644
 +    }
    };
  }
- 
+
 @@ -58,23 +185,21 @@ export function syncDocumentWindowControlsOverlayClass(): () => void {
    };
- 
+
    update();
 -  return onWindowControlsOverlayGeometryChange(update);
 -}
@@ -567,7 +567,7 @@ index 9b2e90e6..ae52cdcb 100644
 +    overlay.removeEventListener("geometrychange", update);
 +  };
  }
- 
+
  export function useNativeTitlebarHeight(): number {
 -  return useSyncExternalStore(subscribeTitlebarArea, getNativeTitlebarHeight, () => 0);
 +  return useSyncExternalStore(
@@ -576,7 +576,7 @@ index 9b2e90e6..ae52cdcb 100644
 +    () => 0,
 +  );
  }
- 
+
  function getElectronPlatformClassNames(
 @@ -82,12 +207,12 @@ function getElectronPlatformClassNames(
  ):
@@ -587,7 +587,7 @@ index 9b2e90e6..ae52cdcb 100644
      ? [ELECTRON_CLASS_NAME, ELECTRON_WINDOWS_CLASS_NAME]
      : [ELECTRON_CLASS_NAME];
  }
- 
+
 -export function syncDocumentElectronPlatformClasses(platform: string): () => void {
 +export function syncDocumentElectronPlatformClasses(platform = getDesktopPlatform()): () => void {
    if (typeof document === "undefined") {
@@ -600,7 +600,7 @@ index 08ba547d..578e5905 100644
 @@ -116,11 +116,6 @@ describe("standard painted theme colors", () => {
        "calc(var(--workspace-controls-left) + var(--workspace-titlebar-control-size) + var(--workspace-titlebar-control-gap))",
      );
- 
+
 -    const dragStrip = document.createElement("div");
 -    dragStrip.setAttribute("aria-hidden", "true");
 -    dragStrip.className = "drag-region";
@@ -610,16 +610,16 @@ index 08ba547d..578e5905 100644
      sidebarGroup.className = "group peer hidden md:block";
      sidebarGroup.dataset.slot = "sidebar";
 @@ -189,7 +184,7 @@ describe("standard painted theme colors", () => {
- 
+
      chatWrapper.append(header, rightPanelHeader, nestedCard, composerShell, fixedControls);
      inset.append(chatWrapper);
 -    wrapper.append(dragStrip, sidebarGroup, inset);
 +    wrapper.append(sidebarGroup, inset);
      document.body.append(wrapper);
- 
+
      const setCollapsed = (collapsed: boolean) => {
 @@ -201,7 +196,6 @@ describe("standard painted theme colors", () => {
- 
+
      return {
        wrapper,
 -      dragStrip,

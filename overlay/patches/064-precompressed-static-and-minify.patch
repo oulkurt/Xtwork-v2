@@ -83,7 +83,7 @@ index 7b747647..142b16bf 100644
 +    }),
 +  );
  });
- 
+
  describe("video asset byte ranges", () => {
 diff --git a/apps/server/src/http.ts b/apps/server/src/http.ts
 index fcd7b3c3..594def51 100644
@@ -99,7 +99,7 @@ index fcd7b3c3..594def51 100644
 @@ -595,6 +598,88 @@ const openStaticFile = Effect.fn("openStaticFile")(function* (filePath: string)
    return info.type === "File" ? { file, info } : null;
  });
- 
+
 +type StaticContentEncoding = "br" | "gzip";
 +
 +const PRECOMPRESSED_STATIC_CANDIDATES: ReadonlyArray<{
@@ -188,7 +188,7 @@ index fcd7b3c3..594def51 100644
 @@ -682,10 +767,11 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
        }
      }
- 
+
 -    let opened = yield* openStaticFile(filePath);
 +    const acceptEncoding = request.headers["accept-encoding"];
 +    let opened = yield* openStaticOrPrecompressedFile(filePath, acceptEncoding);
@@ -208,7 +208,7 @@ index fcd7b3c3..594def51 100644
 +        ? opened.encoding
 +        : undefined;
 +    const mustDecompress = opened.encoding !== undefined && passthroughEncoding === undefined;
- 
+
      // A hash-like name is not enough: custom static files can use the same naming pattern.
      const relativePath = path.relative(staticRoot, filePath).replaceAll("\\", "/");
 @@ -714,6 +805,11 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(

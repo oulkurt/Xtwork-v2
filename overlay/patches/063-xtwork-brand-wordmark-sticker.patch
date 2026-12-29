@@ -6,15 +6,15 @@ diff --git a/apps/web/src/components/settings/AppearanceSettingsPanel.tsx b/apps
  import { XtworkVisualMaterialsSection } from "./XtworkVisualMaterialsSection";
  import { XtworkIconStyleRow } from "./XtworkIconStyleRow";
 +import { XtworkBrandStickerRow } from "./XtworkBrandStickerRow";
- 
+
  const ENVIRONMENT_IDENTIFICATION_LABELS: Record<EnvironmentIdentificationMode, string> = {
    artwork: msg("Artwork"),
 @@ -173,6 +174,7 @@ export function AppearanceSettingsPanel() {
- 
+
        <SettingsSection id="appearance-interface" title={gt("Interface")}>
          <XtworkIconStyleRow />
 +        <XtworkBrandStickerRow />
- 
+
          <SettingsRow
            {...searchableSetting("setting-appearance-contrast")}
 diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
@@ -38,10 +38,10 @@ diff --git a/apps/web/src/components/ui/standalone-page.tsx b/apps/web/src/compo
 +++ b/apps/web/src/components/ui/standalone-page.tsx
 @@ -1,6 +1,6 @@
  import type { ReactNode } from "react";
- 
+
 -import { APP_BASE_NAME } from "../../branding";
 +import { XtworkBrandWordmark } from "../xtwork/XtworkBrandWordmark";
- 
+
  export function StandalonePage({ children }: { readonly children: ReactNode }) {
    return (
 @@ -21,17 +21,11 @@ export function StandalonePageHeader({

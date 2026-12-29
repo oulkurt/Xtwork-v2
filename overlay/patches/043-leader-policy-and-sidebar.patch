@@ -11,7 +11,7 @@ index 8d0db4f2..07f7e690 100644
 +import { isProtectedXtworkThread, XtworkIm } from "../im/XtworkImService.ts";
  import * as XtworkPluginMcp from "./XtworkPluginMcp.ts";
  import { isPluginToolName } from "./XtworkPluginHost.ts";
- 
+
 @@ -317,8 +316,9 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
      if (limited.client?.linked === true && !linkedEnvironments) return linkedEnvironmentsOff;
      const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
@@ -92,7 +92,7 @@ index 9a7142ce..8fe5377a 100644
 @@ -199,6 +202,26 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
      },
    );
- 
+
 +  const bindRun: McpSessionRegistryShape["bindRun"] = Effect.fn("McpSessionRegistry.bindRun")(
 +    function* (threadId, runId) {
 +      yield* SynchronizedRef.update(state, ({ records }) => {
@@ -138,7 +138,7 @@ index cad0aff3..69f59598 100644
 +  publishXtworkBoundRunPolicySync,
 +} from "../im/XtworkImService.ts";
 +import type { PersistedRunPolicy } from "../im/XtworkLeaderStore.ts";
- 
+
  export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
    "EventSinkWriteError",
 @@ -798,7 +804,7 @@ const layerBase: Layer.Layer<
@@ -148,7 +148,7 @@ index cad0aff3..69f59598 100644
 -            return { ...existing, committed: false as const, cancelledEffectIds: [] };
 +            return { ...existing, committed: false as const, cancelledEffectIds: [], xtworkBoundPolicies: [] as ReadonlyArray<PersistedRunPolicy> };
            }
- 
+
            // Planning does not lock the source. Once deletion commits, maintenance
 @@ -828,6 +834,7 @@ const layerBase: Layer.Layer<
                    storedEvents: [],
@@ -225,7 +225,7 @@ index 060b199d..c5369faf 100644
      yield* emitEvent({
        type: "context-transfer.created",
 @@ -15840,14 +15841,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
- 
+
    const dispatchAudienceSafe = Effect.fnUntraced(function* (command: OrchestrationV2ServerCommand) {
      const threadId = commandThreadId(command);
 -    if (command.type === "thread.merge_back" && (isImThread(command.sourceThreadId) || isImThread(threadId))) {
@@ -265,7 +265,7 @@ index 45ed0d1c..081851e7 100644
  import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
  import { boundFileChangeForStorage } from "./WireProjection.ts";
 +import { recordXtworkNativeThreadPolicy, resolveXtworkProviderPolicy } from "../im/XtworkImService.ts";
- 
+
  export class ProviderEventNormalizeError extends Schema.TaggedError<ProviderEventNormalizeError>()(
    "ProviderEventNormalizeError",
 @@ -790,6 +791,37 @@ export const layer: Layer.Layer<
@@ -644,7 +644,7 @@ index a15da677..b984a694 100644
 @@ -3495,6 +3496,10 @@ export default function ChatView(props: ChatViewProps) {
            </header>
          )}
- 
+
 +        <LeaderSupervisoryBar
 +          threadId={activeThread.id}
 +          environmentId={activeThread.environmentId}
@@ -701,7 +701,7 @@ index 20d17df6..963e641c 100644
 +    readonly failClosed: boolean;
 +  };
  }
- 
+
  export function withAgentDeviceEnvironment(
 diff --git a/packages/provider-pi/src/server/adapter.ts b/packages/provider-pi/src/server/adapter.ts
 index 3befbaba..aad68b5b 100644
@@ -751,6 +751,6 @@ index 3d151b63..623f8a71 100644
 +  const imSession =
 +    process.env.XTWORK_PROTECTED_SESSION === "1" ||
 +    process.env.T3CODE_THREAD_ID?.startsWith("xtwork-im-") === true;
- 
+
    pi.on("tool_call", async (event, ctx) => {
      if (imSession) {

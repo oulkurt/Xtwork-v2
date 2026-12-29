@@ -16,7 +16,7 @@ index b83277c1..494f0444 100644
 --- a/apps/web/src/components/ui/combobox.tsx
 +++ b/apps/web/src/components/ui/combobox.tsx
 @@ -228,7 +228,7 @@ function ComboboxEmpty({ className, ...props }: ComboboxPrimitive.Empty.Props) {
- 
+
  function ComboboxList({ className, ...props }: ComboboxPrimitive.List.Props) {
    return (
 -    <ScrollArea scrollbarGutter scrollFade>
@@ -44,9 +44,9 @@ index a2b3cf39..1c40b095 100644
 @@ -1,4 +1,4 @@
 -import { ScrollArea as ScrollAreaPrimitive } from "@base-ui/react/scroll-area";
 +import type { ComponentProps } from "react";
- 
+
  import { cn } from "~/lib/utils";
- 
+
 @@ -24,13 +24,16 @@ function ScrollArea({
    children,
    scrollFade = false,
@@ -143,7 +143,7 @@ index a2b3cf39..1c40b095 100644
 +    </div>
    );
  }
- 
+
 -export { getVirtualizedScrollFadeClassName, ScrollArea, ScrollBar };
 +export { getVirtualizedScrollFadeClassName, ScrollArea };
 diff --git a/apps/web/src/components/ui/select.tsx b/apps/web/src/components/ui/select.tsx
@@ -194,7 +194,7 @@ index afd4dad8..4bf43a7b 100644
 -    var(--app-scrollbar-width) 100%;
 +    100% calc(100% - var(--workspace-titlebar-scroll-fade-height));
  }
- 
+
 -/* Virtualizers own their native scroll element, so they cannot use ScrollArea's
 -   viewport fade. Keep the scrollbar lane opaque while sharing the same fade
 -   contract across those lists. */
@@ -214,12 +214,12 @@ index afd4dad8..4bf43a7b 100644
 +  -webkit-mask-image: var(--virtualized-scroll-fade-mask);
 +  mask-image: var(--virtualized-scroll-fade-mask);
  }
- 
+
  /* Stage-channel art needs a mask and pseudo-element gradient, so keep the
 @@ -1984,24 +1969,6 @@ code {
    -webkit-app-region: no-drag;
  }
- 
+
 -/* Keep parent scrollbar styles off iframe owners to avoid WebKit resize loops: https://webkit.org/b/324485 */
 -:where(:not(iframe))::-webkit-scrollbar {
 -  width: var(--app-scrollbar-width);
@@ -239,7 +239,7 @@ index afd4dad8..4bf43a7b 100644
 -}
 -
  /* Chat markdown rendering */
- 
+
  .chat-markdown > :first-child {
 @@ -2326,8 +2293,6 @@ code {
    border-radius: 0.5rem;
@@ -248,12 +248,12 @@ index afd4dad8..4bf43a7b 100644
 -  scrollbar-width: thin;
 -  scrollbar-color: color-mix(in srgb, var(--contrast-border) 78%, transparent) transparent;
  }
- 
+
  .chat-markdown pre code {
 @@ -2336,15 +2301,6 @@ code {
    padding: 0;
  }
- 
+
 -.chat-markdown pre::-webkit-scrollbar {
 -  height: var(--app-scrollbar-width);
 -}
@@ -269,7 +269,7 @@ index afd4dad8..4bf43a7b 100644
 @@ -2461,15 +2417,6 @@ code {
    max-width: none;
  }
- 
+
 -/* Keep overflow discoverable when the edge fade falls between columns. */
 -.chat-markdown
 -  .chat-markdown-table-container
@@ -291,7 +291,7 @@ index 119f2b6e..14161ca7 100644
  import "./components/xtwork/xtworkMotion.css";
  import "./components/xtwork/xtworkMaterials.css";
 +import "./components/xtwork/xtworkScrollbars.css";
- 
+
  import { hasCloudPublicConfig } from "./cloud/publicConfig";
  import { hydrateXtworkVisualMaterials } from "./components/xtwork/xtworkVisualMaterials";
 +import { installXtworkScrollbars } from "./components/xtwork/xtworkScrollbars";
@@ -300,10 +300,10 @@ index 119f2b6e..14161ca7 100644
  import { startAppServices } from "./appInit";
 @@ -24,6 +26,8 @@ import { whenLocaleReady } from "./i18n/runtime";
  import { reloadOnceForChunkLoadError } from "./lib/chunkReloadGuard";
- 
+
  hydrateXtworkVisualMaterials();
 +const disposeXtworkScrollbars = installXtworkScrollbars();
 +import.meta.hot?.dispose(disposeXtworkScrollbars);
- 
+
  const clerkPublishableKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined;
- 
+

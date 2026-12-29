@@ -9,7 +9,7 @@ index 725a15aa..6bf5401e 100644
 +      if (input.threadId.startsWith("xtwork-leader-")) {
 +        return { status: "unchanged" as const };
 +      }
- 
+
        const project = yield* projects.get(projection.thread.projectId);
        if (Option.isNone(project)) {
 @@ -230,7 +233,14 @@ const make = Effect.gen(function* () {
@@ -43,7 +43,7 @@ index aafca841..91a8301e 100644
 @@ -3448,6 +3449,58 @@ export default function ChatView(props: ChatViewProps) {
      addFolders: addDroppedFoldersToComposer,
    });
- 
+
 +  const isNavigatorThread = activeThread.id.startsWith("xtwork-leader-");
 +  const chatHeaderClassName = cn(
 +    "relative bg-transparent [[data-panel-animations=true]_&]:motion-safe:transition-[padding-left] [[data-panel-animations=true]_&]:motion-safe:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:motion-safe:ease-out",
@@ -158,7 +158,7 @@ index aafca841..91a8301e 100644
 +        ) : (
 +          renderChatHeaderShell(chatHeaderNode)
          )}
- 
+
 -        <LeaderSupervisoryBar
 -          threadId={activeThread.id}
 -          environmentId={activeThread.environmentId}
@@ -286,7 +286,7 @@ index 443549c7..fab5a3e5 100644
    const newThreadLabel = newThreadShortcutLabel
      ? gt("New thread ({shortcut})", { shortcut: newThreadShortcutLabel })
      : gt("New thread");
- 
+
    return (
 -    <div className="flex items-center gap-1">
 -      <div className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-within:bg-sidebar-row-hover focus-within:text-sidebar-foreground focus-within:ring-1 focus-within:ring-inset focus-within:ring-ring/70">

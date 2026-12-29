@@ -79,7 +79,7 @@ index 7ca4a8a8..ec3aaa13 100644
 @@ -1,6 +1,7 @@
  import { useAtomValue } from "@effect/atom-react";
  import type { EnvironmentId, PreviewRuntime, PreviewSessionSnapshot } from "@t3tools/contracts";
- 
+
 +import { isXtworkDesktop } from "~/desktopFeatureVisibility";
  import { isElectron } from "~/env";
  import { isPreviewSupportedInRuntime } from "~/previewStateStore";
@@ -103,7 +103,7 @@ index ec9cf15b..7dacf751 100644
    relayClerkTokenOptions,
 @@ -86,6 +87,7 @@ export function resolveRelayTracingConfig() {
  }
- 
+
  export function hasCloudPublicConfig(): boolean {
 +  if (isXtworkDesktop()) return false;
    const config = resolveCloudPublicConfig();
@@ -158,7 +158,7 @@ index a731a579..a15da677 100644
  import { useGT, useMessages } from "gt-react";
 @@ -444,6 +448,7 @@ const DismissedFallbackWindowSchema = Schema.NullOr(Schema.String);
  const ignoreComposerFocus = () => {};
- 
+
  export default function ChatView(props: ChatViewProps) {
 +  const developerFeatures = useDesktopDeveloperFeatures();
    const gt = useGT();
@@ -352,7 +352,7 @@ index a731a579..a15da677 100644
 @@ -2774,6 +2809,36 @@ export default function ChatView(props: ChatViewProps) {
      }
    });
- 
+
 +  useEffect(() => {
 +    if (!developerFeatures || !isXtworkDesktop() || embedded || backgroundThread) return;
 +    const dispose = [
@@ -449,7 +449,7 @@ index a731a579..a15da677 100644
                      : {})}
                    isWorking={isWorking}
 @@ -3924,84 +3990,90 @@ export default function ChatView(props: ChatViewProps) {
- 
+
              {embedded ? null : (
                <>
 -                <BranchRestoreConfirmHost
@@ -466,7 +466,7 @@ index a731a579..a15da677 100644
 +                    onConfirm={handleSwitchCheckoutToThreadStable}
 +                  />
 +                ) : null}
- 
+
 -                <ThreadDetailsPanel
 -                  anchor={threadPanelPopoverAnchorRef}
 -                  handle={threadPanelPopoverHandle}
@@ -613,13 +613,13 @@ index a731a579..a15da677 100644
 +                    }}
 +                  />
 +                ) : null}
- 
+
                  <PullRequestThreadDialogHost
                    threadKey={activeThreadKey}
 @@ -4015,7 +4087,7 @@ export default function ChatView(props: ChatViewProps) {
            </ThreadFindCanvas>
          </div>
- 
+
 -        {embedded ? null : (
 +        {embedded || !developerFeatures ? null : (
            <ChatTerminalDrawers
@@ -665,7 +665,7 @@ index 0ab99ce8..f41cadf7 100644
 @@ -1094,6 +1098,9 @@ function OpenCommandPaletteDialog(props: {
        },
      ];
- 
+
 +    if (!developerFeatures)
 +      return [{ value: `sources:${environmentId}`, label: gt("Sources"), items: sourceItems }];
 +
@@ -692,7 +692,7 @@ index 0ab99ce8..f41cadf7 100644
 @@ -1381,7 +1389,7 @@ function OpenCommandPaletteDialog(props: {
      });
    }
- 
+
 -  if (triageEnvironmentId !== null && canTriage) {
 +  if (!isXtworkDesktop() && triageEnvironmentId !== null && canTriage) {
      actionItems.push({
@@ -700,7 +700,7 @@ index 0ab99ce8..f41cadf7 100644
        value: "action:triage",
 @@ -1491,6 +1499,7 @@ function OpenCommandPaletteDialog(props: {
    }
- 
+
    if (
 +    developerFeatures &&
      activeThread !== null &&
@@ -709,7 +709,7 @@ index 0ab99ce8..f41cadf7 100644
 @@ -1597,7 +1606,7 @@ function OpenCommandPaletteDialog(props: {
      },
    });
- 
+
 -  if (newProjectEnvironmentOptions.length > 0) {
 +  if (developerFeatures && newProjectEnvironmentOptions.length > 0) {
      actionItems.push({
@@ -759,7 +759,7 @@ index 0ab99ce8..f41cadf7 100644
 @@ -1642,7 +1656,7 @@ function OpenCommandPaletteDialog(props: {
    };
    actionItems.push(addProjectAction);
- 
+
 -  if (wslAddProjectEnvironmentOption) {
 +  if (!isXtworkDesktop() && wslAddProjectEnvironmentOption) {
      actionItems.push({
@@ -768,7 +768,7 @@ index 0ab99ce8..f41cadf7 100644
 @@ -1657,12 +1671,31 @@ function OpenCommandPaletteDialog(props: {
      });
    }
- 
+
 +  if (isXtworkDesktop() && developerFeatures && paletteRouteTarget !== null) {
 +    for (const [command, title] of [
 +      ["terminal.toggle", gt("Toggle terminal")],
@@ -790,9 +790,9 @@ index 0ab99ce8..f41cadf7 100644
 +
    actionItems.push(changeThemeItem);
    actionItems.push(changeAppearanceItem);
- 
+
    actionItems.push(themeEditorItem);
- 
+
 -  if (environments.some((environment) => environment.serverConfig !== null)) {
 +  if (developerFeatures && environments.some((environment) => environment.serverConfig !== null)) {
      actionItems.push({
@@ -800,7 +800,7 @@ index 0ab99ce8..f41cadf7 100644
        value: "action:pull-requests",
 @@ -1691,6 +1724,7 @@ function OpenCommandPaletteDialog(props: {
    }
- 
+
    if (
 +    developerFeatures &&
      environments.some(
@@ -809,7 +809,7 @@ index 0ab99ce8..f41cadf7 100644
 @@ -1707,33 +1741,34 @@ function OpenCommandPaletteDialog(props: {
      });
    }
- 
+
 -  actionItems.push({
 -    kind: "action",
 -    value: "action:use-in-another-app",
@@ -865,7 +865,7 @@ index 0ab99ce8..f41cadf7 100644
 +        );
 +      },
 +    });
- 
+
    actionItems.push({
      kind: "action",
 diff --git a/apps/web/src/components/DiffPanel.tsx b/apps/web/src/components/DiffPanel.tsx
@@ -909,7 +909,7 @@ index 2ce8f22f..7bb0670a 100644
 @@ -323,6 +325,14 @@ function SurfaceMenuItem(props: {
    return <DisabledReasonTooltip reason={props.disabledReason} trigger={item} />;
  }
- 
+
 +function showSurfaceAction(action: { readonly label: string }, developerFeatures: boolean) {
 +  return (
 +    !isXtworkDesktop() ||
@@ -924,21 +924,21 @@ index 2ce8f22f..7bb0670a 100644
 @@ -349,6 +359,7 @@ function RightPanelEmptyState(props: {
    const messages = useMessages();
    const [highlight, setHighlight] = useState(-1);
- 
+
 +  const developerFeatures = useDesktopDeveloperFeatures();
    const actions = [
      {
        label: msg("Browser"),
 @@ -425,7 +436,8 @@ function RightPanelEmptyState(props: {
- 
+
    type SurfaceAction = (typeof actions)[number];
- 
+
 -  const availableActions = actions.filter((action) => action.available);
 +  const visibleActions = actions.filter((action) => showSurfaceAction(action, developerFeatures));
 +  const availableActions = visibleActions.filter((action) => action.available);
    const highlightIndex =
      availableActions.length === 0 ? -1 : Math.min(highlight, availableActions.length - 1);
- 
+
 @@ -501,7 +513,7 @@ function RightPanelEmptyState(props: {
            <T>Open a surface</T>
          </h3>
@@ -951,7 +951,7 @@ index 2ce8f22f..7bb0670a 100644
 @@ -1168,7 +1180,8 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
      });
    };
- 
+
 -  const addSurfaceActions = [
 +  const developerFeatures = useDesktopDeveloperFeatures();
 +  const allAddSurfaceActions = [
@@ -961,7 +961,7 @@ index 2ce8f22f..7bb0670a 100644
 @@ -1240,6 +1253,10 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
        : []),
    ] as const;
- 
+
 +  const addSurfaceActions = allAddSurfaceActions.filter((action) =>
 +    showSurfaceAction(action, developerFeatures),
 +  );
@@ -981,7 +981,7 @@ index 31b33d1a..51462f2b 100644
  import { useComposerTypingGuard } from "./useComposerTypingGuard";
 @@ -495,6 +497,7 @@ const NO_PROVIDER_SKILLS: ServerProvider["skills"] = [];
  const NO_PROVIDER_SLASH_COMMANDS: ServerProvider["slashCommands"] = [];
- 
+
  export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps) {
 +  const developerFeatures = useDesktopDeveloperFeatures();
    const gt = useGT();
@@ -1019,7 +1019,7 @@ index 31b33d1a..51462f2b 100644
 +    modelPickerOpen: effectiveModelPickerOpen,
      ...(backgroundThread ? { targetRef: composerFormRef } : {}),
    });
- 
+
 @@ -2003,6 +2009,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
      }
      if (item.type === "slash-command") {
@@ -1049,7 +1049,7 @@ index 31b33d1a..51462f2b 100644
        getModelDisabledReason={getModelDisabledReason}
 @@ -3109,6 +3117,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
    }, []);
- 
+
    const openModelPicker = () => {
 +    if (!showModelPicker) return;
      if (composerControlsHidden) {
@@ -1155,7 +1155,7 @@ index 0688cdfe..1f34def9 100644
      <>
 -      {composerModelPicker}
 +      {props.showModelPicker === false ? null : composerModelPicker}
- 
+
        <>
          {restingBlockDefs.map((def, index) => {
 diff --git a/apps/web/src/components/chat/OpenInPickerShortcut.ts b/apps/web/src/components/chat/OpenInPickerShortcut.ts
@@ -1184,18 +1184,18 @@ index 4f4daf7c..24da310b 100644
 @@ -317,7 +317,7 @@ it("shows who sent a queued message and folds automation and agent prompts", asy
    await page.getByRole("button", { name: "Open thread" }).nth(1).click({ force: true });
    expect(onOpenThread).toHaveBeenLastCalledWith("thread:linked-lead", "environment:linked");
- 
+
 -  await expect.element(page.getByText("Sent by T3 Code")).toBeVisible();
 +  await expect.element(page.getByText("Sent by 小瞳 Work")).toBeVisible();
    await expect.element(page.getByText("Continue where you left off.")).toBeVisible();
  });
- 
+
 diff --git a/apps/web/src/components/chat/ThreadActivityAnnouncer.browser.test.tsx b/apps/web/src/components/chat/ThreadActivityAnnouncer.browser.test.tsx
 index b9efe2dc..4d1afea4 100644
 --- a/apps/web/src/components/chat/ThreadActivityAnnouncer.browser.test.tsx
 +++ b/apps/web/src/components/chat/ThreadActivityAnnouncer.browser.test.tsx
 @@ -129,9 +129,9 @@ describe("ThreadActivityAnnouncer", () => {
- 
+
      expect(heard).toEqual([
        ["Working", ""],
 -      ["Working", "T3 Code: Checking the repo"],
@@ -1210,7 +1210,7 @@ index b9efe2dc..4d1afea4 100644
 @@ -151,7 +151,7 @@ describe("ThreadActivityAnnouncer", () => {
        }),
      );
- 
+
 -    await expect.element(detail).toHaveTextContent("T3 Code: Checking the repo. Needs approval");
 +    await expect.element(detail).toHaveTextContent("小瞳 Work: Checking the repo. Needs approval");
      await expect.element(status).toHaveTextContent("Working");
@@ -1226,7 +1226,7 @@ index 691e15fd..3db6e0af 100644
  import {
    getClientSettings,
 @@ -15,6 +16,7 @@ import {
- 
+
  /** Menu body that shows and hides thread details items. The card's context menu and Settings share it. */
  export function ThreadDetailsItemsMenuItems() {
 +  const developerFeatures = useDesktopDeveloperFeatures();
@@ -1257,7 +1257,7 @@ index d7c30907..89e52a2c 100644
    EnvironmentId,
 @@ -95,7 +96,14 @@ interface ThreadDetailsPanelProps extends Pick<
  }
- 
+
  export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
 +  const developerFeatures = useDesktopDeveloperFeatures();
    const visible = useClientSettings(resolveThreadDetailsVisibility);
@@ -1314,18 +1314,18 @@ index d7c30907..89e52a2c 100644
 @@ -266,7 +275,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                  </ThreadDetailsSection>
                ) : null}
- 
+
 -              {density === "full" && !props.draftId && visible.servers ? (
 +              {developerFeatures && density === "full" && !props.draftId && visible.servers ? (
                  <ThreadServersPanel environmentId={props.environmentId} threadId={props.threadId} />
                ) : null}
- 
+
 diff --git a/apps/web/src/components/chat/turnDetailAnnouncement.test.ts b/apps/web/src/components/chat/turnDetailAnnouncement.test.ts
 index 42737043..6d5eed16 100644
 --- a/apps/web/src/components/chat/turnDetailAnnouncement.test.ts
 +++ b/apps/web/src/components/chat/turnDetailAnnouncement.test.ts
 @@ -279,10 +279,10 @@ describe("nextTurnDetailAnnouncement", () => {
- 
+
    it.each<{ level: ScreenReaderAnnouncements; spoken: ReadonlyArray<string> }>([
      { level: "status", spoken: [] },
 -    { level: "messages", spoken: ["T3 Code: first", "T3 Code: second"] },
@@ -1344,7 +1344,7 @@ index 42737043..6d5eed16 100644
 -    ).toEqual(["T3 Code: second", "Reading a.ts"]);
 +    ).toEqual(["小瞳 Work: second", "Reading a.ts"]);
    });
- 
+
    it("stays silent about history loaded above the messages it knows", () => {
 @@ -318,7 +318,7 @@ describe("nextTurnDetailAnnouncement", () => {
          frame(null),
@@ -1353,7 +1353,7 @@ index 42737043..6d5eed16 100644
 -    ).toEqual(["T3 Code: Tests pass in web. See the docs"]);
 +    ).toEqual(["小瞳 Work: Tests pass in web. See the docs"]);
    });
- 
+
    it("cuts a long message without splitting an emoji", () => {
 diff --git a/apps/web/src/components/chat/useChatShortcuts.ts b/apps/web/src/components/chat/useChatShortcuts.ts
 index 6400aa13..2d16b9bc 100644
@@ -1454,12 +1454,12 @@ index 1fb8b99f..b5376c9e 100644
 +++ b/apps/web/src/components/diffs/AnnotatableCodeView.tsx
 @@ -19,6 +19,7 @@ import {
  } from "~/reviewCommentContext";
- 
+
  import { nextFileCommentId } from "../files/fileCommentAnnotations";
 +import { useDesktopDeveloperFeatures } from "~/hooks/useDeveloperFeatures";
  import { DiffCommentAnnotation } from "./DiffCommentAnnotation";
  import { StyledDiffCodeView, type StyledDiffCodeViewOptions } from "./StyledDiffCodeView";
- 
+
 @@ -126,6 +127,7 @@ export function AnnotatableCodeView({
    renderHeaderPrefix,
    onFileCollapsedChange,
@@ -1470,7 +1470,7 @@ index 1fb8b99f..b5376c9e 100644
    const reviewComments = useComposerDraftStore(
 @@ -228,7 +230,7 @@ export function AnnotatableCodeView({
    };
- 
+
    const beginComment = (range: SelectedLineRange | null, context: DiffSelectionContext) => {
 -    if (!range) return;
 +    if (!developerFeatures || !range) return;
@@ -1509,7 +1509,7 @@ index 04ca07bd..eef8b2dc 100644
    const removeReviewComment = useComposerDraftStore((store) => store.removeReviewComment);
 @@ -975,6 +977,7 @@ function EditableFileSurface({
    };
- 
+
    const beginComment = (range: SelectedLineRange) => {
 +    if (!developerFeatures) return;
      editorRef.current?.setSelections([]);
@@ -1565,7 +1565,7 @@ index 72fda915..d3fa5daa 100644
  import { msg, useGT, useMessages } from "gt-react";
 @@ -86,6 +87,7 @@ const EFFORT_DISPLAY_LABELS: Record<EffortDisplay, string> = {
  };
- 
+
  export function AppearanceSettingsPanel() {
 +  const developerFeatures = useDesktopDeveloperFeatures();
    const searchableSetting = useSearchableSetting();
@@ -1635,7 +1635,7 @@ index 72fda915..d3fa5daa 100644
 +          ) : null}
          </AdvancedSettings>
        </SettingsSection>
- 
+
 diff --git a/apps/web/src/components/settings/BackgroundActivitySettings.tsx b/apps/web/src/components/settings/BackgroundActivitySettings.tsx
 index 69987a39..7f272187 100644
 --- a/apps/web/src/components/settings/BackgroundActivitySettings.tsx
@@ -1656,7 +1656,7 @@ index 69987a39..7f272187 100644
 @@ -176,81 +178,84 @@ function BackgroundActivityAdvancedDialog({
                </Select>
              </div>
- 
+
 -            <div className="flex flex-col gap-3 border-b px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
 -              <div className="min-w-0 space-y-1">
 -                <div className="text-sm font-medium">
@@ -1728,7 +1728,7 @@ index 69987a39..7f272187 100644
 -                </span>
 -              </div>
 -            </div>
- 
+
 -            <div className="flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
 -              <div className="min-w-0 space-y-1">
 -                <div className="text-sm font-medium">
@@ -1812,7 +1812,7 @@ index 69987a39..7f272187 100644
                  <div className="text-sm font-medium">
 @@ -368,6 +373,7 @@ function BackgroundActivityAdvancedDialog({
  }
- 
+
  export function BackgroundActivitySettingsRow() {
 +  const developerFeatures = useDesktopDeveloperFeatures();
    const searchableSetting = useSearchableSetting();
@@ -1845,7 +1845,7 @@ index 1deedf04..28afd078 100644
  import { useEnvironmentScope } from "../../state/session";
 @@ -1436,6 +1438,9 @@ function useKeybindingCatalog() {
  }
- 
+
  export function KeybindingsSettingsPanel() {
 +  const developerFeatures = useDesktopDeveloperFeatures();
 +  const commandVisible = (command: KeybindingCommand) =>
@@ -1868,7 +1868,7 @@ index 1deedf04..28afd078 100644
 +  );
    const groups = groupKeybindingRows(rows);
    const anchorIds = keybindingAnchorIds(rows);
- 
+
 @@ -1628,25 +1638,27 @@ export function KeybindingsSettingsPanel() {
              <PlusIcon aria-hidden className="size-4" />
              <T>Add keybinding</T>
@@ -1915,7 +1915,7 @@ index 1deedf04..28afd078 100644
 +          ) : null}
          </div>
        </SettingsSection>
- 
+
 diff --git a/apps/web/src/components/settings/LabsSettingsPanel.tsx b/apps/web/src/components/settings/LabsSettingsPanel.tsx
 index 29343597..4948e768 100644
 --- a/apps/web/src/components/settings/LabsSettingsPanel.tsx
@@ -1927,7 +1927,7 @@ index 29343597..4948e768 100644
  import { useAuth } from "@clerk/react";
  import { Link } from "@tanstack/react-router";
 @@ -16,17 +18,24 @@ import { firstManagedDenial, usePrimaryManagedPolicy } from "~/state/managedPoli
- 
+
  /** Features still settling in. */
  export function LabsSettingsPanel() {
 +  const developerFeatures = useDesktopDeveloperFeatures();
@@ -1966,7 +1966,7 @@ index 49d97745..18461f3c 100644
    DEFAULT_SERVER_SETTINGS,
 @@ -50,6 +51,7 @@ function isWorktreeSubmodules(value: string | null): value is WorktreeSubmodules
  }
- 
+
  export function ProjectDefaultsSettings({ category }: { category: ProjectSettingsCategory }) {
 +  const developerFeatures = useDesktopDeveloperFeatures();
    const searchableSetting = useSearchableSetting();
@@ -2021,7 +2021,7 @@ index c42c375a..1b22f676 100644
 +      'Remove checkout "Repo" and delete its 1 thread?\nPath: /work/repo\nEnvironment: Local\nThose threads and any archived threads are deleted from 小瞳 Work. Provider sessions are kept.\nOther entries in this grouped project are unaffected.\nThis action cannot be undone.',
      );
    });
- 
+
 @@ -154,7 +154,7 @@ describe("project removal confirmation", () => {
        "Other entries in this grouped project are unaffected.",
      );
@@ -2030,7 +2030,7 @@ index c42c375a..1b22f676 100644
 +      "Any archived threads are deleted from 小瞳 Work. Provider sessions are kept.",
      );
    });
- 
+
 diff --git a/apps/web/src/components/settings/ScheduledTasksSettings.tsx b/apps/web/src/components/settings/ScheduledTasksSettings.tsx
 index 4988ba93..8f8fa67a 100644
 --- a/apps/web/src/components/settings/ScheduledTasksSettings.tsx
@@ -2106,7 +2106,7 @@ index 4988ba93..8f8fa67a 100644
 @@ -1849,32 +1859,36 @@ function ScheduledTaskEditorForm({
                </Select>
              </Field>
- 
+
 -            <Field label={gt("Workspace")} htmlFor="scheduled-task-workspace">
 -              <Select
 -                value={draft.workspaceMode}
@@ -2158,7 +2158,7 @@ index 4988ba93..8f8fa67a 100644
 +              </Field>
 +            ) : null}
            </div>
- 
+
 -          {draft.workspaceMode === "worktree" ? (
 +          {developerFeatures && draft.workspaceMode === "worktree" ? (
              <Field label={gt("Base branch")} htmlFor="scheduled-task-base-ref">
@@ -2176,7 +2176,7 @@ index 4988ba93..8f8fa67a 100644
 @@ -1922,26 +1936,27 @@ function ScheduledTaskEditorForm({
              />
            </Field>
- 
+
 -          <Field label={gt("Model")}>
 -            <div>
 -              <ProviderModelPicker
@@ -2229,7 +2229,7 @@ index e4e302a3..8b20e93c 100644
 +import { useDesktopDeveloperFeatures } from "../../hooks/useDeveloperFeatures";
 +import { isXtworkDesktop } from "../../desktopFeatureVisibility";
  import { msg, useGT, useMessages } from "gt-react";
- 
+
  import {
 @@ -23,7 +25,11 @@ function settingsBreadcrumbLabel(pathname: string): string | null {
  export function SettingsBreadcrumb({ pathname }: { pathname: string }) {
@@ -2241,7 +2241,7 @@ index e4e302a3..8b20e93c 100644
 +    !developerFeatures && isXtworkDesktop() && pathname === "/settings/diffs"
 +      ? msg("Diffs")
 +      : settingsBreadcrumbLabel(pathname);
- 
+
    return (
      <WorkspaceBreadcrumb ariaLabel={gt("Settings breadcrumb")}>
 diff --git a/apps/web/src/components/settings/SettingsPanels.tsx b/apps/web/src/components/settings/SettingsPanels.tsx
@@ -2265,7 +2265,7 @@ index dee62ac6..2b0ddd8a 100644
        )}
 @@ -826,6 +828,7 @@ function AutoSettleDaysInput({
  }
- 
+
  export function GeneralSettingsPanel() {
 +  const developerFeatures = useDesktopDeveloperFeatures();
    const gt = useGT();
@@ -2330,7 +2330,7 @@ index dee62ac6..2b0ddd8a 100644
              {...setting("quit-confirmation")}
 @@ -1625,6 +1630,7 @@ function DiffColorsSettingsRow() {
  }
- 
+
  export function DiffsSettingsPanel() {
 +  const developerFeatures = useDesktopDeveloperFeatures();
    const messages = useMessages();
@@ -2339,7 +2339,7 @@ index dee62ac6..2b0ddd8a 100644
 @@ -1744,36 +1750,39 @@ export function DiffsSettingsPanel() {
          <DiffColorsSettingsRow />
        </SettingsSection>
- 
+
 -      <SettingsSection id="pull-requests" title={gt("Pull requests")}>
 -        <SettingsRow
 -          {...setting("proactive-panels")}
@@ -2406,7 +2406,7 @@ index dee62ac6..2b0ddd8a 100644
  }
 @@ -2304,6 +2313,7 @@ export function ThreadsSettingsPanel() {
  }
- 
+
  export function MaintenanceSettingsPanel() {
 +  const developerFeatures = useDesktopDeveloperFeatures();
    const setting = useSearchableSetting();
@@ -2548,7 +2548,7 @@ index 5487991a..698ccb81 100644
  import {
 @@ -286,12 +287,13 @@ function WordWrapRow() {
  }
- 
+
  function FontSettingsGroup() {
 +  const developerFeatures = useDesktopDeveloperFeatures();
    return (
@@ -2584,7 +2584,7 @@ index 5487991a..698ccb81 100644
            checked={checked}
 @@ -323,6 +328,7 @@ function SeparateFontsRow({
  }
- 
+
  function SimpleFontRows() {
 +  const developerFeatures = useDesktopDeveloperFeatures();
    const gt = useGT();
@@ -2644,7 +2644,7 @@ index 1748f376..8f8dc159 100644
 +        message: "This environment does not support this setting. Update 小瞳 Work on it.",
        },
      ];
- 
+
 diff --git a/apps/web/src/components/settings/useAvailableSettingsSearchItems.ts b/apps/web/src/components/settings/useAvailableSettingsSearchItems.ts
 index e6d94793..903b0758 100644
 --- a/apps/web/src/components/settings/useAvailableSettingsSearchItems.ts
@@ -2654,10 +2654,10 @@ index e6d94793..903b0758 100644
 +import { isXtworkDesktop, isDesktopSettingVisible } from "../../desktopFeatureVisibility";
  import { useMessages } from "gt-react";
  import { AuthEnvironmentMaintainScope } from "@t3tools/contracts";
- 
+
 @@ -18,6 +20,7 @@ import {
  } from "./settingsSearch";
- 
+
  export function useAvailableSettingsSearchItems() {
 +  const developerFeatures = useDesktopDeveloperFeatures();
    const { environments } = useEnvironments();
@@ -2674,7 +2674,7 @@ index e6d94793..903b0758 100644
    const cloudPublicConfig = hasCloudPublicConfig() === true;
    const wslSettingsRowVisible =
      isWslSettingsRowVisible({ state: desktopWsl.data, error: desktopWsl.error }) === true;
- 
+
 -  return filterAvailableSettingsSearchItems({
 +  const items = filterAvailableSettingsSearchItems({
      localEnvironmentDisabled,
@@ -2721,7 +2721,7 @@ index f3505bd2..4fd567b5 100644
  import { ThreadDetailsIssueRows } from "../chat/ThreadDetailsIssueRows";
  import { IssueGlyph, issueStatePresentation } from "../issue/issuePresentation";
 +import { useDesktopDeveloperFeatures } from "~/hooks/useDeveloperFeatures";
- 
+
  // The fields thread rows show. Provider status pushes refresh `checkedAt`,
  // status and auth on every provider; leaving those out keeps each
 @@ -284,6 +285,7 @@ function SidebarThreadTooltip({
@@ -2823,12 +2823,12 @@ index f3505bd2..4fd567b5 100644
    const gitStatus = useEnvironmentQuery(
 @@ -864,7 +872,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
      : thread.modelSelection.model;
- 
+
    const isRemote = thread.environmentId !== props.currentEnvironmentId;
 -  const showsScratchMachine = !checkoutThread.branch && props.scratchMachineLabel !== null;
 +  const visibleBranch = developerFeatures ? checkoutThread.branch : null;
 +  const showsScratchMachine = !visibleBranch && props.scratchMachineLabel !== null;
- 
+
    const detailsTooltip = (
      <SidebarThreadTooltip
 @@ -1120,7 +1129,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
@@ -3022,7 +3022,7 @@ index f3505bd2..4fd567b5 100644
 +        {providerStack}
 +      </span>
 +    ) : null;
- 
+
    if (variant !== "card") {
      const multiline = variant === "folder-multiline";
 @@ -1780,6 +1794,7 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
@@ -3084,7 +3084,7 @@ index 0f751bc5..13cf79a3 100644
 --- a/apps/web/src/components/sidebar/SidebarUpdatePill.browser.test.tsx
 +++ b/apps/web/src/components/sidebar/SidebarUpdatePill.browser.test.tsx
 @@ -161,7 +161,7 @@ describe("SidebarUpdatePill update everything", () => {
- 
+
      const table = page.getByRole("table");
      await expect.element(table.getByRole("columnheader", { name: "Machine" })).toBeVisible();
 -    await expect.element(table.getByRole("columnheader", { name: "T3 Code" })).toBeVisible();
@@ -3121,7 +3121,7 @@ index a5c74929..d338b812 100644
 @@ -1,7 +1,12 @@
  import { EnvironmentId } from "@t3tools/contracts";
  import { describe, expect, it } from "vite-plus/test";
- 
+
 -import { resolveFileContextMenuAbsolutePath } from "./fileContextMenu";
 +import {
 +  buildFileContextMenuItems,
@@ -3129,7 +3129,7 @@ index a5c74929..d338b812 100644
 +  resolveFileContextMenuEditorIds,
 +} from "./fileContextMenu";
 +import { m } from "./i18n/messages";
- 
+
  const BASE_TARGET = {
    environmentId: EnvironmentId.make("environment-local"),
 @@ -42,3 +47,53 @@ describe("resolveFileContextMenuAbsolutePath", () => {
@@ -3193,15 +3193,15 @@ index 452a6bbd..2a3d5ac6 100644
 @@ -19,6 +19,7 @@ import { toastManager } from "./components/ui/toast";
  import { useAtomValue } from "@effect/atom-react";
  import { msg, useMessages } from "gt-react";
- 
+
 +import { useDesktopDeveloperFeatures } from "./hooks/useDeveloperFeatures";
  import type { MessageResolver } from "./i18n/messages";
- 
+
  export type FileContextMenuAction =
 @@ -59,7 +60,16 @@ export interface FileContextMenuCapabilities {
    readonly editorIds: ReadonlyArray<EditorId>;
  }
- 
+
 -function buildFileContextMenuItems(input: {
 +export function resolveFileContextMenuEditorIds(
 +  availableEditors: ReadonlyArray<EditorId>,
@@ -3218,7 +3218,7 @@ index 452a6bbd..2a3d5ac6 100644
    readonly resolve: MessageResolver;
 @@ -95,6 +105,7 @@ function buildFileContextMenuItems(input: {
  }
- 
+
  export function useFileContextMenu(environmentId: EnvironmentId | null) {
 +  const developerFeatures = useDesktopDeveloperFeatures();
    const openInEditor = useAtomCommand(shellEnvironment.openInEditor, { reportFailure: false });
@@ -3231,7 +3231,7 @@ index 452a6bbd..2a3d5ac6 100644
 -    editorIds: availableEditors,
 +    editorIds: resolveFileContextMenuEditorIds(availableEditors, developerFeatures),
    };
- 
+
    const activate = async (
 diff --git a/apps/web/src/hooks/useHandleNewThread.test.ts b/apps/web/src/hooks/useHandleNewThread.test.ts
 index 7c64d007..a71891a8 100644
@@ -3243,7 +3243,7 @@ index 7c64d007..a71891a8 100644
  }));
 +vi.mock("./useDeveloperFeatures", () => ({ readDeveloperFeatures: () => false }));
  vi.mock("./useSettings", () => ({ getClientSettings: () => ({}) }));
- 
+
  import { resolveDefaultProjectRef, useNewThreadHandler } from "./useHandleNewThread";
 diff --git a/apps/web/src/hooks/useHandleNewThread.ts b/apps/web/src/hooks/useHandleNewThread.ts
 index 49e88126..849ca0ec 100644
@@ -3274,18 +3274,18 @@ index e04e8bef..1ba95225 100644
 +  showBootError,
    updateActionFor,
  } from "./bootError";
- 
+
 -const desktopWith = (getState: () => Promise<DesktopCliCommandState>) =>
 -  ({ cliCommand: { getState } }) as unknown as DesktopBridge;
 +const desktopWith = (getState: () => Promise<DesktopCliCommandState>, platform = "linux") =>
 +  ({ cliCommand: { getState }, getClientPlatform: () => platform }) as unknown as DesktopBridge;
- 
+
  const notOnPath = (launcherPath: string | null): DesktopCliCommandState => ({
    supported: launcherPath !== null,
 @@ -41,20 +42,67 @@ describe("resolveTriageCommand", () => {
      ).resolves.toBe("& 'C:\\Users\\Jo O''Neil\\.t3\\bin\\t3.cmd' triage");
    });
- 
+
 -  it("falls back to npx without a usable desktop launcher", async () => {
 -    using _warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 -    await expect(resolveTriageCommand(undefined)).resolves.toBe("npx t3 triage");
@@ -3360,14 +3360,14 @@ index e04e8bef..1ba95225 100644
 +    ).resolves.toBe('Get-Content "$env:APPDATA\\Xtwork-v2\\backend.log" -Tail 200');
    });
  });
- 
+
 diff --git a/apps/web/src/lib/bootError.ts b/apps/web/src/lib/bootError.ts
 index 49fd3aec..48483183 100644
 --- a/apps/web/src/lib/bootError.ts
 +++ b/apps/web/src/lib/bootError.ts
 @@ -1,6 +1,5 @@
  import type { DesktopBridge, DesktopUpdateState } from "@t3tools/contracts";
- 
+
 -const FALLBACK_TRIAGE_COMMAND = "npx t3 triage";
  const DOWNLOAD_URL = "https://t3.codes/download";
  const ISSUE_URL = "https://github.com/pingdotgg/t3code/issues/new";
@@ -3375,7 +3375,7 @@ index 49fd3aec..48483183 100644
 @@ -11,20 +10,59 @@ const COPY_BLOCKED = "Copy was blocked. The text is selected so you can copy it
  const UPDATE_DOWNLOAD_FAILED = "The update download failed. Try Download update again.";
  const UPDATE_INSTALL_FAILED = "The update install failed. Try Restart to update again.";
- 
+
 +function posixShellArg(value: string) {
 +  return /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", `'"'"'`)}'`;
 +}
@@ -3426,7 +3426,7 @@ index 49fd3aec..48483183 100644
 -    : `'${launcherPath.replaceAll("'", `'"'"'`)}'`;
 +  return posixShellArg(launcherPath);
  }
- 
+
 -/** Desktop can run its bundled launcher without Node; everything else falls back to npx. */
 +/** Desktop can inspect its bundled log file directly; CLI launchers keep their triage command. */
  export async function resolveTriageCommand(bridge: DesktopBridge | undefined) {
@@ -3444,12 +3444,12 @@ index 49fd3aec..48483183 100644
 -  return FALLBACK_TRIAGE_COMMAND;
 +  return bundledLogCommand(clientPlatform(bridge), logPath);
  }
- 
+
  /** The update button only appears when the desktop updater has a newer build to offer. */
 @@ -293,7 +331,9 @@ export function showBootError(error: unknown) {
    const updateNote = element("p", { id: "boot-error-update-note", hidden: true });
    if (bridge) mountUpdateButton(bridge, update, updateNote, announce);
- 
+
 -  const command = element("code", { textContent: FALLBACK_TRIAGE_COMMAND });
 +  const command = element("code", {
 +    textContent: bundledLogCommand(environment.platform, backendLogPath(bridge)),
@@ -3459,7 +3459,7 @@ index 49fd3aec..48483183 100644
      type: "button",
 @@ -348,31 +388,19 @@ export function showBootError(error: unknown) {
    );
- 
+
    const issue = new URL(ISSUE_URL);
 -  issue.searchParams.set("template", "bug_report.yml");
    issue.searchParams.set("title", "T3 Code failed to start");
@@ -3469,7 +3469,7 @@ index 49fd3aec..48483183 100644
    const link = (href: string, textContent: string) =>
      element("a", { href, textContent, target: "_blank", rel: "noreferrer" });
 -  const nightly = environment.channel === "nightly";
- 
+
    const more = element("details", { open: isRepeatFailure(Date.now()) }, [
      element("summary", { textContent: "More options if it keeps failing" }),
 -    ...(bridge
@@ -3528,7 +3528,7 @@ index 6e190e80..147e4586 100644
  import {
 @@ -522,6 +523,7 @@ export function rememberPreviewUrl(ref: ScopedThreadRef, url: string): void {
  }
- 
+
  export function isPreviewSupportedInRuntime(): boolean {
 +  if (isXtworkDesktop()) return false;
    if (typeof window === "undefined") return false;
@@ -3586,10 +3586,10 @@ index ebe2c9a7..9eb6a96d 100644
 +import { useDesktopDeveloperFeaturesState } from "../hooks/useDeveloperFeatures";
 +import { isXtworkDesktop } from "../desktopFeatureVisibility";
 +import { createFileRoute, Navigate } from "@tanstack/react-router";
- 
+
  import { IssuesPage } from "../components/issue/IssuesPage";
  import { issuesSearchFromUrl } from "../components/issue/issuesSearch.logic";
- 
+
  export const Route = createFileRoute("/_chat/issues")({
    validateSearch: issuesSearchFromUrl,
 -  component: IssuesPage,
@@ -3612,7 +3612,7 @@ index 8090e3a1..ec1309cb 100644
  import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
 -import { createFileRoute } from "@tanstack/react-router";
 +import { createFileRoute, Navigate } from "@tanstack/react-router";
- 
+
  import { type PullRequestListSort } from "../components/pullRequest/pullRequestListPreferences";
  import { SORT_OPTIONS } from "../components/pullRequest/pullRequestListOptions";
 @@ -75,5 +77,12 @@ export const Route = createFileRoute("/_chat/pull-requests")({
@@ -3644,7 +3644,7 @@ index 82b31a5e..54f5ceff 100644
  import { RotateCcwIcon } from "lucide-react";
 @@ -46,11 +48,22 @@ function RestoreDeviceDefaultsButton({ onRestored }: { onRestored: () => void })
  }
- 
+
  function SettingsScopeBoundary({ pathname, children }: { pathname: string; children: ReactNode }) {
 +  const developerFeaturesState = useDesktopDeveloperFeaturesState();
    const { scope, connectedEnvironments } = useSettingsScope();
@@ -3671,11 +3671,11 @@ index 2b5f6106..2ae9a26f 100644
 +++ b/apps/web/src/versionSkew.test.ts
 @@ -17,7 +17,7 @@ import {
  } from "./versionSkew";
- 
+
  const MISMATCH_HINT =
 -  "Version mismatch. Try syncing the client and server to the same T3 Code version.";
 +  "Version mismatch. Try syncing the client and server to the same 小瞳 Work version.";
- 
+
  describe("versionSkew", () => {
    it("updates only the proven install and safely quotes its paths", () => {
 diff --git a/packages/client-runtime/src/connection/diagnosis.test.ts b/packages/client-runtime/src/connection/diagnosis.test.ts
@@ -3699,20 +3699,20 @@ index 94396c7c..c69340f3 100644
 +    expect(steps).not.toContain("Make sure 小瞳 Work is running");
      expect(steps).toMatch(/pair|sign in/i);
    });
- 
+
 diff --git a/packages/client-runtime/src/connection/resolver.test.ts b/packages/client-runtime/src/connection/resolver.test.ts
 index 9c13e80a..eab94915 100644
 --- a/packages/client-runtime/src/connection/resolver.test.ts
 +++ b/packages/client-runtime/src/connection/resolver.test.ts
 @@ -185,7 +185,7 @@ describe("ConnectionResolver", () => {
        const error = yield* Effect.flip(broker.prepare(catalogEntry(target)));
- 
+
        expect(error).toMatchObject({ reason: "unsupported" });
 -      expect(error.message).toContain("Update T3 Code on Compatible environment");
 +      expect(error.message).toContain("Update 小瞳 Work on Compatible environment");
      }),
    );
- 
+
 diff --git a/packages/shared/src/managedPolicyFile.test.ts b/packages/shared/src/managedPolicyFile.test.ts
 index 2ab3ea71..9ad175b8 100644
 --- a/packages/shared/src/managedPolicyFile.test.ts

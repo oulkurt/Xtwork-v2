@@ -52,7 +52,7 @@ index 603edc06..31b33d1a 100644
 +import { todoContextRecords, todoContextReference } from "../plugins/todoContext";
  import { usePromptSuggestion } from "./usePromptSuggestion";
  import { useFreshSessionArmed } from "./freshSessionArms";
- 
+
 @@ -1126,7 +1127,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        composerPreviewAnnotations.length +
        composerReviewComments.length +
@@ -106,7 +106,7 @@ index 50ee237c..3e5a2f42 100644
    SettingsIcon,
 @@ -39,6 +40,13 @@ import { ComposerBanner } from "./ComposerBanner";
  import { resolvePullRequestState } from "../pullRequest/pullRequestPresentation";
- 
+
  export type ComposerCommandItem =
 +  | {
 +      id: string;
@@ -140,7 +140,7 @@ index 8d282aff..af2f449c 100644
 @@ -298,11 +299,16 @@ export function liveWorkEntryLabel(
    return workEntryDisplayLabel(entry, workspaceRoot, resolve);
  }
- 
+
 +function hasTodoReceipt(entry: WorkLogEntry): boolean {
 +  return readTodoCreateReceipt(entry.projectedItem?.item ?? entry.structuredPayload) !== null;
 +}
@@ -191,7 +191,7 @@ index 385123fb..82121c37 100644
  import { WorkLogDetails, WorkLogRow } from "./WorkLog";
  import {
 @@ -227,7 +231,12 @@ type WorkEntryRowProps = {
- 
+
  export const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: WorkEntryRowProps) {
    const ctx = use(TimelineRowCtx);
 -  const item = props.workEntry.projectedItem?.item;
@@ -333,7 +333,7 @@ index ab7ce9b4..c64d2f4e 100644
 +import { TodoContextChip } from "./plugins/TodoContextChip";
 +import { todoContextKind } from "./plugins/todoContext";
  import { ComposerContextActionsContext } from "./composerContextActions";
- 
+
  import type { ComposerFileAttachment, ComposerImageAttachment } from "~/composerDraftStore";
 @@ -583,6 +585,7 @@ export function ComposerContextReferenceChip(props: {
    label: string;
@@ -354,10 +354,10 @@ index 31b72397..a9dee297 100644
 +import { todoContextRecords } from "../components/plugins/todoContext";
  import type { MessageResolver } from "~/i18n/messages";
  import { changeRequestTermKind } from "~/components/pullRequest/changeRequestTerm";
- 
+
 @@ -524,6 +525,7 @@ export function attachmentContextRecord(
  }
- 
+
  export function buildMessageContext(input: {
 +  prompt?: string;
    terminalContexts: ReadonlyArray<TerminalContextDraft>;
@@ -370,7 +370,7 @@ index 31b72397..a9dee297 100644
 +  if (input.prompt) records.push(...todoContextRecords(input.prompt));
    return records.length === 0 ? undefined : { version: 1, records };
  }
- 
+
 diff --git a/packages/shared/package.json b/packages/shared/package.json
 index 781d1a4e..5a322788 100644
 --- a/packages/shared/package.json

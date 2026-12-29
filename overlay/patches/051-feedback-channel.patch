@@ -8,7 +8,7 @@ index 1082b47e..3a1be976 100644
  import * as XtworkPluginMcp from "./XtworkPluginMcp.ts";
 +import * as XtworkFeedbackMcp from "../xtwork/feedbackMcp.ts";
  import { isPluginToolName } from "./XtworkPluginHost.ts";
- 
+
  const mcpResourceMetadataUrl = (request: HttpServerRequest.HttpServerRequest) =>
 @@ -1404,6 +1405,8 @@ export const layerTools = Layer.mergeAll(
    layerMessageToolkit,
@@ -47,7 +47,7 @@ index aa110ace..6c17d7be 100644
 +  Layer.provide(XtworkFeedbackService.layer),
    Layer.provide(XtworkModelChannels.layer),
  );
- 
+
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
 index dd3b9866..e439b52e 100644
 --- a/apps/web/src/components/Sidebar.tsx
@@ -183,7 +183,7 @@ index 2a1355e7..47be0931 100644
 +  "/settings/feedback",
    "/settings/about",
  ]);
- 
+
 diff --git a/apps/web/src/components/settings/SettingsSidebarNav.tsx b/apps/web/src/components/settings/SettingsSidebarNav.tsx
 index bac76d54..f5f73cce 100644
 --- a/apps/web/src/components/settings/SettingsSidebarNav.tsx
@@ -215,7 +215,7 @@ index bc5f38ad..b7f86f7c 100644
 +  | "/settings/feedback"
    | "/settings/about"
    | "/settings/archived";
- 
+
 @@ -120,6 +121,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
    "/settings/secrets": msg("Secrets"),
    "/settings/maintenance": msg("Maintenance"),
@@ -238,7 +238,7 @@ index bc5f38ad..b7f86f7c 100644
 +    ],
    },
  ];
- 
+
 @@ -1485,6 +1493,14 @@ export const SETTINGS_SEARCH_ITEMS = [
      to: "/settings/plugins",
      searchTerms: ["plugins todo calendar obsidian appearance vault 扩展 插件 待办 日程 笔记 主题"],
@@ -273,7 +273,7 @@ index 0f95a9a4..880f25c5 100644
 +  | "report-feedback"
    | "archive"
    | "delete";
- 
+
 @@ -129,6 +130,7 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
      "find",
      "new-thread-on-branch",

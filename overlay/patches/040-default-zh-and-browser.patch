@@ -15,9 +15,9 @@ index d71b7a2b..6c192c4e 100644
 --- a/apps/web/src/browser/ElectronBrowserHost.tsx
 +++ b/apps/web/src/browser/ElectronBrowserHost.tsx
 @@ -12,6 +12,7 @@ import { type ComponentProps, useState } from "react";
- 
+
  import { primaryEnvironmentIdAtom } from "~/state/primaryEnvironment";
- 
+
 +import { isXtworkDesktop } from "~/desktopFeatureVisibility";
  import { isElectron } from "~/env";
  import { useClientSettingsHydrated } from "~/hooks/useSettings";
@@ -25,7 +25,7 @@ index d71b7a2b..6c192c4e 100644
 @@ -131,7 +132,7 @@ export function ElectronBrowserHost() {
    useDesktopHostedPreviewSessions(primaryEnvironmentId);
    const sessions = hostedBrowserSessions(previewByThreadKey, primaryEnvironmentId);
- 
+
 -  if (!isElectron) return null;
 +  if (!isElectron || isXtworkDesktop()) return null;
    return (
@@ -38,7 +38,7 @@ index 8255cc48..7f890d33 100644
 @@ -12,6 +12,7 @@ import type {
  } from "@t3tools/contracts";
  import { AsyncResult } from "effect/reactivity";
- 
+
 +import { isXtworkDesktop } from "../../desktopFeatureVisibility";
  import { getClientSettings } from "../../hooks/useSettings";
  import {
@@ -205,7 +205,7 @@ index 2b0ddd8a..3aa2fd7f 100644
 -    ? settings.language
 -    : SYSTEM_LANGUAGE;
 +  const languageValue = resolveUiLocale(settings.language);
- 
+
    return (
      <SettingsPageContainer>
 @@ -1127,9 +1125,9 @@ export function GeneralSettingsPanel() {
@@ -254,7 +254,7 @@ index dbcaec18..c61aa6d3 100644
 +  }
 +  return {};
  }
- 
+
  /** Sets up GT's singletons. `onLocaleRequest` receives GT's own locale changes. */
 diff --git a/apps/web/src/i18n/locales.ts b/apps/web/src/i18n/locales.ts
 index 26ac5721..e2518996 100644
@@ -262,7 +262,7 @@ index 26ac5721..e2518996 100644
 +++ b/apps/web/src/i18n/locales.ts
 @@ -1,4 +1,9 @@
  import gtConfig from "../../gt.config.json";
- 
+
  export const DEFAULT_LOCALE = gtConfig.defaultLocale;
 -export const SUPPORTED_LOCALES: ReadonlyArray<string> = [DEFAULT_LOCALE, ...gtConfig.locales];
 +export const DEFAULT_UI_LOCALE = "zh";
@@ -278,7 +278,7 @@ index 188d296b..84779251 100644
 @@ -1,13 +1,13 @@
 -import { resolveLocale } from "@t3tools/client-runtime/locales";
  import { getTranslationsSnapshot } from "gt-react";
- 
+
  import {
 +  ensureClientSettingsHydrated,
    getClientSettings,
@@ -289,12 +289,12 @@ index 188d296b..84779251 100644
 -import { DEFAULT_LOCALE, SUPPORTED_LOCALES } from "./locales";
 +import { DEFAULT_LOCALE, resolveUiLocale } from "./locales";
  import { setActiveLocale } from "./messages";
- 
+
  type LocaleTranslations = Awaited<ReturnType<typeof getTranslationsSnapshot>>;
 @@ -52,15 +52,14 @@ function activateLocale(locale: string): void {
    for (const listener of listeners) listener();
  }
- 
+
 +function syncRequestedLocale(): Promise<void> {
 +  const locale = requestedLocale;
 +  return loadLocale(locale).then(() => activateLocale(locale));
@@ -312,12 +312,12 @@ index 188d296b..84779251 100644
 +  requestedLocale = resolveUiLocale(getClientSettings().language);
 +  void syncRequestedLocale();
  }
- 
+
  /** GT's own locale setters write the saved setting, which stays the only source of truth. */
 @@ -74,10 +73,10 @@ export function startI18n(): void {
    applyLanguageSetting();
  }
- 
+
 -/** Resolves once the requested locale's translations are ready; immediate for English. */
 -export function whenLocaleReady(): Promise<void> {
 -  const locale = requestedLocale;
@@ -327,7 +327,7 @@ index 188d296b..84779251 100644
 +  await ensureClientSettingsHydrated().catch(() => undefined);
 +  await syncRequestedLocale();
  }
- 
+
  export function subscribeI18n(listener: () => void): () => void {
 diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
 index 7b3d1c61..4e2e6bd2 100644
@@ -344,7 +344,7 @@ index 3979368f..f9b20539 100644
 --- a/apps/web/src/shortcuts/chatRouteCommands.test.ts
 +++ b/apps/web/src/shortcuts/chatRouteCommands.test.ts
 @@ -79,7 +79,6 @@ describe("new thread commands", () => {
- 
+
  describe("preview commands", () => {
    it.each([
 -    { command: "preview.find", action: "find" },
@@ -352,7 +352,7 @@ index 3979368f..f9b20539 100644
      { command: "preview.focusUrl", action: "focus-url" },
    ] as const)("$command reaches the right panel on a draft thread", ({ command, action }) => {
 @@ -105,4 +104,33 @@ describe("preview commands", () => {
- 
+
      expect(dispatch).toHaveBeenCalledWith(action);
    });
 +

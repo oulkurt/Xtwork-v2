@@ -3,7 +3,7 @@ index a04d00cb..0327b16d 100644
 --- a/apps/web/src/composerDraftStore.test.ts
 +++ b/apps/web/src/composerDraftStore.test.ts
 @@ -78,7 +78,11 @@ import { createMemoryStorage } from "./lib/storage";
- 
+
  import {
    COMPOSER_DRAFT_STORAGE_KEY,
 +  ensureComposerDraftsHydrated,
@@ -781,16 +781,16 @@ index 3c64aa0f..ec15c482 100644
 +++ b/apps/web/src/composerDraftStore.ts
 @@ -125,6 +125,7 @@ export const DraftId = Schema.String.pipe(Schema.brand("DraftId"));
  export type DraftId = typeof DraftId.Type;
- 
+
  const COMPOSER_PERSIST_DEBOUNCE_MS = 300;
 +const MAX_DESKTOP_COMPOSER_DRAFTS_BYTES = 32 * 1024 * 1024;
- 
+
  type ComposerPersistState =
    | { capturedState: ComposerDraftStoreState }
 @@ -133,6 +134,451 @@ type ComposerPersistState =
  const composerDraftBaseStorage =
    typeof localStorage !== "undefined" ? localStorage : createMemoryStorage();
- 
+
 +interface DesktopComposerDraftBridge {
 +  readonly getComposerDrafts: () => Promise<string | null>;
 +  readonly setComposerDrafts: (drafts: string | null) => Promise<boolean>;
@@ -1255,7 +1255,7 @@ index 3c64aa0f..ec15c482 100644
    const baseline = composerDraftLastWrite?.local ?? composerDraftLoadedState;
    const stored = baseline ? readStoredComposerDraftState() : null;
 @@ -217,13 +671,63 @@ function serializeComposerDraftState(value: StorageValue<ComposerPersistState>):
- 
+
  const composerDebouncedStorage = createDeferredStorage<StorageValue<ComposerPersistState>>(
    {
 -    getItem: (name) => composerDraftBaseStorage.getItem(name),
@@ -1358,7 +1358,7 @@ index 3c64aa0f..ec15c482 100644
 +    return desktopWriteTask?.then(() => undefined);
 +  },
  };
- 
+
  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
 -  window.addEventListener("beforeunload", () => {
 +  const flushComposerDrafts = () => {
@@ -1382,11 +1382,11 @@ index 3c64aa0f..ec15c482 100644
 +    }
    });
  }
- 
+
 @@ -851,6 +1397,11 @@ const EMPTY_PERSISTED_DRAFT_STORE_STATE = Object.freeze<PersistedComposerDraftSt
    stickyActiveProvider: null,
  });
- 
+
 +const EMPTY_DESKTOP_SERIALIZED_DRAFT_STATE = JSON.stringify({
 +  state: EMPTY_PERSISTED_DRAFT_STORE_STATE,
 +  version: COMPOSER_DRAFT_STORAGE_VERSION,
@@ -1398,7 +1398,7 @@ index 3c64aa0f..ec15c482 100644
 @@ -2583,7 +3134,33 @@ function readPersistedAttachmentIdsFromStorage(threadKey: string): string[] {
    }
  }
- 
+
 -function verifyPersistedAttachments(
 +async function readPersistedAttachmentIdsFromDesktopStorage(
 +  bridge: DesktopComposerDraftBridge,
@@ -1543,7 +1543,7 @@ index 3c64aa0f..ec15c482 100644
 +  }
 +  apply();
  }
- 
+
  function hydratePersistedComposerImageAttachment(
 @@ -3168,6 +3789,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
            if (threadKey.length === 0) {
@@ -1875,7 +1875,7 @@ index 3c64aa0f..ec15c482 100644
      },
    ),
  );
- 
+
 +function mergeUniqueByKey<T>(
 +  diskItems: ReadonlyArray<T> | undefined,
 +  localItems: ReadonlyArray<T> | undefined,
@@ -2069,16 +2069,16 @@ index 3c64aa0f..ec15c482 100644
 +}
 +
  composerDraftLoadedState = partializeComposerDraftStoreState(composerDraftStore.getState());
- 
+
  export const useComposerDraftStore = composerDraftStore;
 @@ -4597,6 +5606,7 @@ export function clearBackgroundDraftSubmissionByRef(threadRef: ScopedThreadRef):
  }
- 
+
  export function clearComposerDraftsEnvironment(environmentId: EnvironmentId): void {
 +  const removedForPending = new Set<string>();
    useComposerDraftStore.setState((state) => {
      const removedThreadKeys = new Set<string>();
- 
+
 @@ -4617,6 +5627,9 @@ export function clearComposerDraftsEnvironment(environmentId: EnvironmentId): vo
          removedThreadKeys.add(threadKey);
        }
@@ -2086,7 +2086,7 @@ index 3c64aa0f..ec15c482 100644
 +    for (const key of removedThreadKeys) {
 +      removedForPending.add(key);
 +    }
- 
+
      const nextLogicalMappings = Object.fromEntries(
        Object.entries(state.logicalProjectDraftThreadKeyByLogicalProjectKey).filter(
 @@ -4664,6 +5677,13 @@ export function clearComposerDraftsEnvironment(environmentId: EnvironmentId): vo
@@ -2102,13 +2102,13 @@ index 3c64aa0f..ec15c482 100644
 +  }
    composerDebouncedStorage.flush();
  }
- 
+
 diff --git a/apps/web/src/main.tsx b/apps/web/src/main.tsx
 index 4ff60c63..119f2b6e 100644
 --- a/apps/web/src/main.tsx
 +++ b/apps/web/src/main.tsx
 @@ -8,16 +8,23 @@ import "./components/xtwork/xtworkMaterials.css";
- 
+
  import { hasCloudPublicConfig } from "./cloud/publicConfig";
  import { hydrateXtworkVisualMaterials } from "./components/xtwork/xtworkVisualMaterials";
 +import { toastManager } from "./components/ui/toast";
@@ -2125,18 +2125,18 @@ index 4ff60c63..119f2b6e 100644
 +import { getActiveLocale } from "./i18n/messages";
  import { whenLocaleReady } from "./i18n/runtime";
  import { reloadOnceForChunkLoadError } from "./lib/chunkReloadGuard";
- 
+
  hydrateXtworkVisualMaterials();
- 
+
 -const router = startAppServices();
 -
  const clerkPublishableKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined;
- 
+
  let reloadScheduled = false;
 @@ -28,9 +35,6 @@ window.addEventListener("vite:preloadError", (event) => {
    }
  });
- 
+
 -const app = <AppRoot router={router} />;
 -
 -// Split by runtime to keep Clerk out of local startup and clerk-js out of browser builds.
@@ -2146,7 +2146,7 @@ index 4ff60c63..119f2b6e 100644
 @@ -38,25 +42,162 @@ const managedAuthShellModule =
        : import("./components/clerk/BrowserManagedAuthShell")
      : null;
- 
+
 -export const startup = Promise.all([
 -  managedAuthShellModule?.then((module) => module.default) ?? null,
 -  // Chained so settings have usually hydrated; English resolves without a chunk load.

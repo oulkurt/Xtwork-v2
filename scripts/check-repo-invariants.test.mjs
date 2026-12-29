@@ -10,6 +10,7 @@ import vm from "node:vm";
 import {
   checkDiffNoComments,
   checkOfficeSkillsProvenance,
+  checkOverlayPatches,
   checkRepositoryInvariants,
 } from "./check-repo-invariants.mjs";
 
@@ -24,6 +25,20 @@ function makeFixture(files) {
   }
   return root;
 }
+
+test("patch hygiene reports added and context whitespace at exact patch lines", (t) => {
+  const file = "overlay/patches/001-example.patch";
+  const root = makeFixture({
+    [file]: ["--- a/src", "+++ b/src", "@@ -1,4 +1,5 @@", "-old ", "+new\t", " ", " context ", "", "+"].join("\r\n"),
+  });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const errors = [];
+  checkOverlayPatches(root, errors);
+  assert.deepEqual(
+    errors.map(({ rule, file, line }) => ({ rule, file, line })),
+    [5, 6, 7].map((line) => ({ rule: "patch-trailing-whitespace", file, line })),
+  );
+});
 
 test("current repository passes checkRepositoryInvariants with zero errors", () => {
   const { errors } = checkRepositoryInvariants(REPO_ROOT);

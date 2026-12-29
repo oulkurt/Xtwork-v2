@@ -39,7 +39,7 @@ index daf419c5..94da284d 100644
 +  evaluateForbidSkip,
 +  makeScheduledTaskGuard,
 +} from "../im/XtworkScheduledTaskGuard.ts";
- 
+
  export const WEBHOOK_ROUTE_PREFIX = "/api/hooks";
  const isScheduledTaskError = Schema.is(ScheduledTaskError);
 @@ -473,6 +478,7 @@ export const layer = Layer.effect(
@@ -90,7 +90,7 @@ index daf419c5..94da284d 100644
 +        yield* notifyChanged;
 +      }
      });
- 
+
      const runTask = Effect.fn("ScheduledTaskService.runTask")(function* (
 @@ -1003,9 +1021,51 @@ export const layer = Layer.effect(
              Effect.orElseSucceed(() => false),
@@ -178,7 +178,7 @@ index daf419c5..94da284d 100644
 +        yield* notifyChanged;
 +      }
      });
- 
+
      const runDueTasks = Effect.fn("ScheduledTaskService.runDueTasks")(function* () {
 @@ -1448,6 +1527,26 @@ export const layer = Layer.effect(
        // keep their run history, and so real load failures propagate instead

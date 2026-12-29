@@ -4,7 +4,7 @@ index 4a7b08f..41f8faf 100644
 +++ b/apps/server/src/mcp/OrchestratorMcpService.activity.test.ts
 @@ -509,9 +509,14 @@ it("readThread returns the newest items that fit the response budget", async ()
      const fromStart = yield* service.readThread(makeScope(), { ...read, afterPosition: -1 });
- 
+
      expect(pageOptions).toEqual([
 -      { beforePosition: Number.POSITIVE_INFINITY, limit: 100, view: "activity" },
 -      { limit: 100, view: "activity" },
@@ -44,12 +44,12 @@ index ca6b5ff..a90c2eb 100644
 +import { ProjectionStoreReadError, type ProjectionStoreV2Shape } from "./ProjectionStore.ts";
 +import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 +import { applyLegacyContinuationPolicy } from "../xtwork/legacyContinuationFilter.ts";
- 
+
  export class ContextHandoffPrepareError extends Schema.TaggedError<ContextHandoffPrepareError>()(
    "ContextHandoffPrepareError",
 @@ -148,19 +150,46 @@ export function visibleConversationItems(
  type ForkHistorySource = Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "attempts">;
- 
+
  /** Visible rows of `source`'s own runs through `throughRun`, plus its v1 imported rows. */
 -const readOwnHistoryItems = Effect.fn("orchestrationV2.contextHandoff.readOwnHistoryItems")(
 +const readOwnHistorySegment = Effect.fn("orchestrationV2.contextHandoff.readOwnHistorySegment")(
@@ -97,7 +97,7 @@ index ca6b5ff..a90c2eb 100644
 +    };
    },
  );
- 
+
 @@ -168,7 +197,10 @@ const readOwnHistoryItems = Effect.fn("orchestrationV2.contextHandoff.readOwnHis
  export const readInheritedHandoffItems = Effect.fn(
    "orchestrationV2.contextHandoff.readInheritedHandoffItems",
@@ -143,7 +143,7 @@ index ca6b5ff..a90c2eb 100644
 +    ...own.items,
    ];
  });
- 
+
 diff --git a/apps/server/src/orchestration-v2/EventSink.ts b/apps/server/src/orchestration-v2/EventSink.ts
 index 69f5959..28b70d6 100644
 --- a/apps/server/src/orchestration-v2/EventSink.ts
@@ -157,7 +157,7 @@ index 69f5959..28b70d6 100644
 +class LegacyBoundaryConflictSentinel {
 +  readonly _tag = "LegacyBoundaryConflictSentinel";
 +}
- 
+
  export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
    "EventSinkWriteError",
 @@ -221,11 +226,13 @@ export interface EventSinkV2Shape {
@@ -210,7 +210,7 @@ index 69f5959..28b70d6 100644
 +              }
 +            }
            }
- 
+
            // Planning does not lock the source. Once deletion commits, maintenance
 @@ -833,6 +869,7 @@ const layerBase: Layer.Layer<
                    receipt,
@@ -295,9 +295,9 @@ index c5369fa..be4d6c4 100644
    type ProjectionRecordField,
    type ProjectionTimelinePage,
 @@ -1456,6 +1468,33 @@ function sessionsReleasedByFreshContext(
- 
+
  const FRESH_CONTEXT_DETACH_REASON = "Started a fresh session.";
- 
+
 +function clearedTitleRegenerationOnFreshStart(input: {
 +  readonly freshContext: boolean;
 +  readonly scheduledTaskId: OrchestrationV2ConversationMessage["scheduledTaskId"];
@@ -331,7 +331,7 @@ index c5369fa..be4d6c4 100644
 @@ -1779,20 +1818,56 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
              Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
            );
- 
+
 -  const readHandoffItems = (threadId: ThreadId, runIds?: ReadonlyArray<RunId | null>) =>
 -    projectionStore
 -      .getThreadRecords(
@@ -386,13 +386,13 @@ index c5369fa..be4d6c4 100644
 +    (effect, threadId, _runIds) =>
 +      effect.pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))),
 +  );
- 
+
    const readInheritedItems = (thread: OrchestrationV2AppThread) =>
 -    readInheritedHandoffItems(projectionStore, thread).pipe(
 +    readInheritedHandoffItems(legacyAwareProjectionStore, thread).pipe(
        Effect.mapError((cause) => new OrchestratorProjectionError({ threadId: thread.id, cause })),
      );
- 
+
 @@ -3091,27 +3166,38 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        const detachReason = freshContext
          ? FRESH_CONTEXT_DETACH_REASON
@@ -585,7 +585,7 @@ index c5369fa..be4d6c4 100644
      const mergeBackHandoff =
 @@ -15508,10 +15665,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
    });
- 
+
    /** `sideChatIds` are the live side chats a `thread.delete` cascades to, read under their locks. */
 -  const dispatchWithReceiptEffect = Effect.fn("orchestrationV2.dispatch.withReceipt")(function* (
 +  const dispatchWithReceiptEffect: (
@@ -614,7 +614,7 @@ index c5369fa..be4d6c4 100644
 @@ -15559,7 +15725,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        );
      }
- 
+
 +    const legacyBoundaryRecorder = new Map<ThreadId, LegacyContinuationPolicySnapshot>();
      const plan = yield* dispatchOnce(command, sideChatIds).pipe(
 +      Effect.provideService(LegacyBoundaryRecorder, legacyBoundaryRecorder),
@@ -634,7 +634,7 @@ index c5369fa..be4d6c4 100644
 @@ -15722,6 +15893,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          ),
        );
- 
+
 +    if (committed.legacyBoundaryConflict === true) {
 +      if (legacyBoundaryAttempt < 3) {
 +        return yield* dispatchWithReceiptEffect(
@@ -746,7 +746,7 @@ index be816db..0bc4d24 100644
 @@ -5380,6 +5417,26 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
          effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
      );
- 
+
 +    const getLegacyContinuationMinOrdinal = Effect.fn(
 +      "ProjectionStore.getLegacyContinuationMinOrdinal",
 +    )(
@@ -947,7 +947,7 @@ index 3ad48b2..9533c77 100644
 +  isXtworkLegacyImportedThreadId,
 +  readLegacyContinuationMinOrdinal,
 +} from "../xtwork/legacyContinuationFilter.ts";
- 
+
  // When the user last wrote in the thread aliased `threads`, as the clients
  // rank recency; agent notices in the user role do not count.
 @@ -506,6 +510,7 @@ export const make = Effect.gen(function* () {
@@ -1080,11 +1080,11 @@ index b161fd5..6a1eede 100644
  import * as ThreadManagementService from "./ThreadManagementService.ts";
  import { isXtworkLeaderPinnedThread } from "../im/XtworkImService.ts";
 +import { isXtworkLegacyImportedThreadId } from "../xtwork/legacyContinuationFilter.ts";
- 
+
  import { formatThreadTitleContext } from "@t3tools/provider-core/server/threadTitleContext";
  export { formatThreadTitleContext } from "@t3tools/provider-core/server/threadTitleContext";
 @@ -108,18 +111,34 @@ const make = Effect.gen(function* () {
- 
+
    const messagesThroughRun = Effect.fn("ThreadTitleRegenerationService.messagesThroughRun")(
      function* (threadId: ThreadId, runId: RunId, forkCreatedAt: DateTime.Utc) {
 -      const source = yield* threads.getThreadRecords(threadId, ["messages", "runs"], {
@@ -1121,7 +1121,7 @@ index b161fd5..6a1eede 100644
 +      return { thread: source.thread, messages, boundary };
      },
    );
- 
+
 @@ -128,6 +147,7 @@ const make = Effect.gen(function* () {
      thread: OrchestrationV2AppThread,
    ) {
@@ -1217,7 +1217,7 @@ index b161fd5..6a1eede 100644
 +    }
 +    return "valid" as const;
    });
- 
+
    const execute: ThreadTitleRegenerationService["Service"]["execute"] = Effect.fn(
 @@ -156,10 +249,10 @@ const make = Effect.gen(function* () {
      const outcome: Outcome | { readonly status: "stale" } = yield* Effect.gen(function* () {
@@ -1236,7 +1236,7 @@ index b161fd5..6a1eede 100644
 @@ -173,36 +266,72 @@ const make = Effect.gen(function* () {
          return { status: "failed" as const, message: "This thread's project no longer exists." };
        }
- 
+
 +      const ownBoundary = contextBoundaryOrdinal({
 +        runs: projection.runs,
 +        turnItems: projection.turnItems,
@@ -1415,7 +1415,7 @@ index 496203a..f5088da 100644
 +  Layer.provide(XtworkLegacyImportRoutes.layer.pipe(Layer.provide(layerServerSettings))),
    Layer.provide(XtworkModelChannels.layer),
  );
- 
+
 diff --git a/apps/web/src/appInit.tsx b/apps/web/src/appInit.tsx
 index ae8e685..05170cd 100644
 --- a/apps/web/src/appInit.tsx
@@ -1425,7 +1425,7 @@ index ae8e685..05170cd 100644
  import { createBrowserHistory, createHashHistory } from "@tanstack/react-router";
  import * as Schema from "effect/Schema";
 +import { msg } from "gt-react";
- 
+
  import { applyAppearanceContrast } from "./appearanceContrast";
  import { applyAppearanceFontVariables, TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "./appearanceFonts";
 @@ -173,7 +174,12 @@ function startDocumentTitle(router: AppRouter): void {
@@ -1452,7 +1452,7 @@ index 852237c..12d3e16 100644
    headingLevelOffset?: number | undefined;
 +  disableAutoMedia?: boolean | undefined;
  }
- 
+
  export interface ChatMarkdownContextReference {
 @@ -539,6 +540,7 @@ function useChatMarkdownState({
    headingLevelOffset = 0,
@@ -1532,12 +1532,12 @@ index 75e94a3..c9a7db7 100644
  } from "@t3tools/contracts";
 -import { useGT } from "gt-react";
 +import { useGT, useMessages } from "gt-react";
- 
+
  import { isDesktopLocalConnectionTarget } from "../connection/desktopLocal";
  import { useClientSettings } from "../hooks/useSettings";
 @@ -60,6 +60,7 @@ export const selectCommandPaletteClientSettings = (settings: ClientSettings) =>
  });
- 
+
  export function useSortedProjectGroups(environmentLabelById: ReadonlyMap<EnvironmentId, string>) {
 +  const m = useMessages();
    const projects = useProjects();
@@ -1558,7 +1558,7 @@ index e86a23b..8508da6 100644
 @@ -725,12 +725,26 @@ function expandedWorkGroupRow(
    };
  }
- 
+
 +function isLegacyImportedWorkEntry(entry: WorkLogEntry): boolean {
 +  const projected = entry.projectedItem;
 +  if (projected !== undefined) {
@@ -1649,7 +1649,7 @@ index 29cccc7..aee7aaf 100644
 +    (row.message.streaming || row.suppressEmptyResponse || hasAttachments
 +      ? ""
 +      : gt("(empty response)"));
- 
+
    return (
      <>
        <div className="relative min-w-0 px-1 py-0.5">
@@ -1991,7 +1991,7 @@ index ad4fd7d..7918d11 100644
 +  useInitialOutputReady,
 +  type TurnItemSource,
 +} from "./timelineRowContext";
- 
+
  interface V2ItemInspectorProps {
    readonly onInitialOutputReady?: (() => void) | undefined;
 @@ -264,6 +268,9 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
@@ -2061,12 +2061,12 @@ index c44d37a..3ae66f6 100644
  import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
  import { useSearchableSetting } from "./settingsSearch";
  import { ProjectFavicon } from "../ProjectFavicon";
- 
+
 -import { msg, T, useGT, useMessages } from "gt-react";
 +import { msg, useGT, useMessages } from "gt-react";
  import { useRef, useState } from "react";
  import { Tooltip, TooltipTrigger, TooltipPopup } from "../ui/tooltip";
- 
+
 +function ArchivedThreadMeta(props: {
 +  readonly archivedAt: string;
 +  readonly createdAt: string;
@@ -2099,7 +2099,7 @@ index c44d37a..3ae66f6 100644
 +          .map((member) => `${member.environmentId}:${member.id}`),
 +      ),
 +    );
- 
+
      const archivedProjects = Array.from(projectsByEnvironmentAndId.values());
      const groups = new Map<
 @@ -131,9 +157,22 @@ export function ArchivedThreadsPanel() {
@@ -2201,7 +2201,7 @@ index 4986d1d..de58ebf 100644
  import { buildSidebarProjectSnapshots } from "../../sidebarProjectGrouping";
  import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
  import { useProjects } from "../../state/entities";
- 
+
  export function useSettingsProjectGroups() {
 +  const m = useMessages();
    const projects = useProjects();
@@ -2225,7 +2225,7 @@ index 8821036..7cf1c78 100644
    getProjectOrderKey,
 @@ -10,6 +11,7 @@ import { legacyProjectCwdPreferenceKey, useUiStateStore } from "../uiStateStore"
  import { useClientSettings } from "./useSettings";
- 
+
  export function useSidebarProjectGroups() {
 +  const m = useMessages();
    const projects = useProjects();
@@ -2269,9 +2269,9 @@ index 8209922..ff53eb5 100644
  } from "@t3tools/client-runtime/state/project-grouping";
  import { msg } from "gt-react";
 +import type { MessageResolver } from "./i18n/messages";
- 
+
  import type { Project } from "./types";
- 
+
 @@ -147,13 +148,17 @@ export function buildSidebarProjectSnapshots(input: {
    resolveEnvironmentLabel: (environmentId: EnvironmentId) => string | null;
    isDesktopLocalEnvironment?: (environmentId: EnvironmentId) => boolean;
@@ -2302,7 +2302,7 @@ index 3fcddf3..a85744e 100644
 +++ b/packages/client-runtime/src/state/projectGrouping.ts
 @@ -376,6 +376,9 @@ export function buildProjectGroups<TProject extends EnvironmentProject>(
    }
- 
+
    const preferredEnvironmentId = input.preferredEnvironmentId ?? null;
 +  const usesDefaultScratchTitle = (
 +    project: Pick<EnvironmentProject, "isScratch" | "title">,

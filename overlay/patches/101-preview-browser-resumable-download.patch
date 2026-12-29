@@ -23,10 +23,10 @@ index 22a20c2e..b85f07a6 100644
  import { HttpClient, HttpClientResponse } from "effect/http";
 +import type { HttpClientRequest } from "effect/http";
  import * as NodeZlib from "node:zlib";
- 
+
  import * as PreviewBrowser from "./PreviewBrowser.ts";
 @@ -75,22 +81,41 @@ const browserArchive = makeZip([
- 
+
  const makeHarness = Effect.fn("test.makePreviewBrowser")(function* (
    options: {
 +    readonly baseDir?: string;
@@ -112,7 +112,7 @@ index 22a20c2e..b85f07a6 100644
 -  return { browser, fs, path, baseDir, installRoot, requests };
 +  return { browser, fs, path, baseDir, installRoot, requests, ranges };
  });
- 
+
  it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("PreviewBrowser", (it) => {
 @@ -201,4 +247,302 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("PreviewBrowser",
        );
@@ -439,7 +439,7 @@ index 0e477883..c92dc97d 100644
 +  readonly maxDownloadAttempts?: number;
 +  readonly lockStaleAfter?: Duration.Input;
  }
- 
+
  const DOWNLOAD_TIMEOUT = "15 minutes";
 +const DOWNLOAD_STALL_TIMEOUT = "45 seconds";
 +const DOWNLOAD_RETRY_DELAY = "500 millis";
@@ -460,10 +460,10 @@ index 0e477883..c92dc97d 100644
 +  error.reason !== null &&
 +  "_tag" in error.reason &&
 +  error.reason._tag === "AlreadyExists";
- 
+
  const wrapFailure = (detail: string) => (cause: unknown) =>
    isInstallError(cause) ? cause : new PreviewBrowserInstallError({ detail, cause });
- 
+
 +class DownloadFailure extends Schema.TaggedError<
 +  DownloadFailure,
 +  { readonly brand: unique symbol }
@@ -515,7 +515,7 @@ index 0e477883..c92dc97d 100644
 @@ -194,51 +254,202 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
      );
    };
- 
+
 +  const statPartialBytes = (archivePath: string) =>
 +    fs.stat(archivePath).pipe(
 +      Effect.map((info) => (info.type === "File" ? Number(info.size) : 0)),
@@ -755,11 +755,11 @@ index 0e477883..c92dc97d 100644
 +          }),
      ),
    );
- 
+
 @@ -303,24 +514,91 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
      ),
    );
- 
+
 +  const acquireDownloadLock = Effect.fn("PreviewBrowser.acquireDownloadLock")(function* (
 +    lockPath: string,
 +  ) {

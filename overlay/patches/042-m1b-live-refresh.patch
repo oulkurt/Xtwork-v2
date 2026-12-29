@@ -27,7 +27,7 @@ index 4af5beda..b95b8fa7 100644
 +  PI_XTWORK_RELOAD_MODELS_COMMAND,
 +} from "./mcpExtensionSource.ts";
  import { turnItemOutputText } from "../../../client-runtime/src/work-log/itemDetail.ts";
- 
+
  const layerTest = Layer.mergeAll(
 @@ -172,6 +175,8 @@ interface FakePi {
    readonly resolveDeferredState: (data: unknown) => Effect.Effect<void>;
@@ -52,7 +52,7 @@ index 4af5beda..b95b8fa7 100644
    let currentModel = "default";
    const serviceTierCommand = `/${PI_T3_SERVICE_TIER_COMMAND}`;
 +  const reloadModelsCommand = `/${PI_XTWORK_RELOAD_MODELS_COMMAND}`;
- 
+
    const emit = (record: PiRpcRecord, chunkBytes?: number) =>
      Effect.gen(function* () {
 @@ -318,6 +326,13 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
@@ -364,7 +364,7 @@ index 3befbaba..4f4a9553 100644
 +  PI_XTWORK_RELOAD_MODELS_COMMAND,
 +} from "./mcpExtensionSource.ts";
  import { PI_STANDARD_SERVICE_TIER } from "./modelCapabilities.ts";
- 
+
  export const PI_PROVIDER = ProviderDriverKind.make("pi");
 @@ -692,6 +696,36 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
        let contextWindow: number | null = null;
@@ -411,12 +411,12 @@ index 3befbaba..4f4a9553 100644
          }
 +        return false;
        });
- 
+
        // CLI --fork uses Pi's own session format and sets the destination cwd. RPC
 @@ -3198,12 +3234,75 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
            ),
        );
- 
+
 +      const resolveFallbackPiModel = Effect.fnUntraced(function* () {
 +        const preferred = yield* readPreferredDefaultModel();
 +        if (
@@ -648,7 +648,7 @@ index 3d151b63..bdcd86e4 100644
  export const T3_PI_MCP_EXTENSION_PATH_ENV = "T3_PI_MCP_EXTENSION_PATH";
  export const PI_T3_SERVICE_TIER_COMMAND = "t3-service-tier";
 +export const PI_XTWORK_RELOAD_MODELS_COMMAND = "xtwork-reload-models";
- 
+
  // These tools trigger file-change approvals, bypassed by Auto-accept edits.
  export const PI_FILE_CHANGE_TOOLS = ["edit", "write"] as const;
 @@ -25,6 +26,7 @@ const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
@@ -662,7 +662,7 @@ index 3d151b63..bdcd86e4 100644
 @@ -307,6 +309,28 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
      },
    });
- 
+
 +  // Reload models.json into Pi's live ModelRuntime without restarting the RPC session.
 +  // When idle and the active model still exists, re-apply the refreshed definition so
 +  // metadata updates (baseUrl/compat/limits) take effect on the very next turn.

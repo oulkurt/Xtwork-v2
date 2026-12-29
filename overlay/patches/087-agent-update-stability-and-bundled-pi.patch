@@ -196,7 +196,7 @@ index 764a76ba..f28e6311 100644
 --- a/apps/web/src/components/ProviderUpdateLaunchNotification.logic.test.ts
 +++ b/apps/web/src/components/ProviderUpdateLaunchNotification.logic.test.ts
 @@ -10,6 +10,7 @@ import { AsyncResult } from "effect/reactivity";
- 
+
  import {
    canOneClickUpdateProviderCandidate,
 +  collectProviderUpdateCandidates,
@@ -287,7 +287,7 @@ index f3067c24..714c7568 100644
 +    : showRunningColumn
 +      ? "grid-cols-[minmax(4rem,max-content)_minmax(min-content,1fr)_max-content]"
 +      : "grid-cols-[minmax(4rem,max-content)_minmax(min-content,1fr)]";
- 
+
    return (
      <>
 @@ -165,10 +177,7 @@ function UpdateEverythingDialogContent({
@@ -398,7 +398,7 @@ index b339ea49..19e839e3 100644
 @@ -1297,17 +1297,61 @@ export const resolveProviderMaintenanceCapabilitiesEffect = Effect.fn(
    });
  }, Effect.flatMap(withConfiguredNpmVersionLookup));
- 
+
 +export const resolveProviderBinaryIdentityEffect = Effect.fn("resolveProviderBinaryIdentityEffect")(
 +  function* (options?: {
 +    readonly binaryPath?: string | null;
@@ -459,7 +459,7 @@ index b339ea49..19e839e3 100644
 +      ),
 +    );
  });
- 
+
  function manualUpdateMessage(latestVersion: string, installPath: string | undefined): string {
 diff --git a/packages/provider-core/src/server/managedProvider.test.ts b/packages/provider-core/src/server/managedProvider.test.ts
 index f878b2f4..f06d9ebb 100644
@@ -467,11 +467,11 @@ index f878b2f4..f06d9ebb 100644
 +++ b/packages/provider-core/src/server/managedProvider.test.ts
 @@ -18,6 +18,7 @@ import * as Stream from "effect/Stream";
  import * as TestClock from "effect/testing/TestClock";
- 
+
  import * as ProviderHost from "./ProviderHost.ts";
 +import type { ProviderMaintenanceCapabilities } from "./maintenance.ts";
  import { makeManagedServerProvider } from "./managedProvider.ts";
- 
+
  const emptyCapabilities = createModelCapabilities({ optionDescriptors: [] });
 @@ -1029,4 +1030,248 @@ describe("makeManagedServerProvider", () => {
        }),
@@ -737,7 +737,7 @@ index 33a82733..4fb4d7a1 100644
  import * as Equal from "effect/Equal";
 @@ -16,6 +18,11 @@ import * as Stream from "effect/Stream";
  import * as Semaphore from "effect/Semaphore";
- 
+
  import * as ProviderHost from "./ProviderHost.ts";
 +import {
 +  createProviderVersionAdvisory,
@@ -880,7 +880,7 @@ index 33a82733..4fb4d7a1 100644
 +  const { versionAdvisory: _previous, ...rest } = snapshot;
 +  return versionAdvisory ? { ...rest, versionAdvisory } : rest;
  }
- 
+
  function withUsageLimits(
 @@ -48,6 +183,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
    Settings,
@@ -963,7 +963,7 @@ index 33a82733..4fb4d7a1 100644
 @@ -118,6 +293,34 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
      yield* PubSub.publish(changesPubSub, snapshotToPublish);
    });
- 
+
 +  const settleUnpublishedCarriedAdvisory = Effect.fn("settleUnpublishedCarriedAdvisory")(
 +    function* (generation: number) {
 +      const checkedAt = DateTime.formatIso(yield* DateTime.now);
@@ -998,7 +998,7 @@ index 33a82733..4fb4d7a1 100644
 @@ -132,21 +335,40 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
        return;
      }
- 
+
 -    const fiber = yield* input
 -      .enrichSnapshot({
 +    const fiber = yield* Effect.gen(function* () {
@@ -1027,10 +1027,10 @@ index 33a82733..4fb4d7a1 100644
 +      ),
 +      Effect.forkIn(scope),
 +    );
- 
+
      yield* Ref.set(enrichmentFiberRef, fiber);
    });
- 
+
    const applySnapshotBase = Effect.fn("applySnapshot")(function* (
      nextSettings: Settings,
 -    options?: { readonly forceRefresh?: boolean; readonly deferFailure?: boolean },
@@ -1045,7 +1045,7 @@ index 33a82733..4fb4d7a1 100644
 @@ -161,19 +383,42 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
        return yield* Ref.get(snapshotStateRef).pipe(Effect.map((state) => state.snapshot));
      }
- 
+
 +    const updateChecksDisabled = isProviderUpdateChecksDisabled(nextSettings);
      if (
        !forceRefresh &&
@@ -1090,7 +1090,7 @@ index 33a82733..4fb4d7a1 100644
 +      yield* restartSnapshotEnrichment(nextSettings, nextSnapshot, nextGeneration);
 +      return nextSnapshot;
      }
- 
+
      // A probe without usage must not erase a report published while its I/O was in flight.
 @@ -191,6 +436,22 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
          return snapshot;
@@ -1175,13 +1175,13 @@ index 33a82733..4fb4d7a1 100644
 +      readonly maintenanceCapabilities?: ProviderMaintenanceCapabilities;
 +    },
 +  ) => refreshSemaphore.withPermits(1)(applySnapshotBase(nextSettings, options));
- 
+
    // Providers call this on every token-usage tick, usually without changing the snapshot.
    const applyUsageLimits: ManagedServerProvider["applyUsageLimits"] = Effect.fnUntraced(
 @@ -286,9 +577,14 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
      },
    );
- 
+
 -  const refreshSnapshot = Effect.fn("refreshSnapshot")(function* () {
 +  const refreshSnapshot = Effect.fn("refreshSnapshot")(function* (
 +    maintenanceCapabilities?: ProviderMaintenanceCapabilities,
@@ -1193,7 +1193,7 @@ index 33a82733..4fb4d7a1 100644
 +      ...(maintenanceCapabilities ? { maintenanceCapabilities } : {}),
 +    });
    });
- 
+
    const refreshUsage = Effect.fn("ManagedServerProvider.refreshUsage")(function* () {
 @@ -457,7 +753,11 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
      isAwaitingFirstCheck: Ref.get(snapshotStateRef).pipe(Effect.map((state) => !state.checked)),
@@ -1232,7 +1232,7 @@ index 974ea0b7..fc8d5c6d 100644
 +import * as HttpClientResponse from "effect/http/HttpClientResponse";
  import * as ChildProcess from "effect/process/ChildProcess";
  import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
- 
+
 +import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
  import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
  import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -1468,7 +1468,7 @@ index 4190e1d6..531abefe 100644
    haveProviderSnapshotSettingsChanged,
 @@ -42,6 +48,7 @@ import {
  const decodePiSettings = Schema.decodeSync(PiSettings);
- 
+
  const DRIVER_KIND = ProviderDriverKind.make("pi");
 +const BUNDLED_PI_INSTANCE_ID = "xtworkPi";
  const UPDATE = makePackageManagedProviderMaintenanceResolver({
@@ -1477,7 +1477,7 @@ index 4190e1d6..531abefe 100644
 @@ -49,6 +56,66 @@ const UPDATE = makePackageManagedProviderMaintenanceResolver({
    nativeUpdate: { args: ["update", "--self"] },
  });
- 
+
 +const BUNDLED_PI_MAINTENANCE_CAPABILITIES: ProviderMaintenanceCapabilities = {
 +  provider: DRIVER_KIND,
 +  packageName: null,
@@ -1582,7 +1582,7 @@ index 4190e1d6..531abefe 100644
        ),
 +      resolveBinaryIdentity,
      );
- 
+
      const orchestrationAdapter = yield* PiAdapterV2Driver.create({
 @@ -154,6 +238,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
      const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);

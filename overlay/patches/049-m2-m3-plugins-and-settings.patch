@@ -78,7 +78,7 @@ index e54703d8..3c02aa4d 100644
 @@ -595,13 +595,14 @@ const ComposerContextReferenceExtension = Node.create({
    },
  });
- 
+
 -function ComposerContextReferenceNodeView({ node }: NodeViewProps) {
 +function ComposerContextReferenceNodeView({ node, deleteNode }: NodeViewProps) {
    return (
@@ -108,7 +108,7 @@ index 51462f2b..d69ec3c3 100644
 +} from "../plugins/pluginContext";
  import { usePromptSuggestion } from "./usePromptSuggestion";
  import { useFreshSessionArmed } from "./freshSessionArms";
- 
+
 @@ -1133,7 +1138,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
        composerReviewComments.length +
        composerThreadContexts.length +
@@ -205,13 +205,13 @@ index bb6c04ef..e86a23b2 100644
 @@ -303,8 +303,8 @@ export function liveWorkEntryLabel(
    return workEntryDisplayLabel(entry, workspaceRoot, resolve);
  }
- 
+
 -function hasTodoReceipt(entry: WorkLogEntry): boolean {
 -  return readTodoCreateReceipt(entry.projectedItem?.item ?? entry.structuredPayload) !== null;
 +function hasPluginReceipt(entry: WorkLogEntry): boolean {
 +  return readPluginActionReceipt(entry.projectedItem?.item ?? entry.structuredPayload) !== null;
  }
- 
+
  export function workEntryIsVisibleInGroup(
 @@ -312,7 +312,7 @@ export function workEntryIsVisibleInGroup(
    expandedToolGroupEntry = false,
@@ -448,7 +448,7 @@ index c64d2f4e..606f024f 100644
 +import { PluginContextChip } from "./plugins/PluginContextChip";
 +import { isPluginContextKind } from "./plugins/pluginContext";
  import { ComposerContextActionsContext } from "./composerContextActions";
- 
+
  import type { ComposerFileAttachment, ComposerImageAttachment } from "~/composerDraftStore";
 @@ -583,9 +583,14 @@ export function ComposerContextReferenceChip(props: {
    kind: string;
@@ -571,7 +571,7 @@ index a9dee297..09abdc1f 100644
 +import { pluginContextRecords } from "../components/plugins/pluginContext";
  import type { MessageResolver } from "~/i18n/messages";
  import { changeRequestTermKind } from "~/components/pullRequest/changeRequestTerm";
- 
+
 @@ -552,7 +552,7 @@ export function buildMessageContext(input: {
      ),
      ...(input.attachments ?? []).map(attachmentContextRecord),
@@ -580,7 +580,7 @@ index a9dee297..09abdc1f 100644
 +  if (input.prompt) records.push(...pluginContextRecords(input.prompt));
    return records.length === 0 ? undefined : { version: 1, records };
  }
- 
+
 diff --git a/apps/web/src/routeTree.gen.ts b/apps/web/src/routeTree.gen.ts
 index 6746af2a..5e0cdf52 100644
 --- a/apps/web/src/routeTree.gen.ts
@@ -693,7 +693,7 @@ index c65ed390..b5207b0b 100644
  import { ThreadLinkPrompt } from "../components/promptLinks/ThreadLinkPrompt";
 +import { PluginRuntimeSync } from "../components/plugins/PluginRuntimeSync";
  import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
- 
+
  function ChatRouteLayout() {
 @@ -14,6 +15,7 @@ function ChatRouteLayout() {
    const { shownTarget, modalOpen } = useShownThreadRouteTarget();

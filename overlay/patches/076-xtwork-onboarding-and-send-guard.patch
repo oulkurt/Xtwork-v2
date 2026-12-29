@@ -114,7 +114,7 @@ index f307cee8..83399854 100644
      readonly label: string;
      readonly connection: EnvironmentConnectionPresentation;
 @@ -966,8 +978,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
- 
+
    const backgroundThread = use(BackgroundThreadContext);
    const hiddenThread = use(HiddenThreadContext);
 +  const isPrimaryDesktop = isPrimaryDesktopEnvironment(environmentId, primaryEnvironmentId);
@@ -333,7 +333,7 @@ index b78fc6a0..445d7559 100644
 +import { readModelChannelsStoreSnapshot } from "../xtwork/modelChannelsStore";
 +import { evaluateModelReadiness } from "./xtworkModelReadiness";
  import { recallComposerMessage } from "./composerPromptHistory";
- 
+
  // Kept per route so a send in flight, and the multiple-model selections, survive
 @@ -346,8 +348,22 @@ export function resolveMultipleModelTargets(input: {
      const provider = input.providerInstanceEntries.find(
@@ -414,7 +414,7 @@ index 95f8cf48..57c635da 100644
 @@ -552,12 +567,30 @@ export function useComposerSend(input: ComposerSendInput) {
        }
      }
- 
+
 +    if (
 +      freshSessionAvailable &&
 +      !directAnnotation &&
@@ -505,7 +505,7 @@ index 54989e73..b88f6ca6 100644
 +      );
 +      return;
 +    }
- 
+
      const threadId = activeThread.id;
      const messageId = newMessageId();
 diff --git a/apps/web/src/components/sidebar/SidebarChrome.tsx b/apps/web/src/components/sidebar/SidebarChrome.tsx
@@ -518,7 +518,7 @@ index 25c01f6c..b449e7c6 100644
  import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
 +import { XtworkHelpMenu } from "./XtworkHelpMenu";
  import { observeResize } from "~/lib/observeResize";
- 
+
  export const SidebarChromeHeader = memo(function SidebarChromeHeader({
 @@ -274,6 +275,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
              label={gt("Usage")}

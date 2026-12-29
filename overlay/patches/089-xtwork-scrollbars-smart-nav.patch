@@ -105,7 +105,7 @@ index 0ed0a723..e9d06d0a 100644
 +        ),
 +    });
 +  });
- 
+
    if (props.rows.length === 0) {
      return <CommandPaletteEmptyState {...props} />;
 diff --git a/apps/web/src/components/ThreadTerminalDrawer.tsx b/apps/web/src/components/ThreadTerminalDrawer.tsx
@@ -114,7 +114,7 @@ index 54ae776e..fa09dfa7 100644
 +++ b/apps/web/src/components/ThreadTerminalDrawer.tsx
 @@ -1421,7 +1421,7 @@ function TerminalSidebarGroup({
        : SquareSplitHorizontal;
- 
+
    return (
 -    <div className="pb-0.5">
 +    <div className="pb-0.5" data-xtwork-scroll-group={groupLabel}>
@@ -124,7 +124,7 @@ index 54ae776e..fa09dfa7 100644
 @@ -1980,7 +1980,7 @@ export default function ThreadTerminalDrawer({
                  </div>
                </div>
- 
+
 -              <div className="min-h-0 flex-1 overflow-y-auto px-1 py-1">
 +              <div className="min-h-0 flex-1 overflow-y-auto px-1 py-1" data-xtwork-scroll-groups="auto">
                  {resolvedTerminalGroups.map((terminalGroup) => (
@@ -159,7 +159,7 @@ index 9f157b74..9187f2ef 100644
 +  findTotalMatches?: number;
 +  onSelectFindMatchIndex?: (targetIndex: number) => void;
  }
- 
+
  export function MessagesTimeline(props: MessagesTimelineProps) {
 @@ -379,6 +390,11 @@ const ConversationTimeline = memo(function ConversationTimeline({
    findQuery = "",
@@ -176,7 +176,7 @@ index 9f157b74..9187f2ef 100644
 @@ -1249,6 +1265,73 @@ const ConversationTimeline = memo(function ConversationTimeline({
      </>
    );
- 
+
 +  const smoothTickJumpRef = useRef(false);
 +  const landmarkPreviewCacheRef = useRef<{
 +    rows: ReadonlyArray<MessagesTimelineRow> | null;
@@ -436,7 +436,7 @@ index 9f157b74..9187f2ef 100644
      contentInsetEndAdjustment,
 +    smoothTickJumpRef,
    });
- 
+
    // LegendList moves rows one commit late; per-row providers prevent thread context leaks.
 diff --git a/apps/web/src/components/chat/ModelPickerContent.tsx b/apps/web/src/components/chat/ModelPickerContent.tsx
 index 9bd5e050..2845f2aa 100644
@@ -502,7 +502,7 @@ index 9bd5e050..2845f2aa 100644
 +        ),
 +    });
 +  });
- 
+
    return (
      <div
 @@ -1033,6 +1066,15 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
@@ -527,11 +527,11 @@ index ada7955e..8aa8a685 100644
 +++ b/apps/web/src/components/chat/useThreadFind.ts
 @@ -18,6 +18,8 @@ import {
  } from "./threadFindStore";
- 
+
  const EMPTY_SKILLS: readonly InlineSkill[] = [];
 +const EMPTY_FIND_NAVIGATION: ReadonlyArray<ThreadFindNavigationEntry> = [];
 +const EMPTY_FIND_MATCH_ENTRIES: ReadonlyArray<ThreadFindMatchEntry> = [];
- 
+
  export function useThreadFind({
    thread,
 @@ -74,6 +76,17 @@ export function useThreadFind({
@@ -617,13 +617,13 @@ index ada7955e..8aa8a685 100644
 +  useEffect(() => {
 +    selectMatchIndexRef.current = selectMatchIndexEvent;
 +  }, []);
- 
+
    // Runs from the refresh timer and after a coalesced search settles, against
    // the results and selection showing by then.
 @@ -230,12 +262,69 @@ export function useThreadFind({
    };
  }
- 
+
 +export type ThreadFindNavigationEntry = NonNullable<
 +  OrchestrationV2SearchThreadResult["navigation"]
 +>[number];
@@ -688,7 +688,7 @@ index ada7955e..8aa8a685 100644
 +  }
 +  return true;
  }
- 
+
  function sameTimeline(a: TimelineFields, b: TimelineFields) {
 @@ -246,6 +335,11 @@ function sameTimeline(a: TimelineFields, b: TimelineFields) {
      a.findExpanded === b.findExpanded &&
@@ -723,16 +723,16 @@ index 054faa23..79f572bd 100644
  import { useThreadFindHighlights } from "./threadFindHighlights";
 +import { revealRangeHorizontally } from "../xtwork/xtworkScrollSmartHelpers";
 +import { smoothScrollElementTo } from "../xtwork/xtworkScrollbars";
- 
+
  const FIND_MATCH_VIEW_MARGIN = 96;
- 
+
 @@ -16,6 +18,7 @@ interface RevealInputs {
    readonly historyError: string | null;
    readonly contentInsetEndAdjustment: number;
    readonly container: HTMLElement | null;
 +  readonly smoothTickJumpRef?: RefObject<boolean> | undefined;
  }
- 
+
  /** Positioning bookkeeping that outlives a render: pending jumps and the pinned match during paging. */
 @@ -26,6 +29,8 @@ interface RevealState {
    pagingPosition: { key: string; entries: FindEntries; top: number } | null;
@@ -741,7 +741,7 @@ index 054faa23..79f572bd 100644
 +  tickJumpMatchKey: string | null;
 +  cancelSmoothScroll: (() => void) | null;
  }
- 
+
  /**
 @@ -54,12 +59,26 @@ function revealThreadFindMatch(
    } = inputs;
@@ -773,7 +773,7 @@ index 054faa23..79f572bd 100644
 @@ -105,11 +124,17 @@ function revealThreadFindMatch(
      const request = { key: matchKey, rowIndex, entries };
      state.positioning = request;
- 
+
 +    state.cancelSmoothScroll?.();
 +    state.cancelSmoothScroll = null;
 +    const containerRect = container?.getBoundingClientRect();
@@ -792,7 +792,7 @@ index 054faa23..79f572bd 100644
 @@ -124,24 +149,24 @@ function revealThreadFindMatch(
      return;
    }
- 
+
 -  const codeScroller = range.startContainer.parentElement?.closest("pre");
 -  if (codeScroller) {
 -    const rect = range.getBoundingClientRect();
@@ -869,7 +869,7 @@ index 054faa23..79f572bd 100644
 +    state.tickJumpMatchKey = null;
    }
  }
- 
+
 @@ -182,6 +239,7 @@ export function useThreadFindNavigation({
    contentInsetEndAdjustment,
    listReady,
@@ -922,7 +922,7 @@ index eef8b2dc..9690d6d0 100644
 +++ b/apps/web/src/components/files/FilePreviewPanel.tsx
 @@ -1173,7 +1173,7 @@ function RenderedMarkdownSurface({
    useFileSaveSession(saveTarget, onPendingChange);
- 
+
    return (
 -    <ScrollArea className="min-h-0 flex-1" onKeyDown={selectRenderedContentOnSelectAll}>
 +    <ScrollArea className="min-h-0 flex-1" viewportHeadings onKeyDown={selectRenderedContentOnSelectAll}>

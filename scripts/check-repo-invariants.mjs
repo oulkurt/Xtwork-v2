@@ -356,9 +356,16 @@ export function checkOverlayPatches(rootDir, errors) {
 
     const content = readFileSync(join(patchDir, patch), "utf8");
     const touchedFiles = [];
-    for (const line of content.split(/\r?\n/)) {
+    const lines = content.split(/\r?\n/);
+    let inHunk = false;
+    for (const [index, line] of lines.entries()) {
       const m = line.match(/^\+\+\+\s+b\/(.+)$/);
       if (m) touchedFiles.push(m[1]);
+      if (line.startsWith("diff --git ")) inHunk = false;
+      if (line.startsWith("@@ ")) inHunk = true;
+      if (inHunk && /^[+ ]/.test(line) && /[ \t]$/.test(line)) {
+        errors.push({ rule: "patch-trailing-whitespace", file: fileRel, line: index + 1, message: "Trailing whitespace in patch addition or context" });
+      }
     }
     for (const target of touchedFiles) {
       if (target === "pnpm-lock.yaml" || target.endsWith("/pnpm-lock.yaml")) {
@@ -369,9 +376,7 @@ export function checkOverlayPatches(rootDir, errors) {
       }
     }
     if (touchedFiles.includes("packages/contracts/src/rpc.ts")) {
-      const addedRpcLines = content
-        .split(/\r?\n/)
-        .filter((line) => line.startsWith("+") && !line.startsWith("+++"));
+      const addedRpcLines = lines.filter((line) => line.startsWith("+") && !line.startsWith("+++"));
       if (addedRpcLines.some((line) => /xtwork\.plugin|plugin\.(list|install|reload|uninstall)/i.test(line))) {
         pushError(
           errors,
