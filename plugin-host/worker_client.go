@@ -39,7 +39,7 @@ func startWorker(ctx context.Context, executable string, codec *protocol.Codec, 
 			_ = os.RemoveAll(dir)
 		}
 	}()
-	cmd := exec.CommandContext(ctx, executable, "worker", plugin.load.PluginID)
+	cmd := exec.CommandContext(h.bgCtx, executable, "worker", plugin.load.PluginID)
 	cmd.Dir = dir
 	cmd.Env = []string{}
 	cmd.Stderr = os.Stderr
@@ -96,7 +96,7 @@ func (w *workerClient) close() {
 	_ = os.RemoveAll(w.workDir)
 }
 
-func invokeTimeoutFor(req protocol.PluginInvokeRequest) time.Duration {
+func (w *workerClient) invokeTimeoutFor(req protocol.PluginInvokeRequest) time.Duration {
 	switch req.Kind {
 	case "context":
 		if req.Name == "suggest" {
@@ -104,6 +104,9 @@ func invokeTimeoutFor(req protocol.PluginInvokeRequest) time.Duration {
 		}
 		return 8 * time.Second
 	case "view":
+		if longView(w.plugin.load.Capabilities) {
+			return 35 * time.Second
+		}
 		return 15 * time.Second
 	default:
 		return 35 * time.Second
@@ -111,7 +114,7 @@ func invokeTimeoutFor(req protocol.PluginInvokeRequest) time.Duration {
 }
 
 func (w *workerClient) invoke(ctx context.Context, req protocol.PluginInvokeRequest) (json.RawMessage, error) {
-	value, err := w.request(ctx, invokeTimeoutFor(req), "plugin.invoke", req)
+	value, err := w.request(ctx, w.invokeTimeoutFor(req), "plugin.invoke", req)
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +171,8 @@ func (w *workerClient) request(ctx context.Context, timeout time.Duration, metho
 			if envelope.Method != "capability.call" {
 				return nil, errors.New("worker requested an unsupported method")
 			}
-			if err := w.capability(ctx, message); err != nil {
+			invoke, _ := payload.(protocol.PluginInvokeRequest)
+			if err := w.capability(ctx, message, id, invoke.Kind); err != nil {
 				return nil, err
 			}
 		case protocol.KindEvent, protocol.KindCancel:
@@ -187,7 +191,7 @@ func (w *workerClient) send(ctx context.Context, envelope protocol.Envelope, pay
 	return w.writer.WriteFrame(ctx, frame)
 }
 
-func (w *workerClient) capability(ctx context.Context, message *protocol.Message) error {
+func (w *workerClient) capability(ctx context.Context, message *protocol.Message, invocationID, kind string) error {
 	call := message.Payload.(*protocol.CapabilityCallRequest)
 	envelope := protocol.Envelope{Kind: protocol.KindResponse, ID: message.Envelope.ID, Method: "capability.call"}
 	var (
@@ -195,6 +199,12 @@ func (w *workerClient) capability(ctx context.Context, message *protocol.Message
 		failure *protocol.Error
 	)
 	switch call.Capability {
+	case "network.http", "channels.write", "services.call":
+		if message.Envelope.Meta.RequestID != invocationID {
+			failure = wireError(protocol.CodeCapabilityDenied)
+		} else {
+			value, failure = w.scopedCall(ctx, kind, call)
+		}
 	case "storage":
 		if !slices.Contains(w.plugin.load.Capabilities, "storage") || w.plugin.storage == nil {
 			failure = wireError(protocol.CodeCapabilityDenied)

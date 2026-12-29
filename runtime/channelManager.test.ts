@@ -107,6 +107,88 @@ function signTestJwt(
 }
 
 describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3.4)", () => {
+  it("restricts plugin rotation to its own target, preserves user settings and yields to manual keys", async (t) => {
+    const dataDir = await mkdtemp(join(tmpdir(), "xtwork-plugin-channel-"));
+    t.after(() => rm(dataDir, { recursive: true, force: true }));
+    const secretStore = memorySecrets();
+    const gateway = createFakeGateway().coordinator;
+    const scope = { baseUrl: "https://models.example.com/v1", models: ["chat-1"] };
+    const id = "plugin-auth";
+    const first = new ChannelManager({ dataDir, secretStore, gateway });
+    await first.initialize();
+    try {
+      await assert.rejects(first.upsertPluginChannel("auth", scope, "old", "2000-01-01T00:00:00Z"));
+      assert.deepEqual(first.listRedacted(), []);
+      assert.deepEqual(await first.upsertPluginChannel("auth", scope, "first"), { channelId: id });
+      await first.updateChannel(id, { enabled: false, name: "用户停用的渠道" });
+    } finally {
+      await first.close();
+    }
+    const manager = new ChannelManager({ dataDir, secretStore, gateway });
+    await manager.initialize();
+    try {
+      const write = (key: string) => manager.upsertPluginChannel("auth", scope, key);
+      await assert.rejects(manager.upsertPluginChannel("auth", {
+        ...scope, baseUrl: "https://other.example.com",
+      }, "wrong"));
+      assert.equal(await secretStore.get("channel:" + id), "first");
+      await Promise.all([write("second"), write("third")]);
+      const channels = manager.listRedacted();
+      assert.equal(channels.length, 1);
+      assert.equal(channels[0]?.enabled, false);
+      assert.equal(channels[0]?.name, "用户停用的渠道");
+      assert.equal(await secretStore.get("channel:" + id), undefined);
+      await manager.updateChannel(id, { apiKey: "manual" });
+      await assert.rejects(write("overwrite"));
+      const disk = JSON.parse(await readFile(manager.channelsFilePath, "utf8"));
+      assert.equal(await secretStore.get(disk.channels[0].secretRef), "manual");
+      await manager.createChannel({
+        id: "plugin-other", name: "Manual", apiKey: "original", provider: "custom", baseUrl: scope.baseUrl,
+      });
+      await assert.rejects(manager.upsertPluginChannel("other", scope, "collision"));
+      assert.equal(await secretStore.get("channel:plugin-other"), "original");
+    } finally {
+      await manager.close();
+    }
+  });
+
+  it("rolls back plugin keys and metadata if the gateway rejects creation or rotation", async (t) => {
+    const dataDir = await mkdtemp(join(tmpdir(), "xtwork-plugin-rollback-"));
+    t.after(() => rm(dataDir, { recursive: true, force: true }));
+    const secretStore = memorySecrets();
+    const { coordinator } = createFakeGateway();
+    let fail = false;
+    const manager = new ChannelManager({
+      dataDir, secretStore,
+      gateway: {
+        ...coordinator,
+        updateChannels: async (channels) => {
+          if (fail) throw new Error("sync failed");
+          return coordinator.updateChannels(channels);
+        },
+      },
+    });
+    await manager.initialize();
+    try {
+      const write = (key: string) => manager.upsertPluginChannel(
+        "auth", { baseUrl: "https://models.example.com/v1", models: ["chat-1"] }, key,
+      );
+      fail = true;
+      await assert.rejects(write("first"), /sync failed/);
+      assert.equal(await secretStore.get("channel:plugin-auth"), undefined);
+      assert.deepEqual(JSON.parse(await readFile(manager.channelsFilePath, "utf8")).channels, []);
+      fail = false;
+      await write("working");
+      const before = await readFile(manager.channelsFilePath, "utf8");
+      fail = true;
+      await assert.rejects(write("replacement"), /sync failed/);
+      assert.equal(await readFile(manager.channelsFilePath, "utf8"), before);
+      assert.equal(await secretStore.get("channel:plugin-auth"), "working");
+    } finally {
+      await manager.close();
+    }
+  });
+
   it("persists redacted channels.json (0600) with ZERO secrets, supports CRUD, and enforces verified-delete-first on failure", async () => {
     const dir = await mkdtemp(join(tmpdir(), "xtwork-chmgr-crud-"));
     try {

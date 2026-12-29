@@ -25,11 +25,13 @@ type result struct {
 	err   error
 }
 type runtimeWorker struct {
-	peer     *peer
-	rt       *moejs.Runtime
-	loop     *eventloop.Loop
-	mod      *moejs.Module
-	logTimes []time.Time
+	peer         *peer
+	rt           *moejs.Runtime
+	loop         *eventloop.Loop
+	mod          *moejs.Module
+	logTimes     []time.Time
+	longView     bool
+	invocationID string
 }
 
 func (p *peer) work() {
@@ -75,7 +77,7 @@ func (p *peer) work() {
 				continue
 			}
 			call := req.Payload.(*protocol.PluginInvokeRequest)
-			out, err := w.invoke(call)
+			out, err := w.invoke(req.Envelope.ID, call)
 			if err != nil {
 				checkFatal(err)
 				wire := wireError(protocol.CodePluginError)
@@ -114,7 +116,7 @@ func pluginThrown(rt *moejs.Runtime, value moejs.Value) *protocol.Error {
 	reason, _ := property("reason")
 	code := protocol.Code(codeText)
 	switch code {
-	case protocol.CodeCapabilityDenied, protocol.CodeQuotaExceeded, protocol.CodeFolderNotSelected, protocol.CodeSchemaInvalid, protocol.CodeScopeEscape, protocol.CodePathUnresolved, protocol.CodeRequestCancelled, protocol.CodeInternalError:
+	case protocol.CodePluginNotEnabled, protocol.CodeCapabilityDenied, protocol.CodeQuotaExceeded, protocol.CodeFolderNotSelected, protocol.CodeSchemaInvalid, protocol.CodeScopeEscape, protocol.CodePathUnresolved, protocol.CodeRequestCancelled, protocol.CodeInternalError:
 		// 协议信封要求说明非空且不超过 1024 字符。
 		message = cleanThrownText(message, 1024)
 		if message == "" {
@@ -188,7 +190,7 @@ func newWorker(p *peer, req *protocol.PluginLoadRequest) (*runtimeWorker, protoc
 	if err != nil {
 		return nil, response, err
 	}
-	w := &runtimeWorker{peer: p, rt: rt, loop: loop, mod: mod}
+	w := &runtimeWorker{peer: p, rt: rt, loop: loop, mod: mod, longView: longView(req.Capabilities)}
 	if err = w.install(req.Capabilities, req.View); err != nil {
 		return nil, response, err
 	}
@@ -306,14 +308,25 @@ func (w *runtimeWorker) describe(req *protocol.PluginLoadRequest) (protocol.Plug
 		}
 		return response, errors.New("plugin.json declares the context capability but the worker does not export onContext")
 	}
+	service, exported := w.rt.Export("onService")
+	hasService := exported && !service.IsUndefined()
+	if hasService != slices.Contains(req.Capabilities, "services.provide") || (hasService && !engine.IsCallable(service)) {
+		return response, errors.New("onService must be a function declared with services.provide")
+	}
 	return response, nil
 }
 
-func (w *runtimeWorker) invoke(req *protocol.PluginInvokeRequest) ([]byte, error) {
+func longView(caps []string) bool {
+	return slices.Contains(caps, "network.http") || slices.Contains(caps, "services.call") || slices.Contains(caps, "channels.write")
+}
+
+func (w *runtimeWorker) invoke(id string, req *protocol.PluginInvokeRequest) ([]byte, error) {
 	duration := 30 * time.Second
 	switch req.Kind {
 	case "view":
-		duration = 10 * time.Second
+		if !w.longView {
+			duration = 10 * time.Second
+		}
 	case "context":
 		switch req.Name {
 		case "suggest":
@@ -323,14 +336,17 @@ func (w *runtimeWorker) invoke(req *protocol.PluginInvokeRequest) ([]byte, error
 		default:
 			return nil, wireError(protocol.CodeSchemaInvalid)
 		}
-	case "tool", "schedule":
+	case "tool", "schedule", "service":
 	default:
 		return nil, wireError(protocol.CodeSchemaInvalid)
 	}
 	done := make(chan result, 1)
 	w.loop.RunOnLoop(func(rt *moejs.Runtime) {
+		w.invocationID = id
 		hookName := "onView"
 		switch req.Kind {
+		case "service":
+			hookName = "onService"
 		case "schedule":
 			hookName = "onSchedule"
 		case "context":
@@ -357,7 +373,7 @@ func (w *runtimeWorker) invoke(req *protocol.PluginInvokeRequest) ([]byte, error
 			return
 		}
 		args := []moejs.Value{moejs.String(req.Name), input}
-		if req.Kind == "tool" {
+		if req.Kind == "tool" || req.Kind == "service" {
 			context := moejs.Undefined()
 			if len(req.Context) > 0 {
 				context, err = rt.ParseJSON(req.Context)
@@ -366,7 +382,11 @@ func (w *runtimeWorker) invoke(req *protocol.PluginInvokeRequest) ([]byte, error
 					return
 				}
 			}
-			args = []moejs.Value{input, context}
+			if req.Kind == "tool" {
+				args = []moejs.Value{input, context}
+			} else {
+				args = append(args, context)
+			}
 		}
 		value, err := rt.CallFunction(v, moejs.Undefined(), args...)
 		if err != nil {
@@ -451,6 +471,9 @@ func (w *runtimeWorker) install(capabilities []string, hasView bool) error {
 		{"usage.read", "usage", []string{"query"}, granted["usage.read"]},
 		{"fs.folder", "folder", []string{"status", "list", "read", "search", "write"}, granted["fs.folder"]},
 		{"views", "views", []string{"notify"}, hasView},
+		{"network.http", "http", []string{"request"}, granted["network.http"]},
+		{"channels.write", "channels", []string{"upsert", "exchange"}, granted["channels.write"]},
+		{"services.call", "services", []string{"call"}, granted["services.call"]},
 	} {
 		if !spec.enabled {
 			continue

@@ -96,7 +96,7 @@ it("loads plugin view HTML with Bearer auth and bridges view-call, pickFolder, t
   await frame.getByRole("button", { name: "Pick" }).click();
   await vi.waitFor(() => {
     expect(folderCalls).toEqual(["/Users/test/Vault"]);
-    expect(enableCalls).toEqual([{ enabled: true, approveCapabilities: true }]);
+    expect(enableCalls).toEqual([{ enabled: true, approveCapabilities: false }]);
   });
   await frame.getByText('picked:{"cancelled":false,"path":"/Users/test/Vault"}').click();
 
@@ -123,4 +123,52 @@ it("loads plugin view HTML with Bearer auth and bridges view-call, pickFolder, t
       type: "notify",
     });
   });
+});
+
+it("uses the iframe owner, a live grant and a user click for each native link confirmation", async () => {
+  const open = vi.fn(async () => false);
+  const replies: unknown[] = [];
+  const capture = (event: MessageEvent) => {
+    if (event.data?.channel === "xtwork:link-test") replies.push(event.data.reply);
+  };
+  window.addEventListener("message", capture);
+  using _listener = { [Symbol.dispose]: () => window.removeEventListener("message", capture) };
+  vi.stubGlobal("desktopBridge", { openPluginExternal: open });
+  const login = "https://login.example.com/qr?state=one#wechat_redirect";
+  const html = `<button id="good">Sign in</button><button id="bad">Wrong site</button><script>
+    const send = (url) => parent.postMessage({ channel: "xtwork:plugin-view", type: "openExternal", pluginId: "victim", id: 7, url }, "*");
+    good.onclick = () => send("${login}");
+    bad.onclick = () => send("https://login.example.com.evil.org/");
+    onmessage = ({data}) => {
+      if (data.id === 7) parent.postMessage({ channel: "xtwork:link-test", reply: data.error ?? data.value }, "*");
+    };
+  </script>`;
+  let granted = false;
+  vi.spyOn(window, "fetch").mockImplementation(async (url) => {
+    if (url === "/api/xtwork/plugins/auth/view/sign-in") return new Response(html);
+    if (url !== "/api/xtwork/plugins") throw new Error("Unexpected request");
+    return Response.json({ plugins: [{
+      pluginId: "auth", views: [{ id: "sign-in" }], enabled: true,
+      grantedCapabilities: granted ? ["openExternal"] : [],
+      permissions: { externalOrigins: ["https://login.example.com"] },
+    }] });
+  });
+  await using _screen = await render(
+    <PluginViewFrame pluginId="auth" viewId="sign-in" title="企业登录" />,
+  );
+  const frame = page.frameLocator(page.getByTitle("企业登录"));
+  await frame.getByText("Sign in").click();
+  const denied = "未授权此插件打开该网址。";
+  await vi.waitFor(() => expect(replies).toEqual([denied]));
+  granted = true;
+  await frame.getByText("Sign in").click();
+  await vi.waitFor(() => expect(replies).toEqual([denied, { opened: false }]));
+  await frame.getByText("Wrong site").click();
+  await vi.waitFor(() => expect(replies).toEqual([denied, { opened: false }, denied]));
+  vi.spyOn(navigator.userActivation, "isActive", "get").mockReturnValue(false);
+  await frame.getByText("Sign in").click();
+  await vi.waitFor(() =>
+    expect(replies).toEqual([denied, { opened: false }, denied, "请在插件中点击链接以打开浏览器。"]),
+  );
+  expect(open.mock.calls).toEqual([["auth", "https://login.example.com", login]]);
 });

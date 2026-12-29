@@ -46,6 +46,10 @@
 - **按名称调用视图（`views.call`）**：进入 `opMu` 与 `h.mu` 后同步复核 `plugin.load.View`、`h.tools[name]` 归属关系，以及 `plugin.revision` 变化后的最新工具入参 schema。
 - **卸载清理顺序与外观插件启停（`uninstallPlugin` / `setEnabled`）**：卸载先在锁内标记 `uninstalled = true`、停用并刷新工具目录，待 worker 关闭且 `installed/<id>` 与可选 `data/<id>` 目录全部删除完成后再从 `h.plugins` / `h.appearances` 释放 ID，期间对列表、注册表、工具目录与调度不可见；外观插件的 `setEnabled` 同步纳入 `app.opMu` 与 `app.uninstalled` 复核。确定性回归测试位于 [lifecycle_concurrency_test.go](../plugin-host/lifecycle_concurrency_test.go)。
 
+## 插件登录与服务共享
+
+需要系统浏览器扫码登录、写入模型渠道或给其他插件提供认证服务时，请按 [插件 API 2 协议](plugin-api-v2.md) 同时声明能力和授权范围。视图通过用户点击和桌面确认打开授权页。联网与渠道写入由 worker 经宿主办理。已有内置待办、日程和笔记不需要申请这些权限。
+
 ## 5. AI 生成插件规范（`plugin-creator`）
 
 内置技能 [plugin-creator/SKILL.md](../runtime/pi/skills/plugin-creator/SKILL.md) 已接入 [system-prompt.md](../runtime/pi/system-prompt.md) 与 [xiaotong-coach/SKILL.md](../runtime/pi/skills/xiaotong-coach/SKILL.md)。用户让 AI 生成 `api: 2` 插件时，智能体会选择工具短名称与默认打开形态（`defaultSurface: "right-panel" | "modal"`），输出对应清单模板、沙箱 `worker.js`、窄栏自适应的严格 CSP 单文件 `ui/*.html`，以及可选的 `insertContext` 对话引用桥接。

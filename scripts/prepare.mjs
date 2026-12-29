@@ -139,6 +139,7 @@ if (existsSync(join(runtimeDir, "gateway.ts"))) {
     "oauthProxy.ts",
     "gateway.ts",
     "providerCatalog.ts",
+    "pluginBroker.ts",
     "companyAuth.ts",
     "oauthLoginFlows.ts",
     "bundledPiSettings.ts",

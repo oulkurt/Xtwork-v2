@@ -17,6 +17,9 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import https from "node:https";
+import type { LookupFunction } from "node:net";
+import { Readable } from "node:stream";
 import { dirname, join, resolve } from "node:path";
 import { createZstdDecompress } from "node:zlib";
 import {
@@ -106,7 +109,46 @@ export interface GatewayModelConfig {
   readonly upstreamModelId?: string;
 }
 
+export async function requestPluginHttps(
+  target: URL,
+  lookup: LookupFunction,
+  method: "GET" | "POST",
+  headers: Record<string, string>,
+  body: string | undefined,
+  signal: AbortSignal,
+): Promise<Response> {
+  const incoming = await new Promise<IncomingMessage>((resolve, reject) => {
+    const request = https.request(
+      target,
+      {
+        agent: false,
+        method,
+        signal,
+        lookup,
+        rejectUnauthorized: true,
+        maxHeaderSize: 16 * 1024,
+        headers: { ...headers, "accept-encoding": "identity" },
+      },
+      resolve,
+    );
+    request.on("error", reject);
+    request.end(body);
+  });
+  const status = incoming.statusCode ?? 0;
+  if (status < 200 || status > 599 || (status >= 300 && status < 400)) {
+    incoming.destroy();
+    throw new Error("Unexpected HTTP status.");
+  }
+  const empty = status === 204 || status === 205;
+  if (empty) incoming.resume();
+  return new Response(empty ? null : (Readable.toWeb(incoming) as ReadableStream<Uint8Array>), {
+    status,
+    headers: incoming.headers as Record<string, string>,
+  });
+}
+
 export interface GatewayChannelConfig {
+  readonly pluginLookup?: LookupFunction;
   readonly id: string;
   readonly name?: string;
   readonly providerType: GatewayProviderType;
@@ -1862,13 +1904,22 @@ async function handleGatewayRequest(
       const startedAt = Date.now();
       let upstream: Response;
       try {
-        upstream = await ctx.fetchImpl(target.upstreamUrl, {
-          method: "POST",
-          headers: upstreamHeaders,
-          ...(target.forwardBody !== undefined ? { body: target.forwardBody } : {}),
-          redirect: "error",
-          signal: abort.signal,
-        });
+        upstream = compiled.config.pluginLookup
+          ? await requestPluginHttps(
+              target.upstreamUrl,
+              compiled.config.pluginLookup,
+              "POST",
+              upstreamHeaders,
+              target.forwardBody,
+              abort.signal,
+            )
+          : await ctx.fetchImpl(target.upstreamUrl, {
+              method: "POST",
+              headers: upstreamHeaders,
+              ...(target.forwardBody !== undefined ? { body: target.forwardBody } : {}),
+              redirect: "error",
+              signal: abort.signal,
+            });
       } catch (error) {
         if (abort.signal.aborted) {
           if (retainedRetryableResponse !== null) {

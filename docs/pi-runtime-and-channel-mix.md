@@ -6,6 +6,10 @@
 
 Pi 的运行时配置由 `runtime/gateway.ts` 编译到 `models.json` 与 `settings.json`。渠道元数据与 `mixEnabled` 持久化在 `<dataDir>/channels/channels.json`。API Key、OAuth access token 和 refresh token 只进入系统 SecretStore，HTTP 返回值和 renderer payload 只包含脱敏渠道信息。
 
+## 插件创建的渠道
+
+[插件 API 2](plugin-api-v2.md) 允许已授权的插件创建一个 `plugin-<插件 ID>` 自定义 OpenAI Chat Completions 渠道。首次启用清单中的模型，后续轮换凭据保留用户选择和 Mix 设置。`channels.json` 中的 `pluginOwner` 标记归属，手动更换凭据即移除归属。模型请求、测试连接与查询模型列表共用插件渠道的公网 DNS 校验。密钥写入和网关刷新走既有渠道管理流程。
+
 ## 渠道 Mix
 
 每个渠道有独立的 `mixEnabled` 布尔值，创建和更新渠道时都可以设置。旧数据加载时缺少该字段会按 `false` 处理，因此 Mix 是显式 opt-in。

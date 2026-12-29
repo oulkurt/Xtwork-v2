@@ -43,6 +43,7 @@ const steps = [
       "runtime/companyAuth.test.ts",
       "runtime/gateway.test.ts",
       "runtime/channelManager.test.ts",
+      "runtime/pluginBroker.test.ts",
       "runtime/oauthLoginFlows.test.ts",
     ],
     cwd: repoRoot,

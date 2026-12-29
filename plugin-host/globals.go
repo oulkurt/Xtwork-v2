@@ -51,8 +51,9 @@ func (w *runtimeWorker) capabilityFunc(capability, method string) moejs.NativeFu
 			reject(message)
 			return promise, nil
 		}
+		invocationID := w.invocationID
 		go func() {
-			response, err := w.peer.capability(capability, method, data)
+			response, err := w.peer.capability(invocationID, capability, method, data)
 			settle(func(rt *moejs.Runtime) (moejs.Value, error) {
 				if failure := capabilityCallError(rt, response, err); failure != nil {
 					return moejs.Undefined(), failure
@@ -113,7 +114,7 @@ func (w *runtimeWorker) storageGetManyFunc() moejs.NativeFunc {
 			joined.WriteByte('[')
 			count := 0
 			for {
-				response, err := w.peer.capability("storage", "getMany", data)
+				response, err := w.peer.capability("", "storage", "getMany", data)
 				if err != nil || response.Envelope.Error != nil {
 					settle(func(rt *moejs.Runtime) (moejs.Value, error) {
 						return moejs.Undefined(), capabilityCallError(rt, response, err)

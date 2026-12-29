@@ -44,7 +44,22 @@ export interface PluginThemeManifest {
   readonly tokens: Readonly<Record<string, string>>;
 }
 
+interface PluginServiceAccess {
+  readonly pluginId: string;
+  readonly method: string;
+}
+
+export interface PluginPermissions {
+  readonly httpOrigins?: readonly string[];
+  readonly externalOrigins?: readonly string[];
+  readonly channel?: { readonly baseUrl: string; readonly models: readonly string[] };
+  readonly provides?: readonly PluginServiceAccess[];
+  readonly uses?: readonly PluginServiceAccess[];
+}
+
 export interface PluginSnapshot {
+  readonly permissions?: PluginPermissions;
+  readonly permissionKey?: string;
   readonly pluginId: string;
   readonly name: string;
   readonly version: string;
@@ -150,6 +165,13 @@ export function extractPendingCapabilities(error: unknown): ReadonlyArray<string
   if (!isPluginApiError(error)) return [];
   const raw = error.details?.pendingCapabilities;
   return Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string") : [];
+}
+
+export function extractPermissionScope(error: unknown) {
+  if (!isPluginApiError(error)) return undefined;
+  const details = error.details;
+  if (typeof details?.permissionKey !== "string" || !isRecord(details.permissions)) return undefined;
+  return { key: details.permissionKey, permissions: details.permissions as PluginPermissions };
 }
 
 export function extractPluginDiagnostics(error: unknown): ReadonlyArray<PluginDiagnostic> {
@@ -289,12 +311,13 @@ export async function setPluginEnabled(
   pluginId: string,
   enabled: boolean,
   approveCapabilities = false,
+  permissionKey?: string,
 ): Promise<PluginSnapshot> {
   const data = await requestJson<{ readonly plugin: PluginSnapshot }>(
     `/api/xtwork/plugins/${encodeURIComponent(pluginId)}/enable`,
     {
       method: "POST",
-      body: { enabled, approveCapabilities },
+      body: { enabled, approveCapabilities, permissionKey },
     },
   );
   dispatchPluginsChanged();

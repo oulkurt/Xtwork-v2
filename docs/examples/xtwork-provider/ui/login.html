@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  :root { color-scheme: light dark; font: 14px/1.6 system-ui,sans-serif; }
+  body { margin: 0; padding: 24px; color: var(--ink, CanvasText); background: var(--bg, Canvas); }
+  main { max-width: 340px; margin: auto; }
+  h1 { font-size: 20px; margin: 0; }
+  p { overflow-wrap: anywhere; }
+  button { background: var(--accent, Highlight); color: var(--accent-fg, HighlightText); border: none; border-radius: 8px; width: 100%; padding: 10px; font: inherit; cursor: pointer; }
+  button:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+  button:disabled { opacity: .65; cursor: progress; }
+</style>
+<main>
+  <h1>通过企业微信配置渠道</h1>
+  <p role="status">在系统浏览器里扫码，回来后确认启用渠道。</p>
+  <button type="button">准备登录</button>
+</main>
+<script>
+  const channel = "xtwork:plugin-view";
+  const button = document.querySelector("button");
+  const statusText = document.querySelector("p");
+  let next = 0;
+  let url;
+  let ready = false;
+  function request(data) {
+    return new Promise((resolve, reject) => {
+      const id = ++next;
+      function receive(event) {
+        const message = event.data;
+        if (event.source !== parent || message?.channel !== channel || message.id !== id) return;
+        window.removeEventListener("message", receive);
+        if (message.error) reject(new Error(message.error));
+        else resolve(message.value);
+      }
+      window.addEventListener("message", receive);
+      parent.postMessage({ channel, id, ...data }, "*");
+    });
+  }
+  const call = (method) => request({ type: "call", method });
+  window.addEventListener("message", ({source, data}) => {
+    if (source !== parent || data?.channel !== channel || !data.theme) return;
+    const root = document.documentElement.style;
+    root.colorScheme = data.theme;
+    for (const [key, name] of Object.entries({card:"bg", foreground:"ink", primary:"accent", primaryForeground:"accent-fg"})) {
+      if (data.tokens?.[key]) root.setProperty("--" + name, data.tokens[key]);
+    }
+  });
+  button.onclick = async () => {
+    button.disabled = true;
+    try {
+      if (ready) {
+        statusText.textContent = "正在保存渠道…";
+        const { expiresAt } = await call("configure");
+        statusText.textContent = expiresAt ? "渠道已保存，密钥到期时间 " + new Date(expiresAt).toLocaleString() : "渠道已保存。";
+        ready = false;
+        button.textContent = "重新登录";
+      } else if (!url) {
+        statusText.textContent = "正在准备登录…";
+        url = (await call("attempt")).url;
+        statusText.textContent = "请确认授权网站地址，用企业微信扫码。";
+        button.textContent = "打开授权页";
+      } else {
+        const { opened } = await request({ type: "openExternal", url });
+        if (!opened) {
+          statusText.textContent = "未打开浏览器，可再次尝试。";
+          return;
+        }
+        url = undefined;
+        statusText.textContent = "正在等待扫码…";
+        for (let i = 0; i < 6; i++) {
+          if ((await call("poll")).ready) {
+            ready = true;
+            statusText.textContent = "登录成功。确认后将保存密钥，首次配置会启用渠道。";
+            button.textContent = "保存模型渠道";
+            return;
+          }
+        }
+        statusText.textContent = "登录请求已过期。";
+        button.textContent = "重新登录";
+      }
+    } catch {
+      statusText.textContent = "未能完成操作，请检查插件授权和渠道状态后重试。";
+      url = undefined;
+      ready = false;
+      button.textContent = "重新登录";
+    } finally {
+      button.disabled = false;
+    }
+  };
+</script>
+</html>

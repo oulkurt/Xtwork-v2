@@ -11,6 +11,7 @@ import {
   dispatchPluginsChanged,
   dispatchToggleTodoDock,
   fetchPluginViewHtml,
+  listPlugins,
   openPluginPanel,
   pluginsChangedEvent,
   pluginViewsNotifyEvent,
@@ -208,6 +209,7 @@ export function PluginViewFrame({
 
   useEffect(() => {
     let active = true;
+    let openingExternal = false;
 
     async function handleMessage(event: MessageEvent) {
       const frame = iframeRef.current?.contentWindow;
@@ -260,6 +262,40 @@ export function PluginViewFrame({
         return;
       }
 
+      if (request.type === "openExternal") {
+        const open = window.desktopBridge?.openPluginExternal;
+        const raw = request.url;
+        if (
+          !open || openingExternal || event.origin !== "null" || !navigator.userActivation?.isActive ||
+          typeof raw !== "string" || raw.length > 4096 || /[\\\s]/u.test(raw)
+        ) {
+          reply({ error: "请在插件中点击链接以打开浏览器。" });
+          return;
+        }
+        openingExternal = true;
+        try {
+          const url = new URL(raw);
+          const plugin = (await listPlugins()).find((entry) => entry.pluginId === pluginId);
+          if (
+            !active || frame !== iframeRef.current?.contentWindow ||
+            !plugin?.enabled || plugin.state === "failed" ||
+            !plugin.views?.some((view) => view.id === viewId) ||
+            !plugin.grantedCapabilities.includes("openExternal") ||
+            url.protocol !== "https:" || url.username || url.password ||
+            !plugin.permissions?.externalOrigins?.includes(url.origin)
+          ) {
+            reply({ error: "未授权此插件打开该网址。" });
+            return;
+          }
+          reply({ value: { opened: await open(pluginId, url.origin, url.href) } });
+        } catch {
+          reply({ error: "无法打开外部链接。" });
+        } finally {
+          openingExternal = false;
+        }
+        return;
+      }
+
       if (request.type === "pickFolder") {
         try {
           const folderPath = await window.desktopBridge?.pickFolder?.();
@@ -269,7 +305,7 @@ export function PluginViewFrame({
           }
           const updated = await setPluginFolder(pluginId, folderPath);
           if (!updated.enabled) {
-            await setPluginEnabled(pluginId, true, true);
+            await setPluginEnabled(pluginId, true, false);
           }
           dispatchPluginsChanged();
           reply({ value: { cancelled: false, path: folderPath } });

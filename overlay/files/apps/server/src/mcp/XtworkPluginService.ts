@@ -12,6 +12,8 @@ import { Headers, HttpRouter, HttpServerRequest, HttpServerResponse } from "effe
 import { EnvironmentAuth, parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import { ServerConfig } from "../config.ts";
 import { requestUrl } from "../requestUrl.ts";
+import { XtworkModelChannels } from "../xtwork/modelChannelsRoutes.ts";
+import { createPluginBroker } from "../xtwork/pluginBroker.ts";
 import { getFirstPartyToolDetails } from "../xtwork/planningVaultMcp.ts";
 import { makePlanningVaultRoutes } from "../xtwork/planningVaultRoutes.ts";
 import {
@@ -200,8 +202,9 @@ export const layer = Layer.effect(
       );
       return service;
     }
+    const { manager } = yield* XtworkModelChannels;
     const host = yield* Effect.acquireRelease(
-      Effect.sync(() => new XtworkPluginHost(options)),
+      Effect.sync(() => new XtworkPluginHost({ ...options, broker: createPluginBroker(manager) })),
       (instance) => Effect.promise(() => instance.close()),
     );
     const service = makeXtworkPlugins({ host, approvals, events, planningVault });
@@ -538,9 +541,10 @@ const enablePluginHandler = Effect.fn("XtworkPlugins.enablePlugin")(function* (
   }
   const approveCapabilities = body.value.approveCapabilities === true;
   const enabled = body.value.enabled;
+  const permissionKey = typeof body.value.permissionKey === "string" ? body.value.permissionKey : undefined;
   const host = plugins.host;
   const result = yield* Effect.tryPromise({
-    try: (signal) => host.setPluginEnabled(pluginId, enabled, approveCapabilities, signal),
+    try: (signal) => host.setPluginEnabled(pluginId, enabled, approveCapabilities, signal, permissionKey),
     catch: pluginHostError,
   }).pipe(Effect.result);
   if (result._tag === "Failure") return pluginFailureResponse(result.failure);
@@ -713,7 +717,10 @@ const viewAssetHandler = Effect.fn("XtworkPlugins.viewAsset")(function* (
     Effect.match({
       onFailure: pluginFailureResponse,
       onSuccess: (asset) => {
-        const bytes = new Uint8Array(Buffer.from(asset.bodyBase64, "base64"));
+        const content = Buffer.from(asset.bodyBase64, "base64");
+        const bytes = assetPath === undefined
+          ? Buffer.concat([Buffer.from(`<!doctype html><meta http-equiv="Content-Security-Policy" content="${VIEW_CSP}">`), content])
+          : content;
         return HttpServerResponse.uint8Array(bytes, {
           status: 200,
           contentType: asset.contentType || "text/html; charset=utf-8",
