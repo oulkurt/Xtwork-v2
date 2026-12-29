@@ -41,8 +41,15 @@ type AbortAnyCleanupRegistry = {
 
 type ExternalTargetEntry = {
   readonly signal: AbortSignal;
-  readonly wrappedListener: EventListenerOrEventListenerObject;
   readonly cleanup: () => void;
+};
+
+type DependentAbortEntry = {
+  readonly cleanup: () => void;
+};
+
+type CleanupBox = {
+  cleanup: (() => void) | null;
 };
 
 const abortAnyControllers = new WeakMap<AbortSignal, AbortController>();
@@ -50,11 +57,12 @@ const abortAnySourceLinks = new WeakMap<AbortSignal, ReadonlyArray<AbortSignal>>
 const abortAnyRetainCounts = new Map<AbortSignal, number>();
 const abortAnyCleanupHooks = new WeakMap<AbortSignal, Set<() => void>>();
 const abortAnyRequestSignals = new WeakMap<Request, AbortSignal>();
+const abortAnyDerivedSignals = new WeakMap<AbortSignal, AbortSignal>();
 const abortAnyResponseSignals = new WeakMap<Response, ReadonlyArray<AbortSignal>>();
 const abortAnyStreamSignals = new WeakMap<ReadableStream<unknown>, ReadonlyArray<AbortSignal>>();
 const abortAnyListenerStates = new WeakMap<
   AbortSignal,
-  { readonly abortKeys: Map<EventListenerOrEventListenerObject, Set<boolean>>; hasOnAbort: boolean }
+  { readonly abortKeys: Map<EventListenerOrEventListenerObject, Map<boolean, DependentAbortEntry>>; hasOnAbort: boolean }
 >();
 const abortAnyExternalTargets = new WeakMap<
   EventTarget,
@@ -70,20 +78,28 @@ const nativeAbortSignalOnAbortDescriptor =
     ? Object.getOwnPropertyDescriptor(AbortSignal.prototype, "onabort")
     : undefined;
 
-function retainAbortAnySignal(signal: AbortSignal | null | undefined): boolean {
-  if (!signal || !abortAnyControllers.has(signal) || signal.aborted) {
-    return false;
+function resolveTrackedAbortAnySignal(signal: AbortSignal | null | undefined): AbortSignal | undefined {
+  if (!signal) return undefined;
+  if (abortAnyControllers.has(signal)) return signal;
+  return abortAnyDerivedSignals.get(signal);
+}
+
+function retainAbortAnySignal(signal: AbortSignal | null | undefined): AbortSignal | null {
+  const tracked = resolveTrackedAbortAnySignal(signal);
+  if (!tracked || tracked.aborted) {
+    return null;
   }
-  abortAnyRetainCounts.set(signal, (abortAnyRetainCounts.get(signal) ?? 0) + 1);
-  return true;
+  abortAnyRetainCounts.set(tracked, (abortAnyRetainCounts.get(tracked) ?? 0) + 1);
+  return tracked;
 }
 
 function retainAbortAnySignals(signals: ReadonlyArray<AbortSignal> | undefined): Array<AbortSignal> {
   const retained: Array<AbortSignal> = [];
   if (!signals) return retained;
   for (const signal of signals) {
-    if (retainAbortAnySignal(signal)) {
-      retained.push(signal);
+    const tracked = retainAbortAnySignal(signal);
+    if (tracked) {
+      retained.push(tracked);
     }
   }
   return retained;
@@ -140,46 +156,42 @@ function clearAbortAnyRetention(signal: AbortSignal): void {
 }
 
 function forwardObjectWithProps<T extends object>(obj: T, props: Record<string, unknown>): T {
-  const descriptors: PropertyDescriptorMap = {};
-  for (const key of Object.keys(props)) {
-    descriptors[key] = {
-      value: props[key],
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    };
-  }
-  return Object.create(obj, descriptors) as T;
+  const hasOverride = (key: PropertyKey): key is string =>
+    typeof key === "string" && Object.prototype.hasOwnProperty.call(props, key);
+  return new Proxy(obj, {
+    get(target, prop) {
+      if (hasOverride(prop)) {
+        return props[prop];
+      }
+      return Reflect.get(target, prop, target);
+    },
+    has(target, prop) {
+      return hasOverride(prop) || Reflect.has(target, prop);
+    },
+    getOwnPropertyDescriptor(target, prop) {
+      if (hasOverride(prop)) {
+        const own = Reflect.getOwnPropertyDescriptor(target, prop);
+        if (own && !own.configurable) {
+          return own;
+        }
+        return {
+          value: props[prop],
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        };
+      }
+      return Reflect.getOwnPropertyDescriptor(target, prop);
+    },
+  });
 }
 
-type OnceListenerBox = {
-  cleanup: (() => void) | null;
-  listener: EventListenerOrEventListenerObject | null;
-};
-
-function createOnceEventListener(box: OnceListenerBox): (this: EventTarget, event: Event) => void {
-  return function (this: EventTarget, event: Event) {
-    const orig = box.listener;
-    const runCleanup = box.cleanup;
-    box.listener = null;
+function createCleanupBoxListener(box: CleanupBox): () => void {
+  return () => {
+    const run = box.cleanup;
     box.cleanup = null;
-    runCleanup?.();
-    if (orig) {
-      invokeEventListener(orig, this, event);
-    }
+    run?.();
   };
-}
-
-function invokeEventListener(
-  listener: EventListenerOrEventListenerObject,
-  thisArg: EventTarget,
-  event: Event,
-): void {
-  if (typeof listener === "function") {
-    listener.call(thisArg, event);
-  } else if (typeof listener.handleEvent === "function") {
-    listener.handleEvent(event);
-  }
 }
 
 function addSourceAbortListener(sourceSignal: AbortSignal, listener: () => void): void {
@@ -210,44 +222,119 @@ function trackedDependentAddEventListener(
   listener: EventListenerOrEventListenerObject | null,
   options?: boolean | AddEventListenerOptions,
 ): void {
-  nativeEventTargetAddEventListener?.call(this, type, listener, options);
-  if (abortAnyInternalListenerDepth > 0 || type !== "abort" || !listener || this.aborted) return;
-  const state = abortAnyListenerStates.get(this);
-  if (!state) return;
-  const capture = getListenerCaptureFlag(options);
-  let captures = state.abortKeys.get(listener);
-  if (captures?.has(capture)) return;
-  if (!captures) {
-    captures = new Set<boolean>();
-    state.abortKeys.set(listener, captures);
-  }
-  captures.add(capture);
-  retainAbortAnySignal(this);
-  const optSignal = typeof options === "object" && options !== null ? options.signal : undefined;
-  if (optSignal && typeof optSignal.addEventListener === "function") {
-    if (optSignal.aborted) {
-      captures.delete(capture);
-      if (captures.size === 0) state.abortKeys.delete(listener);
-      releaseAbortAnySignal(this);
-    } else {
-      const targetRef = typeof WeakRef === "function" ? new WeakRef(this) : null;
-      if (targetRef) {
-        optSignal.addEventListener(
-          "abort",
-          () => {
-            const live = targetRef.deref();
-            if (!live) return;
-            const liveState = abortAnyListenerStates.get(live);
-            const liveCaptures = liveState?.abortKeys.get(listener);
-            if (liveCaptures?.delete(capture)) {
-              if (liveCaptures.size === 0) liveState?.abortKeys.delete(listener);
-              releaseAbortAnySignal(live);
-            }
-          },
-          { once: true },
-        );
+  let optSignal: AbortSignal | undefined;
+  let capture = false;
+  let once = false;
+  let forwardedOptions: boolean | AddEventListenerOptions | undefined = options;
+  if (typeof options === "object" && options !== null) {
+    const overrides: Record<string, unknown> = {};
+    let hasOverride = false;
+    if ("signal" in options) {
+      optSignal = options.signal;
+      overrides.signal = optSignal;
+      hasOverride = true;
+    }
+    if (abortAnyInternalListenerDepth === 0 && type === "abort" && listener && !this.aborted) {
+      if ("capture" in options) {
+        const rawCapture = options.capture;
+        capture = Boolean(rawCapture);
+        overrides.capture = rawCapture;
+        hasOverride = true;
+      }
+      if ("once" in options) {
+        const rawOnce = options.once;
+        once = Boolean(rawOnce);
+        overrides.once = rawOnce;
+        hasOverride = true;
       }
     }
+    if (hasOverride) {
+      forwardedOptions = forwardObjectWithProps(options, overrides);
+    }
+  } else {
+    capture = Boolean(options);
+  }
+
+  const shouldTrack =
+    abortAnyInternalListenerDepth === 0 &&
+    type === "abort" &&
+    Boolean(listener) &&
+    !this.aborted &&
+    !optSignal?.aborted;
+  const state = shouldTrack ? abortAnyListenerStates.get(this) : undefined;
+  const alreadyTracked = Boolean(state?.abortKeys.get(listener!)?.has(capture));
+
+  let onceHelperListener: (() => void) | null = null;
+  const onceHelperBox: CleanupBox = { cleanup: null };
+  if (shouldTrack && state && !alreadyTracked && once) {
+    onceHelperListener = createCleanupBoxListener(onceHelperBox);
+    const onceHelperOpts: AddEventListenerOptions = optSignal
+      ? { once: true, capture, signal: optSignal }
+      : { once: true, capture };
+    abortAnyInternalListenerDepth += 1;
+    try {
+      nativeEventTargetAddEventListener?.call(this, type, onceHelperListener, onceHelperOpts);
+    } finally {
+      abortAnyInternalListenerDepth -= 1;
+    }
+  }
+
+  try {
+    nativeEventTargetAddEventListener?.call(this, type, listener, forwardedOptions);
+  } catch (err) {
+    if (onceHelperListener) {
+      nativeEventTargetRemoveEventListener?.call(this, type, onceHelperListener, capture);
+    }
+    throw err;
+  }
+
+  if (!shouldTrack || !state || alreadyTracked) return;
+  let captures = state.abortKeys.get(listener!);
+  if (!captures) {
+    captures = new Map<boolean, DependentAbortEntry>();
+    state.abortKeys.set(listener!, captures);
+  }
+
+  const targetRef = typeof WeakRef === "function" ? new WeakRef(this) : null;
+  const optHelperBox: CleanupBox = { cleanup: null };
+  let optHelperListener: (() => void) | null = null;
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    optHelperBox.cleanup = null;
+    onceHelperBox.cleanup = null;
+    if (optHelperListener && optSignal && typeof optSignal.removeEventListener === "function") {
+      optSignal.removeEventListener("abort", optHelperListener);
+      optHelperListener = null;
+    }
+    const live = targetRef ? targetRef.deref() : this;
+    if (onceHelperListener && live) {
+      nativeEventTargetRemoveEventListener?.call(live, type, onceHelperListener, capture);
+      onceHelperListener = null;
+    }
+    if (!live) return;
+    unregisterAbortAnyCleanupHook(live, cleanup);
+    const liveState = abortAnyListenerStates.get(live);
+    const liveCaptures = liveState?.abortKeys.get(listener!);
+    if (liveCaptures?.get(capture)?.cleanup === cleanup) {
+      liveCaptures.delete(capture);
+      if (liveCaptures.size === 0) liveState?.abortKeys.delete(listener!);
+      releaseAbortAnySignal(live);
+    }
+  };
+  if (onceHelperListener) {
+    onceHelperBox.cleanup = cleanup;
+  }
+
+  captures.set(capture, { cleanup });
+  retainAbortAnySignal(this);
+  registerAbortAnyCleanupHook(this, cleanup);
+
+  if (optSignal && typeof optSignal.addEventListener === "function") {
+    optHelperBox.cleanup = cleanup;
+    optHelperListener = createCleanupBoxListener(optHelperBox);
+    optSignal.addEventListener("abort", optHelperListener, { once: true });
   }
 }
 
@@ -257,15 +344,25 @@ function trackedDependentRemoveEventListener(
   listener: EventListenerOrEventListenerObject | null,
   options?: boolean | EventListenerOptions,
 ): void {
-  nativeEventTargetRemoveEventListener?.call(this, type, listener, options);
+  let capture = false;
+  let forwardedOptions: boolean | EventListenerOptions | undefined = options;
+  if (typeof options === "object" && options !== null) {
+    if (type === "abort" && listener && "capture" in options) {
+      const rawCapture = options.capture;
+      capture = Boolean(rawCapture);
+      forwardedOptions = forwardObjectWithProps(options, { capture: rawCapture });
+    }
+  } else {
+    capture = Boolean(options);
+  }
+  nativeEventTargetRemoveEventListener?.call(this, type, listener, forwardedOptions);
   if (type !== "abort" || !listener) return;
   const state = abortAnyListenerStates.get(this);
   if (!state) return;
-  const capture = getListenerCaptureFlag(options);
-  const captures = state.abortKeys.get(listener);
-  if (!captures?.delete(capture)) return;
-  if (captures.size === 0) state.abortKeys.delete(listener);
-  releaseAbortAnySignal(this);
+  const entry = state.abortKeys.get(listener)?.get(capture);
+  if (entry) {
+    entry.cleanup();
+  }
 }
 
 function trackedDependentGetOnAbort(this: AbortSignal): ((this: AbortSignal, ev: Event) => unknown) | null {
@@ -1806,8 +1903,8 @@ export function installWebCompatPolyfills(target: object = globalThis): void {
           let initSignal: AbortSignal | null | undefined;
           let forwardedInit: RequestInit | undefined = init;
           let reqSignal: AbortSignal | undefined;
-          let retainedInit = false;
-          let retainedReq = false;
+          let retainedInit: AbortSignal | null = null;
+          let retainedReq: AbortSignal | null = null;
           try {
             if (init !== undefined && init !== null && typeof init === "object" && "signal" in init) {
               initSignal = init.signal;
@@ -1815,21 +1912,22 @@ export function installWebCompatPolyfills(target: object = globalThis): void {
             }
             const RequestRef = g.Request as typeof Request | undefined;
             if (typeof RequestRef === "function" && input instanceof RequestRef) {
-              reqSignal = abortAnyRequestSignals.get(input) ?? input.signal;
+              reqSignal = abortAnyRequestSignals.get(input) ?? resolveTrackedAbortAnySignal(input.signal);
             }
             retainedInit = retainAbortAnySignal(initSignal);
-            retainedReq = reqSignal !== initSignal ? retainAbortAnySignal(reqSignal) : false;
+            const resolvedReq = resolveTrackedAbortAnySignal(reqSignal);
+            retainedReq = resolvedReq && resolvedReq !== retainedInit ? retainAbortAnySignal(resolvedReq) : null;
             const result =
               arguments.length >= 2
                 ? currentFetch.call(this, input, forwardedInit)
                 : currentFetch.call(this, input);
             if ((retainedInit || retainedReq) && result && typeof result.then === "function") {
               const linked: Array<AbortSignal> = [];
-              if (retainedInit && initSignal) linked.push(initSignal);
-              if (retainedReq && reqSignal) linked.push(reqSignal);
+              if (retainedInit) linked.push(retainedInit);
+              if (retainedReq) linked.push(retainedReq);
               const release = () => {
-                if (retainedInit) releaseAbortAnySignal(initSignal);
-                if (retainedReq) releaseAbortAnySignal(reqSignal);
+                if (retainedInit) releaseAbortAnySignal(retainedInit);
+                if (retainedReq) releaseAbortAnySignal(retainedReq);
               };
               result.then(
                 (response) => {
@@ -1845,13 +1943,13 @@ export function installWebCompatPolyfills(target: object = globalThis): void {
                 release,
               );
             } else if (retainedInit || retainedReq) {
-              if (retainedInit) releaseAbortAnySignal(initSignal);
-              if (retainedReq) releaseAbortAnySignal(reqSignal);
+              if (retainedInit) releaseAbortAnySignal(retainedInit);
+              if (retainedReq) releaseAbortAnySignal(retainedReq);
             }
             return result;
           } catch (err) {
-            if (retainedInit) releaseAbortAnySignal(initSignal);
-            if (retainedReq) releaseAbortAnySignal(reqSignal);
+            if (retainedInit) releaseAbortAnySignal(retainedInit);
+            if (retainedReq) releaseAbortAnySignal(retainedReq);
             return Promise.reject(err);
           }
         } as typeof fetch & { __xtworkAbortAnyWrapped?: boolean };
@@ -1865,20 +1963,26 @@ export function installWebCompatPolyfills(target: object = globalThis): void {
           construct(target, argArray, newTarget) {
             const init = argArray[1] as RequestInit | undefined;
             let initSignal: AbortSignal | null | undefined;
+            let hasInitSignal = false;
             let nextArgs = argArray;
             if (init !== undefined && init !== null && typeof init === "object" && "signal" in init) {
               initSignal = init.signal;
+              hasInitSignal = initSignal !== undefined;
               nextArgs = [...argArray];
               nextArgs[1] = forwardObjectWithProps(init, { signal: initSignal });
             }
             const instance = Reflect.construct(target, nextArgs, newTarget) as Request;
-            if (initSignal && abortAnyControllers.has(initSignal)) {
-              abortAnyRequestSignals.set(instance, initSignal);
-            } else {
+            let tracked = resolveTrackedAbortAnySignal(initSignal);
+            if (!tracked && !hasInitSignal) {
               const input = argArray[0];
               if (input instanceof target) {
-                const chained = abortAnyRequestSignals.get(input);
-                if (chained) abortAnyRequestSignals.set(instance, chained);
+                tracked = abortAnyRequestSignals.get(input) ?? resolveTrackedAbortAnySignal(input.signal);
+              }
+            }
+            if (tracked) {
+              abortAnyRequestSignals.set(instance, tracked);
+              if (instance.signal && instance.signal !== tracked) {
+                abortAnyDerivedSignals.set(instance.signal, tracked);
               }
             }
             return instance;
@@ -1898,9 +2002,12 @@ export function installWebCompatPolyfills(target: object = globalThis): void {
         if (typeof baseReqClone === "function" && !baseReqClone.__xtworkAbortAnyWrapped) {
           const wrappedReqClone = function clone(this: Request): Request {
             const cloned = baseReqClone.call(this);
-            const tracked = abortAnyRequestSignals.get(this);
+            const tracked = abortAnyRequestSignals.get(this) ?? resolveTrackedAbortAnySignal(this.signal);
             if (tracked) {
               abortAnyRequestSignals.set(cloned, tracked);
+              if (cloned.signal && cloned.signal !== tracked) {
+                abortAnyDerivedSignals.set(cloned.signal, tracked);
+              }
             }
             return cloned;
           } as ((this: Request) => Request) & { __xtworkAbortAnyWrapped?: boolean };
@@ -1939,18 +2046,29 @@ export function installWebCompatPolyfills(target: object = globalThis): void {
             const wrappedBodyMethod = function (this: Response): Promise<unknown> {
               const linked = abortAnyResponseSignals.get(this);
               const retained = retainAbortAnySignals(linked);
+              const clearLinks = () => {
+                abortAnyResponseSignals.delete(this);
+                if (this.body) {
+                  abortAnyStreamSignals.delete(this.body as ReadableStream<unknown>);
+                }
+              };
               let promise: Promise<unknown>;
               try {
                 promise = baseMethod.apply(this, arguments as unknown as []);
               } catch (err) {
+                clearLinks();
                 if (retained.length > 0) releaseAbortAnySignals(retained);
                 throw err;
               }
-              if (retained.length > 0 && promise && typeof promise.then === "function") {
-                const done = () => releaseAbortAnySignals(retained);
+              if (linked && promise && typeof promise.then === "function") {
+                const done = () => {
+                  clearLinks();
+                  if (retained.length > 0) releaseAbortAnySignals(retained);
+                };
                 promise.then(done, done);
-              } else if (retained.length > 0) {
-                releaseAbortAnySignals(retained);
+              } else if (linked) {
+                clearLinks();
+                if (retained.length > 0) releaseAbortAnySignals(retained);
               }
               return promise;
             } as ((this: Response) => Promise<unknown>) & { __xtworkAbortAnyWrapped?: boolean };
@@ -1973,24 +2091,38 @@ export function installWebCompatPolyfills(target: object = globalThis): void {
             this: ReadableStream<unknown>,
             options?: unknown,
           ): ReadableStreamDefaultReader<unknown> {
+            const stream = this;
             const reader =
-              arguments.length > 0 ? baseGetReader.call(this, options) : baseGetReader.call(this);
-            const linked = abortAnyStreamSignals.get(this);
+              arguments.length > 0 ? baseGetReader.call(stream, options) : baseGetReader.call(stream);
+            const linked = abortAnyStreamSignals.get(stream);
             if (linked && reader && typeof reader.read === "function") {
-              const baseRead = reader.read.bind(reader);
+              const baseRead = reader.read.bind(reader) as (
+                ...args: unknown[]
+              ) => Promise<ReadableStreamReadResult<unknown>>;
               Object.defineProperty(reader, "read", {
-                value: () => {
-                  const retained = retainAbortAnySignals(linked);
+                value: (...readArgs: unknown[]) => {
+                  const currentLinked = abortAnyStreamSignals.get(stream);
+                  const retained = retainAbortAnySignals(currentLinked);
                   let readPromise: Promise<ReadableStreamReadResult<unknown>>;
                   try {
-                    readPromise = baseRead();
+                    readPromise = baseRead(...readArgs);
                   } catch (err) {
                     if (retained.length > 0) releaseAbortAnySignals(retained);
                     throw err;
                   }
-                  if (retained.length > 0 && readPromise && typeof readPromise.then === "function") {
-                    const done = () => releaseAbortAnySignals(retained);
-                    readPromise.then(done, done);
+                  if (currentLinked && readPromise && typeof readPromise.then === "function") {
+                    readPromise.then(
+                      (res) => {
+                        if (res?.done) {
+                          abortAnyStreamSignals.delete(stream);
+                        }
+                        if (retained.length > 0) releaseAbortAnySignals(retained);
+                      },
+                      () => {
+                        abortAnyStreamSignals.delete(stream);
+                        if (retained.length > 0) releaseAbortAnySignals(retained);
+                      },
+                    );
                   } else if (retained.length > 0) {
                     releaseAbortAnySignals(retained);
                   }
@@ -2000,6 +2132,18 @@ export function installWebCompatPolyfills(target: object = globalThis): void {
                 enumerable: false,
                 configurable: true,
               });
+              if (typeof reader.cancel === "function") {
+                const baseCancel = reader.cancel.bind(reader) as (...args: unknown[]) => Promise<void>;
+                Object.defineProperty(reader, "cancel", {
+                  value: (...cancelArgs: unknown[]) => {
+                    abortAnyStreamSignals.delete(stream);
+                    return baseCancel(...cancelArgs);
+                  },
+                  writable: true,
+                  enumerable: false,
+                  configurable: true,
+                });
+              }
             }
             return reader;
           } as ((this: ReadableStream<unknown>, options?: unknown) => ReadableStreamDefaultReader<unknown>) & {
@@ -2023,6 +2167,7 @@ export function installWebCompatPolyfills(target: object = globalThis): void {
         | undefined;
       if (etProto && typeof etProto.addEventListener === "function" && !etProto.addEventListener.__xtworkAbortAnyWrapped) {
         const baseAdd = etProto.addEventListener;
+        const baseRemove = etProto.removeEventListener;
         const wrappedAdd = function addEventListener(
           this: EventTarget | undefined,
           type: string,
@@ -2030,90 +2175,121 @@ export function installWebCompatPolyfills(target: object = globalThis): void {
           options?: boolean | AddEventListenerOptions,
         ): void {
           let optSignal: AbortSignal | undefined;
+          let trackedSignal: AbortSignal | undefined;
           let forwardedOptions: boolean | AddEventListenerOptions | undefined = options;
           let capture = false;
           let once = false;
-          if (typeof options === "object" && options !== null && "signal" in options) {
-            optSignal = options.signal;
-            if (listener && optSignal && abortAnyControllers.has(optSignal) && !optSignal.aborted) {
-              capture = Boolean(options.capture);
-              once = Boolean(options.once);
-              forwardedOptions = forwardObjectWithProps(options, {
-                signal: optSignal,
-                capture,
-                once,
-              });
-            } else {
-              forwardedOptions = forwardObjectWithProps(options, { signal: optSignal });
+          if (typeof options === "object" && options !== null) {
+            const overrides: Record<string, unknown> = {};
+            let hasOverride = false;
+            if ("signal" in options) {
+              optSignal = options.signal;
+              overrides.signal = optSignal;
+              hasOverride = true;
+              trackedSignal = resolveTrackedAbortAnySignal(optSignal);
+              if (listener && trackedSignal && !trackedSignal.aborted && !optSignal?.aborted) {
+                if ("capture" in options) {
+                  const rawCapture = options.capture;
+                  capture = Boolean(rawCapture);
+                  overrides.capture = rawCapture;
+                }
+                if ("once" in options) {
+                  const rawOnce = options.once;
+                  once = Boolean(rawOnce);
+                  overrides.once = rawOnce;
+                }
+              }
+            }
+            if (hasOverride) {
+              forwardedOptions = forwardObjectWithProps(options, overrides);
             }
           } else {
-            capture = getListenerCaptureFlag(options);
+            capture = Boolean(options);
           }
 
           const resolvedTarget = (this === undefined || this === null ? g : this) as unknown as EventTarget;
-          const shouldTrack =
+          const canLookup =
             Boolean(listener) &&
-            Boolean(optSignal) &&
-            abortAnyControllers.has(optSignal!) &&
-            !optSignal!.aborted &&
             ((typeof resolvedTarget === "object" && resolvedTarget !== null) || typeof resolvedTarget === "function");
+          const existing = canLookup
+            ? abortAnyExternalTargets.get(resolvedTarget)?.get(type)?.get(listener!)?.get(capture)
+            : undefined;
+          const shouldTrack =
+            canLookup &&
+            Boolean(trackedSignal) &&
+            !trackedSignal!.aborted &&
+            !optSignal?.aborted;
 
-          if (!shouldTrack) {
+          if (!shouldTrack || existing) {
             baseAdd.call(this as EventTarget, type, listener, forwardedOptions);
             return;
           }
 
-          let byType = abortAnyExternalTargets.get(resolvedTarget);
-          const existing = byType?.get(type)?.get(listener!)?.get(capture);
-          if (existing) {
-            baseAdd.call(this as EventTarget, type, existing.wrappedListener, forwardedOptions);
-            return;
+          let onceCleanupListener: (() => void) | null = null;
+          const onceCleanupBox: CleanupBox = { cleanup: null };
+          if (once) {
+            onceCleanupListener = createCleanupBoxListener(onceCleanupBox);
+            abortAnyInternalListenerDepth += 1;
+            try {
+              baseAdd.call(this as EventTarget, type, onceCleanupListener, {
+                once: true,
+                capture,
+                signal: optSignal!,
+              });
+            } finally {
+              abortAnyInternalListenerDepth -= 1;
+            }
+          }
+
+          abortAnyInternalListenerDepth += 1;
+          try {
+            baseAdd.call(this as EventTarget, type, listener, forwardedOptions);
+          } catch (err) {
+            if (onceCleanupListener && typeof baseRemove === "function") {
+              baseRemove.call(this as EventTarget, type, onceCleanupListener, capture);
+            }
+            throw err;
+          } finally {
+            abortAnyInternalListenerDepth -= 1;
           }
 
           let cleaned = false;
-          let entrySignal: AbortSignal | null = optSignal!;
-          const onceBox: {
-            cleanup: (() => void) | null;
-            listener: EventListenerOrEventListenerObject | null;
-          } = { cleanup: null, listener: once ? listener! : null };
+          let entrySignal: AbortSignal | null = trackedSignal!;
+          const targetRef = typeof WeakRef === "function" ? new WeakRef(resolvedTarget) : null;
           const cleanup = () => {
             if (cleaned) return;
             cleaned = true;
             const sig = entrySignal;
             entrySignal = null;
-            onceBox.cleanup = null;
-            onceBox.listener = null;
+            onceCleanupBox.cleanup = null;
             if (sig) {
               unregisterAbortAnyCleanupHook(sig, cleanup);
             }
-            const curByType = abortAnyExternalTargets.get(resolvedTarget);
-            const curByListener = curByType?.get(type);
-            const curByCapture = curByListener?.get(listener!);
-            if (curByCapture?.get(capture)?.cleanup === cleanup) {
-              curByCapture.delete(capture);
-              if (curByCapture.size === 0) curByListener?.delete(listener!);
-              if (curByListener?.size === 0) curByType?.delete(type);
-              if (curByType?.size === 0) abortAnyExternalTargets.delete(resolvedTarget);
+            const liveTarget = targetRef ? targetRef.deref() : resolvedTarget;
+            if (onceCleanupListener && liveTarget && typeof baseRemove === "function") {
+              baseRemove.call(liveTarget, type, onceCleanupListener, capture);
+              onceCleanupListener = null;
+            }
+            if (liveTarget) {
+              const curByType = abortAnyExternalTargets.get(liveTarget);
+              const curByListener = curByType?.get(type);
+              const curByCapture = curByListener?.get(listener!);
+              if (curByCapture?.get(capture)?.cleanup === cleanup) {
+                curByCapture.delete(capture);
+                if (curByCapture.size === 0) curByListener?.delete(listener!);
+                if (curByListener?.size === 0) curByType?.delete(type);
+                if (curByType?.size === 0) abortAnyExternalTargets.delete(liveTarget);
+              }
             }
             if (sig) {
               releaseAbortAnySignal(sig);
             }
           };
-          if (once) {
-            onceBox.cleanup = cleanup;
+          if (onceCleanupListener) {
+            onceCleanupBox.cleanup = cleanup;
           }
 
-          const wrappedListener: EventListenerOrEventListenerObject = once
-            ? createOnceEventListener(onceBox)
-            : listener!;
-
-          abortAnyInternalListenerDepth += 1;
-          try {
-            baseAdd.call(this as EventTarget, type, wrappedListener, forwardedOptions);
-          } finally {
-            abortAnyInternalListenerDepth -= 1;
-          }
-
+          let byType = abortAnyExternalTargets.get(resolvedTarget);
           if (!byType) {
             byType = new Map();
             abortAnyExternalTargets.set(resolvedTarget, byType);
@@ -2128,9 +2304,9 @@ export function installWebCompatPolyfills(target: object = globalThis): void {
             byCapture = new Map();
             byListener.set(listener!, byCapture);
           }
-          byCapture.set(capture, { signal: optSignal!, wrappedListener, cleanup });
-          retainAbortAnySignal(optSignal!);
-          registerAbortAnyCleanupHook(optSignal!, cleanup);
+          byCapture.set(capture, { signal: trackedSignal!, cleanup });
+          retainAbortAnySignal(trackedSignal!);
+          registerAbortAnyCleanupHook(trackedSignal!, cleanup);
         } as typeof EventTarget.prototype.addEventListener & { __xtworkAbortAnyWrapped?: boolean };
         wrappedAdd.__xtworkAbortAnyWrapped = true;
         defineMethod(etProto, "addEventListener", wrappedAdd);
@@ -2147,15 +2323,25 @@ export function installWebCompatPolyfills(target: object = globalThis): void {
           listener: EventListenerOrEventListenerObject | null,
           options?: boolean | EventListenerOptions,
         ): void {
+          let capture = false;
+          let forwardedOptions: boolean | EventListenerOptions | undefined = options;
+          if (typeof options === "object" && options !== null) {
+            if ("capture" in options) {
+              const rawCapture = options.capture;
+              capture = Boolean(rawCapture);
+              forwardedOptions = forwardObjectWithProps(options, { capture: rawCapture });
+            }
+          } else {
+            capture = Boolean(options);
+          }
           const resolvedTarget = (this === undefined || this === null ? g : this) as unknown as EventTarget;
           const canLookup =
             Boolean(listener) &&
             ((typeof resolvedTarget === "object" && resolvedTarget !== null) || typeof resolvedTarget === "function");
-          const capture = getListenerCaptureFlag(options);
           const entry = canLookup
             ? abortAnyExternalTargets.get(resolvedTarget)?.get(type)?.get(listener!)?.get(capture)
             : undefined;
-          baseRemove.call(this as EventTarget, type, entry ? entry.wrappedListener : listener, options);
+          baseRemove.call(this as EventTarget, type, listener, forwardedOptions);
           if (entry) {
             entry.cleanup();
           }

@@ -2069,9 +2069,15 @@ it("counts a missing post fetched on channel return before its late live echo", 
   expect(mark()).toEqual({ lastReadSeq: 3, messageCount: 3 });
 });
 
-it("keeps team management drawer clickable above backdrop at both wide and narrow viewports without relying on container queries", async () => {
+it("keeps team management drawer clickable above backdrop and renders channel rail across viewports without relying on container queries", async () => {
   mockTeam();
   await using _screen = await renderTeam(1200, 900);
+
+  const rail = document.querySelector<HTMLElement>('aside[aria-label="团队频道"]');
+  expect(rail).toBeTruthy();
+  expect(getComputedStyle(rail!).display).toBe("flex");
+  expect(rail!.getBoundingClientRect().width).toBeGreaterThan(200);
+  expect(document.querySelector('[aria-label="快速切换频道"]')).toBeNull();
 
   await button(/管理与成员/).click();
   const drawer = document.querySelector<HTMLElement>('aside[aria-label="管理与成员"]');
@@ -2104,4 +2110,10 @@ it("keeps team management drawer clickable above backdrop at both wide and narro
     narrowRect.top + narrowRect.height / 2,
   );
   expect(narrowTab.contains(narrowHit)).toBe(true);
+
+  await page.viewport(640, 900);
+  await expect
+    .poll(() => document.querySelector('[aria-label="快速切换频道"]') !== null)
+    .toBe(true);
+  expect(getComputedStyle(rail!).display).toBe("none");
 });
