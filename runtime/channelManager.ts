@@ -36,6 +36,7 @@ import {
   formatModelSlug,
   MIX_MODEL_ID,
   parseZhipuTeamCredentials,
+  requestPluginHttps,
   resolveFallbackModel,
   selectMixCandidates,
   type GatewayChannelConfig,
@@ -65,6 +66,7 @@ import {
   type OAuthSubscriptionProvider,
   type XaiOAuthCredentials,
 } from "./oauthProxy.ts";
+import { publicLookup } from "./pluginBroker.ts";
 import {
   assertNoUrlCredentials,
   assertSafeOutboundUrl,
@@ -152,6 +154,7 @@ export interface StoredChannelRecord {
   readonly mixEnabled: boolean;
   readonly models: readonly StoredChannelModel[];
   readonly secretRef?: string;
+  readonly pluginOwner?: string;
   readonly enterpriseUrl?: string;
   readonly availableModelIds?: readonly string[];
   readonly accountLabel?: string;
@@ -525,6 +528,7 @@ function parsePersistedRecord(raw: unknown): StoredChannelRecord | null {
     enabled: Boolean(raw.enabled),
     mixEnabled: raw.mixEnabled === true,
     models: sanitizeModels(id, modelsRaw),
+    ...(typeof raw.pluginOwner === "string" ? { pluginOwner: raw.pluginOwner } : {}),
     ...(typeof raw.secretRef === "string" && raw.secretRef.trim()
       ? { secretRef: raw.secretRef.trim() }
       : {}),
@@ -745,6 +749,7 @@ export class ChannelManager {
         ...(m.source ? { source: m.source } : {}),
       })),
       ...(ch.secretRef ? { secretRef: ch.secretRef } : {}),
+      ...(ch.pluginOwner ? { pluginOwner: ch.pluginOwner } : {}),
       ...(ch.enterpriseUrl ? { enterpriseUrl: ch.enterpriseUrl } : {}),
       ...(ch.availableModelIds ? { availableModelIds: [...ch.availableModelIds] } : {}),
       ...(ch.accountLabel ? { accountLabel: ch.accountLabel } : {}),
@@ -951,7 +956,7 @@ export class ChannelManager {
         });
         if (!apiCompiled.baseUrl) continue;
         this.assertOutbound(apiCompiled.baseUrl);
-        compiled.push(apiCompiled);
+        compiled.push(ch.pluginOwner ? { ...apiCompiled, pluginLookup: publicLookup } : apiCompiled);
       } catch {
         continue;
       }
@@ -1215,8 +1220,57 @@ export class ChannelManager {
   // Member Channel CRUD (19-supplier catalog)
   // ============================================================================
 
+  async upsertPluginChannel(
+    pluginId: string,
+    scope: { readonly baseUrl: string; readonly models: readonly string[] },
+    apiKey: string,
+    expiresAt?: string,
+  ): Promise<{ readonly channelId: string; readonly expiresAt?: string }> {
+    return this.runSerialized(async () => {
+      const expiry = expiresAt === undefined ? undefined : Date.parse(expiresAt);
+      if (expiry !== undefined && (!Number.isFinite(expiry) || expiry <= this.now())) {
+        throw new Error("插件渠道的密钥已过期或日期无效。");
+      }
+      if (!this.initialized || pluginId.length < 2 || pluginId.length > 32 ||
+          !/^[a-z][a-z0-9]*(-[a-z0-9]+)*$/u.test(pluginId)) {
+        throw new Error("插件渠道不可用。");
+      }
+      const id = `plugin-${pluginId}`;
+      const current = this.channels.find((item) => item.id === id);
+      if (current) {
+        if (
+          current.pluginOwner !== pluginId ||
+          current.provider !== "custom" ||
+          current.baseUrl !== scope.baseUrl
+        ) {
+          throw new Error("插件无权修改此渠道。");
+        }
+        const rotate = this.channelUpdate(id, { apiKey }, pluginId);
+        await rotate();
+      } else {
+        const models = scope.models.map((model) => ({ id: model, name: model, enabled: true }));
+        if (!models.length || models.some((model) => !isAgentCapableModelId(model.id))) {
+          throw new Error("插件未提供可用的模型。");
+        }
+        const create = this.channelCreation(
+          { id, name: pluginId, provider: "custom", baseUrl: scope.baseUrl, apiKey, models },
+          pluginId,
+        );
+        await create();
+      }
+      return {
+        channelId: id,
+        ...(expiry !== undefined ? { expiresAt: new Date(expiry).toISOString() } : {}),
+      };
+    });
+  }
+
   async createChannel(input: CreateChannelInput): Promise<RedactedChannel> {
-    return await this.runSerialized(async () => {
+    return this.runSerialized(this.channelCreation(input));
+  }
+
+  private channelCreation(input: CreateChannelInput, pluginOwner?: string) {
+    return async () => {
       if (!isProviderType(input.provider) || input.provider === "company-team") {
         throw new Error("不支持的模型渠道类型。");
       }
@@ -1298,6 +1352,7 @@ export class ChannelManager {
         mixEnabled: input.mixEnabled === true,
         models,
         ...(secretRef ? { secretRef } : {}),
+        ...(pluginOwner ? { pluginOwner } : {}),
         ...(enterpriseUrl ? { enterpriseUrl } : {}),
         createdAt: now,
         updatedAt: now,
@@ -1307,11 +1362,21 @@ export class ChannelManager {
       this.channels.push(record);
       this.credentialsPresence.set(id, Boolean(secretRef));
 
+      let persistedToDisk = false;
       try {
         await this.persistToDisk();
+        persistedToDisk = true;
         await this.syncGatewayAndNotify();
       } catch (error) {
         this.channels = previousChannels;
+        if (persistedToDisk) {
+          try {
+            await this.persistToDisk();
+          } catch {
+            this.channels.push(record);
+            throw error;
+          }
+        }
         this.credentialsPresence.delete(id);
         if (secretRef) {
           await this.secretStore.delete(secretRef).catch(() => undefined);
@@ -1322,11 +1387,15 @@ export class ChannelManager {
       const redacted = this.listRedacted().find((c) => c.id === id);
       if (!redacted) throw new Error("创建渠道后无法读取渠道状态。");
       return redacted;
-    });
+    };
   }
 
   async updateChannel(channelId: string, patch: UpdateChannelInput): Promise<RedactedChannel> {
-    return await this.runSerialized(async () => {
+    return this.runSerialized(this.channelUpdate(channelId, patch));
+  }
+
+  private channelUpdate(channelId: string, patch: UpdateChannelInput, pluginOwner?: string) {
+    return async () => {
       const idx = this.channels.findIndex((c) => c.id === channelId);
       if (idx === -1) {
         throw new Error(`找不到模型渠道：${channelId}`);
@@ -1444,8 +1513,11 @@ export class ChannelManager {
         throw new Error("公司团队渠道仅支持启用或停用账号已获授权的模型。");
       }
 
+      const { pluginOwner: previousOwner, ...record } = current;
+      const owner = stagedSecretRef ? pluginOwner : previousOwner;
       const updated: StoredChannelRecord = {
-        ...current,
+        ...record,
+        ...(owner ? { pluginOwner: owner } : {}),
         name: isTeam ? current.name : patch.name?.trim() || current.name,
         provider: isTeam ? current.provider : nextProvider,
         baseUrl: isTeam ? current.baseUrl : nextBaseUrl,
@@ -1500,7 +1572,7 @@ export class ChannelManager {
       const redacted = this.listRedacted().find((c) => c.id === channelId);
       if (!redacted) throw new Error(`找不到模型渠道：${channelId}`);
       return redacted;
-    });
+    };
   }
 
   /**
@@ -1884,6 +1956,14 @@ export class ChannelManager {
     return stored;
   }
 
+  private requestModels(channelId: string | undefined, url: URL, headers: Record<string, string>) {
+    const signal = AbortSignal.timeout(this.requestTimeoutMs);
+    if (channelId && this.channels.find((ch) => ch.id === channelId)?.pluginOwner) {
+      return requestPluginHttps(url, publicLookup, "GET", headers, undefined, signal);
+    }
+    return this.fetchImpl(url, { method: "GET", headers, redirect: "error", signal });
+  }
+
   async testChannelDirect(input: TestChannelDirectInput): Promise<ChannelTestResult> {
     if (!isProviderType(input.provider) || (input.provider === "company-team" && !this.companyAccess.isEligible())) {
       return { success: false, message: "不支持的渠道类型。", errorType: "bad_request" };
@@ -2036,12 +2116,7 @@ export class ChannelManager {
         headers["User-Agent"] = CODING_PLAN_USER_AGENT;
       }
 
-      const resp = await this.fetchImpl(modelsUrl, {
-        method: "GET",
-        headers,
-        redirect: "error",
-        signal: AbortSignal.timeout(this.requestTimeoutMs),
-      });
+      const resp = await this.requestModels(input.channelId, modelsUrl, headers);
       if (resp.ok) {
         await resp.body?.cancel().catch(() => undefined);
         return { success: true, message: `${spec.labelZh} 连接测试成功` };
@@ -2256,12 +2331,7 @@ export class ChannelManager {
         headers["User-Agent"] = CODING_PLAN_USER_AGENT;
       }
 
-      const resp = await this.fetchImpl(modelsUrl, {
-        method: "GET",
-        headers,
-        redirect: "error",
-        signal: AbortSignal.timeout(this.requestTimeoutMs),
-      });
+      const resp = await this.requestModels(input.channelId, modelsUrl, headers);
       if (!resp.ok) {
         const errText = await readBoundedText(resp, MAX_ERROR_BODY_BYTES);
         const failure = buildTestFailure(

@@ -525,3 +525,46 @@ it("toggles obsidian allowAgentWrites and triggers manual Electron calendar and 
   });
   await expect.element(screen.getByText(/已只读连接「ObsidianVault」/)).toBeVisible();
 });
+
+it("binds approval to the exact domains, model destination and peer shown in the dialog", async () => {
+  const plugin = {
+    ...basePlugins()[0], pluginId: "provider", name: "模型助手", enabled: false,
+    source: "local",
+    capabilities: ["network.http", "openExternal", "channels.write", "services.provide"],
+  };
+  const approved: unknown[] = [];
+  vi.stubGlobal("desktopBridge", { xtwork: true });
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === "/api/xtwork/plugins") return Response.json({ plugins: [plugin] });
+    if (url !== "/api/xtwork/plugins/provider/enable") return Response.json({});
+    const body = JSON.parse(String(init?.body));
+    if (body.approveCapabilities) {
+      approved.push(body);
+      return Response.json({ plugin: { ...plugin, enabled: true } });
+    }
+    return Response.json({
+      error: "Capabilities changed", code: "capabilities_changed",
+      details: {
+        pendingCapabilities: plugin.capabilities, permissionKey: "reviewed-scope",
+        permissions: {
+          httpOrigins: ["https://auth.example.com"],
+          externalOrigins: ["https://login.example.com"],
+          channel: { baseUrl: "https://models.example.com/v1", models: ["model-a"] },
+          provides: [{ pluginId: "reports", method: "identity" }],
+        },
+      },
+    }, { status: 409 });
+  }));
+  await using screen = await render(<XtworkPluginsSettings />);
+  await screen.getByRole("switch", { name: "启用 模型助手" }).click();
+  const dialog = screen.getByRole("alertdialog");
+  await expect.element(dialog.getByText(/auth\.example\.com/)).toBeVisible();
+  await expect.element(dialog.getByText(/login\.example\.com/)).toBeVisible();
+  await expect.element(dialog.getByText(/models\.example\.com.*model-a/)).toBeVisible();
+  await expect.element(dialog.getByText(/reports.*identity/)).toBeVisible();
+  expect(approved).toEqual([]);
+  await dialog.getByRole("button", { name: "确认并授予" }).click();
+  await vi.waitFor(() => expect(approved).toEqual([
+    { enabled: true, approveCapabilities: true, permissionKey: "reviewed-scope" },
+  ]));
+});

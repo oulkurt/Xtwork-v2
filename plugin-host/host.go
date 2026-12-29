@@ -63,9 +63,11 @@ type host struct {
 	plugins     []*pluginEntry
 	appearances []*appearanceEntry
 
-	writeMu   sync.Mutex
-	writer    *protocol.Writer
-	eventSink func(event string, payload any)
+	writeMu       sync.Mutex
+	writer        *protocol.Writer
+	eventSink     func(event string, payload any)
+	brokerSeq     int64
+	brokerPending map[int64]chan brokerReply
 
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
@@ -131,6 +133,8 @@ type pluginSnapshot struct {
 	Capabilities        []string              `json:"capabilities"`
 	GrantedCapabilities []string              `json:"grantedCapabilities"`
 	PendingCapabilities []string              `json:"pendingCapabilities"`
+	Permissions         *plugins.Permissions  `json:"permissions,omitempty"`
+	PermissionKey       string                `json:"permissionKey,omitempty"`
 	FolderPath          string                `json:"folderPath,omitempty"`
 	Tools               []string              `json:"tools"`
 	ToolDetails         []toolDetail          `json:"toolDetails"`
@@ -200,6 +204,7 @@ type setEnabledParams struct {
 	PluginID            string `json:"pluginId"`
 	Enabled             bool   `json:"enabled"`
 	ApproveCapabilities bool   `json:"approveCapabilities"`
+	PermissionKey       string `json:"permissionKey,omitempty"`
 }
 
 type setFolderParams struct {
@@ -307,28 +312,29 @@ func newHostWithOptions(pluginsDir, dataDir, disabled, zone string, opts hostOpt
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	h := &host{
-		executable:       exe,
-		pluginsDir:       pluginsDir,
-		dataDir:          dataDir,
-		installedDir:     installedDir,
-		disabledIDs:      disabledMap,
-		zone:             zone,
-		loc:              pluginTimeZone(zone),
-		codec:            codec,
-		audit:            audit,
-		registry:         reg,
+		executable:         exe,
+		pluginsDir:         pluginsDir,
+		dataDir:            dataDir,
+		installedDir:       installedDir,
+		disabledIDs:        disabledMap,
+		zone:               zone,
+		loc:                pluginTimeZone(zone),
+		codec:              codec,
+		audit:              audit,
+		registry:           reg,
 		scheduleInterval:   scheduleInterval,
 		idleTimeout:        idleTimeout,
 		now:                nowFn,
 		beforeOpLock:       opts.beforeOpLock,
 		onUninstallCleanup: opts.onUninstallCleanup,
 		eventSink:          opts.onEvent,
-		catalog:          []toolDescriptor{},
-		tools:            map[string]toolEntry{},
-		plugins:          []*pluginEntry{},
-		appearances:      []*appearanceEntry{},
-		bgCtx:            bgCtx,
-		bgCancel:         bgCancel,
+		brokerPending:      make(map[int64]chan brokerReply),
+		catalog:            []toolDescriptor{},
+		tools:              map[string]toolEntry{},
+		plugins:            []*pluginEntry{},
+		appearances:        []*appearanceEntry{},
+		bgCtx:              bgCtx,
+		bgCancel:           bgCancel,
 	}
 
 	dirs, err := os.ReadDir(pluginsDir)
@@ -377,7 +383,7 @@ func supportedCapability(capability string) bool {
 	case "storage", "agent.tools", "notify", "schedule", "usage.read", "fs.folder", "context":
 		return true
 	default:
-		return false
+		return plugins.ScopedCapability(capability)
 	}
 }
 
@@ -401,6 +407,14 @@ func intersectCapabilities(declared, granted []string) []string {
 	return out
 }
 
+func retainedGrants(m plugins.Manifest, granted []string, key string) []string {
+	out := intersectCapabilities(m.Capabilities, granted)
+	if m.PermissionKey() != key {
+		out = slices.DeleteFunc(out, plugins.ScopedCapability)
+	}
+	return out
+}
+
 func (h *host) resolveInitialState(id, source string, manifest plugins.Manifest) (enabled bool, revision int, granted []string, folderPath string) {
 	rec, hasRec := h.registry.Plugins[id]
 	revision = 1
@@ -420,10 +434,10 @@ func (h *host) resolveInitialState(id, source string, manifest plugins.Manifest)
 	hasFolderCap := slices.Contains(manifest.Capabilities, "fs.folder")
 	if hasRec {
 		folderPath = rec.FolderPath
-		granted = intersectCapabilities(manifest.Capabilities, rec.GrantedCapabilities)
+		granted = retainedGrants(manifest, rec.GrantedCapabilities, rec.PermissionKey)
 		if source == "builtin" {
 			for _, capName := range manifest.Capabilities {
-				if capName != "fs.folder" && !slices.Contains(granted, capName) {
+				if capName != "fs.folder" && !plugins.ScopedCapability(capName) && !slices.Contains(granted, capName) {
 					granted = append(granted, capName)
 				}
 			}
@@ -433,7 +447,7 @@ func (h *host) resolveInitialState(id, source string, manifest plugins.Manifest)
 	} else if source == "builtin" {
 		granted = make([]string, 0, len(manifest.Capabilities))
 		for _, capName := range manifest.Capabilities {
-			if capName != "fs.folder" {
+			if capName != "fs.folder" && !plugins.ScopedCapability(capName) {
 				granted = append(granted, capName)
 			}
 		}
@@ -647,6 +661,8 @@ func (h *host) syncEntrySnapshotLocked(entry *pluginEntry, state, errMsg string)
 		Capabilities:        caps,
 		GrantedCapabilities: granted,
 		PendingCapabilities: pending,
+		Permissions:         m.Permissions,
+		PermissionKey:       m.PermissionKey(),
 		FolderPath:          entry.folderPath,
 		Tools:               toolNames,
 		ToolDetails:         toolDetails,
@@ -712,6 +728,7 @@ func (h *host) saveRegistryLocked() error {
 			Enabled:             p.enabled,
 			Revision:            p.revision,
 			GrantedCapabilities: append([]string{}, p.grantedCapabilities...),
+			PermissionKey:       p.snapshot.PermissionKey,
 			FolderPath:          p.folderPath,
 		}
 	}
@@ -980,6 +997,8 @@ func (h *host) serve(ctx context.Context, input io.Reader, output io.Writer) err
 	sem := make(chan struct{}, 64)
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	for {
 		line, err := reader.ReadFrame(ctx)
@@ -989,14 +1008,27 @@ func (h *host) serve(ctx context.Context, input io.Reader, output io.Writer) err
 		if err != nil {
 			return err
 		}
-		var req request
+		var req struct {
+			request
+			brokerReply
+		}
 		if err := json.Unmarshal(line, &req); err != nil {
 			return err
+		}
+		if req.BrokerID != 0 {
+			h.receiveBrokerReply(req.brokerReply)
+			continue
 		}
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
 			return nil
+		default:
+			data, _ := json.Marshal(response{ID: req.ID, Error: wireError(protocol.CodeQuotaExceeded)})
+			if err := writer.WriteFrame(ctx, data); err != nil {
+				return err
+			}
+			continue
 		}
 		wg.Add(1)
 		go func(r request) {
@@ -1008,7 +1040,7 @@ func (h *host) serve(ctx context.Context, input io.Reader, output io.Writer) err
 				return
 			}
 			_ = writer.WriteFrame(ctx, data)
-		}(req)
+		}(req.request)
 	}
 }
 
@@ -1192,10 +1224,14 @@ func (h *host) setEnabled(params setEnabledParams) (any, *protocol.Error) {
 		}
 	}
 	if len(pendingNonFolder) > 0 {
-		if !params.ApproveCapabilities {
+		if !params.ApproveCapabilities || (slices.ContainsFunc(pendingNonFolder, plugins.ScopedCapability) && params.PermissionKey != p.snapshot.PermissionKey) {
 			err := wireError(protocol.CodeCapabilitiesChanged)
 			err.Message = "Plugin capabilities require approval."
 			err.Details = map[string]any{"pendingCapabilities": pendingAll}
+			if p.manifest.Permissions != nil {
+				err.Details["permissions"] = p.manifest.Permissions
+				err.Details["permissionKey"] = p.snapshot.PermissionKey
+			}
 			h.mu.Unlock()
 			return nil, err
 		}
@@ -1363,7 +1399,7 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 	granted := []string{}
 	hasFolderCap := slices.Contains(manifest.Capabilities, "fs.folder")
 	enabled := false
-	if params.ApproveCapabilities {
+	if params.ApproveCapabilities && manifest.Permissions == nil {
 		for _, capName := range manifest.Capabilities {
 			if capName != "fs.folder" {
 				granted = append(granted, capName)
@@ -1521,7 +1557,7 @@ func (h *host) reloadPlugin(params reloadParams) (any, *protocol.Error) {
 	if params.SourceDir != "" {
 		p.sourceDir = params.SourceDir
 	}
-	p.grantedCapabilities = intersectCapabilities(manifest.Capabilities, p.grantedCapabilities)
+	p.grantedCapabilities = retainedGrants(manifest, p.grantedCapabilities, p.snapshot.PermissionKey)
 	pending := computePendingCapabilities(manifest.Capabilities, p.grantedCapabilities)
 	if len(pending) > 0 {
 		p.enabled = false
@@ -2249,7 +2285,13 @@ func (h *host) invokePluginWithCheck(ctx context.Context, plugin *pluginEntry, r
 	if h.beforeOpLock != nil {
 		h.beforeOpLock("invoke")
 	}
-	plugin.opMu.Lock()
+	if req.Kind == "service" {
+		if !plugin.opMu.TryLock() {
+			return nil, failure(protocol.CodeRequestCancelled, "service_busy")
+		}
+	} else {
+		plugin.opMu.Lock()
+	}
 	defer plugin.opMu.Unlock()
 
 	h.mu.Lock()

@@ -29,6 +29,7 @@ type registryRecord struct {
 	Enabled             bool     `json:"enabled"`
 	Revision            int      `json:"revision"`
 	GrantedCapabilities []string `json:"grantedCapabilities"`
+	PermissionKey       string   `json:"permissionKey,omitempty"`
 	FolderPath          string   `json:"folderPath,omitempty"`
 }
 

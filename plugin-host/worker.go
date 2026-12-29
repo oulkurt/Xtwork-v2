@@ -158,12 +158,8 @@ func wireError(code protocol.Code) *protocol.Error {
 	return &protocol.Error{Code: code, Message: string(code), Recovery: "none", Retryable: false}
 }
 
-func (p *peer) capability(capability, method string, params []byte) (*protocol.Message, error) {
-	return p.capabilityWait(capability, method, params, 30*time.Second)
-}
-
-func (p *peer) capabilityWait(capability, method string, params []byte, timeout time.Duration) (*protocol.Message, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+func (p *peer) capability(invocationID, capability, method string, params []byte) (*protocol.Message, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	select {
 	case <-p.done:
@@ -187,7 +183,8 @@ func (p *peer) capabilityWait(capability, method string, params []byte, timeout 
 	p.pending[id] = ch
 	p.mu.Unlock()
 	defer func() { p.mu.Lock(); delete(p.pending, id); p.mu.Unlock() }()
-	err := p.send(protocol.Envelope{Kind: protocol.KindRequest, ID: id, Method: "capability.call"}, protocol.CapabilityCallRequest{Capability: capability, Method: method, Params: params}, protocol.PluginVersion)
+	envelope := protocol.Envelope{Kind: protocol.KindRequest, ID: id, Method: "capability.call", Meta: protocol.Meta{RequestID: invocationID}}
+	err := p.send(envelope, protocol.CapabilityCallRequest{Capability: capability, Method: method, Params: params}, protocol.PluginVersion)
 	if err != nil {
 		return nil, err
 	}

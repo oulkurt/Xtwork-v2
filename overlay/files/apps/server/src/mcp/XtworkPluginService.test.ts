@@ -152,8 +152,8 @@ it.effect("serves control-plane lifecycle, view assets with CSP, context resolve
           },
         ];
       },
-      setPluginEnabled: async (pluginId, enabled, approveCapabilities) => {
-        calls.push({ method: "setPluginEnabled", args: [pluginId, enabled, approveCapabilities] });
+      setPluginEnabled: async (pluginId, enabled, approveCapabilities, _signal, permissionKey) => {
+        calls.push({ method: "setPluginEnabled", args: [pluginId, enabled, approveCapabilities, permissionKey] });
         if (!approveCapabilities) {
           throw new PluginHostRpcError("Approve capabilities first", {
             code: "capabilities_changed",
@@ -312,11 +312,15 @@ it.effect("serves control-plane lifecycle, view assets with CSP, context resolve
         new Request("http://t3.test/api/xtwork/plugins/obsidian/enable", {
           method: "POST",
           headers: authHeader,
-          body: JSON.stringify({ enabled: true, approveCapabilities: true }),
+          body: JSON.stringify({ enabled: true, approveCapabilities: true, permissionKey: "approved-scope" }),
         }),
       ),
     );
     expect(enableRes.status).toBe(200);
+    expect(calls.at(-1)).toEqual({
+      method: "setPluginEnabled",
+      args: ["obsidian", true, true, "approved-scope"],
+    });
     expect(synced).toBe(1);
 
     const folderRes = yield* Effect.promise(() =>
@@ -392,7 +396,9 @@ it.effect("serves control-plane lifecycle, view assets with CSP, context resolve
       "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'",
     );
     expect(viewAssetRes.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(yield* Effect.promise(() => viewAssetRes.text())).toBe("<html><body>view</body></html>");
+    expect(yield* Effect.promise(() => viewAssetRes.text())).toBe(
+      `<!doctype html><meta http-equiv="Content-Security-Policy" content="${viewAssetRes.headers.get("content-security-policy")}"><html><body>view</body></html>`,
+    );
 
     const searchRes = yield* Effect.promise(() =>
       handler(

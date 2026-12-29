@@ -179,6 +179,7 @@
     showContextMenu: (items, point) => call("ShowContextMenu", items, point ?? null),
     startFileDrag: no,
     openExternal: (url) => call("OpenExternal", url),
+    openPluginExternal: (pluginId, origin, url) => call("OpenPluginExternal", pluginId, origin, url),
     readMedia: nothing,
     openSystemSettings: (pane) => call("OpenSystemSettings", String(pane)),
     checkSystemPermission: (pane) => call("CheckSystemPermission", String(pane)),

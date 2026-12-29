@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
@@ -32,8 +33,93 @@ type Manifest struct {
 	Icon         string        `json:"icon"`
 	Worker       string        `json:"worker,omitempty"`
 	Capabilities []string      `json:"capabilities,omitempty"`
+	Permissions  *Permissions  `json:"permissions,omitempty"`
 	Contributes  Contributions `json:"contributes"`
 }
+type Permissions struct {
+	HTTPOrigins     []string  `json:"httpOrigins,omitempty"`
+	ExternalOrigins []string  `json:"externalOrigins,omitempty"`
+	Channel         *Channel  `json:"channel,omitempty"`
+	Provides        []Service `json:"provides,omitempty"`
+	Uses            []Service `json:"uses,omitempty"`
+}
+
+type Channel struct {
+	BaseURL string   `json:"baseUrl"`
+	Models  []string `json:"models"`
+}
+
+type Service struct {
+	PluginID string `json:"pluginId"`
+	Method   string `json:"method"`
+}
+
+func (m Manifest) PermissionKey() string {
+	if m.Permissions == nil {
+		return ""
+	}
+	data, _ := json.Marshal([]any{m.ID, m.Capabilities, m.Permissions})
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+func ScopedCapability(c string) bool {
+	switch c {
+	case "network.http", "openExternal", "channels.write", "services.provide", "services.call":
+		return true
+	}
+	return false
+}
+
+func (m Manifest) validatePermissions(problems *diagnostics) {
+	var scope Permissions
+	if m.Permissions != nil {
+		scope = *m.Permissions
+	}
+	for _, item := range []struct {
+		capability, field string
+		present           bool
+	}{
+		{"network.http", "httpOrigins", len(scope.HTTPOrigins) > 0},
+		{"openExternal", "externalOrigins", len(scope.ExternalOrigins) > 0},
+		{"channels.write", "channel", scope.Channel != nil},
+		{"services.provide", "provides", len(scope.Provides) > 0},
+		{"services.call", "uses", len(scope.Uses) > 0},
+	} {
+		if item.present != contains(m.Capabilities, item.capability) {
+			problems.add("plugin.json", "/permissions/"+item.field, "Declare "+item.capability+" and permissions."+item.field+" together.")
+		}
+	}
+	if (len(scope.ExternalOrigins) > 0 || scope.Channel != nil) && len(m.Contributes.Views) == 0 {
+		problems.add("plugin.json", "/contributes/views", "External links and channel writes require a view.")
+	}
+	checkOrigin := func(origin string) {
+		for _, suffix := range []string{".localhost", ".local", ".internal", ".home.arpa", ".onion"} {
+			if strings.HasSuffix(origin, suffix) {
+				problems.add("plugin.json", "/permissions", "Use a public HTTPS origin.")
+			}
+		}
+	}
+	for _, origins := range [][]string{scope.HTTPOrigins, scope.ExternalOrigins} {
+		for _, origin := range origins {
+			checkOrigin(origin)
+		}
+	}
+	if scope.Channel != nil {
+		host, _, _ := strings.Cut(strings.TrimPrefix(scope.Channel.BaseURL, "https://"), "/")
+		checkOrigin(host)
+		if len(host) > 253 {
+			problems.add("plugin.json", "/permissions/channel/baseUrl", "Host name is too long.")
+		}
+	}
+	for _, services := range [][]Service{scope.Provides, scope.Uses} {
+		for _, service := range services {
+			if service.PluginID == m.ID {
+				problems.add("plugin.json", "/permissions", "A service must name a different plugin.")
+			}
+		}
+	}
+}
+
 type Contributions struct {
 	Tools        []Tool        `json:"tools,omitempty"`
 	Views        []View        `json:"views,omitempty"`
@@ -254,6 +340,7 @@ func validateManifest(files fs.FS, schema *jsonschema.Schema) (Manifest, error) 
 		problems.add("plugin.json", "", "Manifest structure is invalid: "+err.Error())
 		return Manifest{}, problems.err()
 	}
+	result.validatePermissions(&problems)
 	if result.API == 1 {
 		result.Kind = "functional"
 	}

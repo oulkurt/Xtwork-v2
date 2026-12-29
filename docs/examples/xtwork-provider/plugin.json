@@ -1,0 +1,22 @@
+{
+  "id": "xtwork-provider",
+  "name": "渠道登录示例",
+  "version": "1.0.0",
+  "description": "演示通过企业微信授权配置一个模型渠道。使用前请换成你的服务地址。",
+  "api": 2,
+  "kind": "functional",
+  "icon": "key",
+  "worker": "worker.js",
+  "capabilities": ["network.http", "openExternal", "channels.write", "services.provide", "schedule", "notify"],
+  "permissions": {
+    "httpOrigins": ["https://auth.example.com"],
+    "externalOrigins": ["https://login.example.com"],
+    "channel": { "baseUrl": "https://models.example.com/v1", "models": ["chat-1"] },
+    "provides": [{ "pluginId": "reports", "method": "profile" }]
+  },
+  "contributes": {
+    "views": [
+      { "id": "login", "title": "模型渠道", "placement": "sidebar", "entry": "ui/login.html" }
+    ]
+  }
+}

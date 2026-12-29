@@ -17,6 +17,7 @@ import {
 } from "../vault/vaultClient";
 import {
   extractPendingCapabilities,
+  extractPermissionScope,
   extractPluginDiagnostics,
   installPlugin,
   listPluginAudit,
@@ -30,6 +31,7 @@ import {
   type PluginAuditRecord,
   type PluginDiagnostic,
   type PluginSnapshot,
+  type PluginPermissions,
 } from "../plugins/pluginClient";
 import {
   defaultSurfaceLabel,
@@ -59,6 +61,7 @@ type PendingConsentState =
       readonly kind: "enable";
       readonly pluginId: string;
       readonly pluginName: string;
+      readonly scope?: ReturnType<typeof extractPermissionScope>;
       readonly capabilities: ReadonlyArray<string>;
     }
   | {
@@ -75,6 +78,11 @@ const CAPABILITY_LABELS: Readonly<Record<string, string>> = {
   "usage.read": "读取用量统计",
   "fs.folder": "访问已授权本地文件夹",
   context: "在对话中检索与引用上下文 (@)",
+  "network.http": "向指定网站收发数据",
+  openExternal: "经你确认后打开浏览器",
+  "channels.write": "创建模型渠道并更新密钥",
+  "services.provide": "向指定插件提供服务",
+  "services.call": "调用其他插件的服务",
 };
 
 const AUDIT_KIND_LABELS: Readonly<Record<string, string>> = {
@@ -83,7 +91,31 @@ const AUDIT_KIND_LABELS: Readonly<Record<string, string>> = {
   view: "视图",
   schedule: "定时",
   notify: "通知",
+  capability: "插件权限",
+  service: "插件服务",
 };
+
+function PermissionScope({ permissions }: { readonly permissions: PluginPermissions }) {
+  const { httpOrigins, externalOrigins, channel, provides, uses } = permissions;
+  return (
+    <div className="space-y-1 text-xs leading-5 [overflow-wrap:anywhere]">
+      {httpOrigins && <p>允许收发数据的网站　{httpOrigins.join("、")}</p>}
+      {externalOrigins && <p>可打开的网站　{externalOrigins.join("、")}</p>}
+      {channel && (
+        <p>
+          模型请求将发往 {channel.baseUrl}，首次创建时启用 {channel.models.join("、")}。
+          插件只能更新自己渠道的密钥。
+        </p>
+      )}
+      {provides?.map(({ pluginId, method }) => (
+        <p key={`provide-${pluginId}-${method}`}>允许 {pluginId} 调用 {method}</p>
+      ))}
+      {uses?.map(({ pluginId, method }) => (
+        <p key={`use-${pluginId}-${method}`}>调用 {pluginId} 的 {method}</p>
+      ))}
+    </div>
+  );
+}
 
 function formatAuditTime(ts: string): string {
   const date = new Date(ts);
@@ -256,11 +288,12 @@ export function XtworkPluginsSettings() {
     plugin: PluginSnapshot,
     enabled: boolean,
     approveCapabilities = false,
+    permissionKey?: string,
   ) => {
     await runPluginAction(
       plugin.pluginId,
       async () => {
-        await setPluginEnabled(plugin.pluginId, enabled, approveCapabilities);
+        await setPluginEnabled(plugin.pluginId, enabled, approveCapabilities, permissionKey);
         await refreshAll();
       },
       async (error) => {
@@ -270,6 +303,7 @@ export function XtworkPluginsSettings() {
             kind: "enable",
             pluginId: plugin.pluginId,
             pluginName: plugin.name,
+            scope: extractPermissionScope(error),
             capabilities: pendingCapabilities,
           });
         } else if (
@@ -293,7 +327,7 @@ export function XtworkPluginsSettings() {
     await runPluginAction(plugin.pluginId, async () => {
       const updated = await setPluginFolder(plugin.pluginId, folderPath);
       if (enableAfterBind && !updated.enabled) {
-        await setPluginEnabled(plugin.pluginId, true, true);
+        await setPluginEnabled(plugin.pluginId, true, false);
       }
       await refreshAll();
     });
@@ -434,7 +468,7 @@ export function XtworkPluginsSettings() {
       await refreshAll();
       return;
     }
-    await handleToggleFunctional(plugin, true, true);
+    await handleToggleFunctional(plugin, true, true, consent.scope?.key);
   };
 
   const hiddenPlugins = usePluginDockStore((state) => state.hiddenPlugins);
@@ -535,6 +569,7 @@ export function XtworkPluginsSettings() {
                           ))}
                         </div>
                       ) : null}
+                      {plugin.permissions && <PermissionScope permissions={plugin.permissions} />}
                       {usesFolder ? (
                         <div className="space-y-2 pt-1">
                           <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -902,18 +937,23 @@ export function XtworkPluginsSettings() {
             </AlertDialogDescription>
           </AlertDialogHeader>
           {pendingConsent ? (
-            <ul className="space-y-1.5 px-6 pb-4 text-sm">
-              {pendingConsent.capabilities.map((capability) => (
-                <li key={capability} className="flex items-center gap-2">
-                  <Badge variant="outline" size="sm">
-                    {capability}
-                  </Badge>
-                  <span className="text-muted-foreground">
-                    {CAPABILITY_LABELS[capability] ?? capability}
-                  </span>
-                </li>
-              ))}
-            </ul>
+            <div className="max-h-[50vh] space-y-3 overflow-auto px-6 pb-4">
+              <ul className="space-y-1.5 text-sm">
+                {pendingConsent.capabilities.map((capability) => (
+                  <li key={capability} className="flex flex-wrap items-center gap-2">
+                    <Badge variant="outline" size="sm">
+                      {capability}
+                    </Badge>
+                    <span className="text-muted-foreground">
+                      {CAPABILITY_LABELS[capability] ?? capability}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              {pendingConsent.kind === "enable" && pendingConsent.scope && (
+                <PermissionScope permissions={pendingConsent.scope.permissions} />
+              )}
+            </div>
           ) : null}
           <AlertDialogFooter>
             <AlertDialogClose render={<Button variant="outline">取消</Button>} />

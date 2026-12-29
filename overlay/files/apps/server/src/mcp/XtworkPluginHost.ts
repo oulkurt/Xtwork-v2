@@ -5,6 +5,7 @@ import * as NodeReadline from "node:readline";
 import type * as NodeStream from "node:stream";
 import type * as Schema from "effect/Schema";
 import type { ToolJson } from "effect/ai/McpSchema";
+import type { PluginBroker } from "../xtwork/pluginBroker.ts";
 
 export interface PluginTool {
   readonly name: string;
@@ -41,6 +42,7 @@ export interface PluginContextKind {
 }
 
 export interface PluginSnapshot {
+  readonly permissionKey?: string;
   readonly pluginId: string;
   readonly name: string;
   readonly version: string;
@@ -132,6 +134,7 @@ type Connection = {
   readonly child: NodeChildProcess.ChildProcessByStdio<NodeStream.Writable, NodeStream.Readable, null>;
   readonly pending: Map<number, Request>;
   readonly exited: Promise<void>;
+  readonly controller: AbortController;
 };
 
 export type HostOptions = {
@@ -139,6 +142,7 @@ export type HostOptions = {
   readonly pluginsDir: string;
   readonly dataDir: string;
   readonly disabled: string;
+  readonly broker?: PluginBroker;
 };
 
 const REQUEST_TIMEOUT_MS = 45_000;
@@ -206,10 +210,11 @@ export class XtworkPluginHost {
     enabled: boolean,
     approveCapabilities: boolean,
     signal: AbortSignal,
+    permissionKey?: string,
   ): Promise<PluginSnapshot> {
     const result = await this.request(
       "plugins.setEnabled",
-      { pluginId, enabled, approveCapabilities },
+      { pluginId, enabled, approveCapabilities, permissionKey },
       signal,
     );
     if (!isRecord(result)) {
@@ -426,7 +431,12 @@ export class XtworkPluginHost {
       { env: {}, stdio: ["pipe", "pipe", "inherit"], windowsHide: true },
     );
     const exited = new Promise<void>((resolve) => child.once("close", () => resolve()));
-    const connection = { child, pending: new Map<number, Request>(), exited };
+    const connection = {
+      child,
+      pending: new Map<number, Request>(),
+      exited,
+      controller: new AbortController(),
+    };
     this.connection = connection;
     child.on("error", (error) => this.disconnect(connection, error));
     child.once("close", () => this.disconnect(connection, new Error("The plugin host exited.")));
@@ -436,6 +446,10 @@ export class XtworkPluginHost {
         const message: unknown = JSON.parse(line);
         if (!isRecord(message)) {
           throw new Error("The plugin host returned an invalid message.");
+        }
+        if (typeof message.brokerId === "number") {
+          void this.answerBroker(connection, message);
+          return;
         }
         if (typeof message.event === "string" && (message.id === undefined || message.id === null)) {
           this.emitEvent(message.event, message.payload);
@@ -467,6 +481,20 @@ export class XtworkPluginHost {
       }
     });
     return connection;
+  }
+
+  private async answerBroker(connection: Connection, message: Record<string, unknown>) {
+    const signal = connection.controller.signal;
+    if (signal.aborted) return;
+    const brokerId = message.brokerId;
+    let body: string;
+    try {
+      const reply = await this.options.broker?.(message, signal);
+      body = JSON.stringify({ brokerId, ...(reply ?? { failure: "broker_unavailable" }) });
+    } catch {
+      body = JSON.stringify({ brokerId, failure: "broker_failed" });
+    }
+    if (!signal.aborted) connection.child.stdin.write(body + "\n");
   }
 
   private async request(method: string, params: unknown, signal: AbortSignal): Promise<unknown> {
@@ -513,6 +541,7 @@ export class XtworkPluginHost {
       this.connection = undefined;
       this.stopped = connection.exited;
     }
+    connection.controller.abort();
     connection.child.stdin.destroy();
     connection.child.kill();
     for (const pending of connection.pending.values()) pending.reject(error);

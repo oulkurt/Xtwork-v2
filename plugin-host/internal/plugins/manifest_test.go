@@ -378,3 +378,38 @@ func TestBundledPluginManifestsConformToV2Contract(t *testing.T) {
 		t.Fatalf("expected at least 3 bundled plugins, validated %d", validated)
 	}
 }
+
+func TestScopedPermissionManifest(t *testing.T) {
+	const valid = `{"id":"auth","name":"Auth","version":"1.0.0","api":2,"kind":"functional","description":"","icon":"key","worker":"worker.js",
+ "capabilities":["network.http","openExternal","channels.write","services.provide"],
+ "permissions":{"httpOrigins":["https://api.example.com"],"externalOrigins":["https://login.example.com"],
+ "channel":{"baseUrl":"https://model.example.com/v1","models":["chat-1"]},"provides":[{"pluginId":"reports","method":"profile"}]},
+ "contributes":{"views":[{"id":"main","title":"Login","placement":"sidebar","entry":"ui/login.html"}]}}`
+	validate := func(raw string) error {
+		_, err := Validate(fstest.MapFS{"plugin.json": {Data: []byte(raw)}, "worker.js": {}, "ui/login.html": {}})
+		return err
+	}
+	if err := validate(valid); err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range [][2]string{
+		{"https://api.example.com", "http://api.example.com"},
+		{"https://api.example.com", "https://*.example.com"},
+		{"https://api.example.com", "https://127.0.0.1"},
+		{"https://api.example.com", "https://host.local"},
+		{"https://api.example.com", "https://api.example.com:8443"},
+		{"https://api.example.com", "https://user@api.example.com"},
+		{"https://login.example.com", "file:///tmp/plugin"},
+		{"https://login.example.com", "https://login.example.com/path"},
+		{"https://model.example.com/v1", "https://model.example.com/v1?apiKey=unsafe"},
+		{`"network.http",`, ""},
+		{`"channels.write",`, ""},
+		{`"reports"`, `"auth"`},
+		{`"openExternal"`, `"services.call"`},
+		{`"api":2,"kind":"functional",`, `"api":1,`},
+	} {
+		if err := validate(strings.Replace(valid, pair[0], pair[1], 1)); !errors.Is(err, ErrInvalid) {
+			t.Errorf("accepted replacement %q -> %q: %v", pair[0], pair[1], err)
+		}
+	}
+}

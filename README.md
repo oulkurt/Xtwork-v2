@@ -21,4 +21,5 @@ Set `XTWORK_DATA_DIR` for isolated profiles and `XTWORK_DEV_FALLBACK=1` for loca
 ## 许可与第三方归属
 
 - 内置文档工具（`docx`、`pdf`、`pptx`、`xlsx`）源自上游 [`anthropics/skills`](https://github.com/anthropics/skills) 提交 `e4bb5d960d87126ff3b3a8af1a104b7db67560ba`（Apache License 2.0）。桌面交付包仅内置工具指令、脚本与校验 Schema，不预装外部依赖（如 LibreOffice `soffice`、`pandoc`、Poppler、`docx`/`pptxgenjs`、`openpyxl`/`markitdown` 等）；运行时按需检查依赖、缺失时明确提示，未经用户明确允许不全局安装或修改系统。逐文件清单、嵌入标准 Schema 归属与独立比对方法见 [内置文档工具来源与核验说明](docs/document-skills-provenance.md)、[runtime/pi/skills/THIRD_PARTY_NOTICES](runtime/pi/skills/THIRD_PARTY_NOTICES) 与 [OFFICE_SKILLS_PROVENANCE.json](runtime/pi/skills/OFFICE_SKILLS_PROVENANCE.json)。
+- [插件 API 2 授权与渠道登录](docs/plugin-api-v2.md) 包含联网、系统浏览器扫码、模型渠道、到期提醒和跨插件服务示例。
 - IM Bridge 与 Plugin Host 第三方声明见 [im-bridge/THIRD_PARTY_NOTICES](im-bridge/THIRD_PARTY_NOTICES) 与 [plugin-host/THIRD_PARTY_NOTICES](plugin-host/THIRD_PARTY_NOTICES)；客户端运行时开源组件声明可在应用内 **设置 → 关于 → 开源许可** 离线查看。
