@@ -1,0 +1,671 @@
+diff --git a/apps/server/src/auth/RpcAuthorization.ts b/apps/server/src/auth/RpcAuthorization.ts
+index 2e73a401..4803bc27 100644
+--- a/apps/server/src/auth/RpcAuthorization.ts
++++ b/apps/server/src/auth/RpcAuthorization.ts
+@@ -58,6 +58,7 @@ export const RPC_REQUIRED_SCOPES = {
+   [ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads]: AuthOrchestrationReadScope,
+   [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: AuthOrchestrationReadScope,
+   [ORCHESTRATION_V2_WS_METHODS.getTurnItem]: AuthOrchestrationReadScope,
++  [ORCHESTRATION_V2_WS_METHODS.getMessageDeliveryStatus]: AuthOrchestrationReadScope,
+   [ORCHESTRATION_V2_WS_METHODS.launchThread]: AuthOrchestrationOperateScope,
+   [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: AuthOrchestrationReadScope,
+   [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: AuthOrchestrationReadScope,
+diff --git a/apps/server/src/observability/RpcInstrumentation.ts b/apps/server/src/observability/RpcInstrumentation.ts
+index a2b69865..890a624d 100644
+--- a/apps/server/src/observability/RpcInstrumentation.ts
++++ b/apps/server/src/observability/RpcInstrumentation.ts
+@@ -18,6 +18,7 @@ const RPC_AGGREGATES = {
+   [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: "orchestration",
+   [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: "orchestration",
+   [ORCHESTRATION_V2_WS_METHODS.getTurnItem]: "orchestration",
++  [ORCHESTRATION_V2_WS_METHODS.getMessageDeliveryStatus]: "orchestration",
+   [ORCHESTRATION_V2_WS_METHODS.getTurnDiff]: "orchestration",
+   [ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff]: "orchestration",
+   [ORCHESTRATION_V2_WS_METHODS.searchThreads]: "orchestration",
+diff --git a/apps/server/src/serverRuntimeStartup.ts b/apps/server/src/serverRuntimeStartup.ts
+index 808393b9..bea710b8 100644
+--- a/apps/server/src/serverRuntimeStartup.ts
++++ b/apps/server/src/serverRuntimeStartup.ts
+@@ -68,6 +68,10 @@ export class ServerRuntimeStartupError extends Schema.TaggedError<ServerRuntimeS
+   }
+ }
+
++export interface EnqueueCommandOptions {
++  readonly deliveryKey?: string;
++}
++
+ export class ServerRuntimeStartup extends Context.Service<
+   ServerRuntimeStartup,
+   {
+@@ -75,7 +79,9 @@ export class ServerRuntimeStartup extends Context.Service<
+     readonly markHttpListening: Effect.Effect<void>;
+     readonly enqueueCommand: <A, E>(
+       effect: Effect.Effect<A, E>,
++      options?: EnqueueCommandOptions,
+     ) => Effect.Effect<A, E | ServerRuntimeStartupError>;
++    readonly isDeliveryPending: (deliveryKey: string) => Effect.Effect<boolean>;
+   }
+ >()("t3/serverRuntimeStartup") {}
+
+@@ -91,7 +97,9 @@ interface CommandGate {
+   readonly failCommandReady: (error: ServerRuntimeStartupError) => Effect.Effect<void>;
+   readonly enqueueCommand: <A, E>(
+     effect: Effect.Effect<A, E>,
++    options?: EnqueueCommandOptions,
+   ) => Effect.Effect<A, E | ServerRuntimeStartupError>;
++  readonly isDeliveryPending: (deliveryKey: string) => Effect.Effect<boolean>;
+ }
+
+ const settleQueuedCommand = <A, E>(deferred: Deferred.Deferred<A, E>, exit: Exit.Exit<A, E>) =>
+@@ -103,32 +111,89 @@ export const makeCommandGate = Effect.gen(function* () {
+   const commandReady = yield* Deferred.make<void, ServerRuntimeStartupError>();
+   const commandQueue = yield* Queue.unbounded<QueuedCommand>();
+   const commandReadinessState = yield* Ref.make<CommandReadinessState>("pending");
++  const inFlightDeliveries = yield* Ref.make(new Map<string, number>());
+
+   const commandWorker = Effect.forever(
+     Queue.take(commandQueue).pipe(Effect.flatMap((command) => command.run)),
+   );
+   yield* Effect.forkScoped(commandWorker);
+
++  const incrementDelivery = (deliveryKey: string | undefined) =>
++    deliveryKey === undefined
++      ? Effect.void
++      : Ref.update(inFlightDeliveries, (counts) => {
++          const next = new Map(counts);
++          next.set(deliveryKey, (next.get(deliveryKey) ?? 0) + 1);
++          return next;
++        });
++
++  const decrementDelivery = (deliveryKey: string | undefined) =>
++    deliveryKey === undefined
++      ? Effect.void
++      : Ref.update(inFlightDeliveries, (counts) => {
++          const current = counts.get(deliveryKey) ?? 0;
++          const next = new Map(counts);
++          if (current <= 1) {
++            next.delete(deliveryKey);
++          } else {
++            next.set(deliveryKey, current - 1);
++          }
++          return next;
++        });
++
+   const enqueueCommand = Effect.fn("serverRuntimeStartup.enqueueCommand")(function* <A, E>(
+     effect: Effect.Effect<A, E>,
++    options?: EnqueueCommandOptions,
+   ): Effect.fn.Return<A, E | ServerRuntimeStartupError> {
++    const deliveryKey = options?.deliveryKey;
++    return yield* Effect.uninterruptibleMask((restore) =>
++      Effect.gen(function* () {
++        const readinessState = yield* Ref.get(commandReadinessState);
++        if (readinessState === "ready") {
++          yield* incrementDelivery(deliveryKey);
++          return yield* restore(effect).pipe(Effect.ensuring(decrementDelivery(deliveryKey)));
++        }
++        if (readinessState !== "pending") {
++          return yield* readinessState;
++        }
++
++        const result = yield* Deferred.make<A, E | ServerRuntimeStartupError>();
++        let queuedTrackingReleased = false;
++        const releaseQueuedTracking = Effect.suspend(() => {
++          if (queuedTrackingReleased) {
++            return Effect.void;
++          }
++          queuedTrackingReleased = true;
++          return decrementDelivery(deliveryKey);
++        });
++        yield* incrementDelivery(deliveryKey);
++        const offered = yield* Queue.offer(commandQueue, {
++          run: Deferred.await(commandReady).pipe(
++            Effect.flatMap(() => effect),
++            Effect.exit,
++            Effect.flatMap((exit) =>
++              releaseQueuedTracking.pipe(Effect.andThen(settleQueuedCommand(result, exit))),
++            ),
++            Effect.ensuring(releaseQueuedTracking),
++          ),
++        }).pipe(Effect.onError(() => releaseQueuedTracking));
++        if (!offered) {
++          yield* releaseQueuedTracking;
++          return yield* Effect.interrupt;
++        }
++        return yield* restore(Deferred.await(result));
++      }),
++    );
++  });
++
++  const isDeliveryPending = Effect.fn("serverRuntimeStartup.isDeliveryPending")(function* (
++    deliveryKey: string,
++  ) {
+     const readinessState = yield* Ref.get(commandReadinessState);
+-    if (readinessState === "ready") {
+-      return yield* effect;
++    if (readinessState === "pending") {
++      return true;
+     }
+-    if (readinessState !== "pending") {
+-      return yield* readinessState;
+-    }
+-
+-    const result = yield* Deferred.make<A, E | ServerRuntimeStartupError>();
+-    yield* Queue.offer(commandQueue, {
+-      run: Deferred.await(commandReady).pipe(
+-        Effect.flatMap(() => effect),
+-        Effect.exit,
+-        Effect.flatMap((exit) => settleQueuedCommand(result, exit)),
+-      ),
+-    });
+-    return yield* Deferred.await(result);
++    return ((yield* Ref.get(inFlightDeliveries)).get(deliveryKey) ?? 0) > 0;
+   });
+
+   return {
+@@ -142,6 +207,7 @@ export const makeCommandGate = Effect.gen(function* () {
+       yield* Deferred.fail(commandReady, error).pipe(Effect.orDie);
+     }),
+     enqueueCommand,
++    isDeliveryPending,
+   } satisfies CommandGate;
+ });
+
+@@ -739,6 +805,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
+     awaitCommandReady: commandGate.awaitCommandReady,
+     markHttpListening: Deferred.succeed(httpListening, undefined),
+     enqueueCommand: commandGate.enqueueCommand,
++    isDeliveryPending: commandGate.isDeliveryPending,
+   } satisfies ServerRuntimeStartup["Service"];
+ });
+
+diff --git a/apps/server/src/ws.test.ts b/apps/server/src/ws.test.ts
+index 26456c0d..8e582c0f 100644
+--- a/apps/server/src/ws.test.ts
++++ b/apps/server/src/ws.test.ts
+@@ -12,8 +12,10 @@ import {
+   AuthOrchestrationReadScope,
+   AuthSessionId,
+   AuthSourceControlWriteScope,
++  CommandId,
+   ORCHESTRATION_PROTOCOL_VERSION,
+   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
++  ORCHESTRATION_V2_WS_METHODS,
+   EnvironmentId,
+   EventId,
+   GitManagerError,
+@@ -2627,3 +2629,225 @@ it.effect("ACP session RPCs list a thread missing its history and repair it on i
+     ),
+   ),
+ );
++
++const deliveryStatusTags = [
++  ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
++  ORCHESTRATION_V2_WS_METHODS.getMessageDeliveryStatus,
++] as const;
++const deliveryStatusRpcs = WsRpcGroup.omit(
++  ...[...WsRpcGroup.requests.keys()].filter(
++    (
++      tag,
++    ): tag is Exclude<
++      keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
++      (typeof deliveryStatusTags)[number]
++    > => !(deliveryStatusTags as ReadonlyArray<string>).includes(tag),
++  ),
++);
++
++it.effect(
++  "orchestration.getMessageDeliveryStatus reports confirmed, pending while startup/in-flight, and absent after dispatch failure",
++  () =>
++    Effect.gen(function* () {
++      const gate = yield* ServerRuntimeStartup.makeCommandGate;
++      const persisted = new Map<string, Set<MessageId>>();
++      const threadId = ThreadId.make("thread-delivery-rpc");
++      const msgInFlight = MessageId.make("msg-in-flight");
++      const msgFailed = MessageId.make("msg-failed");
++      const msgConfirmed = MessageId.make("msg-confirmed");
++      persisted.set(threadId, new Set([msgConfirmed]));
++
++      const dispatchStarted = yield* Deferred.make<void>();
++      const releaseDispatch = yield* Deferred.make<void>();
++      let releaseDuringRead: (() => Effect.Effect<void>) | null = null;
++
++      const services = Layer.mergeAll(
++        layerUnusedConfigRpcServices,
++        Layer.fresh(layerConfigSources),
++        Layer.mock(ExternalLauncher.ExternalLauncher)({}),
++        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
++        Layer.mock(UsageLimitSources.UsageLimitSources)({}),
++        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
++        Layer.mock(DirectEndpoints.DirectEndpoints)({}),
++        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
++        Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
++        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
++        Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
++        Layer.mock(AnalyticsService.AnalyticsService)({ record: () => Effect.void }),
++        Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({
++          awaitCommandReady: gate.awaitCommandReady,
++          enqueueCommand: gate.enqueueCommand,
++          isDeliveryPending: gate.isDeliveryPending,
++        }),
++        Layer.mock(ThreadManagement.ThreadManagementService)({
++          getMessagesById: (requestedThreadId, messageIds) =>
++            Effect.gen(function* () {
++              if (releaseDuringRead !== null) {
++                const fn = releaseDuringRead;
++                releaseDuringRead = null;
++                yield* fn();
++              }
++              const bucket = persisted.get(requestedThreadId);
++              const result = new Map();
++              for (const messageId of messageIds) {
++                if (bucket?.has(messageId)) {
++                  result.set(messageId, { id: messageId });
++                }
++              }
++              return result;
++            }),
++          dispatch: (command) => {
++            if (command.type === "message.dispatch" && command.messageId === msgInFlight) {
++              return Deferred.succeed(dispatchStarted, undefined).pipe(
++                Effect.andThen(Deferred.await(releaseDispatch)),
++                Effect.andThen(
++                  Effect.sync(() => {
++                    const bucket = persisted.get(command.threadId) ?? new Set<MessageId>();
++                    bucket.add(command.messageId);
++                    persisted.set(command.threadId, bucket);
++                    return { sequence: 11, replayed: false, storedEvents: [] } as never;
++                  }),
++                ),
++              );
++            }
++            if (command.type === "message.dispatch" && command.messageId === msgFailed) {
++              return Effect.fail(
++                new Orchestrator.OrchestratorCommandRejectedError({
++                  commandId: command.commandId,
++                  commandType: command.type,
++                  cause: "simulated dispatch failure",
++                }),
++              );
++            }
++            return Effect.succeed({ sequence: 1, replayed: false, storedEvents: [] } as never);
++          },
++        }),
++      );
++
++      const client = yield* RpcTest.makeClient(deliveryStatusRpcs).pipe(
++        Effect.provide(
++          layerWsRpc(
++            {
++              sessionId: AuthSessionId.make("delivery-status-test"),
++              subject: "delivery-status-test",
++              method: "browser-session-cookie",
++              scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
++            },
++            {},
++            yield* ServerBrowser.ServerBrowser,
++            () => Effect.void,
++            { secretReferences: true },
++          ).pipe(
++            Layer.provide(services),
++            Layer.merge(
++              RpcAuthorization.layer([AuthOrchestrationReadScope, AuthOrchestrationOperateScope]),
++            ),
++          ),
++        ),
++      );
++
++      assert.deepStrictEqual(
++        yield* client[ORCHESTRATION_V2_WS_METHODS.getMessageDeliveryStatus]({
++          threadId,
++          messageId: msgConfirmed,
++        }),
++        { status: "confirmed" },
++      );
++
++      assert.deepStrictEqual(
++        yield* client[ORCHESTRATION_V2_WS_METHODS.getMessageDeliveryStatus]({
++          threadId,
++          messageId: msgInFlight,
++        }),
++        { status: "pending" },
++      );
++
++      yield* gate.signalCommandReady;
++
++      assert.deepStrictEqual(
++        yield* client[ORCHESTRATION_V2_WS_METHODS.getMessageDeliveryStatus]({
++          threadId,
++          messageId: msgInFlight,
++        }),
++        { status: "absent" },
++      );
++
++      const inFlightFiber = yield* client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
++        type: "message.dispatch",
++        createdBy: "user",
++        creationSource: "web",
++        commandId: CommandId.make("cmd-in-flight"),
++        threadId,
++        messageId: msgInFlight,
++        text: "hello",
++        attachments: [],
++        dispatchMode: { type: "start_immediately" },
++      }).pipe(Effect.forkScoped);
++
++      yield* Deferred.await(dispatchStarted);
++
++      assert.deepStrictEqual(
++        yield* client[ORCHESTRATION_V2_WS_METHODS.getMessageDeliveryStatus]({
++          threadId,
++          messageId: msgInFlight,
++        }),
++        { status: "pending" },
++      );
++
++      releaseDuringRead = () =>
++        Deferred.succeed(releaseDispatch, undefined).pipe(
++          Effect.andThen(Fiber.join(inFlightFiber).pipe(Effect.ignore)),
++          Effect.andThen(
++            Effect.sync(() => {
++              persisted.get(threadId)?.delete(msgInFlight);
++            }),
++          ),
++          Effect.asVoid,
++        );
++
++      assert.deepStrictEqual(
++        yield* client[ORCHESTRATION_V2_WS_METHODS.getMessageDeliveryStatus]({
++          threadId,
++          messageId: msgInFlight,
++        }),
++        { status: "pending" },
++      );
++
++      persisted.get(threadId)?.add(msgInFlight);
++      assert.deepStrictEqual(
++        yield* client[ORCHESTRATION_V2_WS_METHODS.getMessageDeliveryStatus]({
++          threadId,
++          messageId: msgInFlight,
++        }),
++        { status: "confirmed" },
++      );
++
++      const failedExit = yield* client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
++        type: "message.dispatch",
++        createdBy: "user",
++        creationSource: "web",
++        commandId: CommandId.make("cmd-failed"),
++        threadId,
++        messageId: msgFailed,
++        text: "fail me",
++        attachments: [],
++        dispatchMode: { type: "start_immediately" },
++      }).pipe(Effect.exit);
++      assert.isTrue(Exit.isFailure(failedExit));
++
++      assert.deepStrictEqual(
++        yield* client[ORCHESTRATION_V2_WS_METHODS.getMessageDeliveryStatus]({
++          threadId,
++          messageId: msgFailed,
++        }),
++        { status: "absent" },
++      );
++    }).pipe(
++      Effect.provide(
++        Layer.mergeAll(
++          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
++          Layer.mock(ServerBrowser.ServerBrowser)({}),
++        ),
++      ),
++    ),
++);
+diff --git a/apps/server/src/ws.ts b/apps/server/src/ws.ts
+index 518302ca..2fe104ee 100644
+--- a/apps/server/src/ws.ts
++++ b/apps/server/src/ws.ts
+@@ -2013,6 +2013,9 @@ export const layerWsRpc = (
+         return yield* mutateProjectWithClone(projectService, projectCloneTracker, mutation);
+       });
+
++      const deliveryKeyFor = (threadId: ThreadId, messageId: MessageId) =>
++        `${encodeURIComponent(threadId)}:${encodeURIComponent(messageId)}`;
++
+       const handlers = ServerWsRpcGroup.of({
+         [WS_METHODS.issuesList]: (input) => issues.list(input),
+         [WS_METHODS.issuesDetail]: (input) => issues.detail(input),
+@@ -2059,6 +2062,16 @@ export const layerWsRpc = (
+                         }),
+                       )
+                   ).pipe(Effect.provide(intakeContext)),
++                  command.type === "message.dispatch"
++                    ? { deliveryKey: deliveryKeyFor(command.threadId, command.messageId) }
++                    : command.type === "thread.create" && command.initialMessage !== undefined
++                      ? {
++                          deliveryKey: deliveryKeyFor(
++                            command.threadId,
++                            command.initialMessage.messageId,
++                          ),
++                        }
++                      : undefined,
+                 )
+                 .pipe(
+                   Effect.tap((result) =>
+@@ -2096,6 +2109,31 @@ export const layerWsRpc = (
+                 }),
+             ),
+           ),
++        [ORCHESTRATION_V2_WS_METHODS.getMessageDeliveryStatus]: (input) => {
++          const deliveryKey = deliveryKeyFor(input.threadId, input.messageId);
++          return Effect.gen(function* () {
++            const pendingBefore = yield* startup.isDeliveryPending(deliveryKey);
++            const messages = yield* threadManagement.getMessagesById(input.threadId, [
++              input.messageId,
++            ]);
++            if (messages.has(input.messageId)) {
++              return { status: "confirmed" as const };
++            }
++            if (pendingBefore || (yield* startup.isDeliveryPending(deliveryKey))) {
++              return { status: "pending" as const };
++            }
++            return { status: "absent" as const };
++          }).pipe(
++            Effect.mapError(
++              (cause) =>
++                new OrchestrationV2GetThreadProjectionError({
++                  threadId: input.threadId,
++                  message: "Failed to check message delivery status",
++                  cause,
++                }),
++            ),
++          );
++        },
+         [ORCHESTRATION_V2_WS_METHODS.getTurnDiff]: (input) =>
+           checkpointDiffQuery.getTurnDiff(input).pipe(
+             Effect.mapError(
+@@ -2265,6 +2303,9 @@ export const layerWsRpc = (
+                       ),
+                       Effect.provide(intakeContext),
+                     ),
++                  input.threadId !== undefined && input.initialMessage?.messageId !== undefined
++                    ? { deliveryKey: deliveryKeyFor(input.threadId, input.initialMessage.messageId) }
++                    : undefined,
+                 )
+                 .pipe(
+                   // A resumed launch is a retry of one already counted.
+diff --git a/apps/web/src/components/chat/useComposerSend.ts b/apps/web/src/components/chat/useComposerSend.ts
+index 9e1974ec..791663e0 100644
+--- a/apps/web/src/components/chat/useComposerSend.ts
++++ b/apps/web/src/components/chat/useComposerSend.ts
+@@ -960,6 +960,7 @@ export function useComposerSend(input: ComposerSendInput) {
+             images: snapshot.images,
+             files: snapshot.files,
+             environmentId,
++            ...(activeProject !== null ? { projectId: activeProject.id } : {}),
+             ...(sideTargetThreadId !== undefined ? { targetThreadId: sideTargetThreadId } : {}),
+             ...(sideMessageId !== undefined ? { messageId: sideMessageId } : {}),
+             modelSelection: sideModelSelection,
+@@ -1806,12 +1807,25 @@ export function useComposerSend(input: ComposerSendInput) {
+       ? scopeThreadRef(environmentId, threadIdForSend)
+       : null;
+     if (sentDraftThreadRef) markPromotedDraftThreadByRef(sentDraftThreadRef);
++    const sentDraftSession =
++      isLocalDraftThread && draftId !== null
++        ? useComposerDraftStore.getState().getDraftSession(draftId)
++        : null;
+     const pendingSendDraftToken = clearComposerContentForPendingSend(composerDraftTarget, {
+       kind: "turn",
+       images: sendSnapshot.images,
+       files: sendSnapshot.files,
+       suppressPromotedTo: isLocalDraftThread,
+       environmentId,
++      projectId: activeProject.id,
++      ...(sentDraftSession
++        ? {
++            logicalProjectKey: sentDraftSession.logicalProjectKey,
++            branch: sentDraftSession.branch,
++            worktreePath: sentDraftSession.worktreePath,
++            envMode: sentDraftSession.envMode,
++          }
++        : {}),
+       targetThreadId: threadIdForSend,
+       messageId: messageIdForSend,
+       freshContext: freshArm !== undefined,
+diff --git a/apps/web/src/components/chat/useMultipleModelSend.ts b/apps/web/src/components/chat/useMultipleModelSend.ts
+index b1292ab3..2e1ff064 100644
+--- a/apps/web/src/components/chat/useMultipleModelSend.ts
++++ b/apps/web/src/components/chat/useMultipleModelSend.ts
+@@ -198,6 +198,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
+         files: sendSnapshot.files,
+         suppressPromotedTo: draftId !== null,
+         environmentId,
++        projectId: project.id,
+         ...(explicitRuntimeMode !== null ? { runtimeMode: explicitRuntimeMode } : {}),
+         pendingTargets: targetPlans.map((plan) => ({
+           targetKey: plan.retryKey,
+diff --git a/apps/web/src/composerDraftStore.ts b/apps/web/src/composerDraftStore.ts
+index efac2147..97ba56c8 100644
+--- a/apps/web/src/composerDraftStore.ts
++++ b/apps/web/src/composerDraftStore.ts
+@@ -2039,6 +2039,11 @@ interface ComposerDraftStoreState {
+       readonly files?: ReadonlyArray<ComposerFileAttachment>;
+       readonly suppressPromotedTo?: boolean;
+       readonly environmentId?: EnvironmentId;
++      readonly projectId?: ProjectId;
++      readonly logicalProjectKey?: string;
++      readonly branch?: string | null;
++      readonly worktreePath?: string | null;
++      readonly envMode?: DraftThreadEnvMode;
+       readonly targetThreadId?: ThreadId;
+       readonly messageId?: MessageId;
+       readonly freshContext?: boolean;
+@@ -6272,20 +6277,22 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
+                 : (draftThread?.threadId ??
+                     parseScopedThreadKey(threadKey)?.threadId ??
+                     undefined));
++            const projectId = options?.projectId ?? draftThread?.projectId;
++            const logicalProjectKey = options?.logicalProjectKey ?? draftThread?.logicalProjectKey;
++            const branch = options?.branch !== undefined ? options.branch : draftThread?.branch;
++            const worktreePath =
++              options?.worktreePath !== undefined ? options.worktreePath : draftThread?.worktreePath;
++            const envMode = options?.envMode ?? draftThread?.envMode;
+             createdRecord = {
+               id: token,
+               kind: options?.kind ?? "turn",
+               createdAt: new Date().toISOString(),
+               ...(environmentId !== undefined ? { environmentId } : {}),
+-              ...(draftThread !== undefined
+-                ? {
+-                    projectId: draftThread.projectId,
+-                    logicalProjectKey: draftThread.logicalProjectKey,
+-                    branch: draftThread.branch,
+-                    worktreePath: draftThread.worktreePath,
+-                    envMode: draftThread.envMode,
+-                  }
+-                : {}),
++              ...(projectId !== undefined ? { projectId } : {}),
++              ...(logicalProjectKey !== undefined ? { logicalProjectKey } : {}),
++              ...(branch !== undefined ? { branch } : {}),
++              ...(worktreePath !== undefined ? { worktreePath } : {}),
++              ...(envMode !== undefined ? { envMode } : {}),
+               ...(targetThreadId !== undefined ? { targetThreadId } : {}),
+               ...(options?.messageId !== undefined ? { messageId: options.messageId } : {}),
+               ...(options?.freshContext ? { freshContext: true } : {}),
+diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/orchestrationV2.ts
+index f34b4e50..86cd7fc6 100644
+--- a/packages/contracts/src/orchestrationV2.ts
++++ b/packages/contracts/src/orchestrationV2.ts
+@@ -3867,6 +3867,7 @@ export const ORCHESTRATION_V2_WS_METHODS = {
+   stopWorkflow: "orchestration.stopWorkflow",
+   forceStopThread: "orchestration.forceStopThread",
+   getTurnItem: "orchestration.getTurnItem",
++  getMessageDeliveryStatus: "orchestration.getMessageDeliveryStatus",
+   launchThread: "orchestration.launchThread",
+   subscribeShell: "orchestration.subscribeShell",
+   subscribeThread: "orchestration.subscribeThread",
+@@ -4431,6 +4432,27 @@ export const OrchestrationV2GetTurnItemResult = Schema.Struct({
+ });
+ export type OrchestrationV2GetTurnItemResult = typeof OrchestrationV2GetTurnItemResult.Type;
+
++export const OrchestrationV2MessageDeliveryStatus = Schema.Literals([
++  "confirmed",
++  "pending",
++  "absent",
++]);
++export type OrchestrationV2MessageDeliveryStatus =
++  typeof OrchestrationV2MessageDeliveryStatus.Type;
++
++export const OrchestrationV2GetMessageDeliveryStatusInput = Schema.Struct({
++  threadId: ThreadId,
++  messageId: MessageId,
++});
++export type OrchestrationV2GetMessageDeliveryStatusInput =
++  typeof OrchestrationV2GetMessageDeliveryStatusInput.Type;
++
++export const OrchestrationV2GetMessageDeliveryStatusResult = Schema.Struct({
++  status: OrchestrationV2MessageDeliveryStatus,
++});
++export type OrchestrationV2GetMessageDeliveryStatusResult =
++  typeof OrchestrationV2GetMessageDeliveryStatusResult.Type;
++
+ const WORKFLOW_SCRIPT_ERROR_MESSAGES = {
+   "invalid-path": "Workflow scripts must be absolute .js paths.",
+   "root-unavailable": "Script root unavailable.",
+@@ -4593,6 +4615,10 @@ export const OrchestrationV2RpcSchemas = {
+     input: OrchestrationV2GetTurnItemInput,
+     output: OrchestrationV2GetTurnItemResult,
+   },
++  getMessageDeliveryStatus: {
++    input: OrchestrationV2GetMessageDeliveryStatusInput,
++    output: OrchestrationV2GetMessageDeliveryStatusResult,
++  },
+   launchThread: {
+     input: OrchestrationV2ThreadLaunchInput,
+     output: OrchestrationV2ThreadLaunchResult,
+diff --git a/packages/contracts/src/rpc.ts b/packages/contracts/src/rpc.ts
+index 41733dae..f077a3b6 100644
+--- a/packages/contracts/src/rpc.ts
++++ b/packages/contracts/src/rpc.ts
+@@ -2088,6 +2088,15 @@ const WsOrchestrationV2GetTurnItemRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.get
+   error: Schema.Union([OrchestrationV2GetThreadProjectionError, EnvironmentAuthorizationError]),
+ });
+
++const WsOrchestrationV2GetMessageDeliveryStatusRpc = Rpc.make(
++  ORCHESTRATION_V2_WS_METHODS.getMessageDeliveryStatus,
++  {
++    payload: OrchestrationV2RpcSchemas.getMessageDeliveryStatus.input,
++    success: OrchestrationV2RpcSchemas.getMessageDeliveryStatus.output,
++    error: Schema.Union([OrchestrationV2GetThreadProjectionError, EnvironmentAuthorizationError]),
++  },
++);
++
+ const WsOrchestrationV2LaunchThreadRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.launchThread, {
+   payload: OrchestrationV2RpcSchemas.launchThread.input,
+   success: OrchestrationV2RpcSchemas.launchThread.output,
+@@ -2473,6 +2482,7 @@ export const WsRpcGroup = RpcGroup.make(
+   WsOrchestrationV2StopWorkflowRpc,
+   WsOrchestrationV2ForceStopThreadRpc,
+   WsOrchestrationV2GetTurnItemRpc,
++  WsOrchestrationV2GetMessageDeliveryStatusRpc,
+   WsOrchestrationV2GetTurnDiffRpc,
+   WsOrchestrationV2GetFullThreadDiffRpc,
+   WsOrchestrationV2SearchThreadsRpc,
