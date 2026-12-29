@@ -341,6 +341,9 @@ func validateManifest(files fs.FS, schema *jsonschema.Schema) (Manifest, error) 
 		return Manifest{}, problems.err()
 	}
 	result.validatePermissions(&problems)
+	if isReservedBuiltinPluginID(result.ID) {
+		problems.add("plugin.json", "/id", "Plugin id collides with a reserved built-in namespace.")
+	}
 	if result.API == 1 {
 		result.Kind = "functional"
 	}
@@ -408,6 +411,15 @@ func validateManifest(files fs.FS, schema *jsonschema.Schema) (Manifest, error) 
 		return Manifest{}, err
 	}
 	return result, nil
+}
+
+func isReservedBuiltinPluginID(id string) bool {
+	switch id {
+	case "im", "app", "team", "navigator", "extmcp":
+		return true
+	default:
+		return false
+	}
 }
 
 func isBuiltinContextKind(kind string) bool {

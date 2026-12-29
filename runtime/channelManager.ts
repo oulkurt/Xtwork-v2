@@ -1121,11 +1121,12 @@ export class ChannelManager {
   }
 
   async startCompanyLogin(): Promise<{ readonly state: CompanyAuthState; readonly authUrl: string }> {
-    await this.mutex;
-    if (!this.companyAccess.isEligible()) {
-      throw createCompanyAccessRequiredError();
-    }
-    return await this.companyAuth.startLogin();
+    return await this.runSerialized(async () => {
+      if (!this.companyAccess.isEligible()) {
+        throw createCompanyAccessRequiredError();
+      }
+      return await this.companyAuth.startLogin();
+    });
   }
 
   cancelCompanyLogin(loginRevision?: number): CompanyAuthState {
@@ -1168,8 +1169,15 @@ export class ChannelManager {
         return this.getState();
       });
     }
-    await this.companyAuth.logout();
-    return this.getState();
+    return await this.runSerialized(async () => {
+      if (!this.companyAccess.isEligible()) {
+        throw createCompanyAccessRequiredError();
+      }
+      await this.companyAuth.logout(undefined, async () => {
+        await this.revokeCompanyChannelLocked("已清除本机凭据，但未能保存退出状态，请重试退出。");
+      });
+      return this.getState();
+    });
   }
 
   private async applyCompanyModelsSynced(models: readonly StoredChannelModel[], selectDefault: boolean): Promise<void> {

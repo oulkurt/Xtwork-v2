@@ -148,16 +148,33 @@ test("recognizes Unicode hosts and full-width IPv6 literals in primary addresses
     ["小瞳.local", new URL("http://小瞳.local:23111").origin],
     ["［：：1］", "http://[::1]:23111"],
     ["[：:1]", "http://[::1]:23111"],
+    ["［fd00：：1］", "http://[fd00::1]:23111"],
   ] as const) {
     for (const suffix of ["／invite？code＝join_42", "＃join_42", "＃join_42：12月30日失效"]) {
       assert.deepEqual(parseTeamInviteInput("http：／／" + host + "：23111" + suffix), {
         code: "join_42", urls: [normalized],
       });
     }
+  }
+  for (const [host, normalized] of [
+    ["小瞳.local", new URL("http://小瞳.local:23111").origin],
+    ["［fd00：：1］", "http://[fd00::1]:23111"],
+    ["[fd00：:1]", "http://[fd00::1]:23111"],
+  ] as const) {
     assert.deepEqual(parseTeamInviteInput("https：／／relay．test／c／abc＃join_42，" + host + "：23111。"), {
       code: "join_42", urls: [normalized, relay],
     });
   }
+  for (const unsafeHint of ["127.0.0.1:9222", "［：：1］：23111", "169.254.169.254:80", "evil.attacker.com:8080"]) {
+    assert.deepEqual(parseTeamInviteInput("https：／／relay．test／c／abc＃join_42，" + unsafeHint + "。"), {
+      code: "join_42", urls: [relay],
+    });
+  }
+  assert.equal(parseTeamInviteInput("Check https://docs.example.com/guide tomorrow"), null);
+  assert.deepEqual(
+    parseTeamInviteInput("See https://example.com/oauth?code=abcd1234&lan=zh then join https://relay.skykale.cn/c/r2_abc#realCode123"),
+    { code: "realCode123", urls: ["https://relay.skykale.cn/c/r2_abc"] },
+  );
 });
 
 test("keeps full-width scheme and port colons separate from invite expiry text", () => {

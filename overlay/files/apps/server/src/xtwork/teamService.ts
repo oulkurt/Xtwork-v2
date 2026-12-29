@@ -684,6 +684,8 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     }
   };
 
+  let modeEpoch = 0;
+
   const enableHost = async (input?: EnableTeamHostInput): Promise<TeamStatusResponse> => {
     if (store.getMembership() !== null) {
       throw new TeamServiceError({
@@ -702,6 +704,8 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
         code: "INVALID_RELAY_URL",
       });
     }
+    modeEpoch++;
+    client.cancelPendingJoin();
     try {
       const updated = store.updateHostConfig({
         enabled: true,
@@ -724,6 +728,8 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
   };
 
   const disableHost = async (): Promise<TeamStatusResponse> => {
+    modeEpoch++;
+    client.cancelPendingJoin();
     stopRelayClient();
     await host.stop();
     store.updateHostConfig({ enabled: false });
@@ -911,8 +917,12 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
         code: "HOST_ACTIVE",
       });
     }
+    const joinModeEpoch = ++modeEpoch;
     try {
-      await client.join(input.inviteLink, input.name, input.email);
+      await client.join(input.inviteLink, input.name, input.email, {
+        canCommit: () =>
+          modeEpoch === joinModeEpoch && !host.isRunning() && !store.getHostConfig().enabled,
+      });
       emitStatusEvent();
       return getStatus();
     } catch (error) {
@@ -921,6 +931,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
   };
 
   const leaveTeam = async (): Promise<TeamStatusResponse> => {
+    modeEpoch++;
     client.leave();
     emitStatusEvent();
     return getStatus();
@@ -1338,6 +1349,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
   };
 
   const close = async (): Promise<void> => {
+    modeEpoch++;
     if (getActiveTeamService() === service) setActiveTeamService(null);
     stopRelayClient();
     client.close();

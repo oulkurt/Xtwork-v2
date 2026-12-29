@@ -709,6 +709,12 @@ export class TeamHost {
 
       if (method === "POST" && pathname === "/api/team/me") {
         const body = await readJsonBody(req, MAX_JSON_BODY_BYTES);
+        const currentOnlineSet = new Set(this.getConnectedMemberIds());
+        const activeMember = token ? this.store.authenticateMemberToken(token, currentOnlineSet) : null;
+        if (!activeMember) {
+          sendJson(res, 401, { error: "Unauthorized" });
+          return;
+        }
         const name = typeof body.name === "string" ? body.name.trim() : undefined;
         if (name !== undefined && (name.length === 0 || name.length > 64)) {
           sendJson(res, 400, { error: "Display name must be 1 to 64 characters" });
@@ -719,12 +725,12 @@ export class TeamHost {
           return;
         }
         const updated = this.store.updateMemberProfile(
-          member.id,
+          activeMember.id,
           {
             ...(name !== undefined ? { name } : {}),
             ...(body.avatar !== undefined ? { avatar: body.avatar as string | null } : {}),
           },
-          onlineSet,
+          currentOnlineSet,
         );
         if (!updated) {
           sendJson(res, 404, { error: "Member not found" });
@@ -781,11 +787,17 @@ export class TeamHost {
       if (method === "POST" && submitMatch) {
         const channelId = decodeURIComponent(submitMatch[1] ?? "");
         const body = await readJsonBody(req, MAX_SUBMIT_BODY_BYTES);
+        const currentOnlineSet = new Set(this.getConnectedMemberIds());
+        const activeMember = token ? this.store.authenticateMemberToken(token, currentOnlineSet) : null;
+        if (!activeMember) {
+          sendJson(res, 401, { error: "Unauthorized" });
+          return;
+        }
         const submitInput = parseSubmitBody(body);
         const author: TeamAuthor = {
-          memberId: member.id,
-          name: member.name,
-          avatar: member.avatar,
+          memberId: activeMember.id,
+          name: activeMember.name,
+          avatar: activeMember.avatar,
         };
         const result = this.handleValidatedSubmit(channelId, author, submitInput);
         sendJson(res, 200, result);

@@ -1046,7 +1046,10 @@ export class CompanyAuthService {
    * - If SecretStore deletion succeeds, clear in-memory credentials, notify gateway/Pi to stop exposing
    *   `xiaotong-work-team`, and best-effort revoke OIDC `refresh_token` at Keycloak.
    */
-  async logout(reason?: string): Promise<CompanyAuthState> {
+  async logout(
+    reason?: string,
+    onLoggedOutOverride?: () => void | Promise<void>,
+  ): Promise<CompanyAuthState> {
     this.cancelLogin();
     const previousRefreshToken = this.credentials?.refreshToken;
 
@@ -1068,8 +1071,9 @@ export class CompanyAuthService {
 
     this.credentials = undefined;
     let logoutHookError: unknown;
+    const logoutHook = onLoggedOutOverride ?? this.onLoggedOut;
     try {
-      await this.onLoggedOut?.();
+      await logoutHook?.();
     } catch (err) {
       logoutHookError = err;
     }

@@ -68,6 +68,7 @@ type host struct {
 	eventSink     func(event string, payload any)
 	brokerSeq     int64
 	brokerPending map[int64]chan brokerReply
+	brokerClosed  bool
 
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
@@ -981,16 +982,29 @@ func (h *host) close() {
 	}
 }
 
+func isCleanEOF(err error) bool {
+	if err == nil {
+		return false
+	}
+	var perr *protocol.Error
+	if errors.As(err, &perr) {
+		return false
+	}
+	return errors.Is(err, io.EOF)
+}
+
 func (h *host) serve(ctx context.Context, input io.Reader, output io.Writer) error {
 	reader := protocol.NewReader(input)
 	writer := protocol.NewWriter(output)
 
 	h.writeMu.Lock()
 	h.writer = writer
+	h.brokerClosed = false
 	h.writeMu.Unlock()
 	defer func() {
 		h.writeMu.Lock()
 		h.writer = nil
+		h.brokerClosed = true
 		h.writeMu.Unlock()
 	}()
 
@@ -1003,7 +1017,7 @@ func (h *host) serve(ctx context.Context, input io.Reader, output io.Writer) err
 
 	for {
 		line, err := reader.ReadFrame(ctx)
-		if errors.Is(err, io.EOF) || ctx.Err() != nil {
+		if isCleanEOF(err) || ctx.Err() != nil {
 			return nil
 		}
 		if err != nil {
@@ -1366,7 +1380,7 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 	h.mu.Lock()
 	existingFunc := h.findFunctionalLocked(manifest.ID)
 	existingApp := h.findAppearanceLocked(manifest.ID)
-	if (existingFunc != nil && existingFunc.source == "builtin") || (existingApp != nil && existingApp.source == "builtin") {
+	if (existingFunc != nil && existingFunc.source == "builtin") || (existingApp != nil && existingApp.source == "builtin") || manifest.ID == "calendar" || manifest.ID == "obsidian" || manifest.ID == "todo" {
 		h.mu.Unlock()
 		return nil, diagnosticWireError(errors.New("plugin id collides with built-in plugin"))
 	}

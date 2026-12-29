@@ -98,12 +98,13 @@ index 808393b9..bea710b8 100644
 +    const deliveryKey = options?.deliveryKey;
 +    return yield* Effect.uninterruptibleMask((restore) =>
 +      Effect.gen(function* () {
++        yield* incrementDelivery(deliveryKey);
 +        const readinessState = yield* Ref.get(commandReadinessState);
 +        if (readinessState === "ready") {
-+          yield* incrementDelivery(deliveryKey);
 +          return yield* restore(effect).pipe(Effect.ensuring(decrementDelivery(deliveryKey)));
 +        }
 +        if (readinessState !== "pending") {
++          yield* decrementDelivery(deliveryKey);
 +          return yield* readinessState;
 +        }
 +
@@ -116,7 +117,6 @@ index 808393b9..bea710b8 100644
 +          queuedTrackingReleased = true;
 +          return decrementDelivery(deliveryKey);
 +        });
-+        yield* incrementDelivery(deliveryKey);
 +        const offered = yield* Queue.offer(commandQueue, {
 +          run: Deferred.await(commandReady).pipe(
 +            Effect.flatMap(() => effect),
@@ -450,7 +450,7 @@ index 518302ca..2fe104ee 100644
                  )
                  .pipe(
                    Effect.tap((result) =>
-@@ -2096,6 +2109,31 @@ export const layerWsRpc = (
+@@ -2096,6 +2109,37 @@ export const layerWsRpc = (
                  }),
              ),
            ),
@@ -467,6 +467,12 @@ index 518302ca..2fe104ee 100644
 +            if (pendingBefore || (yield* startup.isDeliveryPending(deliveryKey))) {
 +              return { status: "pending" as const };
 +            }
++            const messagesAfter = yield* threadManagement.getMessagesById(input.threadId, [
++              input.messageId,
++            ]);
++            if (messagesAfter.has(input.messageId)) {
++              return { status: "confirmed" as const };
++            }
 +            return { status: "absent" as const };
 +          }).pipe(
 +            Effect.mapError(
@@ -482,7 +488,7 @@ index 518302ca..2fe104ee 100644
          [ORCHESTRATION_V2_WS_METHODS.getTurnDiff]: (input) =>
            checkpointDiffQuery.getTurnDiff(input).pipe(
              Effect.mapError(
-@@ -2265,6 +2303,9 @@ export const layerWsRpc = (
+@@ -2265,6 +2309,9 @@ export const layerWsRpc = (
                        ),
                        Effect.provide(intakeContext),
                      ),

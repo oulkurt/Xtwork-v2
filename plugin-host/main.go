@@ -29,7 +29,7 @@ func run(args []string) error {
 	}
 	if len(args) == 2 && args[0] == "worker" {
 		err := serve(args[1], os.Stdin, os.Stdout)
-		if errors.Is(err, io.EOF) {
+		if isCleanEOF(err) {
 			return nil
 		}
 		return err

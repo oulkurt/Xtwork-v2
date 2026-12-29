@@ -180,7 +180,12 @@ func cleanRelativeFolderPath(raw string, allowRoot bool) (string, *protocol.Erro
 }
 
 func isIgnoredFolderSegment(name string) bool {
-	return name == ".git" || name == ".obsidian" || name == ".trash"
+	switch strings.ToLower(name) {
+	case ".git", ".obsidian", ".trash":
+		return true
+	default:
+		return false
+	}
 }
 
 func hasIgnoredSegment(rel string) bool {
@@ -335,6 +340,9 @@ func (f *pluginFolder) read(relPath string) (jsontext.Value, *protocol.Error) {
 	cleaned, perr := cleanRelativeFolderPath(relPath, false)
 	if perr != nil {
 		return nil, perr
+	}
+	if hasIgnoredSegment(cleaned) {
+		return nil, wireError(protocol.CodeScopeEscape)
 	}
 	root, perr := f.openRoot()
 	if perr != nil {
@@ -550,9 +558,20 @@ func (f *pluginFolder) write(relPath, content, expectedSha256 string) (jsontext.
 		if info.IsDir() {
 			return nil, failure(protocol.CodeSchemaInvalid, "is_directory")
 		}
-		existing, readErr := root.ReadFile(cleaned)
+		if info.Size() > folderMaxFileBytes {
+			return nil, wireError(protocol.CodeQuotaExceeded)
+		}
+		file, openErr := root.Open(cleaned)
+		if openErr != nil {
+			return nil, mapRootError(openErr)
+		}
+		existing, readErr := io.ReadAll(io.LimitReader(file, folderMaxFileBytes+1))
+		_ = file.Close()
 		if readErr != nil {
 			return nil, mapRootError(readErr)
+		}
+		if len(existing) > folderMaxFileBytes {
+			return nil, wireError(protocol.CodeQuotaExceeded)
 		}
 		sum := sha256.Sum256(existing)
 		currentSha256 = hex.EncodeToString(sum[:])

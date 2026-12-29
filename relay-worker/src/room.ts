@@ -593,13 +593,25 @@ export class TeamRelayRoom implements DurableObject {
       if (!(await timingSafeStringEqual(proof, attachment.roomProof))) return forbid();
     }
     const hostKeyHash = frame.hostKey ? await sha256Hex(frame.hostKey) : undefined;
-    const active = this.findRegisteredHost();
-    const owner = active && this.getAttachment(active);
-    const ownerHash = owner?.role === "host" ? owner.hostKeyHash : undefined;
-    if (!expectedKey && ownerHash && (!hostKeyHash || !(await timingSafeStringEqual(ownerHash, hostKeyHash)))) {
-      return forbid();
+    let settled = false;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const active = this.findRegisteredHost();
+      const owner = active && this.getAttachment(active);
+      const ownerHash = owner?.role === "host" ? owner.hostKeyHash : undefined;
+      if (!expectedKey && ownerHash && (!hostKeyHash || !(await timingSafeStringEqual(ownerHash, hostKeyHash)))) {
+        return forbid();
+      }
+      if (!isSocketOpen(ws) || attachment !== this.getAttachment(ws)) return;
+      if (active === this.findRegisteredHost()) {
+        settled = true;
+        break;
+      }
     }
-    if (!isSocketOpen(ws) || attachment !== this.getAttachment(ws) || active !== this.findRegisteredHost()) return;
+    if (!settled) {
+      this.trySendFrame(ws, { t: "error", code: "register_retry", message: "Host changed during registration" });
+      this.tryCloseSocket(ws, WS_CLOSE_SERVICE_RESTART, "Host changed during registration");
+      return;
+    }
     const registered: HostAttachment = {
       role: "host",
       tokenHash: attachment.tokenHash,

@@ -345,8 +345,32 @@ export function isLanAddressUrl(rawUrl: string): boolean {
       /^192\.168\./u.test(host) ||
       /^172\.(?:1[6-9]|2\d|3[01])\./u.test(host) ||
       /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./u.test(host) ||
+      /^\[?f[cd][0-9a-f]{2}:/u.test(host) ||
       host.endsWith(".local")
     );
+  } catch {
+    return false;
+  }
+}
+
+export function isSafeLanHintUrl(rawUrl: string): boolean {
+  if (!isLanAddressUrl(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
+    if (
+      host === "localhost" ||
+      host === "::1" ||
+      host === "::" ||
+      host === "0.0.0.0" ||
+      /^127\./u.test(host) ||
+      /^169\.254\./u.test(host) ||
+      /^fe[89ab][0-9a-f]:/u.test(host)
+    ) {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -380,7 +404,7 @@ export function buildTeamInviteLink(input: {
   ]);
   const primary = (input.relayUrl && normalizeRelayServerUrl(input.relayUrl)) || candidates[0];
   if (!primary) throw new Error("No team address available");
-  const hints = candidates.filter((entry) => entry !== primary && isLanAddressUrl(entry))
+  const hints = candidates.filter((entry) => entry !== primary && isSafeLanHintUrl(entry))
     .map((entry) => new URL(entry).host);
   return primary + "#" + [input.code, ...hints].join(",");
 }
@@ -424,20 +448,29 @@ export function parseTeamInviteInput(raw: string): ParsedTeamInvite | null {
     const explicit = /\/(?:invite|c\/[^/]+(?:\/invite)?)\/?$/u.test(url.pathname);
     let result: ParsedTeamInvite;
     if (code) {
-      const lan = url.searchParams.get("lan");
-      if (!explicit && url.pathname !== "/" && lan === null) continue;
-      result = { code, urls: orderTeamCandidateUrls([base, ...(lan ?? "").split(",")]) };
-      if (lan !== null) return result;
+      const rawLan = url.searchParams.get("lan");
+      const lanHints = (rawLan ?? "")
+        .split(",")
+        .map((item) => normalizeRelayServerUrl(item))
+        .filter((item): item is string => item !== null && isSafeLanHintUrl(item));
+      if (!explicit && url.pathname !== "/" && lanHints.length === 0) continue;
+      result = { code, urls: orderTeamCandidateUrls([base, ...lanHints]) };
+      if (lanHints.length > 0) return result;
     } else if (url.hash) {
       if (!explicit && url.pathname !== "/") continue;
       const fragment = url.hash.slice(1).split(",")[0]!;
       if (!TEAM_INVITE_CODE_PATTERN.test(fragment)) continue;
       const tail = normalized.slice(match.index + link.indexOf("#") + fragment.length + 1);
       const lan = TEAM_INVITE_LAN_HINTS.exec(tail)![0];
-      const hints = lan.split(/[,，]/u).slice(1).map((item) => "http://" + item.trim());
+      const hints = lan
+        .split(/[,，]/u)
+        .slice(1)
+        .map((item) => "http://" + item.trim())
+        .filter((item) => isSafeLanHintUrl(item));
       result = { code: fragment, urls: orderTeamCandidateUrls([base, ...hints]) };
     } else {
-      const manual = /^\s+([\w-]{6,})(?=$|[\s，.,!;)\]}])/u.exec(
+      if (!explicit && url.pathname !== "/") continue;
+      const manual = /^\s+([A-Za-z0-9_-]{6,64})(?=$|[\s，.,!;)\]}])/u.exec(
         normalized.slice(match.index + match[0].length),
       );
       if (!manual) continue;
