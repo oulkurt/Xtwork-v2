@@ -5,6 +5,7 @@ import {
   decodeBase64DataUrlBytes,
   gravatarUrlFromHash,
   isLanAddressUrl,
+  isSafeLanHintUrl,
   isTeamThreadId,
   matchesTeamMention,
   matchesTeammateMention,
@@ -165,11 +166,42 @@ test("recognizes Unicode hosts and full-width IPv6 literals in primary addresses
       code: "join_42", urls: [normalized, relay],
     });
   }
-  for (const unsafeHint of ["127.0.0.1:9222", "［：：1］：23111", "169.254.169.254:80", "evil.attacker.com:8080"]) {
+  for (const unsafeHint of [
+    "127.0.0.1:9222",
+    "［：：1］：23111",
+    "169.254.169.254:80",
+    "evil.attacker.com:8080",
+    "192.168.1.1.evil.com:23111",
+    "10.0.0.1.attacker.test:23111",
+    "172.16.0.1.example.com:23111",
+    "100.64.0.1.example.com:23111",
+    "host.local.evil.com:23111",
+  ]) {
     assert.deepEqual(parseTeamInviteInput("https：／／relay．test／c／abc＃join_42，" + unsafeHint + "。"), {
       code: "join_42", urls: [relay],
     });
+    const normalizedHint = unsafeHint.replace(/［/gu, "[").replace(/］/gu, "]").replace(/：/gu, ":");
+    assert.deepEqual(
+      parseTeamInviteInput(`${relay}/invite?code=join_42&lan=${encodeURIComponent(`http://${normalizedHint}`)}`),
+      { code: "join_42", urls: [relay] },
+    );
   }
+  for (const publicLookalike of [
+    "http://192.168.1.1.evil.com:23111",
+    "http://10.0.0.1.attacker.test:23111",
+    "http://172.16.0.1.example.com:23111",
+    "http://100.64.0.1.example.com:23111",
+    "http://foo.local.evil.com:23111",
+    "http://169.254.169.254:80",
+    "http://[fe80::1]:23111",
+    "http://[::ffff:192.168.1.1]:23111",
+  ]) {
+    assert.equal(isLanAddressUrl(publicLookalike), false);
+    assert.equal(isSafeLanHintUrl(publicLookalike), false);
+  }
+  assert.equal(isSafeLanHintUrl("http://127.0.0.1:23111"), false);
+  assert.equal(isSafeLanHintUrl("http://localhost:23111"), false);
+  assert.equal(isSafeLanHintUrl("http://[::1]:23111"), false);
   assert.equal(parseTeamInviteInput("Check https://docs.example.com/guide tomorrow"), null);
   assert.deepEqual(
     parseTeamInviteInput("See https://example.com/oauth?code=abcd1234&lan=zh then join https://relay.skykale.cn/c/r2_abc#realCode123"),

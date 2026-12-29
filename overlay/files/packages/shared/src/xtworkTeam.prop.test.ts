@@ -86,10 +86,29 @@ describe("xtworkTeam invite & URL ordering property tests", () => {
       "[::1]:23111",
       "169.254.169.254:80",
       "[fe80::1]:23111",
+      "[::ffff:192.168.1.1]:23111",
       "0.0.0.0:9000",
       "evil.attacker.com:8080",
       "8.8.8.8:443",
+      "192.168.1.1.evil.com:23111",
+      "10.0.0.1.attacker.test:23111",
+      "172.16.0.1.example.com:23111",
+      "100.64.0.1.example.com:23111",
+      "host.local.evil.com:23111",
     ];
+
+    for (const host of unsafeHosts) {
+      expect(isSafeLanHintUrl(`http://${host}`), `unsafe host accepted as hint: ${host}`).toBe(false);
+    }
+    for (const spoofedDomain of [
+      "http://192.168.1.1.evil.com:23111",
+      "http://10.0.0.1.attacker.test:23111",
+      "http://172.16.0.1.example.com:23111",
+      "http://100.64.0.1.example.com:23111",
+      "http://host.local.evil.com:23111",
+    ]) {
+      expect(isLanAddressUrl(spoofedDomain), `spoofed domain classified as LAN: ${spoofedDomain}`).toBe(false);
+    }
 
     for (let iter = 0; iter < 300; iter += 1) {
       const code = randomCode(rng);

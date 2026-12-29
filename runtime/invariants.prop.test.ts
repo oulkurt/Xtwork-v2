@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { COMPANY_INVITATION } from "../overlay/files/apps/server/src/xtwork/companyAccess.ts";
 import { ChannelManager, type GatewayCoordinator } from "./channelManager.ts";
+import { COMPANY_SECRET_REF } from "./companyAuth.ts";
+import { COMPANY_CHANNEL_ID } from "./gateway.ts";
 import { redactSecretsFromText } from "./oauthLoginFlows.ts";
 import { memorySecrets, type SecretStore } from "./secretStore.ts";
 
@@ -178,6 +180,134 @@ describe("runtime invariants property tests", () => {
             false,
             `seed=${seed} iter=${iter} startCompanyLogin succeeded after logoutCompany queued first`,
           );
+        }
+      } finally {
+        await manager.close();
+      }
+    }
+  });
+
+  it("regression: already-signed-in startCompanyLogin completes without deadlocking on HTTP 200, 401, and 403", async (t) => {
+    const baseDir = await mkdtemp(join(tmpdir(), "xtwork-relogin-deadlock-"));
+    t.after(() => rm(baseDir, { recursive: true, force: true }));
+
+    const withTimeout = async <T>(promise: Promise<T>, label: string): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          promise,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), 3000);
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    };
+
+    for (const status of [200, 401, 403] as const) {
+      const dataDir = join(baseDir, `status-${status}`);
+      const secretStore = memorySecrets();
+      await secretStore.set(
+        COMPANY_SECRET_REF,
+        JSON.stringify({
+          apiKey: `sk-company-relogin-${status}-abcdef`,
+          member: {
+            subject: `sub-${status}`,
+            name: "测试成员",
+            userId: status,
+            username: `tester_${status}`,
+          },
+        }),
+      );
+
+      const manager = new ChannelManager({
+        dataDir,
+        secretStore,
+        gateway: createFakeGateway(),
+        companyAuthOptions: {
+          issuer: "https://auth.example.com",
+          apiBase: "https://api.example.com",
+          redirectUri: `http://127.0.0.1:${49400 + status}/callback`,
+          openBrowser: () => undefined,
+          validateUrl: () => undefined,
+          fetchImpl: async (input) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+            if (url.endsWith("/v1/models")) {
+              if (status === 200) {
+                return new Response(
+                  JSON.stringify({
+                    data: [{ id: "deepseek-flash" }, { id: "claude-sonnet-4-6" }],
+                  }),
+                  { status: 200, headers: { "Content-Type": "application/json" } },
+                );
+              }
+              return new Response(JSON.stringify({ error: "revoked" }), {
+                status,
+                headers: { "Content-Type": "application/json" },
+              });
+            }
+            return new Response(null, { status: 200 });
+          },
+        },
+      });
+
+      await manager.initialize();
+      try {
+        assert.equal(manager.companyAuth.isSignedIn(), true);
+        assert.equal(manager.companyAccess.isEligible(), true);
+
+        const loginResult = await withTimeout(
+          manager.startCompanyLogin(),
+          `startCompanyLogin HTTP ${status}`,
+        );
+        assert.equal(loginResult.authUrl, "");
+
+        if (status === 200) {
+          assert.equal(loginResult.state.phase, "signed-in");
+          assert.equal(manager.companyAccess.isEligible(), true);
+          const teamChannel = manager.listRedacted().find((ch) => ch.id === COMPANY_CHANNEL_ID);
+          assert.ok(teamChannel);
+          assert.equal(teamChannel.models.length, 2);
+        } else {
+          assert.equal(loginResult.state.phase, "signed-out");
+          assert.equal(manager.companyAccess.isEligible(), false);
+          assert.equal(manager.listRedacted().some((ch) => ch.id === COMPANY_CHANNEL_ID), false);
+          assert.equal(await secretStore.get(COMPANY_SECRET_REF), undefined);
+        }
+
+        const created = await withTimeout(
+          manager.createChannel({
+            name: `After ${status}`,
+            provider: "openai",
+            baseUrl: "https://api.openai.com/v1",
+            apiKey: `sk-after-${status}-12345678`,
+          }),
+          `createChannel after HTTP ${status}`,
+        );
+        const updated = await withTimeout(
+          manager.updateChannel(created.id, { name: `Updated ${status}` }),
+          `updateChannel after HTTP ${status}`,
+        );
+        assert.equal(updated.name, `Updated ${status}`);
+        await withTimeout(
+          manager.deleteChannel(created.id),
+          `deleteChannel after HTTP ${status}`,
+        );
+
+        if (status === 200) {
+          const afterLogout = await withTimeout(
+            manager.logoutCompany(),
+            "logoutCompany after HTTP 200",
+          );
+          assert.equal(afterLogout.companyAuth.phase, "signed-out");
+          assert.equal(afterLogout.companyAccess.eligible, false);
+        } else {
+          const reclaimed = await withTimeout(
+            manager.claimCompanyAccess(COMPANY_INVITATION),
+            `claimCompanyAccess after HTTP ${status}`,
+          );
+          assert.equal(reclaimed.accepted, true);
         }
       } finally {
         await manager.close();

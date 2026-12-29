@@ -329,48 +329,131 @@ export function normalizeRelayServerUrl(raw: string): string | null {
   }
 }
 
+function parseStrictIpv4Octets(host: string): readonly [number, number, number, number] | null {
+  const parts = host.split(".");
+  if (parts.length !== 4) return null;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^(?:0|[1-9]\d{0,2})$/u.test(part)) return null;
+    const value = Number(part);
+    if (value > 255) return null;
+    octets.push(value);
+  }
+  return [octets[0]!, octets[1]!, octets[2]!, octets[3]!];
+}
+
+function parseStrictIpv6Groups(host: string): readonly number[] | null {
+  if (!host.startsWith("[") || !host.endsWith("]")) return null;
+  const inner = host.slice(1, -1).toLowerCase();
+  if (inner.length === 0 || !/^[0-9a-f:]+$/u.test(inner)) return null;
+  const halves = inner.split("::");
+  if (halves.length > 2) return null;
+  const parsePart = (segment: string): number[] | null => {
+    if (segment.length === 0) return [];
+    const tokens = segment.split(":");
+    const groups: number[] = [];
+    for (const token of tokens) {
+      if (!/^[0-9a-f]{1,4}$/u.test(token)) return null;
+      groups.push(Number.parseInt(token, 16));
+    }
+    return groups;
+  };
+  const left = parsePart(halves[0]!);
+  if (left === null) return null;
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const right = parsePart(halves[1]!);
+  if (right === null) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function isStrictPrivateLanIpv4(octets: readonly [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  return (
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127)
+  );
+}
+
+function isStrictIpv6Ula(groups: readonly number[]): boolean {
+  return (groups[0]! & 0xfe00) === 0xfc00;
+}
+
+function isStrictIpv6Loopback(groups: readonly number[]): boolean {
+  return (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0 &&
+    groups[6] === 0 &&
+    groups[7] === 1
+  );
+}
+
+function isStrictMdnsLocalHost(host: string): boolean {
+  if (!host.endsWith(".local") || host.length > 253) return false;
+  const prefix = host.slice(0, -".local".length);
+  if (prefix.length === 0) return false;
+  const labels = prefix.split(".");
+  return labels.every(
+    (label) =>
+      label.length >= 1 &&
+      label.length <= 63 &&
+      /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/u.test(label),
+  );
+}
+
 export function isLanAddressUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
     if (/^\/c\/[^/]+/u.test(parsed.pathname)) {
       return false;
     }
     const host = parsed.hostname.toLowerCase();
-    return (
-      host === "localhost" ||
-      host === "127.0.0.1" ||
-      host === "::1" ||
-      host === "[::1]" ||
-      /^10\./u.test(host) ||
-      /^192\.168\./u.test(host) ||
-      /^172\.(?:1[6-9]|2\d|3[01])\./u.test(host) ||
-      /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./u.test(host) ||
-      /^\[?f[cd][0-9a-f]{2}:/u.test(host) ||
-      host.endsWith(".local")
-    );
+    if (host === "localhost") {
+      return true;
+    }
+    const ipv4 = parseStrictIpv4Octets(host);
+    if (ipv4 !== null) {
+      return ipv4[0] === 127 || isStrictPrivateLanIpv4(ipv4);
+    }
+    const ipv6 = parseStrictIpv6Groups(host);
+    if (ipv6 !== null) {
+      return isStrictIpv6Loopback(ipv6) || isStrictIpv6Ula(ipv6);
+    }
+    return isStrictMdnsLocalHost(host);
   } catch {
     return false;
   }
 }
 
 export function isSafeLanHintUrl(rawUrl: string): boolean {
-  if (!isLanAddressUrl(rawUrl)) return false;
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
-    if (
-      host === "localhost" ||
-      host === "::1" ||
-      host === "::" ||
-      host === "0.0.0.0" ||
-      /^127\./u.test(host) ||
-      /^169\.254\./u.test(host) ||
-      /^fe[89ab][0-9a-f]:/u.test(host)
-    ) {
-      return false;
+    if (parsed.username !== "" || parsed.password !== "") return false;
+    if (parsed.search !== "" || parsed.hash !== "") return false;
+    if (parsed.pathname !== "/" || /^\/c\/[^/]+/u.test(parsed.pathname)) return false;
+    const host = parsed.hostname.toLowerCase();
+    const ipv4 = parseStrictIpv4Octets(host);
+    if (ipv4 !== null) {
+      return isStrictPrivateLanIpv4(ipv4);
     }
-    return true;
+    const ipv6 = parseStrictIpv6Groups(host);
+    if (ipv6 !== null) {
+      return isStrictIpv6Ula(ipv6);
+    }
+    return isStrictMdnsLocalHost(host);
   } catch {
     return false;
   }

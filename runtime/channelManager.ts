@@ -585,6 +585,7 @@ export class ChannelManager {
   private compiledPersonalEnabledModelCount = 0;
   private compiledPersonalFallbackSlug: string | null = null;
   private mutex: Promise<void> = Promise.resolve();
+  private companyAuthMutex: Promise<void> = Promise.resolve();
 
   constructor(options: ChannelManagerOptions) {
     this.dataDir = options.dataDir;
@@ -665,6 +666,24 @@ export class ChannelManager {
       });
   }
 
+  private runCompanyAuthSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.companyAuthMutex;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.companyAuthMutex = prev.catch(() => undefined).then(() => gate);
+    return prev
+      .catch(() => undefined)
+      .then(async () => {
+        try {
+          return await fn();
+        } finally {
+          release();
+        }
+      });
+  }
+
   private assertOutbound(rawUrl: string): URL {
     let parsed: URL;
     try {
@@ -679,25 +698,27 @@ export class ChannelManager {
   }
 
   async initialize(): Promise<ModelChannelsStateSnapshot> {
-    return await this.runSerialized(async () => {
-      await this.loadFromDisk();
-      await this.companyAuth.initialize();
-      await this.companyAccess.initialize({
-        legacySignedIn: this.companyAuth.isSignedIn(),
-      });
+    return await this.runCompanyAuthSerialized(() =>
+      this.runSerialized(async () => {
+        await this.loadFromDisk();
+        await this.companyAuth.initialize();
+        await this.companyAccess.initialize({
+          legacySignedIn: this.companyAuth.isSignedIn(),
+        });
 
-      const companyMember = this.companyAuth.getState().member;
-      if (this.companyAccess.isEligible() && companyMember) {
-        this.ensureCompanyTeamChannelRecord();
-      } else {
-        this.channels = this.channels.filter((ch) => ch.id !== COMPANY_CHANNEL_ID);
-      }
+        const companyMember = this.companyAuth.getState().member;
+        if (this.companyAccess.isEligible() && companyMember) {
+          this.ensureCompanyTeamChannelRecord();
+        } else {
+          this.channels = this.channels.filter((ch) => ch.id !== COMPANY_CHANNEL_ID);
+        }
 
-      await this.refreshCredentialsPresence();
-      await this.syncGatewayAndNotify();
-      this.initialized = true;
-      return this.getState();
-    });
+        await this.refreshCredentialsPresence();
+        await this.syncGatewayAndNotify();
+        this.initialized = true;
+        return this.getState();
+      }),
+    );
   }
 
   async close(): Promise<void> {
@@ -1065,21 +1086,23 @@ export class ChannelManager {
     readonly companyAccess: CompanyAccessSnapshot;
     readonly state: ModelChannelsStateSnapshot;
   }> {
-    return await this.runSerialized(async () => {
-      const claimed = await this.companyAccess.claim(invitation);
-      const catalogChanged = claimed.accepted && this.companyAuth.isSignedIn();
-      if (catalogChanged) {
-        this.ensureCompanyTeamChannelRecord();
-        await this.refreshCredentialsPresence();
-        await this.syncGatewayAndNotify();
-      }
-      return {
-        accepted: claimed.accepted,
-        catalogChanged,
-        companyAccess: claimed.state,
-        state: this.getState(),
-      };
-    });
+    return await this.runCompanyAuthSerialized(() =>
+      this.runSerialized(async () => {
+        const claimed = await this.companyAccess.claim(invitation);
+        const catalogChanged = claimed.accepted && this.companyAuth.isSignedIn();
+        if (catalogChanged) {
+          this.ensureCompanyTeamChannelRecord();
+          await this.refreshCredentialsPresence();
+          await this.syncGatewayAndNotify();
+        }
+        return {
+          accepted: claimed.accepted,
+          catalogChanged,
+          companyAccess: claimed.state,
+          state: this.getState(),
+        };
+      }),
+    );
   }
 
   getState(): ModelChannelsStateSnapshot {
@@ -1121,7 +1144,7 @@ export class ChannelManager {
   }
 
   async startCompanyLogin(): Promise<{ readonly state: CompanyAuthState; readonly authUrl: string }> {
-    return await this.runSerialized(async () => {
+    return await this.runCompanyAuthSerialized(async () => {
       if (!this.companyAccess.isEligible()) {
         throw createCompanyAccessRequiredError();
       }
@@ -1149,33 +1172,28 @@ export class ChannelManager {
   async logoutCompany(options?: {
     readonly onlyWhenSignedOut?: boolean;
   }): Promise<ModelChannelsStateSnapshot> {
-    if (!this.companyAccess.isEligible()) {
-      throw createCompanyAccessRequiredError();
-    }
-    if (options?.onlyWhenSignedOut) {
-      return await this.runSerialized(async () => {
-        if (!this.companyAccess.isEligible()) {
-          throw createCompanyAccessRequiredError();
-        }
-        if (this.companyAuth.isBusyOrSignedIn()) {
-          const conflict = new Error("当前公司账号状态已变化，请确认后再退出登录。") as Error & {
-            code?: string;
-          };
-          conflict.code = "COMPANY_AUTH_STATE_CHANGED";
-          throw conflict;
-        }
-        await this.revokeCompanyChannelLocked("未能保存交还状态，请重试交还工牌。");
-        this.companyAuth.clearSignedOutError();
-        return this.getState();
-      });
-    }
-    return await this.runSerialized(async () => {
+    return await this.runCompanyAuthSerialized(async () => {
       if (!this.companyAccess.isEligible()) {
         throw createCompanyAccessRequiredError();
       }
-      await this.companyAuth.logout(undefined, async () => {
-        await this.revokeCompanyChannelLocked("已清除本机凭据，但未能保存退出状态，请重试退出。");
-      });
+      if (options?.onlyWhenSignedOut) {
+        return await this.runSerialized(async () => {
+          if (!this.companyAccess.isEligible()) {
+            throw createCompanyAccessRequiredError();
+          }
+          if (this.companyAuth.isBusyOrSignedIn()) {
+            const conflict = new Error("当前公司账号状态已变化，请确认后再退出登录。") as Error & {
+              code?: string;
+            };
+            conflict.code = "COMPANY_AUTH_STATE_CHANGED";
+            throw conflict;
+          }
+          await this.revokeCompanyChannelLocked("未能保存交还状态，请重试交还工牌。");
+          this.companyAuth.clearSignedOutError();
+          return this.getState();
+        });
+      }
+      await this.companyAuth.logout();
       return this.getState();
     });
   }

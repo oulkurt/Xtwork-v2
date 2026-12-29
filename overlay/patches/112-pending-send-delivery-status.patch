@@ -162,7 +162,7 @@ index 808393b9..bea710b8 100644
    });
 
    return {
-@@ -142,6 +207,7 @@ export const makeCommandGate = Effect.gen(function* () {
+@@ -142,7 +207,28 @@ export const makeCommandGate = Effect.gen(function* () {
        yield* Deferred.fail(commandReady, error).pipe(Effect.orDie);
      }),
      enqueueCommand,
@@ -170,7 +170,28 @@ index 808393b9..bea710b8 100644
    } satisfies CommandGate;
  });
 
-@@ -739,6 +805,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
++export const resolveMessageDeliveryStatus = Effect.fn(
++  "serverRuntimeStartup.resolveMessageDeliveryStatus",
++)(function* <E>(input: {
++  readonly deliveryKey: string;
++  readonly isDeliveryPending: (deliveryKey: string) => Effect.Effect<boolean>;
++  readonly hasPersistedMessage: () => Effect.Effect<boolean, E>;
++}): Effect.fn.Return<"confirmed" | "pending" | "absent", E> {
++  const pendingBefore = yield* input.isDeliveryPending(input.deliveryKey);
++  if (yield* input.hasPersistedMessage()) {
++    return "confirmed" as const;
++  }
++  if (pendingBefore || (yield* input.isDeliveryPending(input.deliveryKey))) {
++    return "pending" as const;
++  }
++  if (yield* input.hasPersistedMessage()) {
++    return "confirmed" as const;
++  }
++  return "absent" as const;
++});
++
+ const recordStartupHeartbeat = Effect.gen(function* () {
+@@ -739,6 +826,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
      awaitCommandReady: commandGate.awaitCommandReady,
      markHttpListening: Deferred.succeed(httpListening, undefined),
      enqueueCommand: commandGate.enqueueCommand,
@@ -450,31 +471,21 @@ index 518302ca..2fe104ee 100644
                  )
                  .pipe(
                    Effect.tap((result) =>
-@@ -2096,6 +2109,37 @@ export const layerWsRpc = (
+@@ -2096,6 +2109,27 @@ export const layerWsRpc = (
                  }),
              ),
            ),
 +        [ORCHESTRATION_V2_WS_METHODS.getMessageDeliveryStatus]: (input) => {
 +          const deliveryKey = deliveryKeyFor(input.threadId, input.messageId);
-+          return Effect.gen(function* () {
-+            const pendingBefore = yield* startup.isDeliveryPending(deliveryKey);
-+            const messages = yield* threadManagement.getMessagesById(input.threadId, [
-+              input.messageId,
-+            ]);
-+            if (messages.has(input.messageId)) {
-+              return { status: "confirmed" as const };
-+            }
-+            if (pendingBefore || (yield* startup.isDeliveryPending(deliveryKey))) {
-+              return { status: "pending" as const };
-+            }
-+            const messagesAfter = yield* threadManagement.getMessagesById(input.threadId, [
-+              input.messageId,
-+            ]);
-+            if (messagesAfter.has(input.messageId)) {
-+              return { status: "confirmed" as const };
-+            }
-+            return { status: "absent" as const };
++          return ServerRuntimeStartup.resolveMessageDeliveryStatus({
++            deliveryKey,
++            isDeliveryPending: startup.isDeliveryPending,
++            hasPersistedMessage: () =>
++              threadManagement
++                .getMessagesById(input.threadId, [input.messageId])
++                .pipe(Effect.map((messages) => messages.has(input.messageId))),
 +          }).pipe(
++            Effect.map((status) => ({ status })),
 +            Effect.mapError(
 +              (cause) =>
 +                new OrchestrationV2GetThreadProjectionError({
@@ -488,7 +499,7 @@ index 518302ca..2fe104ee 100644
          [ORCHESTRATION_V2_WS_METHODS.getTurnDiff]: (input) =>
            checkpointDiffQuery.getTurnDiff(input).pipe(
              Effect.mapError(
-@@ -2265,6 +2309,9 @@ export const layerWsRpc = (
+@@ -2265,6 +2299,9 @@ export const layerWsRpc = (
                        ),
                        Effect.provide(intakeContext),
                      ),

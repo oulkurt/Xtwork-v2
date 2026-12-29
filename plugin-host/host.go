@@ -360,6 +360,9 @@ func newHostWithOptions(pluginsDir, dataDir, disabled, zone string, opts hostOpt
 			if !dir.IsDir() || strings.HasPrefix(name, ".") {
 				continue
 			}
+			if h.collidesWithBuiltinLocked(name) || h.findFunctionalLocked(name) != nil || h.findAppearanceLocked(name) != nil {
+				continue
+			}
 			pluginDir := filepath.Join(installedDir, name)
 			rec, hasRec := h.registry.Plugins[name]
 			sourceDir := ""
@@ -471,7 +474,32 @@ func (h *host) resolveInitialState(id, source string, manifest plugins.Manifest)
 	return enabled, revision, granted, folderPath
 }
 
+func isReservedLocalPluginID(id string) bool {
+	switch id {
+	case "calendar", "obsidian", "todo", "im", "app", "team", "navigator", "extmcp":
+		return true
+	default:
+		return false
+	}
+}
+
+func (h *host) collidesWithBuiltinLocked(id string) bool {
+	if isReservedLocalPluginID(id) {
+		return true
+	}
+	if existingFunc := h.findFunctionalLocked(id); existingFunc != nil && existingFunc.source == "builtin" {
+		return true
+	}
+	if existingApp := h.findAppearanceLocked(id); existingApp != nil && existingApp.source == "builtin" {
+		return true
+	}
+	return false
+}
+
 func (h *host) loadPluginDir(pluginDir, id, source, sourceDir string) error {
+	if source == "local" && h.collidesWithBuiltinLocked(id) {
+		return errors.New("plugin id collides with built-in plugin")
+	}
 	files := os.DirFS(pluginDir)
 	manifest, err := plugins.Validate(files)
 	if err != nil {
@@ -479,6 +507,9 @@ func (h *host) loadPluginDir(pluginDir, id, source, sourceDir string) error {
 	}
 	if manifest.ID != id {
 		return errors.New("directory must match plugin id")
+	}
+	if source == "local" && h.collidesWithBuiltinLocked(manifest.ID) {
+		return errors.New("plugin id collides with built-in plugin")
 	}
 	enabled, revision, granted, folderPath := h.resolveInitialState(id, source, manifest)
 	if manifest.Kind == "appearance" {
@@ -687,6 +718,9 @@ func (h *host) rebuildCatalogLocked() {
 				break
 			}
 			qname := strings.ReplaceAll(plugin.manifest.ID, "-", "_") + "__" + tool.Name
+			if _, exists := tools[qname]; exists {
+				continue
+			}
 			schema, err := compileInputSchema(qname, tool.InputSchema)
 			if err != nil {
 				continue
@@ -1380,7 +1414,7 @@ func (h *host) installPlugin(params installParams) (any, *protocol.Error) {
 	h.mu.Lock()
 	existingFunc := h.findFunctionalLocked(manifest.ID)
 	existingApp := h.findAppearanceLocked(manifest.ID)
-	if (existingFunc != nil && existingFunc.source == "builtin") || (existingApp != nil && existingApp.source == "builtin") || manifest.ID == "calendar" || manifest.ID == "obsidian" || manifest.ID == "todo" {
+	if h.collidesWithBuiltinLocked(manifest.ID) {
 		h.mu.Unlock()
 		return nil, diagnosticWireError(errors.New("plugin id collides with built-in plugin"))
 	}

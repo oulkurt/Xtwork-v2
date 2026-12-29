@@ -291,15 +291,167 @@ func TestPropWebView2VersionOrderingAndHealth(t *testing.T) {
 			t.Fatalf("seed=%d iter=%d not transitive: %v <= %v <= %v but ac=%d", seed, iter, a, b, c, ac)
 		}
 
-		candidates := []string{sA, sB, sC, "", "0.0.0.0", "invalid", "-1.2.3.4"}
-		best1 := selectBestWebView2Version(candidates)
-		shuffled := append([]string(nil), candidates...)
-		rng.Shuffle(len(shuffled), func(i, j int) { shuffled[i], shuffled[j] = shuffled[j], shuffled[i] })
-		best2 := selectBestWebView2Version(shuffled)
-		p1, ok1 := parseWebView2Version(best1)
-		p2, ok2 := parseWebView2Version(best2)
-		if !ok1 || !ok2 || compareWebView2Versions(p1, p2) != 0 {
-			t.Fatalf("seed=%d iter=%d permutation broke best selection: %q vs %q", seed, iter, best1, best2)
+		wantHigher := sA
+		if ab < 0 {
+			wantHigher = sB
+		}
+		chIdx := rng.IntN(len(webView2ChannelGUIDs))
+		guid := webView2ChannelGUIDs[chIdx]
+		clientStateKey := `SOFTWARE\Microsoft\EdgeUpdate\ClientState\` + guid
+		clientsKey := `SOFTWARE\Microsoft\EdgeUpdate\Clients\` + guid
+		machineDir := filepath.Join("/wv2", "machine", sA)
+		userDir := filepath.Join("/wv2", "user", sB)
+		gotBothLive := resolveInstalledWebView2Version(
+			"",
+			"amd64",
+			func(machine bool, path, name string) string {
+				if path == clientStateKey && name == webView2ClientDir {
+					if machine {
+						return machineDir
+					}
+					return userDir
+				}
+				return ""
+			},
+			func(dir, arch string) bool {
+				return arch == "amd64" && (dir == machineDir || dir == userDir)
+			},
+		)
+		if gotBothLive != wantHigher {
+			t.Fatalf("seed=%d iter=%d machine=%s user=%s got %q, want %q", seed, iter, sA, sB, gotBothLive, wantHigher)
+		}
+
+		gotSwapped := resolveInstalledWebView2Version(
+			"",
+			"amd64",
+			func(machine bool, path, name string) string {
+				if path == clientStateKey && name == webView2ClientDir {
+					if machine {
+						return userDir
+					}
+					return machineDir
+				}
+				return ""
+			},
+			func(dir, arch string) bool {
+				return arch == "amd64" && (dir == machineDir || dir == userDir)
+			},
+		)
+		if gotSwapped != wantHigher {
+			t.Fatalf("seed=%d iter=%d swapped machine=%s user=%s got %q, want %q", seed, iter, sB, sA, gotSwapped, wantHigher)
+		}
+
+		gotOnlyUserLive := resolveInstalledWebView2Version(
+			"",
+			"amd64",
+			func(machine bool, path, name string) string {
+				if path == clientStateKey && name == webView2ClientDir {
+					if machine {
+						return machineDir
+					}
+					return userDir
+				}
+				return ""
+			},
+			func(dir, arch string) bool {
+				return arch == "amd64" && dir == userDir
+			},
+		)
+		if gotOnlyUserLive != sB {
+			t.Fatalf("seed=%d iter=%d stale machine=%s live user=%s got %q, want %q", seed, iter, sA, sB, gotOnlyUserLive, sB)
+		}
+
+		unversionedMachine := filepath.Join("/wv2", "machine", "current")
+		unversionedUser := filepath.Join("/wv2", "user", "current")
+		gotTieMachinePrecedence := resolveInstalledWebView2Version(
+			"",
+			"amd64",
+			func(machine bool, path, name string) string {
+				if path == clientStateKey && name == webView2ClientDir {
+					if machine {
+						return unversionedMachine
+					}
+					return unversionedUser
+				}
+				if path == clientsKey && name == "pv" {
+					if machine {
+						return sA
+					}
+					return sB
+				}
+				return ""
+			},
+			func(dir, arch string) bool {
+				return arch == "amd64" && (dir == unversionedMachine || dir == unversionedUser)
+			},
+		)
+		if gotTieMachinePrecedence != sA {
+			t.Fatalf("seed=%d iter=%d tie machine pv=%s user pv=%s got %q, want machine %q", seed, iter, sA, sB, gotTieMachinePrecedence, sA)
+		}
+
+		earlyIdx := rng.IntN(len(webView2ChannelGUIDs) - 1)
+		lateIdx := earlyIdx + 1 + rng.IntN(len(webView2ChannelGUIDs)-1-earlyIdx)
+		earlyKey := `SOFTWARE\Microsoft\EdgeUpdate\ClientState\` + webView2ChannelGUIDs[earlyIdx]
+		lateKey := `SOFTWARE\Microsoft\EdgeUpdate\ClientState\` + webView2ChannelGUIDs[lateIdx]
+		earlyDir := filepath.Join("/wv2", "early", sA)
+		lateDir := filepath.Join("/wv2", "late", sC)
+		channelReg := func(machine bool, path, name string) string {
+			if name != webView2ClientDir || !machine {
+				return ""
+			}
+			if path == earlyKey {
+				return earlyDir
+			}
+			if path == lateKey {
+				return lateDir
+			}
+			return ""
+		}
+		gotEarlyWins := resolveInstalledWebView2Version(
+			"",
+			"amd64",
+			channelReg,
+			func(dir, arch string) bool {
+				return arch == "amd64" && (dir == earlyDir || dir == lateDir)
+			},
+		)
+		if gotEarlyWins != sA {
+			t.Fatalf("seed=%d iter=%d early channel %d (%s) must beat late channel %d (%s), got %q", seed, iter, earlyIdx, sA, lateIdx, sC, gotEarlyWins)
+		}
+		gotFallbackLate := resolveInstalledWebView2Version(
+			"",
+			"amd64",
+			channelReg,
+			func(dir, arch string) bool {
+				return arch == "amd64" && dir == lateDir
+			},
+		)
+		if gotFallbackLate != sC {
+			t.Fatalf("seed=%d iter=%d stale early channel must fall through to late %s, got %q", seed, iter, sC, gotFallbackLate)
+		}
+
+		fixedDir := filepath.Join("/wv2", "Microsoft.WebView2.FixedVersionRuntime."+sC+".x64")
+		gotFixedLive := resolveInstalledWebView2Version(
+			fixedDir,
+			"amd64",
+			channelReg,
+			func(dir, arch string) bool {
+				return arch == "amd64" && (dir == fixedDir || dir == earlyDir)
+			},
+		)
+		if gotFixedLive != sC {
+			t.Fatalf("seed=%d iter=%d fixedDir %s got %q, want %q", seed, iter, sC, gotFixedLive, sC)
+		}
+		gotFixedMissing := resolveInstalledWebView2Version(
+			fixedDir,
+			"amd64",
+			channelReg,
+			func(dir, arch string) bool {
+				return arch == "amd64" && dir == earlyDir
+			},
+		)
+		if gotFixedMissing != "" {
+			t.Fatalf("seed=%d iter=%d missing fixedDir must return empty, got %q", seed, iter, gotFixedMissing)
 		}
 
 		winEval := evaluateWebView2Runtime("windows", true, sA)
