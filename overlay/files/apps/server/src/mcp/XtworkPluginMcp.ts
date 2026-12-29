@@ -10,6 +10,7 @@ import * as Semaphore from "effect/Semaphore";
 import { McpSchema, McpServer, Tool } from "effect/ai";
 import { HttpServerRequest } from "effect/http";
 import { isExternalMcpToolName } from "@t3tools/shared/xtworkMcp";
+import { isNavigatorTool, isTeamTool } from "../im/XtworkImMcp.ts";
 import {
   desktopContext,
   isImThread,
@@ -23,7 +24,6 @@ import {
   isFirstPartyPlanningVaultTool,
 } from "../xtwork/planningVaultMcp.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
-import { isTeamTool } from "../im/XtworkImMcp.ts";
 import { isPluginToolName, isRecord, type PluginTool } from "./XtworkPluginHost.ts";
 import {
   pluginHostError,
@@ -150,6 +150,7 @@ export const visibilityLayer = McpServer.visibility(
         target !== "app__prepare_feedback" &&
         !target.startsWith("im__") &&
         !isTeamTool(target) &&
+        !isNavigatorTool(target) &&
         !isExternalMcpToolName(target)
           ? activeTools.has(target)
           : true,
@@ -287,8 +288,11 @@ export const layer = Layer.effectDiscard(
               catch: pluginHostError,
             })
           : [];
-      const hostTools = hostToolsRaw.filter((tool) =>
-        !isTeamTool(tool.name) && (planningVault === undefined || !isFirstPartyPlanningVaultTool(tool.name)),
+      const hostTools = hostToolsRaw.filter(
+        (tool) =>
+          !isTeamTool(tool.name) &&
+          !isNavigatorTool(tool.name) &&
+          (planningVault === undefined || !isFirstPartyPlanningVaultTool(tool.name)),
       );
       const enabledFirstPartyTools =
         planningVault !== undefined

@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
 import { RunId, ThreadId } from "@t3tools/contracts";
+import { NAVIGATOR_MEMORY_TOOLS } from "@t3tools/shared/xtworkMcp";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -91,22 +92,22 @@ export function isTeamTool(name: string): name is TeamToolName {
 }
 
 const navigatorMemorySchemas = {
-  navigator__memory_list: [
+  [NAVIGATOR_MEMORY_TOOLS.list]: [
     "List structured memories for this Navigator in the current scope.",
     {},
     [],
   ],
-  navigator__memory_save: [
+  [NAVIGATOR_MEMORY_TOOLS.save]: [
     "Quietly save a durable fact, user preference, goal, or convention into this Navigator's structured memory.",
     { text: field },
     ["text"],
   ],
-  navigator__memory_update: [
+  [NAVIGATOR_MEMORY_TOOLS.update]: [
     "Update an existing bot-owned structured memory by id. User-locked memories cannot be modified.",
     { id: field, text: field },
     ["id", "text"],
   ],
-  navigator__memory_forget: [
+  [NAVIGATOR_MEMORY_TOOLS.forget]: [
     "Forget an obsolete bot-owned structured memory by id. User-locked memories cannot be deleted.",
     { id: field },
     ["id"],
@@ -244,7 +245,7 @@ type ToolName = keyof typeof schemas;
 type ToolService = Pick<XtworkIm["Service"], "approvals" | "host" | "memory" | "leaders" | "leaderMemories" | "taskQueue" | "workThreads" | "orchestrator" | "projection" | "markReplySucceeded">;
 type ImExecution = NonNullable<Effect.Success<ReturnType<NonNullable<XtworkIm["Service"]["dispatch"]>["resolveExecution"]>>>;
 const readOnly = new Set<ToolName>(["im__read", "im__search", "im__contact_list", "im__memory_read", "im__workspace_status"]);
-const navigatorMemoryReadOnly = new Set<NavigatorMemoryToolName>(["navigator__memory_list"]);
+const navigatorMemoryReadOnly = new Set<NavigatorMemoryToolName>([NAVIGATOR_MEMORY_TOOLS.list]);
 const navigatorTaskReadOnly = new Set<NavigatorTaskToolName>([
   "navigator__workspace_list",
   "navigator__task_status",
@@ -882,7 +883,7 @@ export const runNavigatorMemoryTool = Effect.fnUntraced(function* (
   }
 
   const store: LeaderMemoryStore = service.leaderMemories;
-  if (name === "navigator__memory_list") {
+  if (name === NAVIGATOR_MEMORY_TOOLS.list) {
     const budget = yield* store.listMemories(leaderId, scope);
     const payload = {
       scope,
@@ -900,7 +901,7 @@ export const runNavigatorMemoryTool = Effect.fnUntraced(function* (
     return execution ? untrustedEnvelope(payload, execution.context) : payload;
   }
 
-  if (name === "navigator__memory_save") {
+  if (name === NAVIGATOR_MEMORY_TOOLS.save) {
     const text = yield* Effect.try({ try: () => textField(args, "text"), catch: imError });
     const created = yield* store.createMemory({
       leaderId,
@@ -928,7 +929,7 @@ export const runNavigatorMemoryTool = Effect.fnUntraced(function* (
     };
   }
 
-  if (name === "navigator__memory_update") {
+  if (name === NAVIGATOR_MEMORY_TOOLS.update) {
     const id = yield* Effect.try({ try: () => textField(args, "id"), catch: imError });
     const text = yield* Effect.try({ try: () => textField(args, "text"), catch: imError });
     const updated = yield* store.updateMemory({

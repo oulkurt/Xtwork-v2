@@ -38,14 +38,21 @@ type ToolCallHook = (
   },
 ) => Promise<{ readonly block: true; readonly reason: string } | undefined>;
 
-async function loadReadOnlyBridge(envOverrides: Record<string, string>) {
+const memoryTools = [
+  "navigator__memory_list",
+  "navigator__memory_save",
+  "navigator__memory_update",
+  "navigator__memory_forget",
+];
+
+async function loadNavigatorBridge(envOverrides: Record<string, string>) {
   const handlers = new Map<string, unknown>();
   const extensionPath = "/fixture/pi-t3-extension.ts";
   const registeredTools: Array<{ readonly name: string; readonly sourceInfo: { readonly path: string }; readonly exposure?: string }> = [];
   const catalog = [
     { name: "navigator__task_update", description: "Update bound task", inputSchema: { type: "object", properties: {} } },
     { name: "navigator__task_status", description: "Read bound task", inputSchema: { type: "object", properties: {} } },
-    { name: "navigator__memory_save", description: "Save memory", inputSchema: { type: "object", properties: {} } },
+    ...memoryTools.map((name) => ({ name, description: name, inputSchema: { type: "object", properties: {} } })),
     { name: "navigator__task_dispatch", description: "Dispatch task", inputSchema: { type: "object", properties: {} } },
     { name: "delegate_task", description: "Delegate task", inputSchema: { type: "object", properties: {} } },
     { name: "preview_act", description: "Browser act", inputSchema: { type: "object", properties: {} } },
@@ -123,14 +130,28 @@ async function loadReadOnlyBridge(envOverrides: Record<string, string>) {
   return {
     toolCall: handlers.get("tool_call") as ToolCallHook,
     sessionStart: handlers.get("session_start") as (event: unknown, ctx: unknown) => Promise<void>,
+    sessionTree: handlers.get("session_tree") as (event: unknown, ctx: unknown) => void,
     getActiveTools: () => [...activeTools],
     registeredTools,
   };
 }
 
-describe("Pi read-only work thread enforcement (Slice 3)", () => {
+describe("Pi Navigator tool exposure", () => {
+  it("declares core memory directly and restores it on older loadouts with tool search enabled", async () => {
+    const bridge = await loadNavigatorBridge({ T3CODE_THREAD_ID: "promoted-thread" });
+    const exposure = (name: string) => bridge.registeredTools.find((tool) => tool.name === name)?.exposure;
+    for (const name of memoryTools) {
+      assert.equal(exposure("mcp__t3-code__" + name), "direct");
+      assert.equal(exposure("mcp__t3_code__" + name), "hidden");
+    }
+    assert.equal(exposure("mcp__t3-code__preview_act"), "deferred");
+    bridge.sessionTree({}, { model: { api: "openai-responses" } });
+    assert.includeMembers(bridge.getActiveTools(), memoryTools.map((name) => "mcp__t3-code__" + name));
+    assert.notInclude(bridge.getActiveTools(), "mcp__t3-code__preview_act");
+  });
+
   it("allows only read/grep/find/ls and bound navigator task status/update bridge tools under XTWORK_READONLY_WORK_THREAD=1 even in full-access mode", async () => {
-    const bridge = await loadReadOnlyBridge({
+    const bridge = await loadNavigatorBridge({
       XTWORK_READONLY_WORK_THREAD: "1",
       T3_PI_RUNTIME_MODE: "full-access",
     });

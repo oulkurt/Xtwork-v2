@@ -1,5 +1,11 @@
 // @effect-diagnostics globalDate:off
 export const EXTERNAL_MCP_TOOL_PREFIX = "extmcp__";
+export const NAVIGATOR_MEMORY_TOOLS = {
+  list: "navigator__memory_list",
+  save: "navigator__memory_save",
+  update: "navigator__memory_update",
+  forget: "navigator__memory_forget",
+} as const;
 export const KEEP_MCP_SECRET_SENTINEL = "__XTWORK_MCP_KEEP_SECRET__";
 export const MCP_REDACTED_PLACEHOLDER = "<REDACTED>";
 export const MCP_PERSISTED_STORE_VERSION = 1;

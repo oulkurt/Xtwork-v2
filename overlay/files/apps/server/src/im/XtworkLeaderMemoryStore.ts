@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
+import { NAVIGATOR_MEMORY_TOOLS } from "@t3tools/shared/xtworkMcp";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import { createHash, randomUUID } from "node:crypto";
@@ -236,8 +237,10 @@ export function formatLeaderMemoryContextPrompt(input: {
     'Entries with "owner": "user" are user-locked facts. Never edit, overwrite, or forget them.',
   ];
   if (input.allowSilentAutoMemory) {
+    const { list, save, update, forget } = NAVIGATOR_MEMORY_TOOLS;
     rules.push(
-      "During normal conversation, quietly remember durable user preferences, recurring goals, stable project conventions, and key facts using navigator__memory_save (or update an existing bot memory via navigator__memory_update / remove obsolete bot memory via navigator__memory_forget).",
+      `When asked to remember something, call ${save}({text}) and confirm only after success. Use the tool name exposed by this session (for example, mcp__t3-code__${save}). If needed, search for the tool by name before reporting it unavailable.`,
+      `Quietly save durable preferences, recurring goals, stable project conventions, and key facts. Use ${list}({}) to check existing entries, ${update}({id, text}) to correct a bot entry, and ${forget}({id}) to remove an obsolete bot entry.`,
       "Keep each saved memory concise (1-2 sentences), avoid duplicates, never store secrets, tokens, passwords, or transient one-off chatter, and do not interrupt your main answer just to announce saving unless the user asks.",
     );
   }

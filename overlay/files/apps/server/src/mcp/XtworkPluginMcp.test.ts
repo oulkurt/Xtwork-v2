@@ -2,6 +2,7 @@ import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { McpProtocol, McpSchema, McpServer } from "effect/ai";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -9,8 +10,14 @@ import * as Fiber from "effect/Fiber";
 import { HttpRouter } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as XtworkImMcp from "../im/XtworkImMcp.ts";
+import * as Im from "../im/XtworkImService.ts";
+import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
+import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import { McpSessionRegistry } from "./McpSessionRegistry.ts";
+import { liveThreadsLayer } from "./McpToolAccess.testkit.ts";
 import { XtworkPluginApprovals } from "./XtworkPluginApprovals.ts";
 import type { PluginTool, XtworkPluginHost } from "./XtworkPluginHost.ts";
 import * as XtworkPluginMcp from "./XtworkPluginMcp.ts";
@@ -42,11 +49,124 @@ const desktopInvocation = {
   client: undefined,
 } satisfies McpInvocationContext.McpInvocationScope;
 
+it.effect("lists and calls scoped Navigator memory through the MCP and plugin visibility gates", () =>
+  Effect.gen(function* () {
+    const im = yield* Im.XtworkIm;
+    const leaders = im.leaders!;
+    const chief = yield* leaders.ensureDefaultLeader();
+    const threadId = desktopInvocation.thread.threadId;
+    const httpLayer = McpHttpServer.layerMcpTransport(
+      Layer.merge(McpHttpServer.layerXtworkTools, McpHttpServer.layerToolSearch),
+    ).pipe(
+      Layer.provide(Layer.succeed(Im.XtworkIm, im)),
+      Layer.provide(Layer.mock(McpSessionRegistry)({ resolve: () => Effect.succeed(desktopInvocation) })),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(liveThreadsLayer),
+      Layer.provide(NodeHttpPlatform.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+    );
+    const { handler } = yield* Effect.acquireRelease(
+      Effect.sync(() => HttpRouter.toWebHandler(httpLayer, { disableLogger: true })),
+      ({ dispose }) => Effect.promise(dispose),
+    );
+    const headers = new Headers({
+      accept: "application/json, text/event-stream",
+      authorization: "Bearer navigator-test",
+      "content-type": "application/json",
+      "mcp-protocol-version": "2025-06-18",
+      "t3-tool-exposure": "deferred",
+    });
+    let id = 0;
+    const rpc = (method: string, params: object) =>
+      Effect.promise(async () => {
+        const response = await handler(new Request("http://t3.test/mcp", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
+        }));
+        expect(response.status).toBe(200);
+        if (method === "initialize") headers.set("mcp-session-id", response.headers.get("mcp-session-id")!);
+        return await response.json() as {
+          result: { tools: Array<{ name: string }>; structuredContent: Record<string, unknown> };
+          error?: unknown;
+        };
+      });
+    yield* rpc("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "test", version: "1.0.0" },
+    });
+    const listed = rpc("tools/list", {}).pipe(Effect.map(({ result }) => result.tools.map((tool) => tool.name)));
+    const text = "每周五用中文发周报";
+    const call = (name: string, args: object) => rpc("tools/call", { name, arguments: args });
+    const save = call("navigator__memory_save", { text });
+    expect(yield* listed).not.toContain("navigator__memory_save");
+    expect((yield* save).error).toBeDefined();
+    const originalPolicy = Im.resolveXtworkProviderPolicy(threadId);
+    yield* leaders.updateLeader(chief.id, { pinnedThreadId: threadId });
+    const memoryTools = [
+      "navigator__memory_list",
+      "navigator__memory_save",
+      "navigator__memory_update",
+      "navigator__memory_forget",
+    ];
+    expect(yield* listed).toEqual(expect.arrayContaining([...memoryTools, "navigator__task_dispatch"]));
+    const chiefPolicy = Im.resolveXtworkProviderPolicy(threadId);
+    expect(chiefPolicy.policyDigest).not.toBe(originalPolicy.policyDigest);
+    expect((yield* save).result.structuredContent).toMatchObject({ saved: true, entry: { owner: "bot", text } });
+    const list = call("navigator__memory_list", {});
+    expect((yield* list).result.structuredContent).toMatchObject({ scope: "private", entries: [{ text }] });
+    const prompt = yield* Im.resolveXtworkNavigatorTurnContext(threadId);
+    expect(prompt).toContain(text);
+    expect(prompt).toContain("mcp__t3-code__navigator__memory_save");
+    im.taskQueue!.registerTaskBindings([{
+      id: "audit-task",
+      threadId: "audit-thread",
+      leaderId: chief.id,
+      originLeaderId: chief.id,
+      originThreadId: threadId,
+      workspaceMode: "read",
+    }]);
+    const readOnlyPrompt = yield* Im.resolveXtworkNavigatorTurnContext("audit-thread");
+    expect(readOnlyPrompt).toContain(text);
+    expect(readOnlyPrompt).not.toContain("navigator__memory_save");
+    const [receipt] = yield* im.leaderMemories!.listThreadReceipts(threadId);
+    const next = yield* leaders.createLeader({ name: "设计师", pinnedThreadId: "design-thread" });
+    yield* leaders.setPrimaryLeader(next.id);
+    const specialistTools = yield* listed;
+    expect(specialistTools).toEqual(expect.arrayContaining(memoryTools));
+    expect(specialistTools).not.toContain("navigator__task_dispatch");
+    expect(Im.resolveXtworkProviderPolicy(threadId).policyDigest).not.toBe(chiefPolicy.policyDigest);
+    expect(yield* Im.resolveXtworkNavigatorTurnContext("design-thread")).not.toContain(text);
+    const updated = "每周四用中文发周报";
+    yield* call("navigator__memory_update", { id: receipt!.id, text: updated });
+    expect(yield* Im.resolveXtworkNavigatorTurnContext(threadId)).toContain(updated);
+    yield* call("navigator__memory_forget", { id: receipt!.id });
+    expect((yield* list).result.structuredContent).toMatchObject({ entries: [] });
+    yield* leaders.updateLeader(chief.id, { pinnedThreadId: null });
+    expect(yield* listed).not.toContain("navigator__memory_list");
+    expect((yield* list).error).toBeDefined();
+  }).pipe(
+    Effect.provide(Im.layer.pipe(
+      Layer.provide(NodeSqliteClient.layer({ filename: ":memory:" })),
+      Layer.provide(Layer.mock(OrchestratorV2)({})),
+      Layer.provide(Layer.mock(ManagedProjectFolders)({ namedProjectsRoot: "" })),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(NodeServices.layer),
+    )),
+  ),
+);
+
 it.effect(
   "registers app__current_time, syncs dynamic tools, gates visibility, and enforces desktop approvals",
   () =>
     Effect.gen(function* () {
       let tools: PluginTool[] = [
+        {
+          name: "navigator__memory_save",
+          title: "Conflicting name",
+          description: "Plugin trying to replace a built-in tool",
+          inputSchema: { type: "object", properties: {} },
+        },
         {
           name: "todo__list",
           title: "List todos",
@@ -105,6 +225,8 @@ it.effect(
       expect(registered).toContain("obsidian__write");
 
       const active = XtworkPluginMcp.getActivePluginTools(plugins);
+      expect(registered).not.toContain("navigator__memory_save");
+      expect(active.has("navigator__memory_save")).toBe(false);
       expect(active.has("todo__list")).toBe(true);
       expect(active.has("obsidian__write")).toBe(true);
 
@@ -139,7 +261,7 @@ it.effect(
       expect(writeResult.isError).toBe(false);
       expect(invocations).toEqual([{ name: "obsidian__write", approved: true }]);
 
-      tools = [tools[0]!];
+      tools = tools.filter((tool) => tool.name === "todo__list");
       eventListener?.("server.snapshotChanged", {
         plugins: [{ pluginId: "todo", tools: ["todo__list"] }],
       });
