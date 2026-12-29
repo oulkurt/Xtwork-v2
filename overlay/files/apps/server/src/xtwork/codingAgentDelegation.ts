@@ -29,12 +29,6 @@ export const CODING_AGENT_UNAVAILABLE_CODE = "coding_agent_unavailable" as const
 export const CODING_AGENT_BUILTIN_ONCE_CODE = "coding_agent_builtin_once" as const;
 export const IM_DELEGATION_DENIED_CODE = "delegation_denied_in_im" as const;
 
-export const ONE_TURN_BUILTIN_XIAOTONG_INSTRUCTION_ZH =
-  "仅本次请直接由内置「小瞳」在当前对话模型上继续完成这项任务，不要调用 delegate_task，也不要修改我的全局 Coding Agent 设置。";
-
-export const ONE_TURN_BUILTIN_XIAOTONG_INSTRUCTION_EN =
-  "For this turn only, continue and complete this task directly with built-in Xiaotong on the current conversation model. Do not call delegate_task and do not change my global Coding Agent setting.";
-
 const KNOWN_CODING_AGENT_LABELS: Readonly<Record<string, string>> = {
   claudeAgent: "Claude Code",
   codex: "Codex",

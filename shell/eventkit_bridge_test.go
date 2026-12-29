@@ -5,7 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type fakeEventKitDriver struct {
@@ -89,5 +92,130 @@ func TestEventKitBridgeAuthAndRoutes(t *testing.T) {
 	_ = privacyRes.Body.Close()
 	if privacyRes.StatusCode != http.StatusOK || driver.lastOpen != "calendar" {
 		t.Fatalf("unexpected privacy response status=%d lastOpen=%q", privacyRes.StatusCode, driver.lastOpen)
+	}
+}
+
+type blockingEventKitDriver struct {
+	subscribeStarted    chan struct{}
+	releaseSubscribe    chan struct{}
+	startOnce           sync.Once
+	closed              atomic.Bool
+	subscribeAfterClose atomic.Bool
+	closeBeforeSubDone  atomic.Bool
+	subscribeDone       atomic.Bool
+	subscribeCalls      atomic.Int32
+	closeCalls          atomic.Int32
+}
+
+func (d *blockingEventKitDriver) Supported() bool { return true }
+
+func (d *blockingEventKitDriver) Command(string, string, string) ([]byte, error) {
+	return []byte(`{"ok":true,"result":{}}`), nil
+}
+
+func (d *blockingEventKitDriver) OpenPrivacySettings(string) bool { return true }
+
+func (d *blockingEventKitDriver) SubscribeChanges(func()) error {
+	if d.closed.Load() {
+		d.subscribeAfterClose.Store(true)
+	}
+	d.subscribeCalls.Add(1)
+	if d.subscribeStarted != nil {
+		d.startOnce.Do(func() { close(d.subscribeStarted) })
+	}
+	if d.releaseSubscribe != nil {
+		<-d.releaseSubscribe
+	}
+	d.subscribeDone.Store(true)
+	return nil
+}
+
+func (d *blockingEventKitDriver) Close() {
+	d.closeCalls.Add(1)
+	if d.subscribeCalls.Load() > 0 && !d.subscribeDone.Load() {
+		d.closeBeforeSubDone.Store(true)
+	}
+	d.closed.Store(true)
+}
+
+func TestEventKitBridgeStopWaitsForInFlightSubscribe(t *testing.T) {
+	driver := &blockingEventKitDriver{
+		subscribeStarted: make(chan struct{}),
+		releaseSubscribe: make(chan struct{}),
+	}
+	bridge, err := startEventKitBridge(context.Background(), driver)
+	if err != nil {
+		t.Fatalf("startEventKitBridge: %v", err)
+	}
+	bridge.attachBackend(&backend{origin: "http://127.0.0.1:1"})
+
+	select {
+	case <-driver.subscribeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SubscribeChanges to start")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		bridge.stop()
+		close(stopDone)
+	}()
+
+	select {
+	case <-stopDone:
+		t.Fatal("bridge.stop returned before in-flight SubscribeChanges finished")
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	if driver.closeCalls.Load() != 0 {
+		t.Fatalf("driver.Close called before in-flight SubscribeChanges finished")
+	}
+
+	close(driver.releaseSubscribe)
+
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for bridge.stop to finish")
+	}
+
+	if driver.closeBeforeSubDone.Load() {
+		t.Fatal("driver.Close ran before SubscribeChanges finished")
+	}
+	if driver.subscribeAfterClose.Load() {
+		t.Fatal("SubscribeChanges ran after driver.Close")
+	}
+
+	bridge.attachBackend(&backend{origin: "http://127.0.0.1:2"})
+	if got := driver.subscribeCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 SubscribeChanges call, got %d", got)
+	}
+}
+
+func TestEventKitBridgeRapidStartAttachAndStop(t *testing.T) {
+	for range 50 {
+		driver := &blockingEventKitDriver{}
+		bridge, err := startEventKitBridge(context.Background(), driver)
+		if err != nil {
+			t.Fatalf("startEventKitBridge: %v", err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			bridge.attachBackend(&backend{origin: "http://127.0.0.1:1"})
+		}()
+		go func() {
+			defer wg.Done()
+			bridge.stop()
+		}()
+		wg.Wait()
+		bridge.stop()
+		if driver.subscribeAfterClose.Load() {
+			t.Fatal("SubscribeChanges called after Close")
+		}
+		if driver.closeBeforeSubDone.Load() {
+			t.Fatal("Close ran while SubscribeChanges was still in flight")
+		}
 	}
 }

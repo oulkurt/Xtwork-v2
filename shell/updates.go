@@ -46,19 +46,33 @@ type updateActionResult struct {
 	State     updateState `json:"state"`
 }
 
-func initialUpdateState(version string) updateState {
+func placeholderUpdateState(version string) updateState {
 	arch := map[string]string{"arm64": "arm64", "amd64": "x64"}[runtime.GOARCH]
 	if arch == "" {
 		arch = "other"
 	}
-	enabled := mygo.Updater.Enabled()
-	status := "disabled"
-	if enabled {
-		status = "idle"
-	}
 	return updateState{
-		Enabled: enabled, Status: status, Channel: "latest", CurrentVersion: version,
+		Enabled: false, Status: "disabled", Channel: "latest", CurrentVersion: version,
 		HostArch: arch, AppArch: arch, ReleaseNotes: []updateReleaseNote{},
+	}
+}
+
+func initialUpdateState(version string) updateState {
+	state := placeholderUpdateState(version)
+	if mygo.Updater.Enabled() {
+		state.Enabled = true
+		state.Status = "idle"
+	}
+	return state
+}
+
+func (d *Desktop) initUpdateState(version string) {
+	enabled := mygo.Updater.Enabled()
+	d.updateMu.Lock()
+	defer d.updateMu.Unlock()
+	if d.updates.Status == "disabled" && enabled {
+		d.updates.Enabled = true
+		d.updates.Status = "idle"
 	}
 }
 

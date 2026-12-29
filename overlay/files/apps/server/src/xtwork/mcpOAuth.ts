@@ -370,10 +370,6 @@ export function pendingServerKey(serverUrl: string): string {
   return `${PENDING_SERVER_KEY_PREFIX}${serverUrl}`;
 }
 
-export function isPendingServerKey(serverId: string): boolean {
-  return serverId.startsWith(PENDING_SERVER_KEY_PREFIX);
-}
-
 export interface McpOAuthManagerOptions {
   readonly secrets: SecretStore;
   readonly fetchFn?: typeof fetch;

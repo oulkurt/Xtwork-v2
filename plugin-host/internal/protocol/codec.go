@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	v1 "github.com/oulkurt/Xtwork-v2/plugin-host/protocol/v1"
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -18,9 +19,11 @@ type ValidationOptions struct {
 	NegotiatedVersion string
 }
 
-// Codec 在构造时编译源 Schema；构造成功后只读，可跨连接复用。
 type Codec struct {
 	envelope *jsonschema.Schema
+	compiler *jsonschema.Compiler
+	known    map[string]bool
+	mu       sync.RWMutex
 	messages map[string]*jsonschema.Schema
 }
 
@@ -55,18 +58,41 @@ func NewCodec() (*Codec, error) {
 	if err != nil {
 		return nil, fmt.Errorf("compile envelope schema: %w", err)
 	}
-	codec := &Codec{envelope: envelope, messages: make(map[string]*jsonschema.Schema)}
+	known := make(map[string]bool, len(catalog))
 	for key := range catalog {
-		if !strings.Contains(key, ".") {
-			continue
+		if strings.Contains(key, ".") {
+			known[key] = true
 		}
-		schema, err := compiler.Compile("urn:xtwork:protocol:v1:messages#/$defs/" + key)
-		if err != nil {
-			return nil, fmt.Errorf("compile %s schema: %w", key, err)
-		}
-		codec.messages[key] = schema
 	}
-	return codec, nil
+	return &Codec{
+		envelope: envelope,
+		compiler: compiler,
+		known:    known,
+		messages: make(map[string]*jsonschema.Schema, len(known)),
+	}, nil
+}
+
+func (c *Codec) messageSchema(key string) (*jsonschema.Schema, bool, error) {
+	if !c.known[key] {
+		return nil, false, nil
+	}
+	c.mu.RLock()
+	schema, found := c.messages[key]
+	c.mu.RUnlock()
+	if found {
+		return schema, true, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if schema, found = c.messages[key]; found {
+		return schema, true, nil
+	}
+	compiled, err := c.compiler.Compile("urn:xtwork:protocol:v1:messages#/$defs/" + key)
+	if err != nil {
+		return nil, false, err
+	}
+	c.messages[key] = compiled
+	return compiled, true, nil
 }
 
 // CheckContext 仅比较调用方提供的连接事实，不存储握手与 sender 状态。
@@ -135,11 +161,6 @@ func (c *Codec) validateEnvelope(frame []byte, options ValidationOptions) (Envel
 	return envelope, doc, nil
 }
 
-func (c *Codec) ValidateEnvelope(frame []byte, options ValidationOptions) (Envelope, error) {
-	envelope, _, err := c.validateEnvelope(frame, options)
-	return envelope, err
-}
-
 func (c *Codec) Decode(frame []byte, options ValidationOptions) (*Message, error) {
 	envelope, doc, err := c.validateEnvelope(frame, options)
 	if err != nil {
@@ -156,7 +177,10 @@ func (c *Codec) Decode(frame []byte, options ValidationOptions) (*Message, error
 	if envelope.Kind == KindCancel {
 		message.Payload = new(CancelPayload)
 	} else {
-		schema, found := c.messages[key]
+		schema, found, err := c.messageSchema(key)
+		if err != nil {
+			return nil, failure(LayerMessage, CodeSchemaInvalid, "message_schema_compile", err)
+		}
 		if !found {
 			if envelope.Kind == KindEvent {
 				message.Known = false

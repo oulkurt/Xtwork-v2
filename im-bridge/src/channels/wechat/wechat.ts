@@ -22,6 +22,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { basename, extname } from "node:path";
+import { abortableDelay } from "../channel.ts";
 import type {
   Capabilities,
   Channel,
@@ -746,21 +747,6 @@ export function wechatChannel(options: WechatOptions = {}): Channel {
       };
     },
   };
-}
-
-function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted || ms <= 0) return Promise.resolve();
-  return new Promise((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 /** Map an iLink message to channel's shape. Exported for tests. */

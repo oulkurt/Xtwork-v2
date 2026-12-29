@@ -26,10 +26,6 @@ export interface LeaderSettings {
   readonly primaryLeaderId: string | null;
 }
 
-export interface LeaderWorkspace {
-  readonly defaultProjectId: string | null;
-}
-
 export interface LeaderRecord {
   readonly id: string;
   readonly name: string;

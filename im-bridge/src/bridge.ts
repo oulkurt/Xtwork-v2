@@ -389,8 +389,6 @@ export class ImBridge {
         return this.handleLiveUpdate(params);
       case "messages.liveFinish":
         return this.handleLiveFinish(params);
-      case "messages.react":
-        return this.handleMessagesReact(params);
       case "messages.read":
         return this.handleMessagesRead(params);
       case "messages.search":
@@ -1490,17 +1488,6 @@ export class ImBridge {
       }
       return { message: this.store.message(outRecord.id), result };
     });
-  }
-
-  private async handleMessagesReact(params: Record<string, unknown>) {
-    const chatId = reqStr(params, "chatId");
-    const platformMessageId = reqStr(params, "platformMessageId");
-    const state = reqStr(params, "state") as ReactionState;
-    const chat = this.store.chat(chatId);
-    if (!chat) throw new BridgeError("CHAT_NOT_FOUND", `Chat not found: ${chatId}`);
-    const live = this.requireLiveConnection(chat.connectionId);
-    await live.react(toChatRef(chat, this.store), platformMessageId, state);
-    return { ok: true };
   }
 
   private handleMessagesRead(params: Record<string, unknown>) {

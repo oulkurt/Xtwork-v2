@@ -47,8 +47,6 @@ export const CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 export const CODEX_AUTH_BASE_URL = "https://auth.openai.com";
 export const CODEX_DEFAULT_CALLBACK_PORT = 1455;
 export const CODEX_DEFAULT_REDIRECT_URI = `http://localhost:${CODEX_DEFAULT_CALLBACK_PORT}/auth/callback`;
-export const CODEX_DEVICE_VERIFICATION_URI = `${CODEX_AUTH_BASE_URL}/codex/device`;
-export const CODEX_DEVICE_REDIRECT_URI = `${CODEX_AUTH_BASE_URL}/deviceauth/callback`;
 export const CODEX_SCOPE = "openid profile email offline_access";
 
 export const GITHUB_COPILOT_CLIENT_ID = "Iv1.b507a08c87ecfe98";

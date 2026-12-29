@@ -168,11 +168,6 @@ export interface LegacyConversationImportResult {
   readonly notMigratedNotes: ReadonlyArray<string>;
 }
 
-export interface LegacyImportApiError extends Error {
-  readonly status: number;
-  readonly code?: string | undefined;
-}
-
 export function isLegacyImportDriftedError(error: unknown): boolean {
   return (
     typeof error === "object" &&

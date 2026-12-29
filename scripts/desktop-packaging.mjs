@@ -6,7 +6,6 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { availableParallelism } from "node:os";
@@ -305,25 +304,6 @@ function removeMatchingFiles(rootDir, shouldRemoveFile, shouldRemoveDir) {
       }
     }
   }
-}
-
-export function directorySizeBytes(rootDir) {
-  if (!existsSync(rootDir)) return 0;
-  let total = 0;
-  const stack = [rootDir];
-  while (stack.length > 0) {
-    const current = stack.pop();
-    for (const entry of readdirSync(current, { withFileTypes: true })) {
-      const fullPath = join(current, entry.name);
-      if (entry.isSymbolicLink()) continue;
-      if (entry.isDirectory()) {
-        stack.push(fullPath);
-      } else if (entry.isFile()) {
-        total += statSync(fullPath).size;
-      }
-    }
-  }
-  return total;
 }
 
 export function stripNpmPackageDocs(npmDir) {

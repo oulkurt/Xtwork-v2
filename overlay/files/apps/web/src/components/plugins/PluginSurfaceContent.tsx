@@ -1,7 +1,17 @@
-import { CalendarWorkspace } from "../planning/CalendarWorkspace";
-import { VaultView } from "../vault/VaultView";
+import { lazy, Suspense } from "react";
 import type { PluginPanelRef } from "./pluginDockStore";
 import { PluginViewFrame } from "./PluginViewFrame";
+
+const CalendarWorkspace = lazy(() =>
+  import("../planning/CalendarWorkspace").then((module) => ({
+    default: module.CalendarWorkspace,
+  })),
+);
+const VaultView = lazy(() =>
+  import("../vault/VaultView").then((module) => ({
+    default: module.VaultView,
+  })),
+);
 
 export function PluginSurfaceContent({
   panel,
@@ -17,10 +27,18 @@ export function PluginSurfaceContent({
   readonly onEscape?: (() => void) | undefined;
 }) {
   if (panel.pluginId === "calendar") {
-    return <CalendarWorkspace docked={docked} active={active} />;
+    return (
+      <Suspense fallback={null}>
+        <CalendarWorkspace docked={docked} active={active} />
+      </Suspense>
+    );
   }
   if (panel.pluginId === "obsidian") {
-    return <VaultView />;
+    return (
+      <Suspense fallback={null}>
+        <VaultView />
+      </Suspense>
+    );
   }
   return (
     <PluginViewFrame

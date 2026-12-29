@@ -379,58 +379,76 @@ export async function scanSkillsCatalog(
     candidatesBySource.set(source, []);
   }
 
-  const personalOutcome = await scanSkillDirectory(personalDir, SKILL_GROUP_DEPTH);
-  candidatesBySource.set("personal", [...personalOutcome.candidates]);
+  const [personalOutcome, bundledOutcome, externalResults] = await Promise.all([
+    scanSkillDirectory(personalDir, SKILL_GROUP_DEPTH),
+    bundledSkillsDir !== undefined
+      ? scanSkillDirectory(bundledSkillsDir, SKILL_GROUP_DEPTH)
+      : Promise.resolve(undefined),
+    Promise.all(
+      EXTERNAL_SKILL_FOLDER_SPECS.map(async (spec) => {
+        const enabled = config.folders[spec.key];
+        const absRoots = spec.relativePaths.map((rel) => join(homeDir, rel));
+        const existenceFlags = await Promise.all(absRoots.map((dir) => isExistingDirectory(dir)));
+        const exists = existenceFlags.some(Boolean);
+        if (!enabled) {
+          return {
+            source: spec.source,
+            candidates: [] as DiscoveredSkillCandidate[],
+            status: {
+              key: spec.key,
+              source: spec.source,
+              label: spec.label,
+              displayPath: spec.displayPath,
+              enabled: false,
+              exists,
+              count: 0,
+            } satisfies SkillFolderStatus,
+          };
+        }
+        const rootOutcomes = await Promise.all(
+          absRoots.map((root) =>
+            spec.source === "claude-plugins"
+              ? scanClaudePluginsRoot(root, SKILL_GROUP_DEPTH)
+              : scanSkillDirectory(root, SKILL_GROUP_DEPTH),
+          ),
+        );
+        const folderCandidates: DiscoveredSkillCandidate[] = [];
+        const folderSeenReal = new Set<string>();
+        for (const outcome of rootOutcomes) {
+          for (const candidate of outcome.candidates) {
+            if (folderSeenReal.has(candidate.realFilePath)) continue;
+            folderSeenReal.add(candidate.realFilePath);
+            folderCandidates.push(candidate);
+          }
+        }
+        return {
+          source: spec.source,
+          candidates: folderCandidates,
+          status: {
+            key: spec.key,
+            source: spec.source,
+            label: spec.label,
+            displayPath: spec.displayPath,
+            enabled: true,
+            exists,
+            count: folderCandidates.length,
+          } satisfies SkillFolderStatus,
+        };
+      }),
+    ),
+  ]);
 
-  if (bundledSkillsDir !== undefined) {
-    const bundledOutcome = await scanSkillDirectory(bundledSkillsDir, SKILL_GROUP_DEPTH);
+  candidatesBySource.set("personal", [...personalOutcome.candidates]);
+  if (bundledOutcome !== undefined) {
     candidatesBySource.set("bundled", [...bundledOutcome.candidates]);
   }
 
   const folderStatuses: SkillFolderStatus[] = [];
-  for (const spec of EXTERNAL_SKILL_FOLDER_SPECS) {
-    const enabled = config.folders[spec.key];
-    const absRoots = spec.relativePaths.map((rel) => join(homeDir, rel));
-    const existenceFlags = await Promise.all(absRoots.map((dir) => isExistingDirectory(dir)));
-    const exists = existenceFlags.some(Boolean);
-
-    if (!enabled) {
-      folderStatuses.push({
-        key: spec.key,
-        source: spec.source,
-        label: spec.label,
-        displayPath: spec.displayPath,
-        enabled: false,
-        exists,
-        count: 0,
-      });
-      continue;
+  for (const item of externalResults) {
+    if (item.candidates.length > 0) {
+      candidatesBySource.get(item.source)?.push(...item.candidates);
     }
-
-    const folderCandidates: DiscoveredSkillCandidate[] = [];
-    const folderSeenReal = new Set<string>();
-    for (const root of absRoots) {
-      const outcome =
-        spec.source === "claude-plugins"
-          ? await scanClaudePluginsRoot(root, SKILL_GROUP_DEPTH)
-          : await scanSkillDirectory(root, SKILL_GROUP_DEPTH);
-      for (const candidate of outcome.candidates) {
-        if (folderSeenReal.has(candidate.realFilePath)) continue;
-        folderSeenReal.add(candidate.realFilePath);
-        folderCandidates.push(candidate);
-      }
-    }
-
-    candidatesBySource.get(spec.source)?.push(...folderCandidates);
-    folderStatuses.push({
-      key: spec.key,
-      source: spec.source,
-      label: spec.label,
-      displayPath: spec.displayPath,
-      enabled: true,
-      exists,
-      count: folderCandidates.length,
-    });
+    folderStatuses.push(item.status);
   }
 
   const disabledSet = new Set(config.disabledSkillIds);

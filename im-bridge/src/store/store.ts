@@ -866,10 +866,6 @@ export class Store {
     return row && toPerson(row);
   }
 
-  people(): Person[] {
-    return (this.stmt("SELECT * FROM people ORDER BY id ASC").all() as Row[]).map(toPerson);
-  }
-
   personContacts(personId: string): Contact[] {
     return (this.stmt(`${CONTACTS_SELECT} WHERE k.person_id = ? ORDER BY k.created_at ASC`).all(personId) as Row[]).map(
       toContact,
@@ -1964,11 +1960,6 @@ export class Store {
       this.db.exec("RELEASE SAVEPOINT set_leader_pause");
       throw error;
     }
-  }
-
-  /** Record the latest pause generation synced from T3 for a Leader (S23). */
-  setLeaderPauseGeneration(leaderId: string, pauseGeneration: number): void {
-    this.setLeaderPauseState(leaderId, { pauseGeneration });
   }
 
   /** Read the pause generation currently known to the bridge for a Leader (S23). */

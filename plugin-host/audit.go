@@ -29,18 +29,26 @@ type auditRecord struct {
 type auditStore struct {
 	mu       sync.Mutex
 	filename string
+	loaded   bool
 	records  []auditRecord
 }
 
 func newAuditStore(dataDir string) (*auditStore, error) {
-	store := &auditStore{
+	return &auditStore{
 		filename: filepath.Join(dataDir, "audit.jsonl"),
 		records:  []auditRecord{},
+	}, nil
+}
+
+func (a *auditStore) ensureLoadedLocked() error {
+	if a.loaded {
+		return nil
 	}
-	if err := store.load(); err != nil {
-		return nil, err
+	if err := a.load(); err != nil {
+		return err
 	}
-	return store, nil
+	a.loaded = true
+	return nil
 }
 
 func (a *auditStore) load() error {
@@ -84,11 +92,13 @@ func (a *auditStore) record(rec auditRecord) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.records = append(a.records, rec)
-	if len(a.records) > maxAuditMemory {
-		a.records = a.records[len(a.records)-maxAuditMemory:]
-	}
 	_ = a.appendLine(rec)
+	if a.loaded {
+		a.records = append(a.records, rec)
+		if len(a.records) > maxAuditMemory {
+			a.records = a.records[len(a.records)-maxAuditMemory:]
+		}
+	}
 }
 
 func (a *auditStore) appendLine(rec auditRecord) error {
@@ -117,6 +127,9 @@ func (a *auditStore) appendLine(rec auditRecord) error {
 }
 
 func (a *auditStore) compactLocked() error {
+	if err := a.ensureLoadedLocked(); err != nil {
+		return err
+	}
 	keep := a.records
 	if len(keep) > maxAuditMemory/2 {
 		keep = keep[len(keep)-maxAuditMemory/2:]
@@ -143,9 +156,9 @@ func (a *auditStore) compactLocked() error {
 	return os.Rename(tmp.Name(), a.filename)
 }
 
-func (a *auditStore) query(pluginID string, limit int) []auditRecord {
+func (a *auditStore) query(pluginID string, limit int) ([]auditRecord, error) {
 	if a == nil {
-		return []auditRecord{}
+		return []auditRecord{}, nil
 	}
 	if limit <= 0 {
 		limit = 50
@@ -155,6 +168,9 @@ func (a *auditStore) query(pluginID string, limit int) []auditRecord {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := a.ensureLoadedLocked(); err != nil {
+		return nil, err
+	}
 	result := make([]auditRecord, 0, min(limit, len(a.records)))
 	for i := len(a.records) - 1; i >= 0 && len(result) < limit; i-- {
 		rec := a.records[i]
@@ -163,5 +179,5 @@ func (a *auditStore) query(pluginID string, limit int) []auditRecord {
 		}
 		result = append(result, rec)
 	}
-	return result
+	return result, nil
 }

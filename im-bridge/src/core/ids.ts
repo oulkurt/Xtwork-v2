@@ -15,12 +15,3 @@ export function shortId(prefix: string, length = 5): string {
   for (const byte of bytes) out += ALPHABET[byte % ALPHABET.length];
   return out;
 }
-
-export function slugify(name: string): string {
-  const ascii = name
-    .normalize("NFKD")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  return ascii || shortId("chat-", 4);
-}

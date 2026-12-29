@@ -797,22 +797,6 @@ export function useMessageWorkCards(
   );
 }
 
-export function useThreadWorkCardsSnapshot(
-  environmentId: string | null | undefined,
-  originThreadId: string | null | undefined,
-): WorkCardsThreadSnapshot {
-  return useSyncExternalStore(
-    (onStoreChange) => {
-      if (!environmentId || !originThreadId) {
-        return () => {};
-      }
-      return subscribeWorkCardsThread(environmentId, originThreadId, onStoreChange);
-    },
-    () => getWorkCardsThreadSnapshot(environmentId, originThreadId),
-    () => EMPTY_THREAD_SNAPSHOT,
-  );
-}
-
 function notifyReplyQuoteListeners(key: string): void {
   const listeners = replyQuoteListenersByKey.get(key);
   if (!listeners) return;

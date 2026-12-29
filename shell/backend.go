@@ -26,15 +26,16 @@ import (
 const readinessPath = "/.well-known/t3/environment"
 
 type desktopBootstrap struct {
-	Mode                  string `json:"mode"`
-	NoBrowser             bool   `json:"noBrowser"`
-	Port                  int    `json:"port"`
-	Home                  string `json:"t3Home"`
-	Host                  string `json:"host"`
-	Token                 string `json:"desktopBootstrapToken"`
-	Secret                string `json:"desktopBootstrapSecret"`
-	TailscaleServeEnabled bool   `json:"tailscaleServeEnabled"`
-	TailscaleServePort    int    `json:"tailscaleServePort"`
+	Mode                     string `json:"mode"`
+	NoBrowser                bool   `json:"noBrowser"`
+	Port                     int    `json:"port"`
+	Home                     string `json:"t3Home"`
+	Host                     string `json:"host"`
+	Token                    string `json:"desktopBootstrapToken"`
+	Secret                   string `json:"desktopBootstrapSecret"`
+	TailscaleServeEnabled    bool   `json:"tailscaleServeEnabled"`
+	TailscaleServePort       int    `json:"tailscaleServePort"`
+	ShellEnvironmentPrepared bool   `json:"shellEnvironmentPrepared,omitempty"`
 }
 
 type backend struct {
@@ -52,6 +53,19 @@ type backend struct {
 
 func backendLogPath(dataDir string) string {
 	return filepath.Join(dataDir, "backend.log")
+}
+
+func newDesktopBootstrap(cfg config, port int, secret string, shellEnvPrepared bool) desktopBootstrap {
+	return desktopBootstrap{
+		Mode:                     "desktop",
+		NoBrowser:                true,
+		Port:                     port,
+		Home:                     cfg.dataDir,
+		Host:                     "127.0.0.1",
+		Secret:                   secret,
+		TailscaleServePort:       443,
+		ShellEnvironmentPrepared: shellEnvPrepared,
+	}
 }
 
 func startBackend(parent context.Context, cfg config) (*backend, error) {
@@ -77,10 +91,7 @@ func startBackend(parent context.Context, cfg config) (*backend, error) {
 	go func() {
 		defer close(done)
 		defer log.Close()
-		bootstrap := desktopBootstrap{
-			Mode: "desktop", NoBrowser: true, Port: port, Home: cfg.dataDir, Host: "127.0.0.1",
-			Secret: secret, TailscaleServePort: 443,
-		}
+		bootstrap := newDesktopBootstrap(cfg, port, secret, false)
 		superviseBackend(ctx, cfg, bootstrap, origin, log, ready)
 	}()
 	return &backend{origin: origin, secret: secret, name: cfg.brand.DisplayName, cancel: cancel, done: done, ready: ready}, nil
@@ -90,6 +101,8 @@ func superviseBackend(ctx context.Context, cfg config, bootstrap desktopBootstra
 	var started bool
 	backoff := 500 * time.Millisecond
 	for ctx.Err() == nil {
+		env, shellEnvPrepared := cfg.backendEnvironmentWithPrepared()
+		bootstrap.ShellEnvironmentPrepared = shellEnvPrepared
 		bootstrap.Token = bootstrapToken(bootstrap.Secret, time.Now())
 		var data bytes.Buffer
 		if err := json.NewEncoder(&data).Encode(bootstrap); err != nil {
@@ -101,7 +114,7 @@ func superviseBackend(ctx context.Context, cfg config, bootstrap desktopBootstra
 		cmd.Dir = filepath.Join(cfg.dataDir, "workspace")
 		cmd.Stdin = &data
 		cmd.Stdout, cmd.Stderr = log, log
-		cmd.Env = cfg.backendEnvironment()
+		cmd.Env = env
 		releaseEventKitBootstrap := attachEventKitBootstrap(cmd, cfg)
 		err := runBackend(ctx, cmd, origin, releaseEventKitBootstrap, func() {
 			if !started {
@@ -143,7 +156,9 @@ func runBackend(ctx context.Context, cmd *exec.Cmd, origin string, afterStart fu
 	go func() { exit <- cmd.Wait() }()
 	startup, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
-	poll := time.NewTicker(100 * time.Millisecond)
+	startedAt := time.Now()
+	pollInterval := 20 * time.Millisecond
+	poll := time.NewTimer(0)
 	defer poll.Stop()
 	for {
 		select {
@@ -159,7 +174,6 @@ func runBackend(ctx context.Context, cmd *exec.Cmd, origin string, afterStart fu
 			if probeBackend(startup, origin) {
 				signalReady()
 				cancel()
-				poll.Stop()
 				select {
 				case err := <-exit:
 					return err
@@ -168,6 +182,10 @@ func runBackend(ctx context.Context, cmd *exec.Cmd, origin string, afterStart fu
 					return ctx.Err()
 				}
 			}
+			if time.Since(startedAt) >= 2*time.Second {
+				pollInterval = 100 * time.Millisecond
+			}
+			poll.Reset(pollInterval)
 		}
 	}
 }
@@ -194,14 +212,22 @@ var backendHTTP = &http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
+var backendProbeHTTP = &http.Client{
+	Timeout:       200 * time.Millisecond,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	Transport: &http.Transport{
+		DialContext: (&net.Dialer{Timeout: 150 * time.Millisecond}).DialContext,
+	},
+}
+
 func probeBackend(ctx context.Context, origin string) bool {
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+readinessPath, nil)
 	if err != nil {
 		return false
 	}
-	res, err := backendHTTP.Do(req)
+	res, err := backendProbeHTTP.Do(req)
 	if err != nil {
 		return false
 	}

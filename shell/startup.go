@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,46 @@ import (
 
 	"github.com/egoist/mygo"
 )
+
+const (
+	bootProtocolScheme  = "xtwork-boot"
+	bootProtocolBaseURL = "xtwork-boot://localhost/"
+)
+
+func (d *Desktop) registerBootProtocol() {
+	if d.clientDir == "" || mygo.Protocol.IsHandled(bootProtocolScheme) {
+		if mygo.Protocol.IsHandled(bootProtocolScheme) {
+			d.bootProtocolReady.Store(true)
+		}
+		return
+	}
+	err := mygo.Protocol.HandleFunc(bootProtocolScheme, func(w http.ResponseWriter, r *http.Request) {
+		var fileName, contentType string
+		switch r.URL.Path {
+		case "/xtwork-startup.webp":
+			fileName = "xtwork-startup.webp"
+			contentType = "image/webp"
+		case "/xtwork-startup.mp4":
+			fileName = "xtwork-startup.mp4"
+			contentType = "video/mp4"
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		data, readErr := os.ReadFile(filepath.Join(d.clientDir, fileName))
+		if readErr != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	})
+	if err == nil {
+		d.bootProtocolReady.Store(true)
+	}
+}
 
 func (d *Desktop) awaitBackend(ctx context.Context, bridge *eventKitBridge) {
 	select {
@@ -42,11 +83,11 @@ func (d *Desktop) awaitBackend(ctx context.Context, bridge *eventKitBridge) {
 				return
 			}
 			d.starting = false
-			bridge.attachBackend(d.server)
-			d.startNotificationSubscriber(ctx)
 			if win != nil {
 				win.Page().LoadURL(d.server.origin + "/")
 			}
+			bridge.attachBackend(d.server)
+			d.startNotificationSubscriber(ctx)
 		})
 	}
 }
@@ -69,12 +110,16 @@ func (d *Desktop) startupHint() startupHint {
 }
 
 func startupDocument(dir string, hint startupHint) string {
+	return startupDocumentWithProtocol(dir, hint, false)
+}
+
+func startupDocumentWithProtocol(dir string, hint startupHint, useProtocol bool) string {
 	template, err := os.ReadFile(filepath.Join(dir, "xtwork-startup.html"))
 	if err != nil {
 		return ""
 	}
 	state, _ := json.Marshal(hint)
-	if !hint.Returning {
+	if !hint.Returning || useProtocol {
 		return strings.Replace(string(template), "__XTWORK_STARTUP__", string(state), 1)
 	}
 	asset := func(name, mime string) string {

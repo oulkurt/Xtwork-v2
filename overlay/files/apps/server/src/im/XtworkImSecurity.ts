@@ -506,9 +506,6 @@ export const pluginNeedsApproval = (context: TurnExecutionContext, scope: Compan
 export const memoryNeedsApproval = (context: TurnExecutionContext, target: MemoryScope) =>
   context.companionScope !== target;
 
-export const isolateDesktopReply = (source: ReplyAudience, requested: ReplyAudience): boolean =>
-  source !== requested;
-
 export interface ApprovalRequest {
   readonly id: string;
   readonly turnId: string;

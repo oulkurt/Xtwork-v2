@@ -290,36 +290,13 @@ func TestViewsAssetContextAndAuditLog(t *testing.T) {
 		t.Fatalf("unexpected context.resolve result: %+v", resolveResp)
 	}
 
-	suggestResp := h.dispatch(t.Context(), request{Method: "context.suggest", Params: json.RawMessage(`{"text":"hello"}`)})
-	if suggestResp.Error != nil {
-		t.Fatal(suggestResp.Error)
-	}
-	sItems := suggestResp.Result.([]contextSearchItem)
-	if len(sItems) != 1 || sItems[0].ID != "d2" {
-		t.Fatalf("unexpected context.suggest result: %+v", sItems)
-	}
-
-	suggestSingleResp := h.dispatch(t.Context(), request{Method: "context.suggest", Params: json.RawMessage(`{"pluginId":"ctx-plugin","text":"hello"}`)})
-	if suggestSingleResp.Error != nil {
-		t.Fatal(suggestSingleResp.Error)
-	}
-	sSingleItems := suggestSingleResp.Result.([]contextSearchItem)
-	if len(sSingleItems) != 1 || sSingleItems[0].PluginID != "ctx-plugin" || sSingleItems[0].ID != "d2" {
-		t.Fatalf("unexpected targeted context.suggest result: %+v", sSingleItems)
-	}
-
-	timeoutResp := h.dispatch(t.Context(), request{Method: "context.suggest", Params: json.RawMessage(`{"pluginId":"ctx-plugin","text":"hang"}`)})
-	if timeoutResp.Error == nil || timeoutResp.Error.Code != protocol.CodePluginTimeout {
-		t.Fatalf("expected 1s plugin_timeout on context.suggest hang, got %+v", timeoutResp)
-	}
-
 	auditResp := h.dispatch(t.Context(), request{Method: "plugins.audit", Params: json.RawMessage(`{"pluginId":"ctx-plugin","limit":10}`)})
 	if auditResp.Error != nil {
 		t.Fatal(auditResp.Error)
 	}
 	recs := auditResp.Result.([]auditRecord)
-	if len(recs) < 5 {
-		t.Fatalf("expected >= 5 audit records, got %+v", recs)
+	if len(recs) < 2 {
+		t.Fatalf("expected >= 2 audit records, got %+v", recs)
 	}
 }
 

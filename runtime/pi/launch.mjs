@@ -1,7 +1,18 @@
+import module from "node:module";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { filterLaunchEnvironment } from "./launch-env.mjs";
 
 filterLaunchEnvironment(process.env, process.platform);
+
+try {
+  const cacheDir =
+    process.env.NODE_COMPILE_CACHE ||
+    (process.env.PI_CODING_AGENT_DIR ? join(process.env.PI_CODING_AGENT_DIR, "compile-cache") : "");
+  if (cacheDir && typeof module.enableCompileCache === "function") {
+    module.enableCompileCache(cacheDir);
+  }
+} catch {}
 
 const cli = new URL("./node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js", import.meta.url);
 process.argv[1] = fileURLToPath(cli);

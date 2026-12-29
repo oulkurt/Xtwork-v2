@@ -63,7 +63,8 @@ func run() error {
 		clientDir: filepath.Join(filepath.Dir(cfg.serverEntry), "client"), starting: true,
 		trayLifecycle: newTrayLifecycle(runtime.GOOS),
 	}
-	desktop.updates = initialUpdateState(cfg.brand.Version)
+	desktop.updates = placeholderUpdateState(cfg.brand.Version)
+	go desktop.initUpdateState(cfg.brand.Version)
 	mygo.Bind(desktop)
 	notifyCtx, stopNotifications := context.WithCancel(shutdown)
 	defer desktop.waitNotifications()
@@ -112,13 +113,14 @@ func run() error {
 		if !desktop.checkWebView2Runtime() {
 			return
 		}
+		desktop.registerBootProtocol()
 		mygo.App.OnSecondInstance(func([]string, string) { desktop.RevealWindow() })
 		mygo.App.OnActivate(func(bool) { desktop.RevealWindow() })
 		mygo.App.OnNotificationClick(func(string) { desktop.RevealWindow() })
-		desktop.initSystemTray(cfg.brand)
 		if desktop.currentWindow() == nil {
 			desktop.openWindow(cfg.brand)
 		}
+		desktop.initSystemTray(cfg.brand)
 		go desktop.awaitBackend(notifyCtx, ekBridge)
 		go func() {
 			<-shutdown.Done()
@@ -251,12 +253,17 @@ func (d *Desktop) openWindow(brand branding) {
 	if !d.starting {
 		page.LoadURL(d.server.origin + "/")
 	} else {
+		useProtocol := d.bootProtocolReady.Load()
 		go func() {
-			html := startupDocument(d.clientDir, startup)
+			html := startupDocumentWithProtocol(d.clientDir, startup, useProtocol)
 			if html != "" {
+				baseURL := "mygo://localhost/"
+				if useProtocol {
+					baseURL = bootProtocolBaseURL
+				}
 				mygo.RunOnMain(func() {
 					if d.starting && d.currentWindow() == win {
-						page.LoadHTML(html, "mygo://localhost/")
+						page.LoadHTML(html, baseURL)
 					}
 				})
 			}

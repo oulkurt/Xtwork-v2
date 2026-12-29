@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"path"
 	"strings"
+	"sync"
 	"unicode"
 
 	v1 "github.com/oulkurt/Xtwork-v2/plugin-host/protocol/v1"
@@ -159,7 +160,16 @@ type noNetwork struct{}
 
 func (noNetwork) Load(string) (any, error) { return nil, ErrInvalid }
 
-func newManifestSchema(api int) (*jsonschema.Schema, error) {
+var (
+	manifestSchemaV1Once sync.Once
+	manifestSchemaV1     *jsonschema.Schema
+	manifestSchemaV1Err  error
+	manifestSchemaV2Once sync.Once
+	manifestSchemaV2     *jsonschema.Schema
+	manifestSchemaV2Err  error
+)
+
+func compileManifestSchema(api int) (*jsonschema.Schema, error) {
 	schemas := v1.Schemas
 	resource := "urn:xtwork:protocol:v1:plugin-manifest"
 	if api == 2 {
@@ -183,7 +193,19 @@ func newManifestSchema(api int) (*jsonschema.Schema, error) {
 	return compiler.Compile(resource)
 }
 
-// Validate 校验整个目录和 manifest；调用方仅使用经过校验的副本。
+func newManifestSchema(api int) (*jsonschema.Schema, error) {
+	if api == 2 {
+		manifestSchemaV2Once.Do(func() {
+			manifestSchemaV2, manifestSchemaV2Err = compileManifestSchema(2)
+		})
+		return manifestSchemaV2, manifestSchemaV2Err
+	}
+	manifestSchemaV1Once.Do(func() {
+		manifestSchemaV1, manifestSchemaV1Err = compileManifestSchema(1)
+	})
+	return manifestSchemaV1, manifestSchemaV1Err
+}
+
 func Validate(files fs.FS) (Manifest, error) {
 	manifestFile, err := files.Open("plugin.json")
 	if err != nil {
@@ -207,7 +229,7 @@ func Validate(files fs.FS) (Manifest, error) {
 	if err != nil {
 		return Manifest{}, err
 	}
-	return validateManifest(files, schema)
+	return validateManifest(files, schema, raw)
 }
 
 type Diagnostic struct {
@@ -246,11 +268,7 @@ func (d *diagnostics) err() error {
 	}
 	return &DiagnosticError{Diagnostics: d.items}
 }
-func invalidDiagnostic(file, pointer, message string) error {
-	return &DiagnosticError{Diagnostics: []Diagnostic{{File: file, Pointer: pointer, Message: message}}}
-}
-
-func validateManifest(files fs.FS, schema *jsonschema.Schema) (Manifest, error) {
+func validateManifest(files fs.FS, schema *jsonschema.Schema, raw []byte) (Manifest, error) {
 	var result Manifest
 	var problems diagnostics
 	count, total := 0, int64(0)
@@ -288,19 +306,22 @@ func validateManifest(files fs.FS, schema *jsonschema.Schema) (Manifest, error) 
 	if total > maxBytes {
 		problems.add(".", "", "Plugin exceeds the 16 MiB limit.")
 	}
-	manifest, err := files.Open("plugin.json")
-	if err != nil {
-		problems.add("plugin.json", "", "Cannot read plugin.json.")
-		return Manifest{}, problems.err()
-	}
-	raw, err := readBounded(manifest, maxBytes)
-	closeErr := manifest.Close()
-	if err != nil || closeErr != nil {
-		problems.add("plugin.json", "", "Cannot read manifest within the size limit.")
-		return Manifest{}, problems.err()
+	if raw == nil {
+		manifest, err := files.Open("plugin.json")
+		if err != nil {
+			problems.add("plugin.json", "", "Cannot read plugin.json.")
+			return Manifest{}, problems.err()
+		}
+		var readErr error
+		raw, readErr = readBounded(manifest, maxBytes)
+		closeErr := manifest.Close()
+		if readErr != nil || closeErr != nil {
+			problems.add("plugin.json", "", "Cannot read manifest within the size limit.")
+			return Manifest{}, problems.err()
+		}
 	}
 	var syntax any
-	if err = json.Unmarshal(raw, &syntax); err != nil {
+	if err := json.Unmarshal(raw, &syntax); err != nil {
 		var se *json.SyntaxError
 		if errors.As(err, &se) {
 			offset := int(se.Offset) - 1

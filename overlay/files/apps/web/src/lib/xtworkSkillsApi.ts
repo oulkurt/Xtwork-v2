@@ -71,13 +71,6 @@ function createSkillsApiError(
   return error;
 }
 
-export function isSkillsApiError(error: unknown): error is SkillsApiError {
-  return (
-    error instanceof Error &&
-    typeof Reflect.get(error, "status") === "number"
-  );
-}
-
 export function getSkillsErrorMessage(error: unknown, fallback: string): string {
   return formatXtworkError(error, {
     lang: "zh",

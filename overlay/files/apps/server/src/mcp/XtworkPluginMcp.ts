@@ -24,6 +24,7 @@ import {
   isFirstPartyPlanningVaultTool,
 } from "../xtwork/planningVaultMcp.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import { forkParked, ServerActivation } from "../serverActivation.ts";
 import { isPluginToolName, isRecord, type PluginTool } from "./XtworkPluginHost.ts";
 import {
   pluginHostError,
@@ -344,6 +345,9 @@ export const layer = Layer.effectDiscard(
               catch: pluginHostError,
             })
           : [];
+      if (plugins.awaitInitialized !== undefined) {
+        yield* plugins.awaitInitialized();
+      }
       const hostTools = hostToolsRaw.filter((tool) => {
         const pluginId = pluginIdByTool.get(tool.name) ?? tool.name.split("__")[0] ?? tool.name;
         return !isReservedBuiltinPluginToolName(tool.name, {
@@ -524,6 +528,11 @@ export const layer = Layer.effectDiscard(
       (dispose) => Effect.sync(dispose),
     );
 
-    yield* syncTools();
+    const activation = yield* ServerActivation;
+    if (activation !== undefined) {
+      yield* forkParked(syncTools());
+    } else {
+      yield* syncTools();
+    }
   }),
 );

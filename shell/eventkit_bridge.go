@@ -29,8 +29,11 @@ type eventKitBridge struct {
 	server   *http.Server
 	listener net.Listener
 
-	mu      sync.RWMutex
-	backend *backend
+	mu          sync.RWMutex
+	backend     *backend
+	stopped     bool
+	subscribed  bool
+	subscribeWg sync.WaitGroup
 
 	notifyCh chan struct{}
 	cancel   context.CancelFunc
@@ -82,13 +85,6 @@ func startEventKitBridge(parent context.Context, driver eventKitDriver) (*eventK
 	}()
 	go bridge.forwardChangesLoop(ctx)
 
-	_ = driver.SubscribeChanges(func() {
-		select {
-		case bridge.notifyCh <- struct{}{}:
-		default:
-		}
-	})
-
 	return bridge, nil
 }
 
@@ -97,8 +93,34 @@ func (b *eventKitBridge) attachBackend(srv *backend) {
 		return
 	}
 	b.mu.Lock()
+	if b.stopped {
+		b.mu.Unlock()
+		return
+	}
 	b.backend = srv
+	shouldSubscribe := !b.subscribed
+	if shouldSubscribe {
+		b.subscribed = true
+		b.subscribeWg.Add(1)
+	}
 	b.mu.Unlock()
+	if shouldSubscribe {
+		go func() {
+			defer b.subscribeWg.Done()
+			b.mu.RLock()
+			stopped := b.stopped
+			b.mu.RUnlock()
+			if stopped {
+				return
+			}
+			_ = b.driver.SubscribeChanges(func() {
+				select {
+				case b.notifyCh <- struct{}{}:
+				default:
+				}
+			})
+		}()
+	}
 }
 
 func (b *eventKitBridge) stop() {
@@ -106,10 +128,17 @@ func (b *eventKitBridge) stop() {
 		return
 	}
 	b.stopOnce.Do(func() {
+		b.mu.Lock()
+		b.stopped = true
+		b.mu.Unlock()
+		if closer, ok := b.driver.(interface{ beginClose() }); ok {
+			closer.beginClose()
+		}
 		b.cancel()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = b.server.Shutdown(shutdownCtx)
+		b.subscribeWg.Wait()
 		<-b.done
 		b.driver.Close()
 	})

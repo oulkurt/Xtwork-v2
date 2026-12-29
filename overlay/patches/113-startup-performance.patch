@@ -1,0 +1,710 @@
+diff --git a/apps/server/src/cliCompileCache.ts b/apps/server/src/cliCompileCache.ts
+index 9ae842af..c8d05324 100644
+--- a/apps/server/src/cliCompileCache.ts
++++ b/apps/server/src/cliCompileCache.ts
+@@ -9,11 +9,20 @@ export function enableCliCompileCache(): void {
+   try {
+     // SEA has no separate modules to cache.
+     if (NodeSea.isSea()) return;
+-    const cacheRoot =
+-      process.env.XDG_CACHE_HOME ||
+-      // oxlint-disable-next-line t3code/no-global-process-runtime -- Runs before the CLI's Effect runtime loads.
+-      (process.platform === "linux" ? NodePath.join(NodeOS.homedir(), ".cache") : NodeOS.tmpdir());
+-    const directory = NodePath.join(cacheRoot, "t3code", "compile-cache");
++    const explicitDir = process.env.NODE_COMPILE_CACHE?.trim();
++    const persistentBase = process.env.XTWORK_DATA_DIR?.trim() || process.env.T3CODE_HOME?.trim();
++    const directory =
++      explicitDir ||
++      (persistentBase
++        ? NodePath.join(persistentBase, "node-compile-cache")
++        : NodePath.join(
++            process.env.XDG_CACHE_HOME ||
++              (process.platform === "linux"
++                ? NodePath.join(NodeOS.homedir(), ".cache")
++                : NodeOS.tmpdir()),
++            "t3code",
++            "compile-cache",
++          ));
+     if (process.env.APPIMAGE) {
+       // AppImage paths change each launch. Older shims cached anyway, filling Node's engine folders.
+       for (const entry of NodeFS.readdirSync(directory, { withFileTypes: true })) {
+diff --git a/apps/server/src/http.ts b/apps/server/src/http.ts
+index 594def51..6853d280 100644
+--- a/apps/server/src/http.ts
++++ b/apps/server/src/http.ts
+@@ -600,6 +600,53 @@ const openStaticFile = Effect.fn("openStaticFile")(function* (filePath: string)
+
+ type StaticContentEncoding = "br" | "gzip";
+
++interface StaticFileVariants {
++  raw: boolean;
++  br: boolean;
++  gz: boolean;
++}
++
++type StaticFileIndex = ReadonlyMap<string, StaticFileVariants>;
++
++const buildStaticFileIndex = (staticRoot: string): StaticFileIndex => {
++  const index = new Map<string, StaticFileVariants>();
++  const ensure = (basePath: string): StaticFileVariants => {
++    let entry = index.get(basePath);
++    if (!entry) {
++      entry = { raw: false, br: false, gz: false };
++      index.set(basePath, entry);
++    }
++    return entry;
++  };
++  const walk = (dir: string) => {
++    let entries: NodeFs.Dirent[];
++    try {
++      entries = NodeFs.readdirSync(dir, { withFileTypes: true });
++    } catch {
++      return;
++    }
++    for (const entry of entries) {
++      const fullPath = dir.endsWith("/") || dir.endsWith("\\")
++        ? `${dir}${entry.name}`
++        : `${dir}/${entry.name}`;
++      if (entry.isDirectory()) {
++        if (entry.name === ".vite") continue;
++        walk(fullPath);
++      } else if (entry.isFile()) {
++        if (entry.name.endsWith(".br")) {
++          ensure(fullPath.slice(0, -3)).br = true;
++        } else if (entry.name.endsWith(".gz")) {
++          ensure(fullPath.slice(0, -3)).gz = true;
++        } else {
++          ensure(fullPath).raw = true;
++        }
++      }
++    }
++  };
++  walk(staticRoot.replaceAll("\\", "/"));
++  return index;
++};
++
+ const PRECOMPRESSED_STATIC_CANDIDATES: ReadonlyArray<{
+   readonly suffix: ".br" | ".gz";
+   readonly encoding: StaticContentEncoding;
+@@ -633,7 +680,34 @@ const acceptsContentEncoding = (
+ const openStaticOrPrecompressedFile = Effect.fn("openStaticOrPrecompressedFile")(function* (
+   filePath: string,
+   acceptEncoding: string | undefined,
++  staticFileIndex?: StaticFileIndex,
+ ) {
++  const indexed = staticFileIndex?.get(filePath.replaceAll("\\", "/"));
++  if (indexed !== undefined) {
++    if (indexed.raw) {
++      const direct = yield* openStaticFile(filePath);
++      if (direct) {
++        return {
++          ...direct,
++          diskPath: filePath,
++          encoding: undefined as StaticContentEncoding | undefined,
++        };
++      }
++    }
++    const ordered = acceptsContentEncoding(acceptEncoding, "br")
++      ? PRECOMPRESSED_STATIC_CANDIDATES
++      : [PRECOMPRESSED_STATIC_CANDIDATES[1]!, PRECOMPRESSED_STATIC_CANDIDATES[0]!];
++    for (const candidate of ordered) {
++      const present = candidate.encoding === "br" ? indexed.br : indexed.gz;
++      if (!present) continue;
++      const candidatePath = `${filePath}${candidate.suffix}`;
++      const opened = yield* openStaticFile(candidatePath);
++      if (opened) {
++        return { ...opened, diskPath: candidatePath, encoding: candidate.encoding };
++      }
++    }
++    return null;
++  }
+   const direct = yield* openStaticFile(filePath);
+   if (direct) {
+     return { ...direct, diskPath: filePath, encoding: undefined as StaticContentEncoding | undefined };
+@@ -699,7 +773,7 @@ const SPA_FRAME_HEADERS = {
+ };
+
+ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
+-  function* (immutableBuildAssets: ReadonlySet<string>) {
++  function* (immutableBuildAssets: ReadonlySet<string>, staticFileIndex?: StaticFileIndex) {
+     const request = yield* HttpServerRequest.HttpServerRequest;
+     const url = requestUrl(request);
+
+@@ -768,10 +842,10 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
+     }
+
+     const acceptEncoding = request.headers["accept-encoding"];
+-    let opened = yield* openStaticOrPrecompressedFile(filePath, acceptEncoding);
++    let opened = yield* openStaticOrPrecompressedFile(filePath, acceptEncoding, staticFileIndex);
+     if (!opened) {
+       filePath = path.resolve(staticRoot, "index.html");
+-      opened = yield* openStaticOrPrecompressedFile(filePath, acceptEncoding);
++      opened = yield* openStaticOrPrecompressedFile(filePath, acceptEncoding, staticFileIndex);
+       if (!opened) {
+         return HttpServerResponse.text("Not Found", { status: 404 });
+       }
+@@ -892,7 +966,14 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
+ );
+
+ export const layerStaticAndDevRoute = Layer.unwrap(
+-  loadImmutableBuildAssets.pipe(
+-    Effect.map((assets) => HttpRouter.add("GET", "*", handleStaticAndDevRequest(assets))),
+-  ),
++  Effect.gen(function* () {
++    const config = yield* ServerConfig.ServerConfig;
++    const assets = yield* loadImmutableBuildAssets;
++    const staticDir =
++      config.staticDir ?? (config.devUrl ? yield* ServerConfig.resolveStaticDir() : undefined);
++    const path = yield* Path.Path;
++    const staticFileIndex =
++      staticDir && !config.devUrl ? buildStaticFileIndex(path.resolve(staticDir)) : undefined;
++    return HttpRouter.add("GET", "*", handleStaticAndDevRequest(assets, staticFileIndex));
++  }),
+ );
+diff --git a/apps/server/src/os-jank.ts b/apps/server/src/os-jank.ts
+index a26029bb..b4a279ca 100644
+--- a/apps/server/src/os-jank.ts
++++ b/apps/server/src/os-jank.ts
+@@ -320,6 +320,35 @@ export const refreshWindowsPath = Effect.fn("refreshWindowsPath")(function* () {
+   return hadOtherPathKey || env.PATH !== beforePath;
+ });
+
++function serializeShellEnvCache(
++  pathValue: string,
++  javaHome: string,
++  miseDiff: string,
++): string {
++  return JSON.stringify({
++    path: pathValue,
++    javaHome,
++    miseDiff,
++  });
++}
++
++export const persistShellEnvCache = Effect.fn("persistShellEnvCache")(function* (baseDir: string) {
++  if (!baseDir.trim()) return;
++  const env = yield* HostProcess.Environment;
++  const pathValue = env.PATH?.trim() ?? "";
++  if (!pathValue) return;
++  const fileSystem = yield* FileSystem.FileSystem;
++  const path = yield* Path.Path;
++  const targetPath = path.join(baseDir, "shell-env-cache.json");
++  const tempPath = `${targetPath}.${process.pid}.tmp`;
++  const payload = serializeShellEnvCache(pathValue, env.JAVA_HOME?.trim() ?? "", env.__MISE_DIFF ?? "");
++  yield* fileSystem.makeDirectory(baseDir, { recursive: true }).pipe(Effect.ignore);
++  yield* fileSystem.writeFileString(tempPath, payload).pipe(
++    Effect.andThen(fileSystem.rename(tempPath, targetPath)),
++    Effect.catch(() => fileSystem.remove(tempPath, { force: true }).pipe(Effect.ignore)),
++  );
++});
++
+ export const expandHomePath = Effect.fn(function* (input: string) {
+   const { join } = yield* Path.Path;
+   const home = yield* HostProcess.HomeDirectory;
+diff --git a/apps/server/src/server.ts b/apps/server/src/server.ts
+index 246efe22..ed1a56c3 100644
+--- a/apps/server/src/server.ts
++++ b/apps/server/src/server.ts
+@@ -24,7 +24,7 @@ import * as Effect from "effect/Effect";
+ import * as Option from "effect/Option";
+ import * as Layer from "effect/Layer";
+ import * as Stream from "effect/Stream";
+-import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
++import { FetchHttpClient, HttpRouter, HttpServer, HttpServerRequest } from "effect/http";
+ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
+
+ import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
+@@ -40,7 +40,12 @@ import {
+   rejectRequestsUntilServing,
+ } from "./httpResponseErrorGuard.ts";
+ import { resolveLauncherPath } from "./cloud/pinnedRuntime.ts";
+-import { fixPath } from "./os-jank.ts";
++import {
++  fixPath,
++  persistShellEnvCache,
++  refreshPathFromLoginShell,
++  refreshWindowsPath,
++} from "./os-jank.ts";
+ import * as Ws from "./ws.ts";
+ import * as AgentScopeLive from "./process/agentScope.ts";
+ import * as ExternalLauncher from "./process/externalLauncher.ts";
+@@ -852,11 +857,27 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
+   Layer.provide(NetService.layer),
+ );
+
++const isStaticAssetBootstrapPath = (pathname: string): boolean =>
++  pathname === "/" ||
++  pathname === "/index.html" ||
++  pathname.startsWith("/assets/") ||
++  pathname.startsWith("/xtwork-startup.");
++
+ const layerCommandReadiness = HttpRouter.middleware(
+   (httpEffect) =>
+-    Effect.flatMap(ServerRuntimeStartup.ServerRuntimeStartup, (startup) =>
+-      startup.awaitCommandReady.pipe(Effect.orDie, Effect.andThen(httpEffect)),
+-    ),
++    Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) => {
++      if (request.method === "GET" || request.method === "HEAD") {
++        const rawUrl = request.url;
++        const queryIdx = rawUrl.indexOf("?");
++        const pathname = queryIdx === -1 ? rawUrl : rawUrl.slice(0, queryIdx);
++        if (isStaticAssetBootstrapPath(pathname)) {
++          return httpEffect;
++        }
++      }
++      return Effect.flatMap(ServerRuntimeStartup.ServerRuntimeStartup, (startup) =>
++        startup.awaitCommandReady.pipe(Effect.orDie, Effect.andThen(httpEffect)),
++      );
++    }),
+   { global: true },
+ );
+
+@@ -975,6 +996,19 @@ const layerMakeServer = Layer.unwrap(
+         yield* HttpServer.HttpServer;
+         const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+         yield* startup.markHttpListening;
++        if (config.shellEnvironmentPrepared) {
++          yield* Effect.forkScoped(
++            Effect.gen(function* () {
++              const platform = yield* HostProcess.Platform;
++              if (platform === "win32") {
++                yield* refreshWindowsPath().pipe(Effect.ignore);
++              } else if (platform === "darwin" || platform === "linux") {
++                yield* refreshPathFromLoginShell().pipe(Effect.ignore);
++              }
++              yield* persistShellEnvCache(config.baseDir).pipe(Effect.ignore);
++            }).pipe(Effect.ignore),
++          );
++        }
+       }),
+     );
+     const layerDesktopReadySignal = Layer.effectDiscard(
+diff --git a/apps/web/src/components/CustomSnoozeDialog.tsx b/apps/web/src/components/CustomSnoozeDialog.tsx
+index 727a55f9..6cfe8718 100644
+--- a/apps/web/src/components/CustomSnoozeDialog.tsx
++++ b/apps/web/src/components/CustomSnoozeDialog.tsx
+@@ -1,4 +1,4 @@
+-import { useEffect, useId, useState } from "react";
++import { lazy, Suspense, useEffect, useId, useState } from "react";
+ import { T, useGT } from "gt-react";
+ import { useNavigate } from "@tanstack/react-router";
+ import { create } from "zustand";
+@@ -10,8 +10,11 @@ import {
+ } from "@t3tools/client-runtime/state/thread-settled";
+ import { Button } from "./ui/button";
+ import { CalendarIcon, Settings2Icon } from "lucide-react";
+-import { Calendar } from "./ui/calendar";
+ import { weekStartsOn } from "../timestampFormat";
++
++const Calendar = lazy(() =>
++  import("./ui/calendar").then((module) => ({ default: module.Calendar })),
++);
+ import { useNowMinute } from "../hooks/useNowMinute";
+ import { Popover, PopoverTrigger, PopoverPopup } from "./ui/popover";
+ import { Input } from "./ui/input";
+@@ -156,19 +159,21 @@ function CustomSnoozeDialog() {
+                           <CalendarIcon className="size-4 text-muted-foreground" />
+                         </PopoverTrigger>
+                         <PopoverPopup align="start" aria-label={gt("Choose snooze date")}>
+-                          <Calendar
+-                            mode="single"
+-                            required
+-                            selected={date}
+-                            defaultMonth={date}
+-                            {...(weekStartsOn === undefined ? {} : { weekStartsOn })}
+-                            disabled={{ before: today }}
+-                            onSelect={(selected) => {
+-                              setDate(selected);
+-                              setCalendarOpen(false);
+-                              setError(null);
+-                            }}
+-                          />
++                          <Suspense fallback={null}>
++                            <Calendar
++                              mode="single"
++                              required
++                              selected={date}
++                              defaultMonth={date}
++                              {...(weekStartsOn === undefined ? {} : { weekStartsOn })}
++                              disabled={{ before: today }}
++                              onSelect={(selected) => {
++                                setDate(selected);
++                                setCalendarOpen(false);
++                                setError(null);
++                              }}
++                            />
++                          </Suspense>
+                         </PopoverPopup>
+                       </Popover>
+                     </div>
+diff --git a/apps/web/src/components/PersistentThreadTerminals.tsx b/apps/web/src/components/PersistentThreadTerminals.tsx
+index 9aa1958a..579edb86 100644
+--- a/apps/web/src/components/PersistentThreadTerminals.tsx
++++ b/apps/web/src/components/PersistentThreadTerminals.tsx
+@@ -9,7 +9,7 @@ import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+ import { projectScriptCwd, projectScriptRuntimeEnv } from "@t3tools/shared/projectScripts";
+ import { resolveTerminalSessionLabel } from "@t3tools/shared/terminalLabelsCopy";
+ import { useMessages } from "gt-react";
+-import { memo, useEffect } from "react";
++import { lazy, memo, Suspense, useEffect } from "react";
+ import { useComposerDraftStore } from "../composerDraftStore";
+ import { useStableCallback } from "../hooks/useStableCallback";
+ import type { TerminalContextSelection } from "../lib/terminalContext";
+@@ -25,9 +25,10 @@ import { useEnvironmentScope } from "../state/session";
+ import { useKnownTerminalSessions } from "../state/terminalSessions";
+ import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
+ import { useThreadTerminalActions } from "./terminal/useThreadTerminalActions";
+-import ThreadTerminalDrawer from "./ThreadTerminalDrawer";
+ import { resolveTerminalWorktreePath } from "./ChatView.logic";
+
++const ThreadTerminalDrawer = lazy(() => import("./ThreadTerminalDrawer"));
++
+ /** Where a drawer or panel opens new terminals when a script run overrides the thread's own. */
+ export type PersistentTerminalLaunchContext = {
+   readonly cwd: string;
+@@ -251,6 +252,7 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
+       )}
+     >
+       <div className="min-h-0 overflow-clip">
++        <Suspense fallback={null}>
+         <ThreadTerminalDrawer
+           threadRef={threadRef}
+           threadId={threadId}
+@@ -280,6 +282,7 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
+           terminalLabelsById={terminalLabelsById}
+           terminalLaunchLocationsById={terminalLaunchLocationsById}
+         />
++        </Suspense>
+       </div>
+     </div>
+   );
+@@ -381,6 +384,7 @@ export const PersistentThreadTerminalPanel = memo(function PersistentThreadTermi
+   if (!project || !cwd) return null;
+
+   return (
++    <Suspense fallback={null}>
+     <ThreadTerminalDrawer
+       mode="panel"
+       visible={visible}
+@@ -415,5 +419,6 @@ export const PersistentThreadTerminalPanel = memo(function PersistentThreadTermi
+       terminalLaunchLocationsById={terminalLaunchLocationsById}
+       keybindings={keybindings}
+     />
++    </Suspense>
+   );
+ });
+diff --git a/apps/web/src/components/chat/RightPanelSurfaceContent.tsx b/apps/web/src/components/chat/RightPanelSurfaceContent.tsx
+index aac708aa..a31e59d9 100644
+--- a/apps/web/src/components/chat/RightPanelSurfaceContent.tsx
++++ b/apps/web/src/components/chat/RightPanelSurfaceContent.tsx
+@@ -21,12 +21,23 @@ import {
+   PersistentThreadTerminalPanel,
+   type PersistentThreadTerminalPanelProps,
+ } from "../PersistentThreadTerminals";
+-import { IssueDetailPanel } from "../issue/IssueDetailPanel";
+ import { pullRequestPanelContext } from "../pullRequest/pullRequestDetail.logic";
+-import { PullRequestDetailPanel } from "../pullRequest/PullRequestDetailPanel";
+ import { PullRequestDetailGhost } from "../pullRequest/PullRequestGhosts";
+ import { PullRequestsUnavailableState } from "../pullRequest/PullRequestsUnavailableState";
+-import { ThreadPullRequestsPanel } from "../pullRequest/ThreadPullRequestsPanel";
++
++const IssueDetailPanel = lazy(() =>
++  import("../issue/IssueDetailPanel").then((module) => ({ default: module.IssueDetailPanel })),
++);
++const PullRequestDetailPanel = lazy(() =>
++  import("../pullRequest/PullRequestDetailPanel").then((module) => ({
++    default: module.PullRequestDetailPanel,
++  })),
++);
++const ThreadPullRequestsPanel = lazy(() =>
++  import("../pullRequest/ThreadPullRequestsPanel").then((module) => ({
++    default: module.ThreadPullRequestsPanel,
++  })),
++);
+
+ const PreviewPanel = lazy(() =>
+   import("../preview/PreviewPanel").then((module) => ({ default: module.PreviewPanel })),
+@@ -134,46 +145,48 @@ export function RightPanelSurfaceContent(props: {
+         );
+       }
+       return (
+-        <PullRequestDetailPanel
+-          getShortcutContext={props.getShortcutContext}
+-          shortcutsEnabled={visible && props.activeSurfaceId === surface.id}
+-          key={`${scopedThreadKey(threadRef)}:${surface.id}`}
+-          environmentId={props.environmentId}
+-          onSelectPullRequest={(reference) => {
+-            useRightPanelStore.getState().openPullRequest(threadRef, {
+-              projectId: reference.projectId,
+-              repository: reference.repository,
+-              number: reference.number,
+-              ...(reference.host ? { host: reference.host } : {}),
+-            });
+-          }}
+-          threadRef={threadRef}
+-          reference={{
+-            projectId: surface.projectId as ProjectId,
+-            ...(surface.host ? { host: surface.host } : {}),
+-            repository: surface.repository,
+-            number: surface.number,
+-          }}
+-          initialTab={surface.detailTab ?? "summary"}
+-          revealUrl={surface.revealUrl}
+-          onRevealSettled={(revealUrl) => {
+-            useRightPanelStore.getState().settlePullRequestReveal(threadRef, surface.id, revealUrl);
+-          }}
+-          onTabChange={(tab) => {
+-            useRightPanelStore.getState().setPullRequestDetailTab(threadRef, surface.id, tab);
+-          }}
+-          context={pullRequestPanelContext(
+-            {
+-              projectId: pullRequest.projectId,
+-              pullRequests: pullRequest.pullRequests,
+-              linkedPullRequest: pullRequest.linkedPullRequest,
+-              branchPullRequest: pullRequest.branchPullRequest,
+-            },
+-            surface,
+-          )}
+-          composerDraftTarget={props.composerDraftTarget}
+-          onBack={pullRequest.onBack}
+-        />
++        <Suspense fallback={<PullRequestDetailGhost />}>
++          <PullRequestDetailPanel
++            getShortcutContext={props.getShortcutContext}
++            shortcutsEnabled={visible && props.activeSurfaceId === surface.id}
++            key={`${scopedThreadKey(threadRef)}:${surface.id}`}
++            environmentId={props.environmentId}
++            onSelectPullRequest={(reference) => {
++              useRightPanelStore.getState().openPullRequest(threadRef, {
++                projectId: reference.projectId,
++                repository: reference.repository,
++                number: reference.number,
++                ...(reference.host ? { host: reference.host } : {}),
++              });
++            }}
++            threadRef={threadRef}
++            reference={{
++              projectId: surface.projectId as ProjectId,
++              ...(surface.host ? { host: surface.host } : {}),
++              repository: surface.repository,
++              number: surface.number,
++            }}
++            initialTab={surface.detailTab ?? "summary"}
++            revealUrl={surface.revealUrl}
++            onRevealSettled={(revealUrl) => {
++              useRightPanelStore.getState().settlePullRequestReveal(threadRef, surface.id, revealUrl);
++            }}
++            onTabChange={(tab) => {
++              useRightPanelStore.getState().setPullRequestDetailTab(threadRef, surface.id, tab);
++            }}
++            context={pullRequestPanelContext(
++              {
++                projectId: pullRequest.projectId,
++                pullRequests: pullRequest.pullRequests,
++                linkedPullRequest: pullRequest.linkedPullRequest,
++                branchPullRequest: pullRequest.branchPullRequest,
++              },
++              surface,
++            )}
++            composerDraftTarget={props.composerDraftTarget}
++            onBack={pullRequest.onBack}
++          />
++        </Suspense>
+       );
+     }
+     case "issue":
+@@ -187,31 +200,37 @@ export function RightPanelSurfaceContent(props: {
+         );
+       }
+       return (
+-        <IssueDetailPanel
+-          key={`${surface.environmentId ?? props.environmentId}:${surface.id}`}
+-          environmentId={
+-            (surface.environmentId as EnvironmentId | undefined) ?? props.environmentId
+-          }
+-          reference={{
+-            projectId: surface.projectId as ProjectId,
+-            tracker: surface.tracker as IssueTrackerKind,
+-            ...(surface.host ? { host: surface.host } : {}),
+-            scope: surface.scope,
+-            key: surface.key,
+-          }}
+-          threadRef={threadRef}
+-          onSelectPullRequest={(reference) => {
+-            useRightPanelStore.getState().openPullRequest(threadRef, {
+-              projectId: reference.projectId,
+-              repository: reference.repository,
+-              number: reference.number,
+-              ...(reference.host ? { host: reference.host } : {}),
+-            });
+-          }}
+-        />
++        <Suspense fallback={<PullRequestDetailGhost />}>
++          <IssueDetailPanel
++            key={`${surface.environmentId ?? props.environmentId}:${surface.id}`}
++            environmentId={
++              (surface.environmentId as EnvironmentId | undefined) ?? props.environmentId
++            }
++            reference={{
++              projectId: surface.projectId as ProjectId,
++              tracker: surface.tracker as IssueTrackerKind,
++              ...(surface.host ? { host: surface.host } : {}),
++              scope: surface.scope,
++              key: surface.key,
++            }}
++            threadRef={threadRef}
++            onSelectPullRequest={(reference) => {
++              useRightPanelStore.getState().openPullRequest(threadRef, {
++                projectId: reference.projectId,
++                repository: reference.repository,
++                number: reference.number,
++                ...(reference.host ? { host: reference.host } : {}),
++              });
++            }}
++          />
++        </Suspense>
+       );
+     case "pull-requests":
+-      return <ThreadPullRequestsPanel threadRef={threadRef} />;
++      return (
++        <Suspense fallback={null}>
++          <ThreadPullRequestsPanel threadRef={threadRef} />
++        </Suspense>
++      );
+     case "side-chat":
+       // Not lazy: revealing a suspended tiptap editor tears down its view and crashes the composer.
+       return (
+diff --git a/apps/web/src/main.tsx b/apps/web/src/main.tsx
+index 14161ca7..08f2ace8 100644
+--- a/apps/web/src/main.tsx
++++ b/apps/web/src/main.tsx
+@@ -26,8 +26,23 @@ import { whenLocaleReady } from "./i18n/runtime";
+ import { reloadOnceForChunkLoadError } from "./lib/chunkReloadGuard";
+
+ hydrateXtworkVisualMaterials();
+-const disposeXtworkScrollbars = installXtworkScrollbars();
+-import.meta.hot?.dispose(disposeXtworkScrollbars);
++let disposeXtworkScrollbars: (() => void) | undefined;
++let scrollbarInstallCancelled = false;
++const scheduleXtworkScrollbars = () => {
++  if (scrollbarInstallCancelled) return;
++  disposeXtworkScrollbars = installXtworkScrollbars();
++};
++if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
++  window.requestAnimationFrame(() => {
++    window.requestAnimationFrame(scheduleXtworkScrollbars);
++  });
++} else {
++  scheduleXtworkScrollbars();
++}
++import.meta.hot?.dispose(() => {
++  scrollbarInstallCancelled = true;
++  disposeXtworkScrollbars?.();
++});
+
+ const clerkPublishableKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined;
+
+@@ -181,13 +196,16 @@ function installDesktopDraftPersistenceToast(): void {
+ const syncRouter = window.desktopBridge?.getComposerDrafts ? null : startAppServices();
+
+ export const startup = (async () => {
++  const localeReadyPromise = whenLocaleReady();
++  const managedAuthShellPromise = managedAuthShellModule?.then((module) => module.default) ?? null;
+   if (syncRouter === null) {
+     await ensureComposerDraftsHydrated().catch(() => undefined);
+   }
+   const router = syncRouter ?? startAppServices();
+   const [ManagedAuthShell] = await Promise.all([
+-    managedAuthShellModule?.then((module) => module.default) ?? null,
+-    router.load().then(whenLocaleReady),
++    managedAuthShellPromise,
++    router.load(),
++    localeReadyPromise,
+   ]);
+   installDesktopDraftPersistenceToast();
+   if (reloadScheduled) return;
+diff --git a/apps/web/vite.config.ts b/apps/web/vite.config.ts
+index e8d491d7..b03bd190 100644
+--- a/apps/web/vite.config.ts
++++ b/apps/web/vite.config.ts
+@@ -288,6 +288,35 @@ const configuredAllowedHosts = (process.env.T3CODE_DEV_ALLOWED_HOSTS ?? "")
+   .filter((entry) => entry.length > 0);
+ const allowedHosts = [".ts.net", ...configuredAllowedHosts];
+
++function modulepreloadMainPlugin(): Plugin {
++  return {
++    name: "xtwork-modulepreload-main",
++    apply: "build",
++    transformIndexHtml: {
++      order: "post",
++      handler(html, ctx) {
++        const bundle = ctx.bundle;
++        if (!bundle) return html;
++        const mainChunk = Object.values(bundle).find(
++          (item) =>
++            item.type === "chunk" &&
++            item.facadeModuleId !== null &&
++            /[\\/]src[\\/]main\.tsx$/.test(item.facadeModuleId),
++        );
++        if (!mainChunk || mainChunk.type !== "chunk") return html;
++        const preloadFiles = new Set<string>([mainChunk.fileName]);
++        for (const imported of mainChunk.imports) {
++          preloadFiles.add(imported);
++        }
++        const tags = [...preloadFiles].map(
++          (file) => `    <link rel="modulepreload" crossorigin href="/${file}" />`,
++        );
++        return html.replace("</head>", `${tags.join("\n")}\n  </head>`);
++      },
++    },
++  };
++}
++
+ export default defineConfig(({ command }) => {
+   // `vp dev` and `--built` dev pair this client with a server run from source, which reports the
+   // manifest version. Only a production build is paired with a packed server.
+@@ -326,6 +355,7 @@ export default defineConfig(({ command }) => {
+       react({ compiler: true }),
+       tailwindPlugins(bundledDev),
+       warmBundledDevPlugin(),
++      modulepreloadMainPlugin(),
+       bundledDev ? bundledDevStableNamesPlugin() : undefined,
+     ],
+     optimizeDeps: {
+@@ -428,6 +458,36 @@ export default defineConfig(({ command }) => {
+       ...(builtDev ? { watch: { exclude: rolldownWatchExclude } } : {}),
+       rolldownOptions: {
+         output: {
++          codeSplitting: {
++            groups: [
++              {
++                name: "kubai-icons",
++                test: /[/\\]src[/\\]vendor[/\\]kubai[/\\]/,
++                minShareCount: 3,
++                priority: 30,
++              },
++              {
++                name: "vendor-react",
++                test: /[/\\]node_modules[/\\](?:react|react-dom|scheduler)[/\\]/,
++                priority: 25,
++              },
++              {
++                name: "vendor-router",
++                test: /[/\\]node_modules[/\\]@tanstack[/\\]/,
++                priority: 20,
++              },
++              {
++                name: "vendor-effect",
++                test: /[/\\]node_modules[/\\](?:effect|@effect)[/\\]/,
++                priority: 18,
++              },
++              {
++                name: "vendor-ui",
++                test: /[/\\]node_modules[/\\](?:@base-ui|@floating-ui|zustand|clsx|tailwind-merge|class-variance-authority)[/\\]/,
++                priority: 15,
++              },
++            ],
++          },
+           // PDF.js resolves decoder modules and ICC data relative to wasmUrl.
+           assetFileNames: (asset) =>
+             asset.originalFileNames.some((path) => /[/\\]pdfjs-dist[/\\]wasm[/\\]/.test(path))

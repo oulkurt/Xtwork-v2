@@ -27,6 +27,7 @@ type Desktop struct {
 
 	windowMu          sync.Mutex
 	webViewReady      atomic.Bool
+	bootProtocolReady atomic.Bool
 	trayMu            sync.Mutex
 	tray              *systemTrayHandle
 	trayLifecycle     trayLifecycle
@@ -38,6 +39,8 @@ type Desktop struct {
 	candidate         *mygo.Update
 	notifyShow        func(mygo.NotificationOptions) error
 	notifySupported   func() bool
+	notifyMu          sync.Mutex
+	notifyStopped     bool
 	notifyWg          sync.WaitGroup
 	voiceMuteSet      func(bool)
 	voiceEarconPlay   func(string) error

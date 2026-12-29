@@ -4,10 +4,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os/exec"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestDarwinEventKitDylibCompilationAndSmoke(t *testing.T) {
@@ -117,5 +121,132 @@ func TestDarwinEventKitDylibCompilationAndSmoke(t *testing.T) {
 	}
 	if !bytes.Contains(buf[:n], []byte("secret-eventkit-token")) {
 		t.Fatalf("expected bootstrap pipe to contain token, got %s", string(buf[:n]))
+	}
+}
+
+func TestDarwinEventKitDriverCloseWaitsAndBlocksRegistration(t *testing.T) {
+	loadStarted := make(chan struct{})
+	releaseLoad := make(chan struct{})
+	var registerCalls atomic.Int32
+
+	driver := &darwinEventKitDriver{
+		loader: func(string) (darwinEventKitFuncs, error) {
+			close(loadStarted)
+			<-releaseLoad
+			return darwinEventKitFuncs{
+				handle: 1,
+				subscribeChangesFn: func(cb uintptr) int32 {
+					if cb != 0 {
+						registerCalls.Add(1)
+					}
+					return 1
+				},
+			}, nil
+		},
+	}
+
+	subErrCh := make(chan error, 1)
+	go func() {
+		subErrCh <- driver.SubscribeChanges(func() {})
+	}()
+
+	select {
+	case <-loadStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for loader to start")
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		driver.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case <-closeDone:
+		t.Fatal("Close returned before in-flight SubscribeChanges finished")
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	close(releaseLoad)
+
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Close")
+	}
+
+	if err := <-subErrCh; err == nil {
+		t.Fatal("expected SubscribeChanges to fail after Close began")
+	}
+	if got := registerCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 callbacks registered after Close began, got %d", got)
+	}
+	if err := driver.SubscribeChanges(func() {}); err == nil {
+		t.Fatal("expected SubscribeChanges after Close to return error")
+	}
+	if got := registerCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 callbacks registered after Close, got %d", got)
+	}
+}
+
+func TestDarwinEventKitBridgeRapidStartAndImmediateClose(t *testing.T) {
+	for range 100 {
+		var mu sync.Mutex
+		var activeCB uintptr
+		var closedAfterBegin atomic.Bool
+		var registeredAfterClose atomic.Bool
+
+		driver := &darwinEventKitDriver{
+			loader: func(string) (darwinEventKitFuncs, error) {
+				return darwinEventKitFuncs{
+					handle: 1,
+					subscribeChangesFn: func(cb uintptr) int32 {
+						mu.Lock()
+						defer mu.Unlock()
+						if cb != 0 && closedAfterBegin.Load() {
+							registeredAfterClose.Store(true)
+						}
+						activeCB = cb
+						return 1
+					},
+				}, nil
+			},
+		}
+
+		bridge, err := startEventKitBridge(context.Background(), driver)
+		if err != nil {
+			t.Fatalf("startEventKitBridge: %v", err)
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			bridge.attachBackend(&backend{origin: "http://127.0.0.1:1"})
+		}()
+		go func() {
+			defer wg.Done()
+			bridge.stop()
+			closedAfterBegin.Store(true)
+		}()
+		wg.Wait()
+		bridge.stop()
+
+		mu.Lock()
+		finalCB := activeCB
+		mu.Unlock()
+		if finalCB != 0 {
+			t.Fatalf("expected callback unregistered after stop, got %#x", finalCB)
+		}
+		if registeredAfterClose.Load() {
+			t.Fatal("callback was registered after stop completed")
+		}
+		eventKitCallbackMu.RLock()
+		fn := eventKitCallbackFn
+		eventKitCallbackMu.RUnlock()
+		if fn != nil {
+			t.Fatal("expected global eventKitCallbackFn to be nil after Close")
+		}
 	}
 }

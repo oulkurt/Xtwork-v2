@@ -107,12 +107,6 @@ export type FeedbackBoardSnapshot = {
   readonly warning?: string;
 };
 
-export type FeedbackImageUploadInput = {
-  readonly filename?: string;
-  readonly mimeType: string;
-  readonly dataUrl: string;
-};
-
 export type FeedbackIssueMetadata = {
   readonly v: 1;
   readonly authorName: string;

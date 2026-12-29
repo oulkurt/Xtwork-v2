@@ -26,6 +26,7 @@ let wecomSdkPromise: Promise<typeof import("@wecom/aibot-node-sdk")> | undefined
 function loadWecomSdk(): Promise<typeof import("@wecom/aibot-node-sdk")> {
   return (wecomSdkPromise ??= import("@wecom/aibot-node-sdk"));
 }
+import { abortableDelay } from "../channel.ts";
 import type {
   Capabilities,
   Channel,
@@ -406,21 +407,6 @@ export function wecomChannel(options: WecomOptions = {}): Channel {
       client.disconnect();
     }
   }
-}
-
-function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted || ms <= 0) return Promise.resolve();
-  return new Promise((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 /** The errcode of a refused WeCom call: the SDK rejects with the plain ack frame. */

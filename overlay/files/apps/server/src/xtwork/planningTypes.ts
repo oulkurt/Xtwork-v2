@@ -24,10 +24,6 @@ export type PlanningChangeResource =
   | "tags"
   | "reminders";
 
-export interface PlanningChange {
-  readonly resources: ReadonlyArray<PlanningChangeResource>;
-}
-
 export interface PlanningNativeSyncTarget {
   readonly id: string;
   readonly title: string;
@@ -56,8 +52,6 @@ export interface PlanningNativeSyncStatus {
   readonly calendar: PlanningNativeSyncPermissionResult;
   readonly reminder: PlanningNativeSyncPermissionResult;
 }
-
-export type PlanningNativeConnectionRole = "managed" | "linked";
 
 export interface PlanningSyncProfile {
   readonly id: string;
@@ -296,11 +290,6 @@ export interface CreatePlanningReminderRequest extends CreatePlanningReminderInp
   readonly targetId: string;
 }
 
-export interface SnoozePlanningReminderInput {
-  readonly id: string;
-  readonly minutes: number;
-}
-
 export interface PlanningSyncOutboxItem {
   readonly id: string;
   readonly profile: PlanningSyncProfile;
@@ -372,11 +361,4 @@ export interface PlanningSyncCleanupItem {
   readonly calendarItemIdentifier?: string | undefined;
   readonly nativeStartAt?: number | undefined;
   readonly attempts: number;
-}
-
-export interface PlanningAgentOperation {
-  readonly sessionId: string;
-  readonly target: "todo" | "calendar_event";
-  readonly action: "created" | "updated" | "deleted";
-  readonly title: string;
 }

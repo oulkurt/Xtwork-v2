@@ -81,10 +81,6 @@ export const CODING_AGENT_SEEDS: ReadonlyArray<CodingAgentSeedDefinition> = [
   },
 ];
 
-export const SEEDED_CODING_AGENT_IDS: ReadonlySet<string> = new Set(
-  CODING_AGENT_SEEDS.map((entry) => entry.instanceId),
-);
-
 interface SeedMarkerFile {
   readonly version: 1;
   readonly seededIds: ReadonlyArray<string>;

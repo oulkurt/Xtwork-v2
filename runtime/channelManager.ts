@@ -700,8 +700,7 @@ export class ChannelManager {
   async initialize(): Promise<ModelChannelsStateSnapshot> {
     return await this.runCompanyAuthSerialized(() =>
       this.runSerialized(async () => {
-        await this.loadFromDisk();
-        await this.companyAuth.initialize();
+        await Promise.all([this.loadFromDisk(), this.companyAuth.initialize()]);
         await this.companyAccess.initialize({
           legacySignedIn: this.companyAuth.isSignedIn(),
         });
@@ -830,18 +829,28 @@ export class ChannelManager {
     if (this.companyAccess.isEligible() && this.companyAuth.getApiKeyInternal()) {
       this.credentialsPresence.set(COMPANY_CHANNEL_ID, true);
     }
+    const candidates: StoredChannelRecord[] = [];
     for (const ch of this.channels) {
       if (ch.id === COMPANY_CHANNEL_ID) continue;
       if (!ch.secretRef) {
         this.credentialsPresence.set(ch.id, false);
         continue;
       }
-      try {
-        const val = await this.readSecretValue(ch.secretRef);
-        this.credentialsPresence.set(ch.id, typeof val === "string" && val.trim().length > 0);
-      } catch {
-        this.credentialsPresence.set(ch.id, false);
-      }
+      candidates.push(ch);
+    }
+    const batchSize = 6;
+    for (let i = 0; i < candidates.length; i += batchSize) {
+      const batch = candidates.slice(i, i + batchSize);
+      await Promise.all(
+        batch.map(async (ch) => {
+          try {
+            const val = await this.readSecretValue(ch.secretRef!);
+            this.credentialsPresence.set(ch.id, typeof val === "string" && val.trim().length > 0);
+          } catch {
+            this.credentialsPresence.set(ch.id, false);
+          }
+        }),
+      );
     }
   }
 
@@ -1074,10 +1083,6 @@ export class ChannelManager {
 
   isCompanyAccessEligible(): boolean {
     return this.companyAccess.isEligible();
-  }
-
-  getCompanyAccess(): CompanyAccessSnapshot {
-    return this.companyAccess.getState();
   }
 
   async claimCompanyAccess(invitation: string): Promise<{
@@ -1682,10 +1687,6 @@ export class ChannelManager {
 
   submitOAuthManualCallback(sessionId: string, callbackInput: string): boolean {
     return this.oauthLogin.submitManualCallback(sessionId, callbackInput);
-  }
-
-  cancelOAuthLogin(sessionId?: string, provider?: OAuthSubscriptionProvider): OAuthLoginSessionView[] {
-    return this.oauthLogin.cancel(sessionId, provider);
   }
 
   async cancelOAuthLoginAndWait(
