@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -742,8 +742,10 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
       assert.ok(await retrySecrets.get("company:xiaotong-work-team"));
       assert.equal(retryManager.getState().companyAuth.phase, "signed-in");
 
-      const channelsDir = join(retryDir, "channels");
-      await chmod(channelsDir, 0o500);
+      const retryAccessFile = join(retryDir, "channels", "company-access.json");
+      const savedAccess = await readFile(retryAccessFile, "utf8");
+      await rm(retryAccessFile);
+      await mkdir(join(retryAccessFile, "blocked"), { recursive: true });
       try {
         await assert.rejects(
           () => retryManager.logoutCompany(),
@@ -766,7 +768,8 @@ describe("ChannelManager & Gateway/Live-Pi Coordinator (ADR-012 §2, §3.1–§3
         assert.equal(blockedSync.state.phase, "signed-out");
         assert.ok(blockedSync.state.error);
       } finally {
-        await chmod(channelsDir, 0o700);
+        await rm(retryAccessFile, { recursive: true, force: true });
+        await writeFile(retryAccessFile, savedAccess);
       }
       const retried = await retryManager.logoutCompany({ onlyWhenSignedOut: true });
       assert.equal(retried.companyAccess.eligible, false);

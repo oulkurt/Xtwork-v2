@@ -40,6 +40,8 @@ ensure_system_packages() {
   command -v git >/dev/null 2>&1 || missing+=(git)
   command -v gcc >/dev/null 2>&1 || missing+=(build-essential)
   command -v xz >/dev/null 2>&1 || missing+=(xz-utils)
+  command -v ruby >/dev/null 2>&1 || missing+=(ruby)
+  command -v wine64 >/dev/null 2>&1 || [ -x /usr/lib/wine/wine64 ] || missing+=(wine64)
   if [ "${#missing[@]}" -eq 0 ]; then
     return 0
   fi
