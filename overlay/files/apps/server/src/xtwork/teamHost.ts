@@ -310,7 +310,9 @@ export class TeamHost {
   private readonly onEvent: ((event: TeamWireEvent) => void) | undefined;
 
   private server: Server | null = null;
+  private starting: Promise<{ readonly port: number; readonly lanUrls: ReadonlyArray<string> }> | null = null;
   private stopping: Promise<void> | null = null;
+  private lifecycleGeneration = 0;
   private boundPort = 0;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private readonly socketsByMember = new Map<string, Set<TeamWsConnection>>();
@@ -376,10 +378,36 @@ export class TeamHost {
   }
 
   async start(overridePort?: number): Promise<{ readonly port: number; readonly lanUrls: ReadonlyArray<string> }> {
-    if (this.stopping) await this.stopping;
+    const startEpoch = this.lifecycleGeneration;
+    while (this.stopping || this.starting) {
+      if (this.stopping) {
+        await this.stopping;
+        if (this.lifecycleGeneration !== startEpoch) {
+          throw new TeamHostHttpError(503, "Host start aborted by stop", "HOST_STOPPED");
+        }
+      } else if (this.starting) {
+        return await this.starting;
+      }
+    }
     if (this.server !== null) {
       return { port: this.boundPort, lanUrls: this.getLanUrls() };
     }
+    const generation = ++this.lifecycleGeneration;
+    const startPromise = this.startInternal(generation, overridePort);
+    this.starting = startPromise;
+    try {
+      return await startPromise;
+    } finally {
+      if (this.starting === startPromise) {
+        this.starting = null;
+      }
+    }
+  }
+
+  private async startInternal(
+    generation: number,
+    overridePort?: number,
+  ): Promise<{ readonly port: number; readonly lanUrls: ReadonlyArray<string> }> {
     mkdirSync(this.filesDir, { recursive: true });
     this.store.ensureDefaultChannel();
 
@@ -398,19 +426,39 @@ export class TeamHost {
       this.handleUpgrade(req, socket, head);
     });
 
-    await new Promise<void>((resolve, reject) => {
-      const onError = (err: Error) => {
-        server.off("listening", onListening);
-        reject(err);
-      };
-      const onListening = () => {
-        server.off("error", onError);
-        resolve();
-      };
-      server.once("error", onError);
-      server.once("listening", onListening);
-      server.listen(listenPort, this.bindHost);
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: Error) => {
+          server.off("listening", onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          server.off("error", onError);
+          resolve();
+        };
+        server.once("error", onError);
+        server.once("listening", onListening);
+        server.listen(listenPort, this.bindHost);
+      });
+    } catch (error) {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => {
+        try {
+          server.close(() => resolve());
+        } catch {
+          resolve();
+        }
+      });
+      throw error;
+    }
+
+    if (this.lifecycleGeneration !== generation) {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+      throw new TeamHostHttpError(503, "Host start aborted by stop", "HOST_STOPPED");
+    }
 
     const address = server.address() as AddressInfo | null;
     this.server = server;
@@ -429,31 +477,55 @@ export class TeamHost {
   }
 
   stop(): Promise<void> {
+    this.lifecycleGeneration += 1;
     if (this.stopping) return this.stopping;
+    const pendingStart = this.starting;
     const server = this.server;
-    if (!server) return Promise.resolve();
+    if (!server && !pendingStart) return Promise.resolve();
     this.server = null;
     this.boundPort = 0;
     if (this.heartbeatTimer !== null) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
-    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
-    this.stopping = Promise.resolve().then(async () => {
-      for (const { controller } of this.activeTurns.values()) controller.abort();
+    const stopPromise = (async () => {
       try {
-        await Promise.all(this.channelQueues.values());
-      } finally {
-        for (const sockets of this.socketsByMember.values()) {
-          for (const ws of [...sockets]) ws.close(1001, "Host shutting down");
+        if (pendingStart) {
+          await pendingStart.catch(() => undefined);
         }
-        this.socketsByMember.clear();
-        server.closeAllConnections();
-        await closed;
+        const activeServer = server ?? this.server;
+        this.server = null;
+        this.boundPort = 0;
+        if (this.heartbeatTimer !== null) {
+          clearInterval(this.heartbeatTimer);
+          this.heartbeatTimer = null;
+        }
+        for (const { controller } of this.activeTurns.values()) controller.abort();
+        try {
+          await Promise.all(this.channelQueues.values());
+        } finally {
+          for (const sockets of this.socketsByMember.values()) {
+            for (const ws of [...sockets]) ws.close(1001, "Host shutting down");
+          }
+          this.socketsByMember.clear();
+          if (activeServer) {
+            const closed = new Promise<void>((resolve) => {
+              try {
+                activeServer.close(() => resolve());
+              } catch {
+                resolve();
+              }
+            });
+            activeServer.closeAllConnections();
+            await closed;
+          }
+        }
+      } finally {
         this.stopping = null;
       }
-    });
-    return this.stopping;
+    })();
+    this.stopping = stopPromise;
+    return stopPromise;
   }
 
   broadcast(event: TeamWireEvent): void {
@@ -709,6 +781,12 @@ export class TeamHost {
 
       if (method === "POST" && pathname === "/api/team/me") {
         const body = await readJsonBody(req, MAX_JSON_BODY_BYTES);
+        const currentOnlineSet = new Set(this.getConnectedMemberIds());
+        const activeMember = token ? this.store.authenticateMemberToken(token, currentOnlineSet) : null;
+        if (!activeMember) {
+          sendJson(res, 401, { error: "Unauthorized" });
+          return;
+        }
         const name = typeof body.name === "string" ? body.name.trim() : undefined;
         if (name !== undefined && (name.length === 0 || name.length > 64)) {
           sendJson(res, 400, { error: "Display name must be 1 to 64 characters" });
@@ -719,12 +797,12 @@ export class TeamHost {
           return;
         }
         const updated = this.store.updateMemberProfile(
-          member.id,
+          activeMember.id,
           {
             ...(name !== undefined ? { name } : {}),
             ...(body.avatar !== undefined ? { avatar: body.avatar as string | null } : {}),
           },
-          onlineSet,
+          currentOnlineSet,
         );
         if (!updated) {
           sendJson(res, 404, { error: "Member not found" });
@@ -781,11 +859,17 @@ export class TeamHost {
       if (method === "POST" && submitMatch) {
         const channelId = decodeURIComponent(submitMatch[1] ?? "");
         const body = await readJsonBody(req, MAX_SUBMIT_BODY_BYTES);
+        const currentOnlineSet = new Set(this.getConnectedMemberIds());
+        const activeMember = token ? this.store.authenticateMemberToken(token, currentOnlineSet) : null;
+        if (!activeMember) {
+          sendJson(res, 401, { error: "Unauthorized" });
+          return;
+        }
         const submitInput = parseSubmitBody(body);
         const author: TeamAuthor = {
-          memberId: member.id,
-          name: member.name,
-          avatar: member.avatar,
+          memberId: activeMember.id,
+          name: activeMember.name,
+          avatar: activeMember.avatar,
         };
         const result = this.handleValidatedSubmit(channelId, author, submitInput);
         sendJson(res, 200, result);

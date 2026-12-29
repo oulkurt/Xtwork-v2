@@ -152,6 +152,48 @@ func pathListSeparatorForOS(goos string) string {
 	return ":"
 }
 
+func cleanWindowsPath(raw string) string {
+	slash := strings.ReplaceAll(raw, `\`, "/")
+	if strings.HasPrefix(slash, "//") {
+		rest := strings.TrimLeft(slash, "/")
+		if rest == "" {
+			return `\\`
+		}
+		parts := strings.SplitN(rest, "/", 3)
+		if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+			cleaned := path.Clean("/" + rest)
+			return `\` + strings.ReplaceAll(cleaned, "/", `\`)
+		}
+		prefix := `\\` + parts[0] + `\` + parts[1]
+		if len(parts) == 2 || strings.Trim(parts[2], "/") == "" {
+			return prefix
+		}
+		sub := path.Clean("/" + parts[2])
+		if sub == "/" {
+			return prefix
+		}
+		return prefix + strings.ReplaceAll(sub, "/", `\`)
+	}
+	if len(slash) >= 2 && ((slash[0] >= 'A' && slash[0] <= 'Z') || (slash[0] >= 'a' && slash[0] <= 'z')) && slash[1] == ':' {
+		drive := slash[:2]
+		rest := slash[2:]
+		if rest == "" {
+			return drive
+		}
+		if strings.HasPrefix(rest, "/") {
+			cleaned := path.Clean(rest)
+			if cleaned == "/" {
+				return drive + `\`
+			}
+			return drive + strings.ReplaceAll(cleaned, "/", `\`)
+		}
+		cleaned := path.Clean(rest)
+		return drive + strings.ReplaceAll(cleaned, "/", `\`)
+	}
+	cleaned := path.Clean(slash)
+	return strings.ReplaceAll(cleaned, "/", `\`)
+}
+
 func cleanPathEntryForOS(entry, goos string) string {
 	trimmed := strings.TrimSpace(entry)
 	if goos == "windows" {
@@ -162,11 +204,7 @@ func cleanPathEntryForOS(entry, goos string) string {
 		return ""
 	}
 	if goos == "windows" {
-		replaced := strings.ReplaceAll(trimmed, "/", `\`)
-		for len(replaced) > 3 && strings.HasSuffix(replaced, `\`) {
-			replaced = strings.TrimSuffix(replaced, `\`)
-		}
-		return replaced
+		return cleanWindowsPath(trimmed)
 	}
 	return path.Clean(trimmed)
 }
@@ -180,12 +218,11 @@ func normalizePathKeyForOS(entry, goos string) string {
 }
 
 func appendFallbackPathForOS(currentPath, fallbackDir, goos string) string {
-	fallbackDir = strings.TrimSpace(fallbackDir)
-	if fallbackDir == "" {
-		return currentPath
-	}
 	cleanedFallback := cleanPathEntryForOS(fallbackDir, goos)
 	fallbackKey := normalizePathKeyForOS(cleanedFallback, goos)
+	if cleanedFallback == "" || fallbackKey == "" {
+		return currentPath
+	}
 	sep := pathListSeparatorForOS(goos)
 	if strings.TrimSpace(currentPath) == "" {
 		return cleanedFallback

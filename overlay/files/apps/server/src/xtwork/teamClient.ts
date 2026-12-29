@@ -107,6 +107,7 @@ export class TeamClient {
   private stopped = false;
   private revoked = false;
   private channelsEpoch = 0;
+  private joinEpoch = 0;
   private state: TeamConnectionState = "idle";
   private activeUrl: string | null = null;
   private route: TeamRouteKind = "none";
@@ -172,7 +173,16 @@ export class TeamClient {
     };
   }
 
-  async join(inviteLink: string, name: string, email?: string | null): Promise<TeamJoinOutcome> {
+  cancelPendingJoin(): void {
+    this.joinEpoch++;
+  }
+
+  async join(
+    inviteLink: string,
+    name: string,
+    email?: string | null,
+    options?: { readonly canCommit?: () => boolean },
+  ): Promise<TeamJoinOutcome> {
     const parsed = parseTeamInviteLink(inviteLink);
     if (!parsed) {
       throw new TeamClientError(400, "Invalid team invite link", "INVALID_INVITE_LINK");
@@ -182,11 +192,19 @@ export class TeamClient {
       throw new TeamClientError(400, "Display name is required", "INVALID_NAME");
     }
 
+    const myJoinEpoch = ++this.joinEpoch;
+    const assertJoinCurrent = () => {
+      if (this.joinEpoch !== myJoinEpoch || (options?.canCommit !== undefined && !options.canCommit())) {
+        throw new TeamClientError(409, "Team join was superseded", "JOIN_SUPERSEDED");
+      }
+    };
+
     const avatar = hashEmailForGravatar(email);
     const orderedUrls = orderTeamCandidateUrls(parsed.urls);
     let lastNetworkError = "Unable to reach team host";
 
     for (const candidateUrl of orderedUrls) {
+      assertJoinCurrent();
       const timeoutMs = isLanAddressUrl(candidateUrl) ? this.lanTimeoutMs : this.relayTimeoutMs;
       let response: Response;
       try {
@@ -201,9 +219,12 @@ export class TeamClient {
           signal: AbortSignal.timeout(timeoutMs),
         });
       } catch (err) {
+        assertJoinCurrent();
         lastNetworkError = err instanceof Error ? err.message : String(err);
         continue;
       }
+
+      assertJoinCurrent();
 
       if (response.status >= 500) {
         lastNetworkError = await readErrorMessage(response, `Host returned ${response.status}`);
@@ -212,6 +233,7 @@ export class TeamClient {
 
       if (!response.ok) {
         const message = await readErrorMessage(response, "Failed to join team");
+        assertJoinCurrent();
         throw new TeamClientError(response.status, message, "JOIN_REJECTED");
       }
 
@@ -221,6 +243,8 @@ export class TeamClient {
         readonly teamName: string;
         readonly protocolVersion?: number;
       };
+
+      assertJoinCurrent();
 
       this.disconnectSocketOnly();
       this.stopped = false;
@@ -249,6 +273,9 @@ export class TeamClient {
       this.lastError = null;
 
       await this.connect();
+      if (this.joinEpoch !== myJoinEpoch) {
+        throw new TeamClientError(409, "Team join was superseded", "JOIN_SUPERSEDED");
+      }
 
       return {
         member: payload.member,
@@ -258,6 +285,7 @@ export class TeamClient {
       };
     }
 
+    assertJoinCurrent();
     throw new TeamClientError(503, lastNetworkError, "HOST_UNREACHABLE");
   }
 
@@ -416,7 +444,13 @@ export class TeamClient {
 
         if (!settled) {
           void this.verifyRevocationOnHandshakeFailure(baseUrl, token).then((isRevoked) => {
-            if (!isRevoked && !this.stopped && !this.ws && !this.revoked) {
+            if (
+              !isRevoked &&
+              !this.stopped &&
+              !this.ws &&
+              !this.revoked &&
+              this.store.getMembership()?.token === token
+            ) {
               this.setState("connecting", event.reason || `Disconnected (${event.code})`);
               this.scheduleReconnect();
             }
@@ -879,6 +913,7 @@ export class TeamClient {
   }
 
   leave(): void {
+    this.joinEpoch++;
     this.stopped = true;
     this.revoked = false;
     this.clearTimers();
@@ -892,6 +927,7 @@ export class TeamClient {
   }
 
   close(): void {
+    this.joinEpoch++;
     this.stopped = true;
     this.clearTimers();
     this.disconnectSocketOnly();

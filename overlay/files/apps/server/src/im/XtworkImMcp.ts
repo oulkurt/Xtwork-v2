@@ -221,7 +221,11 @@ export const WORK_THREAD_FORBIDDEN_TOOLS: ReadonlySet<string> = new Set([
   "delegate_task",
   "create_threads",
   "thread_launch",
+  "thread_transfer",
+  "thread_send",
   "schedule_task",
+  "delete_scheduled_task",
+  "run_scheduled_task_now",
   "navigator__task_dispatch",
   "navigator__task_continue",
   "navigator__workspace_list",
@@ -320,7 +324,7 @@ function roleAllowsTool(role: NavigatorMcpCallerRole, tool: string, listing: boo
     return tool === "navigator__task_update" || tool === "navigator__task_status";
   }
   if (role === "work_thread") {
-    if (WORK_THREAD_FORBIDDEN_TOOLS.has(tool)) {
+    if (WORK_THREAD_FORBIDDEN_TOOLS.has(tool) || tool.startsWith("team__")) {
       return false;
     }
     return true;

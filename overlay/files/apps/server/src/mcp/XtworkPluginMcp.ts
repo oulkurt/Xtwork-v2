@@ -35,6 +35,58 @@ import {
 const activeToolsByService = new WeakMap<object, Map<string, PluginTool>>();
 const defaultActiveTools = new Map<string, PluginTool>();
 
+const ALWAYS_RESERVED_PLUGIN_TOOL_PREFIXES = [
+  "im__",
+  "app__",
+  "team__",
+  "navigator__",
+  "extmcp__",
+] as const;
+
+const FIRST_PARTY_PLUGIN_TOOL_PREFIXES = [
+  "calendar__",
+  "obsidian__",
+  "todo__",
+] as const;
+
+const PLANNING_VAULT_TOOL_PREFIXES = [
+  "calendar__",
+  "obsidian__",
+] as const;
+
+export const isReservedBuiltinPluginToolName = (
+  name: string,
+  options?: {
+    readonly hasPlanningVault?: boolean | undefined;
+    readonly pluginSource?: string | undefined;
+  },
+): boolean => {
+  if (
+    isTeamTool(name) ||
+    isNavigatorTool(name) ||
+    isExternalMcpToolName(name) ||
+    ALWAYS_RESERVED_PLUGIN_TOOL_PREFIXES.some((prefix) => name.startsWith(prefix))
+  ) {
+    return true;
+  }
+  if (
+    options?.hasPlanningVault === true &&
+    (isFirstPartyPlanningVaultTool(name) ||
+      PLANNING_VAULT_TOOL_PREFIXES.some((prefix) => name.startsWith(prefix)))
+  ) {
+    return true;
+  }
+  if (
+    options?.pluginSource !== undefined &&
+    options.pluginSource !== "builtin" &&
+    options.pluginSource !== "bundled" &&
+    FIRST_PARTY_PLUGIN_TOOL_PREFIXES.some((prefix) => name.startsWith(prefix))
+  ) {
+    return true;
+  }
+  return false;
+};
+
 export const getActivePluginTools = (
   plugins: XtworkPluginsValue | undefined,
 ): Map<string, PluginTool> => {
@@ -183,6 +235,7 @@ export const layer = Layer.effectDiscard(
 
     const activeTools = getActivePluginTools(plugins);
     const pluginIdByTool = new Map<string, string>();
+    const pluginSourceById = new Map<string, string>();
     const syncLock = Semaphore.makeUnsafe(1);
 
     if (planningVault !== undefined) {
@@ -264,6 +317,9 @@ export const layer = Layer.effectDiscard(
       if (!isRecord(payload) || !Array.isArray(payload.plugins)) return;
       for (const snapshot of payload.plugins) {
         if (!isRecord(snapshot) || typeof snapshot.pluginId !== "string") continue;
+        if (typeof snapshot.source === "string") {
+          pluginSourceById.set(snapshot.pluginId, snapshot.source);
+        }
         if (planningVault !== undefined) {
           if (snapshot.pluginId === "calendar" && typeof snapshot.enabled === "boolean") {
             planningVault.setEnabledState({ calendarEnabled: snapshot.enabled });
@@ -288,12 +344,13 @@ export const layer = Layer.effectDiscard(
               catch: pluginHostError,
             })
           : [];
-      const hostTools = hostToolsRaw.filter(
-        (tool) =>
-          !isTeamTool(tool.name) &&
-          !isNavigatorTool(tool.name) &&
-          (planningVault === undefined || !isFirstPartyPlanningVaultTool(tool.name)),
-      );
+      const hostTools = hostToolsRaw.filter((tool) => {
+        const pluginId = pluginIdByTool.get(tool.name) ?? tool.name.split("__")[0] ?? tool.name;
+        return !isReservedBuiltinPluginToolName(tool.name, {
+          hasPlanningVault: planningVault !== undefined,
+          pluginSource: pluginSourceById.get(pluginId),
+        });
+      });
       const enabledFirstPartyTools =
         planningVault !== undefined
           ? FIRST_PARTY_PLANNING_VAULT_TOOLS.filter((spec) =>

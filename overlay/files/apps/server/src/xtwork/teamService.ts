@@ -672,12 +672,21 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     nextRelay.start();
   };
 
-  const startHost = async (port: number): Promise<void> => {
+  let modeEpoch = 0;
+
+  const startHost = async (port: number, expectedEpoch?: number): Promise<void> => {
     try {
       await host.start(port);
+      if (expectedEpoch !== undefined && modeEpoch !== expectedEpoch) {
+        await host.stop();
+        throw teamSessionChangedError();
+      }
       hostError = null;
       syncRelayClient();
     } catch (error) {
+      if (expectedEpoch !== undefined && modeEpoch !== expectedEpoch) {
+        throw teamSessionChangedError();
+      }
       hostError = error instanceof Error ? error.message : String(error);
       emitStatusEvent();
       throw error;
@@ -702,6 +711,8 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
         code: "INVALID_RELAY_URL",
       });
     }
+    const hostEpoch = ++modeEpoch;
+    client.cancelPendingJoin();
     try {
       const updated = store.updateHostConfig({
         enabled: true,
@@ -715,7 +726,11 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
       });
       store.ensureDefaultChannel();
       const targetPort = input?.port ?? options.defaultPort ?? updated.port;
-      await startHost(targetPort);
+      await startHost(targetPort, hostEpoch);
+      if (modeEpoch !== hostEpoch) {
+        await host.stop();
+        throw teamSessionChangedError();
+      }
       emitStatusEvent();
       return getStatus();
     } catch (error) {
@@ -724,9 +739,12 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
   };
 
   const disableHost = async (): Promise<TeamStatusResponse> => {
+    modeEpoch++;
+    client.cancelPendingJoin();
     stopRelayClient();
     await host.stop();
     store.updateHostConfig({ enabled: false });
+    hostError = null;
     emitStatusEvent();
     return getStatus();
   };
@@ -911,8 +929,12 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
         code: "HOST_ACTIVE",
       });
     }
+    const joinModeEpoch = ++modeEpoch;
     try {
-      await client.join(input.inviteLink, input.name, input.email);
+      await client.join(input.inviteLink, input.name, input.email, {
+        canCommit: () =>
+          modeEpoch === joinModeEpoch && !host.isRunning() && !store.getHostConfig().enabled,
+      });
       emitStatusEvent();
       return getStatus();
     } catch (error) {
@@ -921,6 +943,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
   };
 
   const leaveTeam = async (): Promise<TeamStatusResponse> => {
+    modeEpoch++;
     client.leave();
     emitStatusEvent();
     return getStatus();
@@ -1329,7 +1352,8 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
   const startFromPersistedState = async (): Promise<void> => {
     const config = store.getHostConfig();
     if (config.enabled) {
-      await startHost(options.defaultPort ?? config.port).catch(() => undefined);
+      const startupEpoch = modeEpoch;
+      await startHost(options.defaultPort ?? config.port, startupEpoch).catch(() => undefined);
       return;
     }
     if (store.getMembership() !== null) {
@@ -1338,6 +1362,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
   };
 
   const close = async (): Promise<void> => {
+    modeEpoch++;
     if (getActiveTeamService() === service) setActiveTeamService(null);
     stopRelayClient();
     client.close();

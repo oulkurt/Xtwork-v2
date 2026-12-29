@@ -4,7 +4,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const GRANDFATHERED_DUPLICATE_PATCH_PREFIXES = new Set(["048"]);
+const GRANDFATHERED_DUPLICATE_PATCH_PREFIXES = new Set([48]);
 const ALLOWED_IM_BRIDGE_DEPS = new Set(["@larksuiteoapi/node-sdk", "@wecom/aibot-node-sdk"]);
 const EXPECTED_VIEW_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
@@ -348,7 +348,7 @@ export function checkOverlayPatches(rootDir, errors) {
     if (!prefixMatch) {
       pushError(errors, "patch-naming", fileRel, "Patch filename must start with numeric prefix");
     } else {
-      const prefix = prefixMatch[1];
+      const prefix = Number.parseInt(prefixMatch[1], 10);
       const list = byPrefix.get(prefix) ?? [];
       list.push(patch);
       byPrefix.set(prefix, list);
