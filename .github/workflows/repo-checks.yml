@@ -1,0 +1,57 @@
+name: Repository Checks
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repo-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-all:
+    name: Repository checks (Linux + Windows shell under Wine)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read Node version from upstream.lock
+        id: toolchain
+        run: echo "node=$(node -p "JSON.parse(require('fs').readFileSync('upstream.lock','utf8')).node")" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.toolchain.outputs.node }}
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: shell/go.mod
+          cache-dependency-path: |
+            shell/go.sum
+            plugin-host/go.sum
+
+      - name: Install Ruby and Wine
+        timeout-minutes: 8
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo -E apt-get update -qq
+          sudo -E apt-get install -y -qq --no-install-recommends ruby wine64 < /dev/null
+          ls -l /usr/lib/wine/wine64 2>/dev/null || command -v wine64 || command -v wine
+
+      - name: Prepare T3 workspace
+        run: node scripts/prepare.mjs
+
+      - name: Run repository checks
+        run: node scripts/check-all.mjs --diff "${{ github.event.pull_request.base.sha || github.event.before }}"

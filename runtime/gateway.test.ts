@@ -2762,16 +2762,13 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
   });
 
   it("resolves the pi shell config to pi-shell with read-only dir tools on posix and powershell plus read-only dir tools on windows", () => {
-    const posixConfig = resolveBundledPiShellConfig("/opt/app/runtime/pi", "darwin");
-    assert.deepEqual(posixConfig, {
-      shellPath: "/opt/app/runtime/pi/pi-shell",
-      defaultTools: ["+ls", "+find", "+grep"],
-    });
-    const linuxConfig = resolveBundledPiShellConfig("/opt/app/runtime/pi", "linux");
-    assert.deepEqual(linuxConfig, {
-      shellPath: "/opt/app/runtime/pi/pi-shell",
-      defaultTools: ["+ls", "+find", "+grep"],
-    });
+    const piDir = join(tmpdir(), "app", "runtime", "pi");
+    for (const platform of ["darwin", "linux"] as const) {
+      assert.deepEqual(resolveBundledPiShellConfig(piDir, platform), {
+        shellPath: join(piDir, "pi-shell"),
+        defaultTools: ["+ls", "+find", "+grep"],
+      });
+    }
     const windowsConfig = resolveBundledPiShellConfig("C:\\app\\runtime\\pi", "win32");
     assert.deepEqual(windowsConfig, {
       defaultTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],

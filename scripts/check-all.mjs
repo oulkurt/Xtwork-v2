@@ -1,9 +1,42 @@
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const nodeBin = process.execPath;
+const windowsShellTest = join(mkdtempSync(join(tmpdir(), "xtwork-windows-tests-")), "shell.test.exe");
+process.on("exit", () => rmSync(dirname(windowsShellTest), { recursive: true, force: true }));
+
+function wineCommand() {
+  for (const candidate of ["wine64", "wine", "/usr/lib/wine/wine64"]) {
+    if (spawnSync(candidate, ["--version"], { stdio: "ignore" }).status === 0) return candidate;
+  }
+  throw new Error(
+    "Windows shell tests need Wine on Linux and macOS. Install it with `sudo apt-get install -y --no-install-recommends wine64` or `brew install --cask wine-stable`.",
+  );
+}
+
+const windowsShellSteps =
+  process.platform === "win32" || process.env.XTWORK_SKIP_WINE_TESTS === "1"
+    ? []
+    : [
+        {
+          name: "shell-test-windows-build",
+          cmd: "go",
+          args: ["test", "-c", "-o", windowsShellTest, "."],
+          cwd: join(repoRoot, "shell"),
+          env: { ...process.env, GOOS: "windows", GOARCH: "amd64", CGO_ENABLED: "0" },
+        },
+        {
+          name: "shell-test-windows",
+          cmd: wineCommand,
+          args: [windowsShellTest],
+          cwd: join(repoRoot, "shell"),
+          env: { ...process.env, WINEDEBUG: "-all" },
+        },
+      ];
 
 const diffIdx = process.argv.indexOf("--diff");
 const diffArgs = diffIdx !== -1 && process.argv[diffIdx + 1] ? ["--diff", process.argv[diffIdx + 1]] : [];
@@ -34,6 +67,7 @@ const steps = [
   { name: "plugin-host-race", cmd: "go", args: ["test", "-race", "./..."], cwd: join(repoRoot, "plugin-host") },
   { name: "shell-vet", cmd: "go", args: ["vet", "./..."], cwd: join(repoRoot, "shell") },
   { name: "shell-test", cmd: "go", args: ["test", "./..."], cwd: join(repoRoot, "shell") },
+  ...windowsShellSteps,
   {
     name: "runtime-standalone-tests",
     cmd: nodeBin,
@@ -53,7 +87,8 @@ const steps = [
 
 for (const step of steps) {
   console.log(`\n==> ${step.name}`);
-  const result = spawnSync(step.cmd, step.args, { cwd: step.cwd, stdio: "inherit" });
+  const cmd = typeof step.cmd === "function" ? step.cmd() : step.cmd;
+  const result = spawnSync(cmd, step.args, { cwd: step.cwd, env: step.env, stdio: "inherit" });
   if (result.error) throw result.error;
   if (result.status !== 0) {
     console.error(`FAILED: ${step.name} (exit ${result.status ?? result.signal})`);

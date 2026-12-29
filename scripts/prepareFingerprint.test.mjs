@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { savePreparedTree, verifyPreparedTree } from "./prepareFingerprint.mjs";
 
 function fixture(t) {
-  const root = mkdtempSync(join(tmpdir(), "xtwork-prepare-"));
+  const root = mkdtempSync(join(realpathSync.native(tmpdir()), "xtwork-prepare-"));
+  assert.equal(root, realpathSync.native(root));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const upstream = join(root, ".build/upstream");
   const t3 = join(root, ".build/t3code");

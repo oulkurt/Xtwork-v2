@@ -37,6 +37,16 @@ func (h *host) receiveBrokerReply(reply brokerReply) {
 	}
 }
 
+func (h *host) abandonBrokerCalls() {
+	h.writeMu.Lock()
+	pending := h.brokerPending
+	h.brokerPending = make(map[int64]chan brokerReply)
+	h.writeMu.Unlock()
+	for _, reply := range pending {
+		reply <- brokerReply{Failure: "broker_unavailable"}
+	}
+}
+
 func (h *host) brokerCall(ctx context.Context, req brokerRequest) (json.RawMessage, *protocol.Error) {
 	h.writeMu.Lock()
 	writer := h.writer
