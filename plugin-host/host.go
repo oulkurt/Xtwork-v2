@@ -996,9 +996,10 @@ func (h *host) serve(ctx context.Context, input io.Reader, output io.Writer) err
 
 	sem := make(chan struct{}, 64)
 	var wg sync.WaitGroup
-	defer wg.Wait()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	defer wg.Wait()
+	defer h.abandonBrokerCalls()
 
 	for {
 		line, err := reader.ReadFrame(ctx)

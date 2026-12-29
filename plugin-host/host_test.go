@@ -4,13 +4,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func TestMain(m *testing.M) {
-	if len(os.Args) == 3 && os.Args[1] == "worker" {
+	if len(os.Args) > 1 && (os.Args[1] == "worker" || os.Args[1] == "serve") {
 		if err := run(os.Args[1:]); err != nil {
 			os.Exit(1)
 		}
@@ -848,5 +849,36 @@ func TestBuiltinTodoEntryCreatePreservesExplicitOrder(t *testing.T) {
 	}
 	if snap.Entries[0].TaskID != taskA.ID || snap.Entries[1].TaskID != restoredTask.ID || snap.Entries[2].TaskID != taskC.ID {
 		t.Fatalf("restored entry lost original slot order: %+v", snap.Entries)
+	}
+}
+
+func TestServeCommandListsBundledPluginsBeforeStdinEOF(t *testing.T) {
+	plugins, err := filepath.Abs("../plugins")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "serve", "--plugins-dir", plugins, "--data-dir", t.TempDir())
+	cmd.Stdin = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"plugins.list","params":{}}` + "\n")
+	output, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("serve exited with %v: %s", err, output)
+	}
+	var reply struct {
+		ID     int `json:"id"`
+		Result []struct {
+			PluginID string `json:"pluginId"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(output, &reply); err != nil || reply.ID != 1 {
+		t.Fatalf("serve answered plugins.list with %q: %v", output, err)
+	}
+	listed := map[string]bool{}
+	for _, plugin := range reply.Result {
+		listed[plugin.PluginID] = true
+	}
+	for _, id := range []string{"todo", "calendar", "obsidian"} {
+		if !listed[id] {
+			t.Fatalf("serve did not list bundled plugin %q: %s", id, output)
+		}
 	}
 }
