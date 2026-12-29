@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Read Node version from upstream.lock
         id: toolchain
@@ -47,6 +49,9 @@ jobs:
           sudo -E apt-get update -qq
           sudo -E apt-get install -y -qq --no-install-recommends ruby wine64 < /dev/null
           ls -l /usr/lib/wine/wine64 2>/dev/null || command -v wine64 || command -v wine
+
+      - name: Prepare T3 workspace
+        run: node scripts/prepare.mjs
 
       - name: Run repository checks
         run: node scripts/check-all.mjs --diff "${{ github.event.pull_request.base.sha || github.event.before }}"
