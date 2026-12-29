@@ -345,6 +345,9 @@ export const layer = Layer.effectDiscard(
               catch: pluginHostError,
             })
           : [];
+      if (plugins.awaitInitialized !== undefined) {
+        yield* plugins.awaitInitialized();
+      }
       const hostTools = hostToolsRaw.filter((tool) => {
         const pluginId = pluginIdByTool.get(tool.name) ?? tool.name.split("__")[0] ?? tool.name;
         return !isReservedBuiltinPluginToolName(tool.name, {

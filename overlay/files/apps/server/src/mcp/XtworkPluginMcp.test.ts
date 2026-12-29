@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
@@ -14,6 +18,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { McpProtocol, McpSchema, McpServer } from "effect/ai";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import { HttpRouter } from "effect/http";
@@ -24,14 +29,20 @@ import type { NavigatorTurn } from "../im/XtworkNavigatorContext.ts";
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { ManagedProjectFolders } from "../project/ManagedProjectFolders.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { createPlanningVaultRuntime } from "../xtwork/planningVaultRuntime.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { McpSessionRegistry } from "./McpSessionRegistry.ts";
 import { liveThreadsLayer } from "./McpToolAccess.testkit.ts";
 import { XtworkPluginApprovals } from "./XtworkPluginApprovals.ts";
-import type { PluginTool, XtworkPluginHost } from "./XtworkPluginHost.ts";
+import type { PluginSnapshot, PluginTool, XtworkPluginHost } from "./XtworkPluginHost.ts";
 import * as XtworkPluginMcp from "./XtworkPluginMcp.ts";
-import { makeXtworkPlugins, XtworkPluginEvents, XtworkPlugins } from "./XtworkPluginService.ts";
+import {
+  hydratePluginsFromHost,
+  makeXtworkPlugins,
+  XtworkPluginEvents,
+  XtworkPlugins,
+} from "./XtworkPluginService.ts";
 
 const navigatorTurn = (threadId: string): NavigatorTurn => {
   const run: OrchestrationV2Run = {
@@ -634,4 +645,359 @@ it.effect("hides disabled plugin tools via visibilityLayer on MCP tools/list", (
     expect(afterDisable).toContain("todo__list");
     expect(afterDisable).not.toContain("calendar__create");
   }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "waits for initial plugin enabled-state hydration when tools.list resolves before plugins.list",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = yield* Effect.acquireRelease(
+        Effect.sync(() => mkdtempSync(join(tmpdir(), "xtwork-mcp-sync-race-"))),
+        (dir) => Effect.sync(() => rmSync(dir, { recursive: true, force: true })),
+      );
+      const vaultDir = join(stateDir, "vault");
+      mkdirSync(vaultDir, { recursive: true });
+      writeFileSync(join(vaultDir, "hello.md"), "# Hello Vault", "utf8");
+
+      const events = new XtworkPluginEvents();
+      const approvals = new XtworkPluginApprovals();
+      const planningVault = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          createPlanningVaultRuntime({
+            stateDir,
+            events,
+            calendarEnabled: false,
+            obsidianEnabled: false,
+          }),
+        ),
+        (runtime) => Effect.sync(() => runtime.close()),
+      );
+
+      let markPluginsListStarted!: () => void;
+      const pluginsListStarted = new Promise<void>((resolve) => {
+        markPluginsListStarted = resolve;
+      });
+      let releasePluginsList!: () => void;
+      const pluginsListGate = new Promise<void>((resolve) => {
+        releasePluginsList = resolve;
+      });
+      let markToolsListResolved!: () => void;
+      const toolsListResolved = new Promise<void>((resolve) => {
+        markToolsListResolved = resolve;
+      });
+
+      const hostTools: PluginTool[] = [
+        {
+          name: "todo__list",
+          title: "List todos",
+          description: "List todos",
+          readOnly: true,
+          inputSchema: { type: "object", properties: {} },
+        },
+      ];
+      const snapshots: PluginSnapshot[] = [
+        {
+          pluginId: "todo",
+          name: "Todo",
+          version: "1.0.0",
+          kind: "functional",
+          source: "builtin",
+          enabled: true,
+          state: "running",
+          capabilities: [],
+          grantedCapabilities: [],
+          pendingCapabilities: [],
+          tools: ["todo__list"],
+          view: true,
+        },
+        {
+          pluginId: "calendar",
+          name: "Calendar",
+          version: "1.0.0",
+          kind: "functional",
+          source: "builtin",
+          enabled: true,
+          state: "running",
+          capabilities: [],
+          grantedCapabilities: [],
+          pendingCapabilities: [],
+          tools: [],
+          view: true,
+        },
+        {
+          pluginId: "obsidian",
+          name: "Obsidian",
+          version: "1.0.0",
+          kind: "functional",
+          source: "builtin",
+          enabled: true,
+          state: "running",
+          capabilities: ["fs.folder"],
+          grantedCapabilities: ["fs.folder"],
+          pendingCapabilities: [],
+          folderPath: vaultDir,
+          tools: [],
+          view: true,
+        },
+      ];
+
+      const host = {
+        onEvent: () => () => undefined,
+        listPlugins: async () => {
+          markPluginsListStarted();
+          await pluginsListGate;
+          return snapshots;
+        },
+        list: async () => {
+          markToolsListResolved();
+          return hostTools;
+        },
+        invoke: async (name: string) => ({ ok: true, name }),
+      } as unknown as XtworkPluginHost;
+
+      const initialized = yield* Deferred.make<void>();
+      const plugins = makeXtworkPlugins({
+        host,
+        approvals,
+        events,
+        planningVault,
+        awaitInitialized: () => Deferred.await(initialized),
+      });
+
+      const mcpLayer = Layer.mergeAll(XtworkPluginMcp.layer, XtworkPluginMcp.visibilityLayer).pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(Layer.succeed(XtworkPlugins, plugins)),
+      );
+
+      const hydrationFiber = yield* Effect.forkChild(
+        hydratePluginsFromHost({
+          host,
+          planningVault,
+          syncTools: plugins.syncTools,
+          initialized,
+        }),
+      );
+      const mcpFiber = yield* Effect.forkChild(Layer.build(mcpLayer));
+
+      yield* Effect.promise(() => pluginsListStarted);
+      yield* Effect.promise(() => toolsListResolved);
+      expect(planningVault.isCalendarEnabled()).toBe(false);
+      expect(planningVault.isObsidianEnabled()).toBe(false);
+
+      releasePluginsList();
+      yield* Fiber.join(hydrationFiber);
+      const env = yield* Fiber.join(mcpFiber);
+      const server = Context.get(env, McpServer.McpServer);
+
+      const active = XtworkPluginMcp.getActivePluginTools(plugins);
+      expect(active.has("todo__list")).toBe(true);
+      expect(active.has("calendar__list")).toBe(true);
+      expect(active.has("calendar__create")).toBe(true);
+      expect(active.has("obsidian__read")).toBe(true);
+
+      const callTool = (name: string, args: Record<string, unknown>) =>
+        server.callTool({ name, arguments: args }).pipe(
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, desktopInvocation),
+        );
+
+      const todoRes = yield* callTool("todo__list", {});
+      expect(todoRes.isError).toBe(false);
+
+      const calRes = yield* callTool("calendar__list", {});
+      expect(calRes.isError).toBe(false);
+
+      const obsRes = yield* callTool("obsidian__read", { relativePath: "hello.md" });
+      expect(obsRes.isError).toBe(false);
+      expect(obsRes.structuredContent).toMatchObject({
+        relativePath: "hello.md",
+        untrustedReference: true,
+      });
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "re-syncs MCP tools/list after late plugins.list hydration and never deadlocks on plugins.list failure",
+  () =>
+    Effect.gen(function* () {
+      const stateDir = yield* Effect.acquireRelease(
+        Effect.sync(() => mkdtempSync(join(tmpdir(), "xtwork-mcp-resync-"))),
+        (dir) => Effect.sync(() => rmSync(dir, { recursive: true, force: true })),
+      );
+      const vaultDir = join(stateDir, "vault");
+      mkdirSync(vaultDir, { recursive: true });
+      writeFileSync(join(vaultDir, "note.md"), "# Note", "utf8");
+
+      const events = new XtworkPluginEvents();
+      const approvals = new XtworkPluginApprovals();
+      const planningVault = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          createPlanningVaultRuntime({
+            stateDir,
+            events,
+            calendarEnabled: false,
+            obsidianEnabled: false,
+          }),
+        ),
+        (runtime) => Effect.sync(() => runtime.close()),
+      );
+
+      const host = {
+        onEvent: () => () => undefined,
+        listPlugins: async (): Promise<ReadonlyArray<PluginSnapshot>> => [
+          {
+            pluginId: "calendar",
+            name: "Calendar",
+            version: "1.0.0",
+            kind: "functional",
+            source: "builtin",
+            enabled: true,
+            state: "running",
+            capabilities: [],
+            grantedCapabilities: [],
+            pendingCapabilities: [],
+            tools: [],
+            view: true,
+          },
+          {
+            pluginId: "obsidian",
+            name: "Obsidian",
+            version: "1.0.0",
+            kind: "functional",
+            source: "builtin",
+            enabled: true,
+            state: "running",
+            capabilities: ["fs.folder"],
+            grantedCapabilities: ["fs.folder"],
+            pendingCapabilities: [],
+            folderPath: vaultDir,
+            tools: [],
+            view: true,
+          },
+        ],
+        list: async (): Promise<ReadonlyArray<PluginTool>> => [
+          {
+            name: "todo__list",
+            title: "List todos",
+            description: "List todos",
+            readOnly: true,
+            inputSchema: { type: "object", properties: {} },
+          },
+        ],
+        invoke: async () => ({ ok: true }),
+      } as unknown as XtworkPluginHost;
+
+      const plugins = makeXtworkPlugins({ host, approvals, events, planningVault });
+      const httpLayer = McpServer.layerHttp({
+        name: "test-mcp",
+        version: "1.0.0",
+        path: "/mcp",
+        protocols: [McpProtocol.v2025_06_18],
+        registrations: Layer.mergeAll(XtworkPluginMcp.layer, XtworkPluginMcp.visibilityLayer),
+      }).pipe(
+        Layer.provide(Layer.succeed(XtworkPlugins, plugins)),
+        Layer.provide(NodeHttpPlatform.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+      );
+
+      const { handler } = yield* Effect.acquireRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(httpLayer, { disableLogger: true })),
+        ({ dispose }) => Effect.promise(dispose),
+      );
+
+      const headers = {
+        accept: "application/json, text/event-stream",
+        "content-type": "application/json",
+      };
+      const initRes = yield* Effect.promise(() =>
+        handler(
+          new Request("http://t3.test/mcp", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: {
+                protocolVersion: "2025-06-18",
+                capabilities: {},
+                clientInfo: { name: "test", version: "1.0.0" },
+              },
+            }),
+          }),
+        ),
+      );
+      expect(initRes.status).toBe(200);
+      const sessionId = initRes.headers.get("mcp-session-id")!;
+
+      const listNames = async (id: number) => {
+        const res = await handler(
+          new Request("http://t3.test/mcp", {
+            method: "POST",
+            headers: { ...headers, "mcp-session-id": sessionId },
+            body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/list", params: {} }),
+          }),
+        );
+        const body = (await res.json()) as { result: { tools: Array<{ name: string }> } };
+        return body.result.tools.map((tool) => tool.name);
+      };
+
+      const beforeHydration = yield* Effect.promise(() => listNames(2));
+      expect(beforeHydration).toContain("todo__list");
+      expect(beforeHydration).not.toContain("calendar__list");
+      expect(beforeHydration).not.toContain("obsidian__read");
+
+      yield* hydratePluginsFromHost({
+        host,
+        planningVault,
+        syncTools: plugins.syncTools,
+      });
+
+      const afterHydration = yield* Effect.promise(() => listNames(3));
+      expect(afterHydration).toEqual(
+        expect.arrayContaining(["todo__list", "calendar__list", "calendar__create", "obsidian__read"]),
+      );
+
+      const failingInitialized = yield* Deferred.make<void>();
+      const failingHost = {
+        onEvent: () => () => undefined,
+        listPlugins: async () => {
+          throw new Error("plugin host unavailable");
+        },
+        list: async (): Promise<ReadonlyArray<PluginTool>> => [
+          {
+            name: "todo__list",
+            title: "List todos",
+            description: "List todos",
+            readOnly: true,
+            inputSchema: { type: "object", properties: {} },
+          },
+        ],
+        invoke: async () => ({ ok: true }),
+      } as unknown as XtworkPluginHost;
+      const failingPlugins = makeXtworkPlugins({
+        host: failingHost,
+        approvals,
+        events,
+        planningVault,
+        awaitInitialized: () => Deferred.await(failingInitialized),
+      });
+      const failingHydration = yield* Effect.forkChild(
+        hydratePluginsFromHost({
+          host: failingHost,
+          planningVault,
+          syncTools: failingPlugins.syncTools,
+          initialized: failingInitialized,
+        }),
+      );
+      const failingMcpLayer = Layer.mergeAll(
+        XtworkPluginMcp.layer,
+        XtworkPluginMcp.visibilityLayer,
+      ).pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(Layer.succeed(XtworkPlugins, failingPlugins)),
+      );
+      yield* Layer.build(failingMcpLayer);
+      yield* Fiber.join(failingHydration);
+      expect(XtworkPluginMcp.getActivePluginTools(failingPlugins).has("todo__list")).toBe(true);
+    }).pipe(Effect.scoped),
 );

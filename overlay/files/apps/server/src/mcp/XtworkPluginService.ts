@@ -1,6 +1,7 @@
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts";
 import * as ByteSize from "effect/ByteSize";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -77,6 +78,7 @@ export interface XtworkPluginsValue {
   readonly events: XtworkPluginEvents;
   readonly planningVault?: PlanningVaultRuntime | undefined;
   readonly syncTools: () => Effect.Effect<void>;
+  readonly awaitInitialized?: (() => Effect.Effect<void>) | undefined;
 }
 
 const syncHandlers = new WeakMap<XtworkPluginsValue, () => Effect.Effect<void>>();
@@ -94,6 +96,7 @@ export const makeXtworkPlugins = (options?: {
   readonly events?: XtworkPluginEvents | undefined;
   readonly planningVault?: PlanningVaultRuntime | undefined;
   readonly syncTools?: (() => Effect.Effect<void>) | undefined;
+  readonly awaitInitialized?: (() => Effect.Effect<void>) | undefined;
 }): XtworkPluginsValue => {
   const approvals = options?.approvals ?? new XtworkPluginApprovals();
   const events = options?.events ?? new XtworkPluginEvents();
@@ -107,6 +110,7 @@ export const makeXtworkPlugins = (options?: {
       const handler = syncHandlers.get(service);
       return handler !== undefined ? handler() : Effect.void;
     },
+    awaitInitialized: options?.awaitInitialized,
   };
   return service;
 };
@@ -168,6 +172,42 @@ const wirePluginHostEvents = (
   };
 };
 
+export const hydratePluginsFromHost = (options: {
+  readonly host: Pick<XtworkPluginHost, "listPlugins">;
+  readonly planningVault: PlanningVaultRuntime;
+  readonly syncTools: () => Effect.Effect<void>;
+  readonly initialized?: Deferred.Deferred<void> | undefined;
+}): Effect.Effect<void> =>
+  Effect.tryPromise({
+    try: (signal) => options.host.listPlugins(signal),
+    catch: pluginHostError,
+  }).pipe(
+    Effect.tap((snapshots) =>
+      Effect.sync(() => {
+        syncPlanningVaultEnabledFromSnapshots(options.planningVault, { plugins: snapshots });
+        const obs = snapshots.find((item) => item.pluginId === "obsidian");
+        if (obs?.folderPath && !options.planningVault.vaultService.getConfig()) {
+          try {
+            options.planningVault.vaultService.configureVault(obs.folderPath);
+          } catch {}
+        }
+        options.planningVault.start();
+      }),
+    ),
+    Effect.catch(() =>
+      Effect.sync(() => {
+        options.planningVault.start();
+      }),
+    ),
+    Effect.ensuring(
+      options.initialized !== undefined
+        ? Deferred.succeed(options.initialized, undefined).pipe(Effect.asVoid)
+        : Effect.void,
+    ),
+    Effect.andThen(options.syncTools().pipe(Effect.ignore)),
+    Effect.asVoid,
+  );
+
 export const layer = Layer.effect(
   XtworkPlugins,
   Effect.gen(function* () {
@@ -208,36 +248,26 @@ export const layer = Layer.effect(
       Effect.sync(() => new XtworkPluginHost({ ...options, broker: createPluginBroker(manager) })),
       (instance) => Effect.promise(() => instance.close()),
     );
-    const service = makeXtworkPlugins({ host, approvals, events, planningVault });
+    const initialized = yield* Deferred.make<void>();
+    const service = makeXtworkPlugins({
+      host,
+      approvals,
+      events,
+      planningVault,
+      awaitInitialized: () => Deferred.await(initialized),
+    });
     yield* Effect.acquireRelease(
       Effect.sync(() =>
         wirePluginHostEvents(host, approvals, events, service.syncTools, planningVault),
       ),
       (dispose) => Effect.sync(dispose),
     );
-    const initializePlugins = Effect.tryPromise({
-      try: (signal) => host.listPlugins(signal),
-      catch: pluginHostError,
-    }).pipe(
-      Effect.tap((snapshots) =>
-        Effect.sync(() => {
-          syncPlanningVaultEnabledFromSnapshots(planningVault, { plugins: snapshots });
-          const obs = snapshots.find((item) => item.pluginId === "obsidian");
-          if (obs?.folderPath && !planningVault.vaultService.getConfig()) {
-            try {
-              planningVault.vaultService.configureVault(obs.folderPath);
-            } catch {}
-          }
-          planningVault.start();
-        }),
-      ),
-      Effect.catch(() =>
-        Effect.sync(() => {
-          planningVault.start();
-        }),
-      ),
-      Effect.asVoid,
-    );
+    const initializePlugins = hydratePluginsFromHost({
+      host,
+      planningVault,
+      syncTools: service.syncTools,
+      initialized,
+    });
     const activation = yield* ServerActivation;
     if (activation !== undefined) {
       yield* forkParked(initializePlugins);
