@@ -4,6 +4,12 @@
 
 Desktop users manage Model Context Protocol servers from `/settings/mcp`. The local server owns a host-side MCP client control plane: it persists a desired-state catalog of external MCP servers, connects to each enabled one (stdio or remote), projects their tools into the host `McpHttpServer` under the `extmcp__` prefix, and exposes the whole control plane over `/api/xtwork/mcp` HTTP and SSE endpoints. Agent sessions in local desktop chats can list and call projected tools; IM threads never see them.
 
+## Built-in tool names
+
+Built-in MCP tools use names such as `thread_read`, `thread_launch` and `background_wait`. Clients should refresh `tools/list` after upgrading and update any saved tool selectors. Linked environments need matching tool names. The server registers only the current names. [Patch 109](../overlay/patches/109-mcp-tool-names.patch) preserves the display of old calls in conversation history.
+
+After applying the upstream patches, including [the display changes in patch 048](../overlay/patches/048-debrand-orchestration-and-thinking.patch), [prepare.mjs](../scripts/prepare.mjs) derives the renames from the upstream toolkit declarations. [The branding step](../scripts/brandCatalog.mjs) removes `t3_` from those names and their references in handlers, provider prompts, access rules, CLI calls, peer forwarding and tests. A name collision stops preparation. Provider server namespaces and external tools keep their own identifiers. Files copied from `overlay/files` and [bundled skills](skill-management.md#tool-names-in-bundled-skills) use the final names directly.
+
 ## Shared contracts
 
 [xtworkMcp.ts](../overlay/files/packages/shared/src/xtworkMcp.ts) defines the wire and persistence shapes for the whole feature: server configs and their redacted public form, connection state machine (`disabled`, `disconnected`, `connecting`, `needs_auth`, `connected`, `error`), tool/resource/template descriptors, the marketplace snapshot, persisted store versioning, and timeout constants (stdio startup 60s, remote startup 30s, tool calls 120s clamped between 5s and 600s). It also implements:

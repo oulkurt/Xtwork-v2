@@ -1,6 +1,6 @@
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, globSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { brandTranslationCatalog, buildBrandedMessageKeys } from "./brandCatalog.mjs";
+import { brandTranslationCatalog, buildBrandedMessageKeys, buildMcpToolRenamer } from "./brandCatalog.mjs";
 import { brand, build, gitOutput, lock, overlay, readJson, root, run, source, t3 } from "./project.mjs";
 
 function overlayFile(relativePath, replacements) {
@@ -43,6 +43,30 @@ const patches = existsSync(patchDir)
 for (const patch of patches) {
   run("git", ["-C", t3, "-c", "core.trustctime=false", "-c", "core.autocrlf=false", "apply", "--index", join(patchDir, patch)]);
 }
+
+const presentationPath = "packages/shared/src/t3McpToolPresentation.ts";
+const historyNames = Array.from(
+  readFileSync(join(t3, presentationPath), "utf8").matchAll(/^  t3_(\w+): tool\(/gmu),
+  ([, name]) => name,
+);
+const renameMcpTools = buildMcpToolRenamer(
+  globSync("apps/server/src/mcp/toolkits/*/tools.ts", { cwd: t3 })
+    .map((file) => readFileSync(join(t3, file), "utf8"))
+    .join("\n"),
+  historyNames,
+);
+const candidates = gitOutput(t3, "grep", "-IlzF", "t3_", "--", "*.ts", "*.tsx", "*.md", "*.ndjson");
+if (!candidates) throw new Error("Could not locate upstream MCP tool references");
+for (const file of candidates.split("\0").filter(Boolean)) {
+  const path = join(t3, file);
+  const original = readFileSync(path, "utf8");
+  const renamed = renameMcpTools(original);
+  if (renamed !== original) writeFileSync(path, renamed);
+}
+overlayFile(presentationPath, [
+  ["const legacyToolNames = new Set<string>();", `const legacyToolNames = new Set(${JSON.stringify(historyNames)});`],
+]);
+
 for (const dir of ["files", "packages"]) {
   const from = join(overlay, dir);
   if (existsSync(from)) cpSync(from, dir === "files" ? t3 : join(t3, dir), { recursive: true });
@@ -483,7 +507,11 @@ overlayFile("apps/server/src/mcp/threadAccess.ts", [
 ]);
 overlayFile("apps/server/src/mcp/toolkits/toolSearch/tools.ts", [
   ["Load T3 Code tools you do not have yet", "Load workspace tools you do not have yet"],
+  ["t3_thread_*", "thread_*"],
+  ["t3_project_*", "project_*"],
 ]);
+overlayFile("evals/mcp-tool-use/README.md", [["`preview_*` and `t3_preview_*`", "`preview_*`"]]);
+overlayFile("evals/mcp-tool-use/cases/browser-routing.ndjson", [["preview_* and t3_preview_*", "preview_*"]]);
 overlayFile("apps/server/src/mcp/toolkits/issues/tools.ts", [
   ["inside a T3 thread", "inside a thread"],
 ]);

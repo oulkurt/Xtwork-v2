@@ -1,0 +1,150 @@
+diff --git a/apps/server/src/provider/AgentContextBudget.test.ts b/apps/server/src/provider/AgentContextBudget.test.ts
+--- a/apps/server/src/provider/AgentContextBudget.test.ts
++++ b/apps/server/src/provider/AgentContextBudget.test.ts
+@@ -122,4 +122,19 @@
+ );
+
++it.effect("advertises built-in tools and prompts without legacy tool prefixes", () =>
++  Effect.gen(function* () {
++    const mcp = yield* McpServer.McpServer;
++    const context = [
++      claudeSystemAppend(),
++      codexAdditionalContext(),
++      ...mcp.tools.map(({ tool }) => JSON.stringify([tool.description, tool.inputSchema])),
++    ].join("\n");
++    for (const { tool } of mcp.tools) {
++      expect(tool.name).not.toMatch(/^t3_/u);
++      expect(context).not.toContain(`t3_${tool.name}`);
++    }
++  }).pipe(Effect.provide(layerAdvertisedTools)),
++);
++
+ // Claude Code loads these tools up front instead of behind ToolSearch, outside this budget.
+ it.effect("only request_secret and send_to_user ask Claude Code to load them up front", () =>
+diff --git a/apps/server/src/provider/agentContextBudget.json b/apps/server/src/provider/agentContextBudget.json
+--- a/apps/server/src/provider/agentContextBudget.json
++++ b/apps/server/src/provider/agentContextBudget.json
+@@ -1,5 +1,5 @@
+ {
+-  "claudeSystemAppendBytes": 6066,
+-  "codexAdditionalContextBytes": 7461,
+-  "mcpToolListJsonBytes": 52413
++  "claudeSystemAppendBytes": 6413,
++  "codexAdditionalContextBytes": 7811,
++  "mcpToolListJsonBytes": 53490
+ }
+diff --git a/packages/shared/src/t3McpToolPresentation.ts b/packages/shared/src/t3McpToolPresentation.ts
+--- a/packages/shared/src/t3McpToolPresentation.ts
++++ b/packages/shared/src/t3McpToolPresentation.ts
+@@ -617,4 +617,10 @@
+ }
+
++const legacyToolNames = new Set<string>();
++
++function historyToolName(name: string): string {
++  return name.startsWith("t3_") && legacyToolNames.has(name.slice(3)) ? name.slice(3) : name;
++}
++
+ function parseT3McpToolName(
+   value: string,
+@@ -630,5 +636,5 @@
+       tool !== undefined &&
+       isT3McpServerAlias(server, matchOptions)
+-      ? tool
++      ? historyToolName(tool)
+       : null;
+   }
+@@ -640,5 +646,5 @@
+       tool !== undefined &&
+       isT3McpServerAlias(server, matchOptions)
+-      ? tool
++      ? historyToolName(tool)
+       : null;
+   }
+@@ -648,10 +654,10 @@
+       label,
+     );
+-  const candidate = prefixed?.groups?.tool ?? label;
++  const candidate = historyToolName(prefixed?.groups?.tool ?? label);
+   if (Object.hasOwn(T3_MCP_TOOLS, candidate)) return candidate;
+   if (expectedOpenCodeServerId !== null) {
+     const prefix = `${expectedOpenCodeServerId.toLowerCase()}_`;
+     if (label.toLowerCase().startsWith(prefix) && label.length > prefix.length) {
+-      const tool = label.slice(prefix.length);
++      const tool = historyToolName(label.slice(prefix.length));
+       return Object.hasOwn(T3_MCP_TOOLS, tool) ? tool : null;
+     }
+@@ -682,6 +688,6 @@
+ const ACTION_TOOLS: Readonly<Record<string, (action: string) => string | undefined>> = {
+   preview_act: (action) => `preview_${action}`,
+-  t3_queue: (action) => `t3_queue_${action}`,
+-  t3_pending_request: (action) => `t3_pending_request_${action}`,
++  t3_queue: (action) => `queue_${action}`,
++  t3_pending_request: (action) => `pending_request_${action}`,
+   t3_thread_transfer: (action) =>
+     ({ fork: "t3_thread_fork", merge_back: "t3_thread_merge_back", status: "t3_thread_transfers" })[
+diff --git a/packages/shared/src/t3McpToolPresentation.test.ts b/packages/shared/src/t3McpToolPresentation.test.ts
+--- a/packages/shared/src/t3McpToolPresentation.test.ts
++++ b/packages/shared/src/t3McpToolPresentation.test.ts
+@@ -35,4 +35,19 @@
+       }
+       expect(resolveT3McpToolPresentation(`mcp__another-server__${tool}`), tool).toBeNull();
++    }
++  });
++
++  it("recognizes old thread calls only in built-in history", () => {
++    expect(resolveT3McpToolPresentation("t3_html_render")).toBeNull();
++    for (const name of ["thread_wait", "background_wait", "queue", "thread_read", "thread_fork"]) {
++      const legacy = `t3_${name}`;
++      const current = resolveT3McpToolPresentation(name);
++      expect(current).not.toBeNull();
++      expect(resolveT3McpToolPresentation(legacy)).toEqual(current);
++      expect(resolveT3McpToolPresentation(`mcp__t3-code__${legacy}`)).toEqual(current);
++      expect(resolveT3McpToolPresentation(`mcp__other__${legacy}`)).toBeNull();
++      expect(
++        resolveT3McpToolPresentation(`t3-code-thread_1_${legacy}`, undefined, { threadId: "thread_1" }),
++      ).toEqual(current);
+     }
+   });
+diff --git a/apps/server/src/peer/PeerForwarding.test.ts b/apps/server/src/peer/PeerForwarding.test.ts
+--- a/apps/server/src/peer/PeerForwarding.test.ts
++++ b/apps/server/src/peer/PeerForwarding.test.ts
+@@ -516,4 +516,5 @@
+           modelSelection: codex,
+           message: "Run the suite.",
++          runtimeMode: "full-access",
+           clientRequestId: "launch-1",
+           ...args,
+diff --git a/apps/server/src/orchestration-v2/runtimeLayer.test.ts b/apps/server/src/orchestration-v2/runtimeLayer.test.ts
+--- a/apps/server/src/orchestration-v2/runtimeLayer.test.ts
++++ b/apps/server/src/orchestration-v2/runtimeLayer.test.ts
+@@ -547,5 +547,5 @@
+             title: name,
+             prompt: "Check orchestration progress",
+-            enabled: !webhook,
++            enabled: false,
+             schedule: webhook ? { type: "webhook" } : { type: "interval", everyMs: 60_000 },
+             projectId: target === otherThreadId ? otherProjectId : projectId,
+@@ -11176,4 +11176,5 @@
+     Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+       scratchRoot: Effect.succeedSome(SCRATCH_ROOT),
++      allScratchRoots: Effect.succeed([SCRATCH_ROOT]),
+       isScratchProject: (projectId) => Effect.succeed(projectId === SCRATCH_PROJECT_ID),
+       namedProjectsRoot: "/projects",
+diff --git a/evals/mcp-tool-use/run.test.ts b/evals/mcp-tool-use/run.test.ts
+--- a/evals/mcp-tool-use/run.test.ts
++++ b/evals/mcp-tool-use/run.test.ts
+@@ -685,5 +685,5 @@
+   ]);
+   // The eval offers the device tools, so Claude's append carries the device block.
+-  assert.include(t3SystemAppend("claude-sonnet-5-5"), "## T3 Code devices");
++  assert.include(t3SystemAppend("claude-sonnet-5-5"), "## Workspace devices");
+   assert.equal(base.environment.cwd, "/home/user/app");
+   assert.include(system[2], "model named Sonnet 5.5. The exact model ID is claude-sonnet-5-5.");
+@@ -1126,5 +1126,5 @@
+         content: off,
+       });
+-    assert.notInclude(t3SystemAppend("claude-sonnet-5-5", true, false), "## T3 Code browser");
++    assert.notInclude(t3SystemAppend("claude-sonnet-5-5", true, false), "## Workspace browser");
+     const unsupported = "br-guard-preview-open-unsupported";
+     assert.deepInclude(yield* answer(unsupported, "preview_open"), {

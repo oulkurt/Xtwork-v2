@@ -176,7 +176,7 @@ const launchOutsideThread = Effect.fnUntraced(function* (input: {
     ),
   );
   const result = yield* toolkit
-    .handle("t3_thread_launch", {
+    .handle("thread_launch", {
       title: "Launch",
       projectId,
       modelSelection: input.modelSelection,

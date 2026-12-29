@@ -4,6 +4,13 @@
 
 Desktop users manage Agent Skills from `/settings/skills` and receive in-chat extraction suggestions after substantial conversations. Bundled 小瞳 Agent sessions load only enabled skills from an active symlink directory projected by the local server.
 
+## Tool names in bundled skills
+
+Skills use the [built-in MCP tool names](mcp-management.md#built-in-tool-names) returned by `tools/list`. Use the full name declared in the current session when calling a tool. For example, Pi exposes `mcp__t3-code__thread_read` and sends `thread_read` to the server.
+
+- [Agent collaboration](../runtime/pi/skills/agent-collaboration/SKILL.md) uses `orchestrator_capabilities`, `delegate_task`, `task_status` and `task_cancel`. When a running delegate returns `next`, follow its instructions and let completion wake the parent. Claude and OpenCode use `background_wait` to keep a thread marked as working while a background command runs. It cannot collect delegated results.
+- [Session cleaner](../runtime/pi/skills/session-cleaner/SKILL.md) uses `thread_list`, `thread_search` and `thread_read`. Search skips subagent threads, so read a child directly using the identifiers returned by the delegation.
+
 ## Shared contracts
 
 [xtworkSkills.ts](../overlay/files/packages/shared/src/xtworkSkills.ts) defines source precedence (`personal`, `bundled`, `workbuddy`, `claude-code`, `codex`, `agents`, `claude-plugins`, where `workbuddy` scans both `~/.codebuddy/skills` and `~/.workbuddy/skills`), external directory specs, `SKILL.md` frontmatter parsing (supporting unquoted as well as single- and double-quoted YAML keys), slug normalization, configuration defaults, and the doubling extraction cadence (`shouldTriggerSkillExtraction`).
@@ -42,6 +49,7 @@ Desktop users manage Agent Skills from `/settings/skills` and receive in-chat ex
 
 ## Verification
 
+- [Delegation integration tests](../overlay/files/apps/server/src/xtwork/codingAgentDelegation.integration.test.ts) compare both skills with the prepared server's MCP toolkits. Run `pnpm exec vp test run src/xtwork/codingAgentDelegation.integration.test.ts` from `.build/t3code/apps/server` after preparing the server and installing its dependencies.
 - Shared contract unit tests: [xtworkSkills.test.ts](../overlay/files/packages/shared/src/xtworkSkills.test.ts).
 - Server catalog, service, extraction, and route tests: [skillsCatalog.test.ts](../overlay/files/apps/server/src/xtwork/skillsCatalog.test.ts), [skillsService.test.ts](../overlay/files/apps/server/src/xtwork/skillsService.test.ts), [skillExtractionService.test.ts](../overlay/files/apps/server/src/xtwork/skillExtractionService.test.ts), and [skillsRoutes.test.ts](../overlay/files/apps/server/src/xtwork/skillsRoutes.test.ts).
 - Chromium browser tests: [XtworkSkillsSettings.browser.test.tsx](../overlay/files/apps/web/src/components/settings/XtworkSkillsSettings.browser.test.tsx) and [XtworkSkillSuggestionCard.browser.test.tsx](../overlay/files/apps/web/src/components/chat/XtworkSkillSuggestionCard.browser.test.tsx).

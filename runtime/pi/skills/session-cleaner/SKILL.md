@@ -2,7 +2,7 @@
 name: session-cleaner
 description: 把会话记录或 JSONL 聊天日志清洗、检索并整理为干净可读的 Markdown 对话，并支持对超长会话的渐进式读取（概览 / 大纲 / 搜索 / 按区间提取），避免一次性全量读撑爆上下文。当用户提到“清洗会话”“解析对话文件”“提取对话上下文”“过滤流式冗余”“导出会话 Markdown”“看某个会话讲了什么”时使用此技能。
 group: xiaotong
-version: "2.1.0"
+version: "2.1.1"
 ---
 
 # Session Cleaner
@@ -11,13 +11,13 @@ version: "2.1.0"
 
 ## 优先使用内置会话检索工具
 
-如果目标是在当前应用工作区中查找或回顾历史会话，优先检查当前会话是否具备内置线程查询工具：
+按下列名称查找内置工具，调用时使用当前会话声明的完整名称。
 
-- `t3_thread_list`：列出会话标题、时间与所属项目。
-- `t3_thread_search`：按关键词定位相关会话与消息位置。
-- `t3_thread_read`：读取指定会话详情。
+- `thread_list` 列出会话标题、时间与所属项目。
+- `thread_search` 按关键词定位相关会话与消息，搜索会跳过子智能体会话。
+- `thread_read` 按 `threadId` 分页读取会话。回看委派任务时，直接把 `childThreadId` 作为 `threadId` 传入。远程任务使用 `remoteChild` 中的 `environmentId` 和 `threadId`。
 
-避免在不了解体量的情况下把超长会话全量塞进上下文。
+默认先读最新消息。需要更早的记录时，把返回的 `earlierPosition` 作为下一页的 `beforePosition`，直到它为 `null`。主会话读到自己委派的子任务最终结果时，系统会将结果标记为已送达。
 
 ## 处理本地 JSONL 日志的渐进式读取流程
 
