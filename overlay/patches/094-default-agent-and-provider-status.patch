@@ -3,7 +3,7 @@ index 537c693d..0a62b4c2 100644
 --- a/apps/server/src/provider/ProviderRegistry.ts
 +++ b/apps/server/src/provider/ProviderRegistry.ts
 @@ -197,11 +197,10 @@ export function upsertProviderWorkspaceSnapshot(
- 
+
  const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean => {
    if (provider.driver === ProviderDriverKind.make("pi")) {
 -    // Pi auth becomes known only after inventory discovery: empty means unauthenticated; failed/interactive discovery preserves unknown auth and cached models.
@@ -14,7 +14,7 @@ index 537c693d..0a62b4c2 100644
 +      (provider.auth.status !== "unknown" || provider.auth.type === "builtIn")
      );
    }
- 
+
 @@ -455,9 +454,9 @@ export const layer = Layer.effect(
            if (fallbackProvider === undefined) {
              return undefined;
@@ -122,7 +122,7 @@ index 66e7d64d..521a58c2 100644
 @@ -43,12 +44,17 @@ const driverRank = (driver: string): number => {
    return index === -1 ? BUILT_IN_DRIVER_ORDER.length : index;
  };
- 
+
 +const providerSortRank = (provider: ServerProvider): number =>
 +  isBuiltInXtworkAssistant(provider.instanceId, provider.driver, provider.isBuiltInAssistant)
 +    ? -1
@@ -141,7 +141,7 @@ index 66e7d64d..521a58c2 100644
 @@ -76,7 +82,11 @@ export const hydrateCachedProvider = (input: {
      return input.fallbackProvider;
    }
- 
+
 -  const { message: _fallbackMessage, ...fallbackWithoutMessage } = input.fallbackProvider;
 +  const {
 +    message: _fallbackMessage,
@@ -182,7 +182,7 @@ index aed55e23..f011b9f9 100644
 @@ -492,15 +494,67 @@ export function buildLocalDraftThread(
    });
  }
- 
+
 +export function resolveDraftProviderTarget(input: {
 +  readonly draft: Pick<
 +    ComposerDraftModelState,
@@ -730,7 +730,7 @@ index 783c4453..51ad5b86 100644
    type ProviderInstanceEntry,
  } from "../../providerInstances";
 +import { formatProviderStatusPresentation } from "../settings/xtworkProviderPresentation";
- 
+
  function describeUnavailableInstance(
    entry: ProviderInstanceEntry,
    resolve: MessageResolver,
@@ -765,7 +765,7 @@ index 783c4453..51ad5b86 100644
 +  const detail = presentation.detail?.trim() || presentation.headline;
 +  return `${label} · ${detail}`;
  }
- 
+
  const PICKER_TOOLTIP_SIDE = "left" as const;
 @@ -58,6 +45,7 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
    getDisabledInstanceTooltip?: (entry: ProviderInstanceEntry) => string;
@@ -777,7 +777,7 @@ index 783c4453..51ad5b86 100644
    };
 @@ -154,7 +142,7 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
              const showInstanceBadge = shouldShowInstanceBadge(entry, props.instanceEntries);
- 
+
              const tooltip = isUnavailable
 -              ? describeUnavailableInstance(entry, m)
 +              ? describeUnavailableInstance(entry, m, locale)
@@ -807,7 +807,7 @@ index c49a1140..ef94caf4 100644
 +  isProviderProbePending,
 +} from "../settings/xtworkProviderPresentation";
  import { isXtworkZeroChannelStatus, XtworkZeroChannelBanner } from "./XtworkZeroChannelBanner";
- 
+
  function getIncompatibleVersion(status: ServerProvider) {
 @@ -37,7 +42,8 @@ export function getProviderStatusBannerKey(status: ServerProvider | null): strin
        incompatible.message ?? "",
@@ -858,7 +858,7 @@ index c49a1140..ef94caf4 100644
 -      : resolve(msg("{provider} provider has limited availability.", { provider: providerName }));
 +  return presentation.headline;
  }
- 
+
  export const ProviderStatusBanner = memo(function ProviderStatusBanner({
 @@ -149,6 +139,7 @@ export const ProviderStatusBanner = memo(function ProviderStatusBanner({
    status: ServerProvider | null;
@@ -881,7 +881,7 @@ index c49a1140..ef94caf4 100644
 +      status.auth.status === "unauthenticated" ||
 +      isPiDiscoveryFailedSnapshot(status) ||
 +      incompatible !== null);
- 
+
    return (
      <div className="pointer-events-auto mx-auto w-fit max-w-[calc(100%-2rem)] pt-3">
 diff --git a/apps/web/src/components/chat/useComposerProviderModel.ts b/apps/web/src/components/chat/useComposerProviderModel.ts
@@ -905,9 +905,9 @@ index a3db11d0..a9ea0dbc 100644
 +  resolveComposerProviderSelection,
 +  resolveDraftProviderTarget,
 +} from "../ChatView.logic";
- 
+
  const NO_PROVIDER_MODELS: ServerProvider["models"] = [];
- 
+
 @@ -58,14 +60,15 @@ export function useComposerProviderModel(
      settings,
      activeProjectId,
@@ -952,9 +952,9 @@ index 17ce2328..ac8d1af4 100644
  import { SettingsRow } from "./settingsLayout";
  import { RedactedSensitiveText } from "./RedactedSensitiveText";
 +import { isProviderProbePending } from "./xtworkProviderPresentation";
- 
+
  const ProviderAuthTerminal = lazy(() => import("./ProviderAuthTerminal"));
- 
+
 @@ -64,9 +65,11 @@ export function ProviderAuthenticationSection({
    const interaction = auth?.interaction;
    const active =
@@ -990,9 +990,9 @@ index cd5455cc..18c4a574 100644
 +  isBuiltInAssistantModelUnconfigured,
 +  isProviderProbePending,
 +} from "./xtworkProviderPresentation";
- 
+
  const ENVIRONMENT_VARIABLE_NAME_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
- 
+
 @@ -732,6 +736,7 @@ interface ProviderInstanceCardProps {
    readonly onInstallRecommended?: (() => void) | undefined;
    readonly isUpdating?: boolean | undefined;
@@ -1041,7 +1041,7 @@ index cd5455cc..18c4a574 100644
 @@ -1287,7 +1299,6 @@ export function ProviderInstanceCard({
      </div>
    );
- 
+
 -  // Provider status gets its own row instead of hanging under the name field.
    const statusContent = (
      <>
@@ -1073,10 +1073,10 @@ index 51e958a8..8ab4ca68 100644
 @@ -233,7 +233,7 @@ function ProviderLastChecked({ environmentId }: { environmentId: EnvironmentId }
    );
  }
- 
+
 -const T3_CONNECT_NAME = "T3 Connect";
 +const T3_CONNECT_NAME = "小瞳 Work Connect";
- 
+
  function providerEnvironmentDetail(
    environment: EnvironmentPresentation,
 @@ -339,6 +339,7 @@ interface ProviderSettingsTarget {
@@ -1085,7 +1085,7 @@ index 51e958a8..8ab4ca68 100644
    readonly projectIds?: readonly ProjectId[];
 +  readonly onOpenModelChannels?: (() => void) | undefined;
  }
- 
+
  export function ProviderSettingsPanel(target: ProviderSettingsTarget) {
 @@ -495,6 +496,7 @@ function ProviderSettingsPanelContent(target: ProviderSettingsTarget) {
                : undefined
@@ -1170,7 +1170,7 @@ index 51e958a8..8ab4ca68 100644
    readonly refreshProviders: () => void;
 +  readonly onOpenModelChannels?: (() => void) | undefined;
  }
- 
+
  const NO_MODELS: ReadonlyArray<string> = [];
 @@ -1512,6 +1524,7 @@ function ProviderInstanceRow({
        onAcceptUrlAuth={
@@ -1187,7 +1187,7 @@ index bc4b9674..38d2ec1a 100644
 @@ -50,6 +50,183 @@ describe("getProviderSummary", () => {
    });
  });
- 
+
 +describe("zh localized provider presentation and built-in identity", () => {
 +  const builtInPi: ServerProvider = {
 +    ...provider,
@@ -1374,13 +1374,13 @@ index 1209368a..684258d1 100644
 +++ b/apps/web/src/components/settings/providerStatus.ts
 @@ -6,6 +6,10 @@ import type {
  import { msg } from "gt-react";
- 
+
  import { m, type MessageResolver } from "../../i18n/messages";
 +import {
 +  formatProviderStatusPresentation,
 +  isAntigravitySignInUncheckedProvider,
 +} from "./xtworkProviderPresentation";
- 
+
  export const PROVIDER_STATUS_STYLES = {
    disabled: {
 @@ -33,97 +37,26 @@ export function providerAuthLabel(
@@ -1391,7 +1391,7 @@ index 1209368a..684258d1 100644
    if (auth.type === "pi") return "小瞳 Agent";
    return auth.label ?? auth.type;
  }
- 
+
 -// Antigravity's local health check verifies installation, not Google sign-in.
 -// API-key and Agent Platform warnings still need attention.
 -function isAntigravitySignInUnchecked(provider: ServerProvider): boolean {
@@ -1413,7 +1413,7 @@ index 1209368a..684258d1 100644
 +  if (provider && isAntigravitySignInUncheckedProvider(provider)) return "neutral";
 +  return formatProviderStatusPresentation(provider).statusKey;
  }
- 
+
  export function getProviderSummary(
    provider: ServerProvider | undefined,
    resolve: MessageResolver = m,
@@ -1487,7 +1487,7 @@ index 1209368a..684258d1 100644
 +    detail: presentation.detail,
    };
  }
- 
+
 diff --git a/apps/web/src/composerDraftStore.ts b/apps/web/src/composerDraftStore.ts
 index f2512ca3..d68f37a8 100644
 --- a/apps/web/src/composerDraftStore.ts
@@ -1495,7 +1495,7 @@ index f2512ca3..d68f37a8 100644
 @@ -2112,10 +2112,12 @@ export interface EffectiveComposerModelState {
    modelOptions: ProviderOptionSelectionsByProvider | null;
  }
- 
+
 -interface ComposerDraftModelState {
 +export interface ComposerDraftModelState {
    activeProvider: ProviderInstanceId | null;
@@ -1504,7 +1504,7 @@ index f2512ca3..d68f37a8 100644
 +  hasUserContent: boolean;
 +  recoveredTargetInstanceId: ProviderInstanceId | null;
  }
- 
+
  function selectionsByInstance(
 @@ -2224,6 +2226,8 @@ const EMPTY_COMPOSER_DRAFT_MODEL_STATE = Object.freeze<ComposerDraftModelState>(
    activeProvider: null,
@@ -1513,7 +1513,7 @@ index f2512ca3..d68f37a8 100644
 +  hasUserContent: false,
 +  recoveredTargetInstanceId: null,
  });
- 
+
  const EMPTY_THREAD_DRAFT = Object.freeze<ComposerThreadDraftState>({
 @@ -7484,6 +7488,8 @@ export function useComposerDraftModelState(
              activeProvider: draft.activeProvider,
@@ -1566,7 +1566,7 @@ index 47730a8d..0c3d5d9d 100644
 +  resolveProjectDefaultProviderModelSelection,
 +} from "../providerInstances";
  import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
- 
+
  export const LAST_USED_PROJECT_STORAGE_KEY = "t3code:last-used-project:v1";
 @@ -170,6 +173,12 @@ export function createNewThreadHandler(router: AnyRouter) {
        project?.id ?? null,
@@ -1644,7 +1644,7 @@ index 2e781a93..ee12ea86 100644
 @@ -2,8 +2,19 @@ import type { ScopedProjectRef } from "@t3tools/contracts";
  import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
  import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
- 
+
 -import { type DraftId, useComposerDraftStore } from "../composerDraftStore";
 -import { resolveProjectDefaultProviderModelSelection } from "../providerInstances";
 +import {
@@ -2163,7 +2163,7 @@ index 891f3312..000fb1cd 100644
 +    ).toBeNull();
 +  });
  });
- 
+
  describe("getDefaultProviderInstanceModel", () => {
 diff --git a/apps/web/src/providerInstances.ts b/apps/web/src/providerInstances.ts
 index fa4cd69a..6025c7c4 100644
@@ -2180,7 +2180,7 @@ index fa4cd69a..6025c7c4 100644
 @@ -171,11 +172,29 @@ export function providerInstanceEntriesFor(
    );
  }
- 
+
 +export function isBuiltInAssistantEntry(
 +  entry: Pick<ProviderInstanceEntry, "snapshot"> | null | undefined,
 +): boolean {
@@ -2235,7 +2235,7 @@ index fa4cd69a..6025c7c4 100644
 +    )
    );
  }
- 
+
 @@ -257,12 +285,66 @@ export function resolveProjectDefaultProviderModelSelection(
    projectId: ProjectId | null,
  ): ModelSelection | null {
@@ -2314,9 +2314,9 @@ index 8b730584..e442866b 100644
 +import { createFileRoute, useNavigate } from "@tanstack/react-router";
  import { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
  import { useGT } from "gt-react";
- 
+
 @@ -7,6 +7,7 @@ import { useSettingsScope } from "../components/settings/SettingsScopeContext";
- 
+
  function SettingsProvidersRoute() {
    const target = Route.useSearch();
 +  const navigate = useNavigate();
@@ -2394,7 +2394,7 @@ index 684eb21d..6cfc8ef6 100644
 +      expect(checked.status).toBe("warning");
      }),
    );
- 
+
 diff --git a/packages/provider-acp-registry/src/server/driver.ts b/packages/provider-acp-registry/src/server/driver.ts
 index 5bdef13c..8f2faf6b 100644
 --- a/packages/provider-acp-registry/src/server/driver.ts
@@ -2430,7 +2430,7 @@ index 531abefe..9f92e9ec 100644
 @@ -75,6 +75,44 @@ function canonicalBinaryPathKey(target: string, platform: NodeJS.Platform): stri
    return platform === "win32" || platform === "darwin" ? trimmed.toLowerCase() : trimmed;
  }
- 
+
 +const resolveIsBuiltInAssistant = Effect.fn("resolveIsBuiltInAssistant")(function* (input: {
 +  readonly instanceId: ProviderInstance["instanceId"];
 +  readonly bundledPiBinaryPath: string | null;
@@ -2518,14 +2518,14 @@ index 4cfefab0..dee67011 100644
 @@ -12,7 +12,11 @@ import * as Stream from "effect/Stream";
  import * as ChildProcess from "effect/process/ChildProcess";
  import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
- 
+
 -import { checkPiProviderStatus, MINIMUM_PI_VERSION } from "./status.ts";
 +import {
 +  buildInitialPiProviderSnapshot,
 +  checkPiProviderStatus,
 +  MINIMUM_PI_VERSION,
 +} from "./status.ts";
- 
+
  const encoder = new TextEncoder();
  const decodeRpcRequest = Schema.decodeSync(
 @@ -251,6 +255,7 @@ describe("PiProvider", () => {
@@ -2539,7 +2539,7 @@ index 4cfefab0..dee67011 100644
 @@ -258,6 +263,42 @@ describe("PiProvider", () => {
      }).pipe(Effect.provide(NodeServices.layer)),
    );
- 
+
 +  it.effect("marks initial enabled Pi snapshot as probePending and reports built-in assistant without models as builtIn warning without team auth copy", () =>
 +    Effect.gen(function* () {
 +      const initial = yield* buildInitialPiProviderSnapshot(settings, {
@@ -2586,7 +2586,7 @@ index 7ea87359..238f0bf0 100644
 @@ -400,9 +400,16 @@ const describeUnavailablePiModel = Effect.fn("PiProviderStatus.describeUnavailab
    },
  );
- 
+
 +export interface PiProviderStatusOptions {
 +  readonly isBuiltInAssistant?: boolean | undefined;
 +}
@@ -2637,7 +2637,7 @@ index 7ea87359..238f0bf0 100644
 +    probePending: true,
 +  };
  });
- 
+
  export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function* (
    piSettings: PiSettings,
    environment: NodeJS.ProcessEnv = process.env,
@@ -2648,7 +2648,7 @@ index 7ea87359..238f0bf0 100644
    const fallbackModels = piModelsFromSettings(piSettings.customModels);
 @@ -622,9 +635,12 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
    }
- 
+
    const discovery = discoveryExit.value.value;
 +  const isBuiltInAssistant = options?.isBuiltInAssistant === true;
    const models = piModelsFromSettings(piSettings.customModels, discovery.models);

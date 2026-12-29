@@ -25,7 +25,7 @@ index 3f167fe1..9d40372e 100644
 +  Layer.provide(XtworkSkillsRoutes.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
    Layer.provide(XtworkModelChannels.layer),
  );
- 
+
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
 index 9f3da0ca..3e211144 100644
 --- a/apps/web/src/components/ChatView.tsx
@@ -65,7 +65,7 @@ index 9f3da0ca..3e211144 100644
 +        ) : null}
        </>
      );
- 
+
 diff --git a/apps/web/src/components/settings/SettingsScopeSentence.tsx b/apps/web/src/components/settings/SettingsScopeSentence.tsx
 index dbeb1d3d..5c55b477 100644
 --- a/apps/web/src/components/settings/SettingsScopeSentence.tsx
@@ -262,7 +262,7 @@ index be549f0b..ac2804a9 100644
 +  PI_XTWORK_RELOAD_SKILLS_COMMAND,
  } from "./mcpExtensionSource.ts";
  import { turnItemOutputText } from "../../../client-runtime/src/work-log/itemDetail.ts";
- 
+
 @@ -176,6 +177,8 @@ interface FakePi {
    readonly failNextState: (skip?: number) => void;
    readonly failNextThinking: () => void;
@@ -286,7 +286,7 @@ index be549f0b..ac2804a9 100644
    const serviceTierCommand = `/${PI_T3_SERVICE_TIER_COMMAND}`;
    const reloadModelsCommand = `/${PI_XTWORK_RELOAD_MODELS_COMMAND}`;
 +  const reloadSkillsCommand = `/${PI_XTWORK_RELOAD_SKILLS_COMMAND}`;
- 
+
    const emit = (record: PiRpcRecord, chunkBytes?: number) =>
      Effect.gen(function* () {
 @@ -333,6 +339,19 @@ const makeFakePi: Effect.Effect<FakePi> = Effect.gen(function* () {
@@ -355,7 +355,7 @@ index be549f0b..ac2804a9 100644
        failAvailableModels = true;
      },
 @@ -7230,6 +7271,11 @@ describe("Xtwork live model refresh and stale selection reconciliation", () => {
- 
+
          const fake = yield* makeFakePi;
          fake.queueModels([{ provider: "chan-a", id: "model-a", contextWindow: 128000 }]);
 +        fake.setSkillReloadAck((nonce) =>
@@ -363,7 +363,7 @@ index be549f0b..ac2804a9 100644
 +            Effect.ignore,
 +          ),
 +        );
- 
+
          const adapter = yield* makePiAdapterV2({
            instanceId: PI_INSTANCE_ID,
 @@ -7537,3 +7583,272 @@ describe("Xtwork live model refresh and stale selection reconciliation", () => {
@@ -658,7 +658,7 @@ index 7f5fd01c..6bcd479e 100644
 +  PI_XTWORK_RELOAD_SKILLS_COMMAND,
  } from "./mcpExtensionSource.ts";
  import { PI_STANDARD_SERVICE_TIER } from "./modelCapabilities.ts";
- 
+
 @@ -757,6 +759,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
            : null;
        const modelsJsonPath = agentDir !== null ? path.join(agentDir, "models.json") : null;
@@ -702,7 +702,7 @@ index 7f5fd01c..6bcd479e 100644
 @@ -3307,6 +3328,44 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
          return null;
        });
- 
+
 +      const nextSkillsReloadNonce = () =>
 +        Effect.forEach(Array.from({ length: 16 }), () =>
 +          Random.nextIntBetween(0, 256, { halfOpen: true }),
@@ -745,7 +745,7 @@ index 7f5fd01c..6bcd479e 100644
          const result = yield* request({
            type: "prompt",
 @@ -3327,6 +3386,26 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
- 
+
        const applySelection = Effect.fnUntraced(function* (modelSelection: ModelSelection) {
          const thinking = getModelSelectionStringOptionValue(modelSelection, "thinking");
 +        const latestSkillsRevision = yield* readSkillsRevisionSnapshot();
@@ -834,7 +834,7 @@ index b2e01b5e..b6244c24 100644
  export const PI_T3_SERVICE_TIER_COMMAND = "t3-service-tier";
  export const PI_XTWORK_RELOAD_MODELS_COMMAND = "xtwork-reload-models";
 +export const PI_XTWORK_RELOAD_SKILLS_COMMAND = "xtwork-reload-skills";
- 
+
  // These tools trigger file-change approvals, bypassed by Auto-accept edits.
  export const PI_FILE_CHANGE_TOOLS = ["edit", "write"] as const;
 @@ -27,6 +28,7 @@ const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
@@ -848,7 +848,7 @@ index b2e01b5e..b6244c24 100644
 @@ -415,6 +417,23 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
      },
    });
- 
+
 +  pi.registerCommand(RELOAD_SKILLS_COMMAND, {
 +    description: "Reload active skills into the running Pi session",
 +    handler: async (args, ctx) => {

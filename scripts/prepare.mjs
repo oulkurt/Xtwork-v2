@@ -1,5 +1,6 @@
 import { cpSync, existsSync, globSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { savePreparedTree, verifyPreparedTree } from "./prepareFingerprint.mjs";
 import { brandTranslationCatalog, buildBrandedMessageKeys, buildMcpToolRenamer } from "./brandCatalog.mjs";
 import { brand, build, gitOutput, lock, overlay, readJson, root, run, source, t3 } from "./project.mjs";
 
@@ -28,6 +29,9 @@ if (!existsSync(t3)) {
   const normalizePath = (value) => (process.platform === "win32" ? resolve(value).toLowerCase() : resolve(value));
   if (!topLevel || normalizePath(topLevel) !== normalizePath(t3)) {
     throw new Error(`Expected a generated T3 worktree at ${t3}`);
+  }
+  if (!process.argv.includes("--force") && process.env.XTWORK_FORCE_PREPARE !== "1") {
+    verifyPreparedTree(t3);
   }
   run("git", ["-C", t3, "-c", "core.trustctime=false", "-c", "core.autocrlf=false", "reset", "--hard", lock.commit]);
   run("git", ["-C", t3, "clean", "-fd"]);
@@ -672,4 +676,5 @@ for (const icon of ["favicon-16x16.png", "favicon-32x32.png", "apple-touch-icon.
   cpSync(join(overlay, "brand", "icons", icon), join(publicDir, icon));
 }
 
+savePreparedTree(t3, lock.commit);
 console.log(`Prepared ${brand.displayName} from T3 ${lock.commit.slice(0, 8)} in ${t3}`);

@@ -18,6 +18,7 @@ const steps = [
       "--test",
       "scripts/check-docs.test.mjs",
       "scripts/brandCatalog.test.mjs",
+      "scripts/prepareFingerprint.test.mjs",
       "scripts/desktop-packaging.test.mjs",
       "scripts/release-verification.test.mjs",
       "scripts/upload-r2-updates.test.mjs",

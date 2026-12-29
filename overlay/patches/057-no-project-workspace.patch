@@ -154,7 +154,7 @@ index 07da49c7..a1be2c2c 100644
 --- a/apps/server/src/project/ManagedProjectFolders.test.ts
 +++ b/apps/server/src/project/ManagedProjectFolders.test.ts
 @@ -304,9 +304,13 @@ it.effect("gives each Scratch thread its own folder, named from its message", ()
- 
+
        assert.equal(new Set([first, second, third]).size, 3);
        for (const folder of [first, second, third]) {
 -        assert.equal(path.dirname(folder), root);
@@ -167,7 +167,7 @@ index 07da49c7..a1be2c2c 100644
 +        assert.isTrue(yield* fileSystem.exists(path.join(folder, "work")));
 +        assert.isTrue(yield* fileSystem.exists(path.join(folder, "tmp")));
        }
- 
+
        const pasted = Option.getOrThrow(
 @@ -316,7 +320,7 @@ it.effect("gives each Scratch thread its own folder, named from its message", ()
            text: `${"word ".repeat(10_000)}../../etc`,
@@ -176,7 +176,7 @@ index 07da49c7..a1be2c2c 100644
 -      assert.equal(path.dirname(pasted), root);
 +      assert.equal(path.dirname(path.dirname(pasted)), root);
        assert.isAtMost(path.basename(pasted).length, 80);
- 
+
        const accented = Option.getOrThrow(
 @@ -326,7 +330,19 @@ it.effect("gives each Scratch thread its own folder, named from its message", ()
            text: "tìm kiếm skill",
@@ -220,7 +220,7 @@ index d526c381..8f1ca127 100644
  import * as Exit from "effect/Exit";
  import * as FileSystem from "effect/FileSystem";
 @@ -24,7 +25,17 @@ import * as Schema from "effect/Schema";
- 
+
  import * as ServerConfig from "../config.ts";
  import * as GitWorkflow from "../git/GitWorkflowService.ts";
 +import * as ServerSettings from "../serverSettings.ts";
@@ -235,7 +235,7 @@ index d526c381..8f1ca127 100644
 +  resolveScratchDirectory,
 +} from "../xtwork/scratchDirectory.ts";
  import * as ProjectService from "./ProjectService.ts";
- 
+
  export class ScratchUnavailableError extends Schema.TaggedError<ScratchUnavailableError>()(
 @@ -32,9 +43,13 @@ export class ScratchUnavailableError extends Schema.TaggedError<ScratchUnavailab
    {
@@ -264,7 +264,7 @@ index d526c381..8f1ca127 100644
 @@ -132,16 +150,6 @@ export class ManagedProjectFolders extends Context.Service<
    }
  >()("t3/project/ManagedProjectFolders") {}
- 
+
 -const folderWords = (text: string) =>
 -  foldLatinDiacritics(text)
 -    .toLowerCase()
@@ -283,7 +283,7 @@ index d526c381..8f1ca127 100644
    const projects = yield* ProjectService.ProjectService;
    const random = yield* SecureRandom.SecureRandom;
 +  const serverSettings = yield* ServerSettings.ServerSettingsService;
- 
+
 -  // Non-recursive mkdir atomically claims a name; racers move on after AlreadyExists.
    const claimFreeFolder = Effect.fnUntraced(function* <E>(
      folderFor: (attempt: number) => Effect.Effect<Option.Option<string>, E>,
@@ -291,7 +291,7 @@ index d526c381..8f1ca127 100644
 @@ -252,46 +260,149 @@ const make = Effect.gen(function* () {
      }
    });
- 
+
 -  // Scratch inside a checkout would inherit its git status and checkpoints; require a data dir outside work trees.
 -  const [probe, invalidate] = yield* Effect.cachedInvalidateWithTTL(
 -    gitWorkflow.repositoryRoot(config.baseDir).pipe(
@@ -472,7 +472,7 @@ index d526c381..8f1ca127 100644
 @@ -300,16 +411,95 @@ const make = Effect.gen(function* () {
      ),
    );
- 
+
 +  const allScratchRoots = Effect.gen(function* () {
 +    const settings = yield* readScratchSettings;
 +    const defaultDir = yield* defaultScratchRoot;
@@ -519,7 +519,7 @@ index d526c381..8f1ca127 100644
      fileSystem
        .makeDirectory(folder, { recursive: true })
        .pipe(Effect.mapError((cause) => new ScratchFolderError({ folder, cause })));
- 
+
 +  const syncScratchProjectRoot = Effect.gen(function* () {
 +    const probed = yield* scratchProbe;
 +    if (!Result.isSuccess(probed)) return;
@@ -584,7 +584,7 @@ index d526c381..8f1ca127 100644
 @@ -345,38 +533,43 @@ const make = Effect.gen(function* () {
      },
    );
- 
+
 -  const isScratchRoot = (projectId: ProjectId, root: string) =>
 -    projects.getById(projectId).pipe(
 -      Effect.map(
@@ -624,7 +624,7 @@ index d526c381..8f1ca127 100644
 +          path.resolve(root) === projectRoot || path.resolve(root) === path.resolve(realProjectRoot),
 +      );
 +    });
- 
+
    const folderForThread: ManagedProjectFolders["Service"]["folderForThread"] = Effect.fn(
      "ManagedProjectFolders.folderForThread",
    )(function* (input) {
@@ -659,10 +659,10 @@ index d526c381..8f1ca127 100644
 +    }
 +    return claimed;
    });
- 
+
    const namedProjectsRoot = path.resolve(config.baseDir, "projects");
 @@ -510,6 +709,9 @@ const make = Effect.gen(function* () {
- 
+
    return ManagedProjectFolders.of({
      scratchRoot,
 +    defaultScratchRoot,
@@ -682,7 +682,7 @@ index 91ef48ad..73278768 100644
 +import { isScratchThreadFolder } from "../xtwork/scratchDirectory.ts";
  import * as ManagedProjectFolders from "./ManagedProjectFolders.ts";
  import * as ProjectService from "./ProjectService.ts";
- 
+
 @@ -73,14 +74,22 @@ const make = Effect.gen(function* () {
        .pipe(Effect.mapError(fail("Could not read the thread's project.")));
      const folder = thread.worktreePath ?? Option.getOrUndefined(project)?.workspaceRoot;
@@ -929,7 +929,7 @@ index f442e4ce..46d9945e 100644
 +  managedScratchDirectories,
 +  resolveDefaultScratchDirectory,
 +} from "../xtwork/scratchDirectory.ts";
- 
+
  export class UnknownWorkspaceError extends Schema.TaggedError<UnknownWorkspaceError>()(
    "UnknownWorkspaceError",
 @@ -72,15 +77,32 @@ export const make = Effect.gen(function* () {
@@ -996,7 +996,7 @@ index c2c3c00e..ecef8092 100644
    const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
    const serverConfig = yield* ServerConfig.ServerConfig;
 +  const serverSettings = yield* ServerSettings.ServerSettingsService;
- 
+
 -  // Storage cleanup prunes idle No project folders, which have no branch to restore from.
 -  // An empty folder, only directly inside the No project's own root, lets the thread run again.
    const recreateScratchFolder = Effect.fn("restoreMissingWorktree.recreateScratchFolder")(
@@ -1050,7 +1050,7 @@ index c2c3c00e..ecef8092 100644
 -    // Turn start reports a folder that is still missing.
      Effect.orElseSucceed(() => undefined),
    );
- 
+
 diff --git a/apps/server/src/ws.ts b/apps/server/src/ws.ts
 index 14642587..518302ca 100644
 --- a/apps/server/src/ws.ts
@@ -1174,7 +1174,7 @@ index 14642587..518302ca 100644
 -                  payload: { settings },
 -                })),
                );
- 
+
                const liveUpdates = Stream.merge(
 diff --git a/apps/web/src/components/chat/DraftHeroHeadline.tsx b/apps/web/src/components/chat/DraftHeroHeadline.tsx
 index e785cbd7..453353f5 100644
@@ -1294,7 +1294,7 @@ index 1ec4d28b..b3a9af64 100644
 +      scratchWorkspaceRoots.some((root) => findProjectByPath([project], root) !== undefined))
    );
  }
- 
+
 diff --git a/packages/client-runtime/src/state/serverConfigProjection.ts b/packages/client-runtime/src/state/serverConfigProjection.ts
 index 5c04a704..52cfdb7e 100644
 --- a/packages/client-runtime/src/state/serverConfigProjection.ts
@@ -1367,7 +1367,7 @@ index 6ba3a09f..9d751fec 100644
    /**
     * The latest stall long enough to notice, sent only for a few minutes after
 @@ -819,6 +821,9 @@ export type ServerConfigProviderStatusDeltasPayload =
- 
+
  export const ServerConfigSettingsUpdatedPayload = Schema.Struct({
    settings: ServerSettings,
 +  scratchWorkspaceRoot: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
@@ -1375,14 +1375,14 @@ index 6ba3a09f..9d751fec 100644
 +  defaultScratchDirectory: Schema.optionalKey(TrimmedNonEmptyString),
  });
  export type ServerConfigSettingsUpdatedPayload = typeof ServerConfigSettingsUpdatedPayload.Type;
- 
+
 diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
 index 08a6c36c..cbeaa784 100644
 --- a/packages/contracts/src/settings.ts
 +++ b/packages/contracts/src/settings.ts
 @@ -1389,6 +1389,13 @@ export const ServerSettings = Schema.Struct({
    ),
- 
+
    worktreesDirectory: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
 +  scratchDirectory: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
 +  previousScratchDirectories: Schema.Array(TrimmedString).pipe(
@@ -1533,7 +1533,7 @@ index 04f1fb68..760d7715 100644
 @@ -55,6 +55,68 @@ function env(name: string): string | undefined {
    return value && value.length > 0 ? value : undefined;
  }
- 
+
 +async function isDirectoryPath(target: string): Promise<boolean> {
 +  try {
 +    return (await NodeFSP.stat(target)).isDirectory();
@@ -1641,12 +1641,12 @@ index 04f1fb68..760d7715 100644
 +    }
 +    return { systemPrompt: event.systemPrompt + "\\n\\n" + workspaceInstructions };
    });
- 
+
    // Keep skill chips in the request. Pi expands only one leading /skill:
 @@ -555,16 +638,21 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
      }
    });
- 
+
 -  // Keep guidance in the system prompt so leading slash commands still expand.
 -  pi.on("before_agent_start", (event, ctx) => {
 +  pi.on("before_agent_start", async (event, ctx) => {

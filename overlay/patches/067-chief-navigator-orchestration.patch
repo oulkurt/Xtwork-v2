@@ -53,10 +53,10 @@ index 69fd6068..1e2928c8 100644
 +++ b/apps/server/src/orchestration-v2/EffectOutbox.ts
 @@ -31,6 +31,7 @@ import * as Schema from "effect/Schema";
  import * as SqlClient from "effect/sql/SqlClient";
- 
+
  import { forkParked } from "../serverActivation.ts";
 +import { isXtworkCheckoutLeaseGateEnabled } from "../im/XtworkCheckoutLeaseGate.ts";
- 
+
  export const OrchestrationEffectRequestV2 = Schema.Union([
    Schema.Struct({
 @@ -386,6 +387,20 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
@@ -78,7 +78,7 @@ index 69fd6068..1e2928c8 100644
 +            : sql`1 = 1`
 +        }
        `;
- 
+
      const cancellationSignal = (effectId: string) => {
 diff --git a/apps/server/src/orchestration-v2/ProviderSessionManager.ts b/apps/server/src/orchestration-v2/ProviderSessionManager.ts
 index 8e4e6e4d..5b4a0f12 100644
@@ -209,7 +209,7 @@ index 0d84e991..93623ce7 100644
 +  readonly beforeEffectWorker?: Effect.Effect<void, Error>;
    readonly abort?: (error: ServerRuntimeStartupError) => Effect.Effect<void>;
  }
- 
+
 @@ -425,23 +426,27 @@ const runOrderedV2StartupPhases = Effect.fn("serverRuntimeStartup.runOrderedV2St
      ImportError,
      RecoveryError,
@@ -256,7 +256,7 @@ index c8839011..361d4f8b 100644
 @@ -475,6 +475,47 @@ interface PiWake {
    readonly events: Array<PiRpcRecord>;
  }
- 
+
 +const XTWORK_READONLY_WORK_THREAD_POLICY_DIGEST = "xtwork:work-thread:read";
 +const XTWORK_READONLY_PI_TOOLS =
 +  "read,grep,find,ls,mcp__t3-code__navigator__task_status,mcp__t3-code__navigator__task_update";
@@ -353,7 +353,7 @@ index 8706d1a4..c3bf4d51 100644
    const teamSession = process.env.T3CODE_THREAD_ID?.startsWith("xtwork-team-") === true;
 +  const readOnlyWorkThread = !imSession && !teamSession && process.env.XTWORK_READONLY_WORK_THREAD === "1";
 +  const READ_ONLY_WORK_THREAD_BRIDGE_TOOLS = new Set(["navigator__task_update", "navigator__task_status"]);
- 
+
    pi.on("tool_call", async (event, ctx) => {
      if (teamSession) {
        if (event.toolName === "tool_search" && hasBuiltinToolSearch()) return;
@@ -414,7 +414,7 @@ index 8706d1a4..c3bf4d51 100644
 +  const reconcileAfterStart = (ctx: Pick<ExtensionContext, "model">) => {
 +    if (readOnlyWorkThread) reconcileDiscovery(ctx);
 +  };
- 
+
    // Tree navigation restores its saved loadout after session_start.
    pi.on("session_tree", (_event, ctx) => reconcileDiscovery(ctx));
    pi.on("model_select", (_event, ctx) => reconcileDiscovery(ctx));
@@ -443,7 +443,7 @@ index 3e211144..6e1366a4 100644
  import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 @@ -3531,7 +3532,11 @@ export default function ChatView(props: ChatViewProps) {
    });
- 
+
    const isNavigatorThread =
 -    activeThread.id.startsWith("xtwork-leader-") ||
 -    leaderDirectory.pinnedThreadIds.has(activeThread.id);
@@ -474,7 +474,7 @@ index 3e211144..6e1366a4 100644
                </div>
              </div>
 +            </LeaderWorkCardsProvider>
- 
+
              {canOperatePreview && activeThreadRef && activeEnvironmentServerBrowser && !embedded ? (
                <PreviewSessionSync threadRef={activeThreadRef} />
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
@@ -653,7 +653,7 @@ index e4c96578..35c13b53 100644
 +    primaryDesktopEnvironmentId:
 +      typeof window !== "undefined" && Boolean(window.desktopBridge) ? primaryEnvironmentId : null,
    });
- 
+
 +  const hiddenDispatchedKeySignature = hiddenDispatchedThreadKeys.join("\0");
 +  useEffect(() => {
 +    if (hiddenDispatchedThreadKeys.length === 0) return;

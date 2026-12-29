@@ -1,10 +1,47 @@
 package main
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestCleanPathEntryForOS(t *testing.T) {
+	for _, tc := range []struct{ goos, input, want string }{
+		{"darwin", " /usr//local/../bin/ ", "/usr/bin"},
+		{"linux", `/opt/a\b/./bin`, `/opt/a\b/bin`},
+		{"windows", ` "C:/Program Files/Node/" `, `C:\Program Files\Node`},
+		{"windows", `C:/`, `C:\`},
+	} {
+		if got := cleanPathEntryForOS(tc.input, tc.goos); got != tc.want {
+			t.Errorf("cleanPathEntryForOS(%q, %q) = %q, want %q", tc.input, tc.goos, got, tc.want)
+		}
+	}
+
+	positions := token.NewFileSet()
+	file, err := parser.ParseFile(positions, "config.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "cleanPathEntryForOS" {
+			continue
+		}
+		for selector := range ast.Preorder(fn.Body) {
+			if sel, ok := selector.(*ast.SelectorExpr); ok && sel.Sel.Name == "Clean" {
+				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "filepath" {
+					t.Errorf("%s: cleanPathEntryForOS uses host-dependent filepath.Clean for target paths", positions.Position(sel.Pos()))
+				}
+			}
+		}
+		return
+	}
+	t.Fatal("cleanPathEntryForOS missing from config.go")
+}
 
 func TestExternalURLAllowlist(t *testing.T) {
 	allowed := []string{

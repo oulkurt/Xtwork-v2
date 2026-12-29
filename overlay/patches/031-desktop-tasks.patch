@@ -27,7 +27,7 @@ index cea7285d..b06ff8ad 100644
 +  const scratchTargetEnvironmentId = isElectron
 +    ? primaryScratchEnvironmentId()
 +    : scratchEnvironmentId(primaryEnvironmentId);
- 
+
    return (
      <SidebarInset
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
@@ -43,9 +43,9 @@ index 7157e7aa..f7c793ea 100644
  import { cn } from "~/lib/utils";
  import { ProjectEnvironmentBadge } from "./ProjectEnvironmentBadge";
 @@ -2945,7 +2946,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
- 
+
    const showJumpHints = useThreadJumpHintsVisible(keybindings, routeThreadRef);
- 
+
 +  const { primaryScratchEnvironmentId, startScratchThread } = useScratchProject();
 +  const desktopScratchEnvironment = isElectron ? primaryScratchEnvironmentId() : null;
 +
@@ -91,7 +91,7 @@ index 103f66ba..da2f20dd 100644
 +++ b/apps/web/src/hooks/useScratchProject.test.ts
 @@ -35,6 +35,12 @@ function actions(
  }
- 
+
  describe("scratchEnvironmentId", () => {
 +  it("keeps the default desktop draft on the primary environment", () => {
 +    expect(actions(local, "/local/scratch").primaryScratchEnvironmentId()).toBe(local);
@@ -109,7 +109,7 @@ index 8cf6db23..2bf2b341 100644
 @@ -51,10 +51,15 @@ export function createScratchProjectActions(input: {
      return availableScratchWorkspaceRoot(environment?.connection.phase, environment?.serverConfig);
    };
- 
+
 +  const primaryScratchEnvironmentId = (): EnvironmentId | null => {
 +    const primary = input.primaryEnvironmentId();
 +    return scratchWorkspaceRootFor(primary) === null ? null : primary;
@@ -135,7 +135,7 @@ index 8cf6db23..2bf2b341 100644
          );
      }
    };
- 
+
 -  return { scratchWorkspaceRootFor, scratchEnvironmentId, openScratchProject, startScratchThread };
 +  return {
 +    scratchWorkspaceRootFor,
@@ -145,7 +145,7 @@ index 8cf6db23..2bf2b341 100644
 +    startScratchThread,
 +  };
  }
- 
+
  export function useScratchProject() {
 diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
 index d6e5cd9a..7d6d9a22 100644
@@ -196,7 +196,7 @@ index 2e6ee538..62d5a3d5 100644
 @@ -31,7 +32,49 @@ function ChatIndexRouteView() {
      if (environments.length === 0) return <HostedEmptyState />;
    }
- 
+
 -  return <IndexDraftLanding />;
 +  return isElectron ? <DesktopDraftLanding /> : <IndexDraftLanding />;
 +}
@@ -242,7 +242,7 @@ index 2e6ee538..62d5a3d5 100644
 +  }
 +  return environmentId === null && bootstrapped ? <NoProjectsHero /> : null;
  }
- 
+
  function IndexDraftLanding() {
 @@ -107,7 +150,7 @@ function DraftStartError({ onRetry }: { readonly onRetry: () => void }) {
              <T>Couldn’t start a new thread</T>
@@ -258,7 +258,7 @@ index d01abf10..eb05fb3b 100644
 --- a/apps/web/src/shortcuts/chatRouteCommands.ts
 +++ b/apps/web/src/shortcuts/chatRouteCommands.ts
 @@ -4,6 +4,7 @@ import { msg } from "gt-react";
- 
+
  import { stackedThreadToast, toastManager } from "~/components/ui/toast";
  import { m } from "~/i18n/messages";
 +import { isElectron } from "../env";
@@ -285,7 +285,7 @@ index 678f5829..b661b0a3 100644
 +++ b/packages/contracts/src/settings.ts
 @@ -1364,6 +1364,7 @@ export const CloudSpeechCredentials = Schema.Struct({
  });
- 
+
  export const ServerSettings = Schema.Struct({
 +  developerFeaturesEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
    // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
@@ -293,7 +293,7 @@ index 678f5829..b661b0a3 100644
    providerModelPreferences: Schema.NullOr(ProviderModelPreferences).pipe(
 @@ -1802,6 +1803,7 @@ const ModelSelectionPatch = Schema.Struct({
  });
- 
+
  export const ServerSettingsPatch = Schema.Struct({
 +  developerFeaturesEnabled: Schema.optionalKey(Schema.Boolean),
    setModelFavorites: Schema.optionalKey(
@@ -309,7 +309,7 @@ index e0a12417..96b821ea 100644
  import { m as resolveMessage } from "~/i18n/messages";
  import { useAtomValue } from "@effect/atom-react";
 @@ -838,6 +839,7 @@ export function GeneralSettingsPanel() {
- 
+
    return (
      <SettingsPageContainer>
 +      <DeveloperFeaturesSettings />
@@ -341,7 +341,7 @@ index 1dbc9b9f..47990d61 100644
  import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
 -import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
  import { observeResize } from "~/lib/observeResize";
- 
+
  export const SidebarChromeHeader = memo(function SidebarChromeHeader({
 @@ -233,24 +228,11 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
    const isOnUtilityPage = useLocation({

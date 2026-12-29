@@ -24,7 +24,7 @@ index 9b29d3e9..23ced461 100644
 +    assert.include(systemPrompt.append ?? "", "操作系统与平台：Windows");
 +  });
  });
- 
+
  describe("ClaudeAdapterV2 device instructions", () => {
 diff --git a/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts b/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts
 index 1941620c..68bd7542 100644
@@ -280,7 +280,7 @@ index 6d864c66..a26029bb 100644
 +++ b/apps/server/src/os-jank.ts
 @@ -48,24 +48,58 @@ function readSlowLoginShellEnvironment(shell: string): Partial<Record<string, st
  }
- 
+
  function normalizePathSegmentForPlatform(segment: string, platform: NodeJS.Platform): string {
 -  const trimmed = segment.trim();
 +  const trimmed = platform === "win32" ? segment.trim().replace(/^"+|"+$/gu, "").trim() : segment.trim();
@@ -296,7 +296,7 @@ index 6d864c66..a26029bb 100644
    const normalized = NodePath.posix.normalize(trimmed);
    return normalized.length > 1 ? normalized.replace(/\/+$/u, "") : normalized;
  }
- 
+
 +function readEnvCaseInsensitive(
 +  env: NodeJS.ProcessEnv,
 +  name: string,
@@ -359,9 +359,9 @@ index 6d864c66..a26029bb 100644
 +    }
    }
  }
- 
+
 @@ -153,7 +194,10 @@ export const fixPath = Effect.fn("fixPath")(function* (options?: {
- 
+
    if (platform === "win32") {
      // Desktop already populated the child env; repeating PowerShell probes costs seconds.
 -    if (options?.shellEnvironmentPrepared === true) return;
@@ -379,7 +379,7 @@ index 6d864c66..a26029bb 100644
 +    applyBundledNodeFallbackPath(env, platform);
      return;
    }
- 
+
 @@ -265,11 +310,14 @@ export const refreshWindowsPath = Effect.fn("refreshWindowsPath")(function* () {
    const env = yield* HostProcess.Environment;
    const readEnvironment = yield* WindowsShellEnvironment;
@@ -396,7 +396,7 @@ index 6d864c66..a26029bb 100644
 +  applyBundledNodeFallbackPath(env, "win32");
 +  return hadOtherPathKey || env.PATH !== beforePath;
  });
- 
+
  export const expandHomePath = Effect.fn(function* (input: string) {
 diff --git a/apps/server/src/provider/CodexDeveloperInstructions.test.ts b/apps/server/src/provider/CodexDeveloperInstructions.test.ts
 index c28f5449..9ac9fe15 100644
@@ -404,14 +404,14 @@ index c28f5449..9ac9fe15 100644
 +++ b/apps/server/src/provider/CodexDeveloperInstructions.test.ts
 @@ -1,6 +1,10 @@
  import * as NodeAssert from "node:assert/strict";
- 
+
  import { T3_CODE_DEVICE_TOOL_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
 +import {
 +  formatRuntimeEnvironmentBlock,
 +  resolveHostRuntimeEnvironmentContext,
 +} from "@t3tools/provider-core/server/runtimeEnvironment";
  import { describe, it } from "vite-plus/test";
- 
+
  import {
 @@ -82,3 +86,32 @@ describe("Codex device context", () => {
  function runtimeInstructions(runtime: Parameters<typeof buildCodexAdditionalContext>[0]) {
@@ -510,7 +510,7 @@ index 88d050a0..8dd0e889 100644
 @@ -312,15 +314,64 @@ function readEnvironmentPath(
    );
  }
- 
+
 +function readBundledNodeBin(
 +  environment: NodeJS.ProcessEnv,
 +  platform: NodeJS.Platform,
@@ -574,7 +574,7 @@ index 88d050a0..8dd0e889 100644
 +  }
 +  return next;
  }
- 
+
  export const acpRegistryManagedBinaryDirectories = Effect.fn("acpRegistryManagedBinaryDirectories")(
 diff --git a/packages/provider-core/package.json b/packages/provider-core/package.json
 index 3ff646ea..7558094c 100644
@@ -634,9 +634,9 @@ index 0ade5729..744e2eea 100644
  import * as HostProcess from "@t3tools/shared/HostProcess";
 +import { mergePathEntries, mergePathValues, setWindowsPath } from "@t3tools/shared/shell";
  import * as Effect from "effect/Effect";
- 
+
  import { expandHomeVariable } from "./pathExpansion.ts";
- 
+
 +function readCaseInsensitiveEnvValue(
 +  env: NodeJS.ProcessEnv,
 +  name: string,
@@ -720,7 +720,7 @@ index 0ade5729..744e2eea 100644
 -    return baseEnv;
 +    return ensureBundledNodeFallbackPath(baseEnv, windows, windows);
    }
- 
+
    const home = yield* HostProcess.HomeDirectory;
 -  const windows = (yield* HostProcess.Platform) === "win32";
    const next: NodeJS.ProcessEnv = { ...baseEnv };
@@ -1592,9 +1592,9 @@ index a0f4b7ca..2347109d 100644
  // No T3 imports inside the string; resolve Pi and typebox from the user's Pi install.
  import { T3_CODE_ORCHESTRATION_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
 +import { RUNTIME_ENVIRONMENT_FORMATTER_SOURCE } from "@t3tools/provider-core/server/runtimeEnvironment";
- 
+
  export const PI_T3_MCP_EXTENSION_FILENAME = "pi-t3-mcp-extension.ts";
- 
+
 @@ -18,9 +19,27 @@ export const PI_T3_MCP_EXTENSION_SOURCE = `\
  import { createBashToolDefinition, createLocalBashOperations, createPowerShellToolDefinition, getShellConfig, stripFrontmatter, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
  import * as NodeCrypto from "node:crypto";
@@ -1602,7 +1602,7 @@ index a0f4b7ca..2347109d 100644
 +import * as NodeOS from "node:os";
  import * as NodePath from "node:path";
  import { Type } from "typebox";
- 
+
 +const formatRuntimeEnvironmentBlock = (${RUNTIME_ENVIRONMENT_FORMATTER_SOURCE}) as (
 +  input: {
 +    readonly platform: string;
@@ -1626,7 +1626,7 @@ index a0f4b7ca..2347109d 100644
 @@ -39,6 +58,55 @@ const SCRUBBED_SHELL_ENV_KEYS = new Set([
    "T3_MCP_URL",
  ]);
- 
+
 +const NATIVE_FILE_TOOL_ORDER = ["read", "edit", "write", "ls", "find", "grep"] as const;
 +const READ_ONLY_FILE_TOOL_ORDER = ["read", "ls", "find", "grep"] as const;
 +
@@ -1682,7 +1682,7 @@ index a0f4b7ca..2347109d 100644
 @@ -49,6 +117,28 @@ function scrubShellEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
    return cleaned;
  }
- 
+
 +function prepareWindowsShellEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 +  const cleaned = scrubShellEnv(source);
 +  const bundledNodeBin =
@@ -1735,12 +1735,12 @@ index a0f4b7ca..2347109d 100644
 +    const basePrompt = typeof event.systemPrompt === "string" ? event.systemPrompt : "";
 +    return { systemPrompt: basePrompt ? basePrompt + "\\n\\n" + appended : appended };
    });
- 
+
    // Keep skill chips in the request. Pi expands only one leading /skill:
 @@ -557,10 +654,122 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
      pi.setActiveTools(active.map((name) => (name === "bash" ? "powershell" : name)));
    };
- 
+
 +  let cachedWindowsPowerShell: { readonly cacheKey: string; readonly executable: string } | undefined;
 +
 +  const resolveWindowsPowerShellExecutable = async (): Promise<string> => {

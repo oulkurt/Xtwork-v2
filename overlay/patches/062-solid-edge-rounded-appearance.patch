@@ -40,7 +40,7 @@ index cd740974..17c6247a 100644
 -        background-image: var(--boot-wash, none);
          color: var(--boot-foreground, inherit);
        }
- 
+
 diff --git a/apps/web/src/components/settings/AppearanceSettingsPanel.tsx b/apps/web/src/components/settings/AppearanceSettingsPanel.tsx
 index 4afd513d..09ce8c9e 100644
 --- a/apps/web/src/components/settings/AppearanceSettingsPanel.tsx
@@ -50,12 +50,12 @@ index 4afd513d..09ce8c9e 100644
  import { ThreadDetailsItemsRow } from "./ThreadDetailsItemsRow";
  import { XtworkVisualMaterialsSection } from "./XtworkVisualMaterialsSection";
 +import { XtworkIconStyleRow } from "./XtworkIconStyleRow";
- 
+
  const ENVIRONMENT_IDENTIFICATION_LABELS: Record<EnvironmentIdentificationMode, string> = {
    artwork: msg("Artwork"),
 @@ -171,6 +172,8 @@ export function AppearanceSettingsPanel() {
        </SettingsSection>
- 
+
        <SettingsSection id="appearance-interface" title={gt("Interface")}>
 +        <XtworkIconStyleRow />
 +
@@ -81,7 +81,7 @@ index 41f2dbfe..2e04b064 100644
 @@ -16,7 +15,7 @@ import {
  export const THEME_SWATCH_CORNERS =
    "rounded-[var(--xtwork-window-radius,18px)] [corner-shape:squircle]";
- 
+
 -export type ThemeCardPreviewColors = Readonly<ThemeColors & { wash: string | undefined }>;
 +export type ThemeCardPreviewColors = Readonly<ThemeColors>;
  type ThemeCardPreview = {
@@ -90,7 +90,7 @@ index 41f2dbfe..2e04b064 100644
 @@ -28,21 +27,13 @@ export type ThemeCardDefinition = {
  };
  export type ThemeMode = ThemeAppearance | "system";
- 
+
 -function previewColors(
 -  id: string,
 -  mode: ThemeAppearance,
@@ -112,7 +112,7 @@ index 41f2dbfe..2e04b064 100644
  ];
 @@ -55,16 +46,12 @@ export function previewColorsOf(
  }
- 
+
  export function getThemeCardDefinition(theme: ThemeDefinition): ThemeCardDefinition {
 -  const isBuiltIn = BUILT_IN_THEMES.some((definition) => definition === theme);
    return {
@@ -165,7 +165,7 @@ index 4716ff3c..ba36e00c 100644
  import { cn } from "../../lib/utils";
 -import { themeColorToHex } from "../../themePalette";
  import type { ThemeCardPreviewColors } from "./ThemePreviewCircles";
- 
+
 -function isDarkSurface(value: string): boolean {
 -  const hex = themeColorToHex(value);
 -  if (!hex) return false;
@@ -193,7 +193,7 @@ index 4716ff3c..ba36e00c 100644
 +          backgroundColor: colors.sidebar,
          }}
        />
- 
+
 -      {colors.wash ? (
 -        <span
 -          className="absolute inset-y-[4%] left-[23%] right-[2%] rounded-md"
@@ -238,7 +238,7 @@ index f9814a79..fc23ecef 100644
 @@ -1347,56 +1347,38 @@ html:is([data-xtwork-theme-tokens], [data-theme-id]):not([data-theme-id=""]) {
    --terminal-selection-background: var(--app-theme-terminal-selection-background);
  }
- 
+
 -/* The window and settings sidebar show the wash beneath opaque work surfaces. */
 -html[data-xtwork-wash] body,
 -html[data-xtwork-wash] [data-xtwork-settings] {
@@ -250,29 +250,29 @@ index f9814a79..fc23ecef 100644
 +  background-color: var(--app-theme-canvas);
 +  background-image: none;
  }
- 
+
 -html[data-xtwork-wash] [data-workspace-area="settings"] > header {
 +html[data-xtwork-surface-frame] [data-workspace-area="settings"] > header {
    background: transparent;
  }
- 
+
 -html[data-xtwork-wash] [data-workspace-area="settings-nav"]:not([data-xtwork-search-open]),
 -html[data-xtwork-wash] [data-app-sidebar] > [data-slot="sidebar-inner"] {
 +html[data-xtwork-surface-frame] [data-workspace-area="settings-nav"]:not([data-xtwork-search-open]),
 +html[data-xtwork-surface-frame] [data-app-sidebar] > [data-slot="sidebar-inner"] {
    background: transparent;
  }
- 
+
 -html[data-xtwork-wash] [data-settings-section][aria-current="page"] {
 +html[data-xtwork-surface-frame] [data-settings-section][aria-current="page"] {
    background-color: var(--sidebar-row-active);
  }
- 
+
 -html[data-xtwork-wash] [data-settings-section][aria-current="page"] > svg {
 +html[data-xtwork-surface-frame] [data-settings-section][aria-current="page"] > svg {
    color: var(--ring);
  }
- 
+
 -html[data-xtwork-wash] [data-slot="sidebar-inset"],
 -html[data-xtwork-wash] [data-workspace-area="settings"] {
 +html[data-xtwork-surface-frame] [data-slot="sidebar-inset"],
@@ -299,15 +299,15 @@ index f9814a79..fc23ecef 100644
 -      0 4px 6px -3px rgb(0 0 0 / 24%);
 -  }
  }
- 
+
 -html[data-xtwork-wash] [data-slot="composer-shell"] {
 +html[data-xtwork-surface-frame] [data-slot="composer-shell"] {
    --chat-composer-glass-surface: var(--app-theme-surface-raised);
    --chat-composer-outline: color-mix(in srgb, var(--foreground) 10%, transparent);
- 
+
 @@ -1410,16 +1392,16 @@ html[data-xtwork-wash] [data-slot="composer-shell"] {
  }
- 
+
  @media (min-width: 48rem) {
 -  html[data-xtwork-wash] {
 -    --xtwork-pane-inset: 8px;
@@ -323,7 +323,7 @@ index f9814a79..fc23ecef 100644
 +      16px
      );
    }
- 
+
 -  html[data-xtwork-wash]:has([data-slot="sidebar-wrapper"] [data-app-sidebar]) {
 +  html[data-xtwork-surface-frame]:has([data-slot="sidebar-wrapper"] [data-app-sidebar]) {
      --workspace-controls-left: max(
@@ -332,7 +332,7 @@ index f9814a79..fc23ecef 100644
 @@ -1430,74 +1412,70 @@ html[data-xtwork-wash] [data-slot="composer-shell"] {
      );
    }
- 
+
 -  html[data-xtwork-wash] [data-xtwork-window-drag-strip] {
 -    position: fixed;
 -    top: 0;
@@ -382,7 +382,7 @@ index f9814a79..fc23ecef 100644
 -    }
 +    box-shadow: none;
    }
- 
+
 -  html[data-xtwork-wash]
 -    [data-slot="sidebar-wrapper"][data-sidebar-state="collapsed"]:has([data-app-sidebar])
 -    > [data-slot="sidebar-inset"] {
@@ -401,7 +401,7 @@ index f9814a79..fc23ecef 100644
 +    background: var(--app-theme-canvas);
 +    border-radius: 0;
    }
- 
+
 -  html[data-xtwork-wash]
 +  html[data-xtwork-surface-frame]
      [data-slot="sidebar-wrapper"]:has([data-app-sidebar])
@@ -426,7 +426,7 @@ index f9814a79..fc23ecef 100644
 +    overflow: hidden;
 +    background-clip: padding-box;
    }
- 
+
 -  html[data-xtwork-wash] [data-xtwork-settings] > [data-workspace-area="settings"] {
 +  html[data-xtwork-surface-frame] [data-testid="plugin-dock-host"][data-plugin-dock-open="true"] {
 +    border: 0;
@@ -436,7 +436,7 @@ index f9814a79..fc23ecef 100644
      background-clip: padding-box;
 -    border-inline-start: 1px solid var(--xtwork-pane-border-computed);
    }
- 
+
 -  html[data-xtwork-wash] [data-app-sidebar][data-slot="sidebar-container"],
 -  html[data-xtwork-wash] [data-workspace-area="settings-nav"] {
 +  html[data-xtwork-surface-frame] [data-xtwork-settings] > [data-workspace-area="settings"] {
@@ -456,13 +456,13 @@ index f9814a79..fc23ecef 100644
 @@ -1575,12 +1553,12 @@ html[data-theme-token-probe] *::after {
    top: calc(100% + 0.35rem);
  }
- 
+
 -html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-wash]) [data-chat-header] {
 +html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-surface-frame]) [data-chat-header] {
    background-color: transparent;
    color: var(--contrast-foreground);
  }
- 
+
 -html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-wash])
 +html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-surface-frame])
    [data-chat-header]
@@ -471,7 +471,7 @@ index f9814a79..fc23ecef 100644
 @@ -1589,7 +1567,7 @@ html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-wash])
    color: var(--contrast-foreground);
  }
- 
+
 -html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-wash])
 +html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-surface-frame])
    [data-chat-header]
@@ -480,14 +480,14 @@ index f9814a79..fc23ecef 100644
 @@ -1598,20 +1576,20 @@ html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-wash])
    background-color: color-mix(in oklab, var(--contrast-foreground) 7%, transparent);
  }
- 
+
 -html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-wash])
 +html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-surface-frame])
    [data-chat-header]
    [data-slot="separator"] {
    background-color: color-mix(in oklab, var(--contrast-foreground) 14%, transparent);
  }
- 
+
 -html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-wash])
 +html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-surface-frame])
    :is([data-panel-layout-controls], [data-workspace-titlebar-controls])
@@ -495,7 +495,7 @@ index f9814a79..fc23ecef 100644
    --control-icon-color: var(--contrast-foreground);
    color: var(--contrast-foreground);
  }
- 
+
 -html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-wash])
 +html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-surface-frame])
    :is([data-panel-layout-controls], [data-workspace-titlebar-controls])
@@ -528,7 +528,7 @@ index f9814a79..fc23ecef 100644
 @@ -2807,6 +2787,12 @@ svg.kubai-line.fill-current {
    --kl-fill: currentColor;
  }
- 
+
 +html[data-xtwork-icon-style="outline"],
 +html[data-xtwork-icon-style="outline"] :is([data-slot="button"], [data-slot="badge"], button):is(.bg-primary, .bg-destructive),
 +html[data-xtwork-icon-style="outline"] svg.kubai-line:not(.fill-current) {
@@ -544,7 +544,7 @@ index f874e9ca..123815a2 100644
 +++ b/apps/web/src/themeBoot.test.ts
 @@ -1,7 +1,6 @@
  import { describe, expect, it, vi } from "vite-plus/test";
- 
+
  import indexHtml from "../index.html?raw";
 -import { getBuiltInThemeWash } from "./appearancePalettes";
  import {
@@ -557,7 +557,7 @@ index f874e9ca..123815a2 100644
 -    expect(boot.bootVariables["--boot-wash"]).toBe(getBuiltInThemeWash("default", mode));
 +    expect(boot.bootVariables["--boot-wash"]).toBeUndefined();
    });
- 
+
    const parityCases: ReadonlyArray<{
 @@ -345,7 +344,7 @@ describe("index.html boot script", () => {
          expect(toCanonicalThemeColor(boot.bootVariables["--boot-accent"])).toBe(colors!.accent);
@@ -584,7 +584,7 @@ index 6a2a0d1f..ac225b29 100644
 @@ -73,18 +73,19 @@ describe("standard painted theme colors", () => {
      }
    });
- 
+
 -  it("shows the selected built-in wash and removes it for the theme editor", () => {
 +  it("paints solid built-in backgrounds without gradient wash and clears surface frame for the theme editor", () => {
      try {
@@ -593,12 +593,12 @@ index 6a2a0d1f..ac225b29 100644
 -      expect(getComputedStyle(document.body).backgroundImage).toContain("252, 212, 194");
 +      expect(document.documentElement.getAttribute("data-xtwork-surface-frame")).toBe("");
 +      expect(getComputedStyle(document.body).backgroundImage).toBe("none");
- 
+
        applyThemePalette("ember", "dark");
 -      expect(getComputedStyle(document.body).backgroundImage).toContain("151, 62, 22");
 +      expect(document.documentElement.getAttribute("data-xtwork-surface-frame")).toBe("");
 +      expect(getComputedStyle(document.body).backgroundImage).toBe("none");
- 
+
        applyThemeColorPreview(getStandardPaintedThemeColors("dark"), "dark");
 -      expect(document.documentElement.getAttribute("data-xtwork-wash")).toBeNull();
 -      expect(getComputedStyle(document.body).backgroundImage).not.toContain("linear-gradient");
@@ -610,7 +610,7 @@ index 6a2a0d1f..ac225b29 100644
 @@ -217,7 +218,7 @@ describe("standard painted theme colors", () => {
      };
    };
- 
+
 -  it("scopes floating-card surfaces, transparent chat header, and translucent borders across all built-in themes", async () => {
 +  it("scopes edge-to-edge rounded surfaces and transparent chat header across all built-in themes", async () => {
      await page.viewport(1280, 800);
@@ -618,7 +618,7 @@ index 6a2a0d1f..ac225b29 100644
      const fixture = mountFloatingCardFixture();
 @@ -284,23 +285,15 @@ describe("standard painted theme colors", () => {
            }
- 
+
            const insetStyle = getComputedStyle(fixture.inset);
 -          expect(insetStyle.marginTop).toBe("8px");
 -          expect(insetStyle.marginRight).toBe("8px");
@@ -650,7 +650,7 @@ index 6a2a0d1f..ac225b29 100644
 @@ -310,7 +303,7 @@ describe("standard painted theme colors", () => {
      }
    });
- 
+
 -  it("aligns topbar centerlines, keeps collapsed floating card framing, and clamps concentric corner radii", async () => {
 +  it("aligns edge-to-edge topbar centerlines, keeps collapsed edge framing, rounds split panes, and clamps corner radii", async () => {
      await page.viewport(1280, 800);
@@ -658,7 +658,7 @@ index 6a2a0d1f..ac225b29 100644
      const fixture = mountFloatingCardFixture();
 @@ -323,8 +316,8 @@ describe("standard painted theme colors", () => {
        const fixedControlsRect = fixture.fixedControls.getBoundingClientRect();
- 
+
        expect(sidebarTopbarRect.height).toBeCloseTo(52, 0);
 -      expect(headerRect.top).toBeCloseTo(9, 0);
 -      expect(headerRect.height).toBeCloseTo(34, 0);
@@ -689,10 +689,10 @@ index 6a2a0d1f..ac225b29 100644
 +        expect(collapsedStyle.boxShadow).toBe("none");
          expect(collapsedStyle.borderTopLeftRadius).toBe("14px");
        }
- 
+
        await page.viewport(1280, 800);
        fixture.setCollapsed(false);
- 
+
 -      const preloadDragSheet = new CSSStyleSheet();
 -      preloadDragSheet.replaceSync(".drag-region { --app-region: drag; }");
 -      document.adoptedStyleSheets = [...document.adoptedStyleSheets, preloadDragSheet];
@@ -739,10 +739,10 @@ index 6a2a0d1f..ac225b29 100644
 +      } finally {
 +        pluginDock.remove();
        }
- 
+
        root.style.setProperty("--mygo-titlebar-inset-right", "138px");
 @@ -410,7 +409,7 @@ describe("standard painted theme colors", () => {
- 
+
        for (const [windowRadius, expectedPaneRadius] of [
          [null, "14px"],
 -        ["26px", "18px"],
@@ -761,7 +761,7 @@ index 6a2a0d1f..ac225b29 100644
          "#101010",
 @@ -467,7 +466,7 @@ describe("standard painted theme colors", () => {
        );
- 
+
        application.dispose();
 -      expect(root.getAttribute("data-xtwork-wash")).toBe("");
 +      expect(root.getAttribute("data-xtwork-surface-frame")).toBe("");
@@ -770,7 +770,7 @@ index 6a2a0d1f..ac225b29 100644
          getComputedStyle(fixture.chatWrapper).backgroundColor,
 @@ -556,7 +555,7 @@ describe("standard painted theme colors", () => {
          });
- 
+
          expect(root.getAttribute("data-theme-id")).toBeNull();
 -        expect(root.getAttribute("data-xtwork-wash")).toBeNull();
 +        expect(root.getAttribute("data-xtwork-surface-frame")).toBeNull();
@@ -778,7 +778,7 @@ index 6a2a0d1f..ac225b29 100644
          expectColorClose(
            getComputedStyle(fixture.chatWrapper).backgroundColor,
 @@ -596,7 +595,7 @@ describe("standard painted theme colors", () => {
- 
+
          application.dispose();
          expect(root.getAttribute("data-theme-id")).toBeNull();
 -        expect(root.getAttribute("data-xtwork-wash")).toBe("");
@@ -796,7 +796,7 @@ index 6a2a0d1f..ac225b29 100644
          getComputedStyle(fixture.chatWrapper).backgroundColor,
          "#123456",
 @@ -666,7 +665,7 @@ describe("standard painted theme colors", () => {
- 
+
        switchingPlugin.dispose();
        expect(root.getAttribute("data-theme-id")).toBe("ocean");
 -      expect(root.getAttribute("data-xtwork-wash")).toBe("");
@@ -849,7 +849,7 @@ index 6a2a0d1f..ac225b29 100644
            getComputedStyle(fixture.chatWrapper).backgroundColor,
            "#102030",
 @@ -821,7 +820,7 @@ describe("standard painted theme colors", () => {
- 
+
          previewPlugin.dispose();
          expect(root.getAttribute("data-theme-id")).toBe(THEME_PREVIEW_ID);
 -        expect(root.getAttribute("data-xtwork-wash")).toBeNull();
@@ -860,7 +860,7 @@ index 6a2a0d1f..ac225b29 100644
 @@ -856,7 +855,7 @@ describe("standard painted theme colors", () => {
      }
    });
- 
+
 -  it("renders dark-mode specular rim, responds to contrast boost, adapts 40px WCO topbar height, keeps custom/plugin headers transparent, and isolates custom default id", async () => {
 +  it("omits shadows in light and dark mode, adapts 40px WCO topbar height, keeps custom/plugin headers transparent, and isolates custom default id", async () => {
      await page.viewport(1280, 800);
@@ -872,7 +872,7 @@ index 6a2a0d1f..ac225b29 100644
        applyThemePalette("grove", "light");
 +      expect(getComputedStyle(fixture.inset).boxShadow).toBe("none");
        expect(getComputedStyle(fixture.inset, "::after").boxShadow).toBe("none");
- 
+
        root.classList.add("dark");
        applyThemePalette("grove", "dark");
 -      const darkRimShadow = getComputedStyle(fixture.inset, "::after").boxShadow;
@@ -886,7 +886,7 @@ index 6a2a0d1f..ac225b29 100644
 -      root.style.removeProperty("--appearance-contrast-border-boost");
 +      expect(getComputedStyle(fixture.inset).boxShadow).toBe("none");
 +      expect(getComputedStyle(fixture.inset, "::after").boxShadow).toBe("none");
- 
+
        root.classList.remove("dark");
        applyThemePalette("grove", "light");
 @@ -888,11 +881,9 @@ describe("standard painted theme colors", () => {
@@ -910,7 +910,7 @@ index 6a2a0d1f..ac225b29 100644
 -      expect(root.getAttribute("data-xtwork-wash")).toBeNull();
 +      expect(root.getAttribute("data-xtwork-surface-frame")).toBeNull();
        expect(getComputedStyle(fixture.header).backgroundColor).toBe("rgba(0, 0, 0, 0)");
- 
+
        applyThemePalette("grove", "dark");
 @@ -936,7 +927,7 @@ describe("standard painted theme colors", () => {
          },
@@ -953,16 +953,16 @@ index 54c35397..56181688 100644
 @@ -1,7 +1,7 @@
  import { describe, expect, it, vi } from "vite-plus/test";
  import { converter } from "culori/fn";
- 
+
 -import { getBuiltInThemeWashSpec } from "./appearancePalettes";
 +import { getBuiltInThemeSurfaceSpec } from "./appearancePalettes";
  import { CONTEXT_CHIP_ACCENTS, contextChipColorVariable } from "./lib/contextChipAccents";
  import { appAtomRegistry } from "./rpc/atomRegistry";
- 
+
 @@ -79,7 +79,7 @@ describe("Xtwork appearance palettes", () => {
      ]);
    });
- 
+
 -  it("keeps floating-card surface separation, perimeter contrast, and surface elevation across all built-in themes", () => {
 +  it("keeps solid surface separation and surface elevation across all built-in themes", () => {
      const toRgb = converter("rgb");
@@ -1004,7 +1004,7 @@ index 54c35397..56181688 100644
 +        const canvas = toRgbChannels(spec!.canvas);
          const surface = toRgbChannels(spec!.surface);
 -        const text = toRgbChannels(spec!.text);
- 
+
 -        expect(asHex(colors.surface), `${id} ${mode} surface != washTop`).not.toBe(
 -          asHex(spec!.stops[0]),
 +        expect(asHex(colors.surface), `${id} ${mode} surface != canvas`).not.toBe(
@@ -1014,7 +1014,7 @@ index 54c35397..56181688 100644
 +        expect(ratio(surface, canvas), `${id} ${mode} surface vs canvas`).toBeGreaterThanOrEqual(
            1.07,
          );
- 
+
 -        const backdrops = [
 -          ["washTop", washTop],
 -          ["washGlowTop", washGlowTop],
@@ -1057,7 +1057,7 @@ index 5931d260..bb37ee13 100644
 +++ b/apps/web/src/themePalette.ts
 @@ -23,7 +23,7 @@ import {
  } from "./lib/contextChipAccents";
- 
+
  import { m } from "./i18n/messages";
 -import { BUILT_IN_PALETTES, getBuiltInThemeWash, PAPER_THEME_COLORS } from "./appearancePalettes";
 +import { BUILT_IN_PALETTES, PAPER_THEME_COLORS } from "./appearancePalettes";
@@ -1074,7 +1074,7 @@ index 5931d260..bb37ee13 100644
    pluginLayers: AppearancePluginLayer[];
    managedRoles: Set<ThemeColorRole>;
  };
- 
+
 -const WINDOW_WASH_VARIABLE = "--xtwork-window-wash";
  const THEME_COLOR_META_NAME = "theme-color";
  const DYNAMIC_THEME_COLOR_SELECTOR = `meta[name="${THEME_COLOR_META_NAME}"][data-dynamic-theme-color="true"]`;
@@ -1092,7 +1092,7 @@ index 5931d260..bb37ee13 100644
 @@ -1849,23 +1846,13 @@ function projectAppearanceLayers(
        delete dataset.xtworkThemeTokens;
      }
- 
+
 -    if (!hasPlugins && state.baseHadWashAttribute) {
 -      dataset.xtworkWash = "";
 +    if (!hasPlugins && state.baseHadSurfaceFrame) {
@@ -1102,7 +1102,7 @@ index 5931d260..bb37ee13 100644
 +      delete dataset.xtworkSurfaceFrame;
      }
    }
- 
+
 -  if (!hasPlugins && state.baseWash !== undefined) {
 -    root.style.setProperty(WINDOW_WASH_VARIABLE, state.baseWash);
 -  } else if (
@@ -1125,7 +1125,7 @@ index 5931d260..bb37ee13 100644
 -    state.baseWash = existingWash !== "" ? existingWash : undefined;
 +    state.baseHadSurfaceFrame = dataset ? "xtworkSurfaceFrame" in dataset : false;
    }
- 
+
    for (const role of roles) {
 @@ -1964,8 +1949,7 @@ export function applyThemeColorPreview(
    state.baseTokensActive = true;
@@ -1134,7 +1134,7 @@ index 5931d260..bb37ee13 100644
 -  state.baseWash = undefined;
 -  state.baseHadWashAttribute = false;
 +  state.baseHadSurfaceFrame = false;
- 
+
    root.dataset.themeId = THEME_PREVIEW_ID;
    root.classList.toggle("dark", appearance === "dark");
 @@ -1996,7 +1980,6 @@ export function applyThemePalette(theme: ThemePreference, appearance?: ThemeAppe
@@ -1152,6 +1152,6 @@ index 5931d260..bb37ee13 100644
 -  state.baseWash = wash;
 -  state.baseHadWashAttribute = wash !== undefined;
 +  state.baseHadSurfaceFrame = isBuiltInPalette;
- 
+
    if (palette) {
      root.dataset.themeId = palette.id;

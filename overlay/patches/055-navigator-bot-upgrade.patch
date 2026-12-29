@@ -79,7 +79,7 @@ index 6bf5401e..b161fd50 100644
  import { forkInheritedRunOrdinals, ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
  import * as ThreadManagementService from "./ThreadManagementService.ts";
 +import { isXtworkLeaderPinnedThread } from "../im/XtworkImService.ts";
- 
+
  import { formatThreadTitleContext } from "@t3tools/provider-core/server/threadTitleContext";
  export { formatThreadTitleContext } from "@t3tools/provider-core/server/threadTitleContext";
 @@ -163,7 +164,7 @@ const make = Effect.gen(function* () {
@@ -90,7 +90,7 @@ index 6bf5401e..b161fd50 100644
 +      if (isXtworkLeaderPinnedThread(input.threadId)) {
          return { status: "unchanged" as const };
        }
- 
+
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
 index 3f632913..63365434 100644
 --- a/apps/web/src/components/ChatView.tsx
@@ -115,7 +115,7 @@ index 3f632913..63365434 100644
 @@ -3519,7 +3522,9 @@ export default function ChatView(props: ChatViewProps) {
      addFolders: addDroppedFoldersToComposer,
    });
- 
+
 -  const isNavigatorThread = activeThread.id.startsWith("xtwork-leader-");
 +  const isNavigatorThread =
 +    activeThread.id.startsWith("xtwork-leader-") ||
@@ -208,7 +208,7 @@ index d69ec3c3..75b2bc30 100644
 +      isStartOfComposerMentionTrigger(prompt, composerTrigger.rangeStart),
      modelMentions: { instanceEntries: providerInstanceEntries, modelOptionsByInstance },
    });
- 
+
 @@ -1974,6 +1979,28 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
      });
      const { snapshot, trigger } = resolveActiveComposerTrigger();
@@ -255,7 +255,7 @@ index 32c2d7e7..deac0bae 100644
  import { ComposerBanner } from "./ComposerBanner";
  import { resolvePullRequestState } from "../pullRequest/pullRequestPresentation";
 +import { NavigatorBotAvatar } from "../leader/NavigatorBotAvatar";
- 
+
  export type ComposerCommandItem =
 +  | {
 +      id: string;
@@ -360,7 +360,7 @@ index 3c2ac1e8..a07d2657 100644
 @@ -459,6 +462,29 @@ export function useComposerSend(input: ComposerSendInput) {
        return;
      }
- 
+
 +    if (
 +      !directAnnotation &&
 +      !queuedRunEdit.isEditing &&
@@ -406,7 +406,7 @@ index 880f25c5..52a92c98 100644
 +  readonly canTurnIntoNavigator?: boolean;
 +  readonly turnIntoNavigatorLabel?: string;
  }
- 
+
  /** Local navigation, read markers, and copying remain available to read-only clients. */
 @@ -238,6 +241,16 @@ export function buildThreadActionMenuItems(
            },

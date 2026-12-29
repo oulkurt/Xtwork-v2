@@ -239,7 +239,7 @@ index 77f9905d..a0f4b7ca 100644
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
 @@ -15,7 +15,7 @@ export const PI_XTWORK_RELOAD_SKILLS_COMMAND = "xtwork-reload-skills";
  export const PI_FILE_CHANGE_TOOLS = ["edit", "write"] as const;
- 
+
  export const PI_T3_MCP_EXTENSION_SOURCE = `\
 -import { stripFrontmatter, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 +import { createBashToolDefinition, createLocalBashOperations, createPowerShellToolDefinition, getShellConfig, stripFrontmatter, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -282,9 +282,9 @@ index 77f9905d..a0f4b7ca 100644
 +  }
 +  return /^[a-z]:\\\\windows\\\\(?:system32|sysnative|syswow64)\\\\bash\\.exe$/.test(normalized);
 +}
- 
+
  type RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
- 
+
 @@ -336,6 +368,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
          );
        }
@@ -296,7 +296,7 @@ index 77f9905d..a0f4b7ca 100644
 @@ -499,6 +532,69 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
    const readOnlyWorkThread = !imSession && !teamSession && process.env.XTWORK_READONLY_WORK_THREAD === "1";
    const READ_ONLY_WORK_THREAD_BRIDGE_TOOLS = new Set(["navigator__task_update", "navigator__task_status"]);
- 
+
 +  const hasWindowsBash = (): boolean => {
 +    if (process.platform !== "win32" || typeof getShellConfig !== "function") return true;
 +    try {
@@ -364,7 +364,7 @@ index 77f9905d..a0f4b7ca 100644
      if (teamSession) {
        if (event.toolName === "tool_search" && hasBuiltinToolSearch()) return;
 @@ -565,6 +661,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
- 
+
    if (endpoint === undefined || token === undefined || client === undefined) {
      pi.on("session_start", async (_event, ctx) => {
 +      reconcileWindowsShellTool();
@@ -373,7 +373,7 @@ index 77f9905d..a0f4b7ca 100644
          "warning",
 @@ -682,9 +779,13 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
    };
- 
+
    // Tree navigation restores its saved loadout after session_start.
 -  pi.on("session_tree", (_event, ctx) => reconcileDiscovery(ctx));
 +  pi.on("session_tree", (_event, ctx) => {
@@ -388,7 +388,7 @@ index 77f9905d..a0f4b7ca 100644
        await ensureStarted();
 @@ -696,6 +797,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
    });
- 
+
    pi.on("before_agent_start", async (event, ctx) => {
 +    reconcileWindowsShellTool();
      reconcileDiscovery(ctx);
@@ -409,7 +409,7 @@ index ac587dd1..56600869 100644
 @@ -850,6 +851,53 @@ describe("npmShimExecutable", () => {
    });
  });
- 
+
 +const PI_NODE_SCRIPT_SHIM = [
 +  "@echo off",
 +  '"%~dp0..\\..\\node\\bin\\node.exe" "%~dp0launch.mjs" %*',
@@ -463,7 +463,7 @@ index ac587dd1..56600869 100644
 @@ -899,6 +947,41 @@ effectIt.layer(NodeServices.layer)("resolveSpawnCommand", (it) => {
        }),
    );
- 
+
 +  it.effect.runIf(HostProcess.Platform.defaultValue() === "win32")(
 +    "unwraps bundled pi.cmd directly to node.exe and launch.mjs without a shell",
 +    () =>
@@ -509,7 +509,7 @@ index d9343fce..7b7b77df 100644
 @@ -856,6 +856,28 @@ export function npmShimExecutable(
    return isFile(executable) ? executable : undefined;
  }
- 
+
 +const NODE_SCRIPT_CMD_SHIM_RUN = /^"%~dp0([^"%]+)" +"%~dp0([^"%]+)" +%\*$/i;
 +
 +export function nodeScriptCmdShim(
@@ -533,7 +533,7 @@ index d9343fce..7b7b77df 100644
 +}
 +
  export type XcodeGitLocator = (env: NodeJS.ProcessEnv) => string | undefined;
- 
+
  // xcrun honors DEVELOPER_DIR and the `xcode-select` choice, as the shim does.
 @@ -1021,6 +1043,10 @@ export const resolveSpawnCommand = Effect.fnUntraced(function* (
    if (extension !== ".cmd" && extension !== ".bat") {

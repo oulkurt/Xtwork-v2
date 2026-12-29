@@ -9,7 +9,7 @@ index 688bc13d..4a0b7273 100644
 +import * as XtworkExternalMcp from "../xtwork/mcpExternalProjection.ts";
 +import { isExternalMcpToolName } from "@t3tools/shared/xtworkMcp";
  import { isPluginToolName } from "./XtworkPluginHost.ts";
- 
+
  const mcpResourceMetadataUrl = (request: HttpServerRequest.HttpServerRequest) =>
 @@ -1405,6 +1407,8 @@ export const layerTools = Layer.mergeAll(
    layerMessageToolkit,
@@ -55,7 +55,7 @@ index 0e24fc27..13106265 100644
 +  Layer.provide(XtworkMcpRoutes.layer),
    Layer.provide(XtworkModelChannels.layer),
  );
- 
+
 diff --git a/apps/web/src/components/settings/SettingsScopeSentence.tsx b/apps/web/src/components/settings/SettingsScopeSentence.tsx
 index 47be0931..dbeb1d3d 100644
 --- a/apps/web/src/components/settings/SettingsScopeSentence.tsx

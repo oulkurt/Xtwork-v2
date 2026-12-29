@@ -48,13 +48,13 @@ index bc6528f9..6d864c66 100644
  import * as NodeOS from "node:os";
 +// @effect-diagnostics-next-line nodeBuiltinImport:off -- normalizes PATH entries synchronously alongside hydratePosixPath.
 +import * as NodePath from "node:path";
- 
+
  function logPathHydrationWarning(message: string, error?: unknown): void {
    process.stderr.write(
 @@ -45,6 +47,38 @@ function readSlowLoginShellEnvironment(shell: string): Partial<Record<string, st
    );
  }
- 
+
 +function normalizePathSegmentForPlatform(segment: string, platform: NodeJS.Platform): string {
 +  const trimmed = segment.trim();
 +  if (!trimmed) return "";
@@ -116,7 +116,7 @@ index bc6528f9..6d864c66 100644
    );
 +  applyBundledNodeFallbackPath(env, platform);
  });
- 
+
  const readLoginShellOutput = Effect.fn("readLoginShellOutput")(
 diff --git a/apps/server/src/provider/CodexInstallation.test.ts b/apps/server/src/provider/CodexInstallation.test.ts
 index a000aacb..bc80a465 100644
@@ -302,7 +302,7 @@ index 87660f0c..a47b0a3f 100644
 +      releaseSha256: release?.sha256.toLowerCase() ?? null,
      };
    };
- 
+
 @@ -817,63 +851,108 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
        ),
      ),
@@ -465,7 +465,7 @@ index 87660f0c..a47b0a3f 100644
 +      .pipe(Effect.mapError(wrapFailure("start", "Could not start the Codex installation.")));
 +
 +  const start = startForInstance();
- 
+
    const cancel = Effect.fn("CodexInstallation.cancel")(function* (operationId: string) {
      return yield* gate.withPermit(
 @@ -986,8 +1065,22 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
@@ -494,7 +494,7 @@ index 87660f0c..a47b0a3f 100644
      Effect.catch(() =>
        SubscriptionRef.update(
 @@ -1007,10 +1100,12 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
- 
+
    return CodexInstallation.of({
      managedDirectory,
 +    describePendingRelease,
@@ -523,7 +523,7 @@ index f3f49c90..4b8bab39 100644
  import type * as PortScanner from "../preview/PortScanner.ts";
  import { PI_DRIVER, PI_INSTANCE_ID } from "../xtwork/bundledPiSettings.ts";
 +import * as XtworkInstallConsent from "../xtwork/installConsent.ts";
- 
+
  type ProviderInstanceRegistryHydrationEnv =
    | Exclude<
 @@ -186,6 +188,7 @@ export const layer: Layer.Layer<
@@ -571,7 +571,7 @@ index 471c97b8..cc99acbd 100644
  import * as ProviderRegistry from "./ProviderRegistry.ts";
 +import * as XtworkInstallConsent from "../xtwork/installConsent.ts";
  import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
- 
+
  const ANTIGRAVITY = ProviderDriverKind.make("antigravity");
 @@ -52,6 +53,7 @@ export class ProviderInstallation extends Context.Service<
  const make = Effect.fn("makeProviderInstallation")(function* () {
@@ -582,7 +582,7 @@ index 471c97b8..cc99acbd 100644
    const providers = yield* ProviderRegistry.ProviderRegistry;
    const settings = yield* ServerSettings.ServerSettingsService;
 @@ -155,7 +157,73 @@ const make = Effect.fn("makeProviderInstallation")(function* () {
- 
+
    const start = Effect.fn("ProviderInstallation.start")(function* (input: ProviderSetupInput) {
      const { installation, driver } = yield* requireInstance(input.instanceId, "install", true);
 -    const started = yield* installation.start.pipe(Effect.mapError(failure(input.instanceId)));
@@ -684,7 +684,7 @@ index afc9518b..d1a57723 100644
      ),
    ),
  );
- 
+
  const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
    Layer.provideMerge(layerPtyAdapter),
 -  Layer.provideMerge(AcpRegistrySupport.layerFromHost.pipe(Layer.provide(ProviderHostLive.layer))),
@@ -758,7 +758,7 @@ index e06fc7e0..735c54d9 100644
 +    }
      return { settings: migrated, parseFailure };
    });
- 
+
 diff --git a/apps/server/src/ws.ts b/apps/server/src/ws.ts
 index 63d45c48..14642587 100644
 --- a/apps/server/src/ws.ts
@@ -915,7 +915,7 @@ index 8835603b..6803a346 100644
    integrity: "registry",
 +  artifactSpec: "@google/gemini-cli@1.2.3",
  };
- 
+
  function Step({
 @@ -142,3 +143,74 @@ it("leaves out Registry agents that T3 Code supports as their own providers", as
    expect(page.getByRole("button", { name: "Add Gemini CLI" }).query()).not.toBeNull();
@@ -1024,7 +1024,7 @@ index b65a0ebf..6afc637c 100644
 -import { ProviderDriverKind } from "@t3tools/contracts";
  import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
  import { providerClients } from "./providerDriverMeta";
- 
+
 @@ -111,15 +117,34 @@ export function useAcpRegistrySearch(environmentId: EnvironmentId, enabled: bool
      },
      prepare: async (
@@ -1082,13 +1082,13 @@ index b65a0ebf..6afc637c 100644
 +  const [pendingConsentAgent, setPendingConsentAgent] = useState<AcpRegistrySearchAgent | null>(
 +    null,
 +  );
- 
+
    const handleSearch = (event: FormEvent<HTMLFormElement>) => {
      event.preventDefault();
 +    setPendingConsentAgent(null);
      registry.submit();
    };
- 
+
 -  const handlePrepare = (agent: AcpRegistrySearchAgent) => {
 -    void registry.prepare(agent, onPrepared);
 +  const handleRequestPrepare = (agent: AcpRegistrySearchAgent) => {
@@ -1118,7 +1118,7 @@ index b65a0ebf..6afc637c 100644
 +      explicitConsent: true,
 +    });
    };
- 
+
    const results =
 @@ -166,6 +222,19 @@ export function AcpRegistrySearchStep({
    const isInitialSearch = search.isPending && results === null;
@@ -1137,7 +1137,7 @@ index b65a0ebf..6afc637c 100644
 +      activePendingConsent.integrity === "sha256" &&
 +      !activePendingConsent.archiveSha256?.trim()
 +    );
- 
+
    return (
      <section className="grid gap-3" aria-labelledby="acp-registry-search-heading">
 @@ -182,7 +251,10 @@ export function AcpRegistrySearchStep({
@@ -1155,7 +1155,7 @@ index b65a0ebf..6afc637c 100644
 @@ -230,6 +302,64 @@ export function AcpRegistrySearchStep({
          </Alert>
        ) : null}
- 
+
 +      {activePendingConsent ? (
 +        <div
 +          className="rounded-xl border border-border bg-muted/40 p-3 text-xs"
@@ -1240,7 +1240,7 @@ index 568c6a95..26b96cf6 100644
 +} from "@t3tools/contracts";
  import { userEvent } from "vite-plus/test/browser";
  import { describe, expect, it, vi } from "vite-plus/test";
- 
+
 @@ -53,7 +58,7 @@ vi.mock(import("../ui/toast"), async (original) => {
  vi.mock(import("./AcpRegistrySearchStep"), async (original) => ({
    ...(await original()),
@@ -1268,7 +1268,7 @@ index 568c6a95..26b96cf6 100644
 @@ -190,6 +203,34 @@ describe("AddProviderInstanceDialog environment routing", () => {
      });
    });
- 
+
 +  it("locks and preserves the pre-allocated consented instanceId from AcpRegistrySearchStep (M9)", async () => {
 +    setup();
 +    await using _screen = await render(dialog());
@@ -1359,7 +1359,7 @@ index cd2edf60..1553b856 100644
 @@ -314,15 +321,21 @@ export function AddProviderInstanceDialog({
      );
    };
- 
+
 -  const handleAcpPrepared = (agent: AcpRegistrySearchAgent) => {
 +  const handleAcpPrepared = (
 +    agent: AcpRegistrySearchAgent,
@@ -1385,7 +1385,7 @@ index cd2edf60..1553b856 100644
      setIsManualAcpConfiguration(false);
      setIdentityByDriver((existing) =>
 @@ -345,6 +358,7 @@ export function AddProviderInstanceDialog({
- 
+
    const handleManualAcpConfiguration = () => {
      setDriver(ACP_REGISTRY_DRIVER_KIND);
 +    setConsentedAcpInstanceId(null);
@@ -1393,7 +1393,7 @@ index cd2edf60..1553b856 100644
      setIsManualAcpConfiguration(true);
      setConfigByDriver((existing) => {
 @@ -363,6 +377,7 @@ export function AddProviderInstanceDialog({
- 
+
    const handleLocalAcpConfiguration = () => {
      setDriver(ACP_REGISTRY_DRIVER_KIND);
 +    setConsentedAcpInstanceId(null);
@@ -1446,7 +1446,7 @@ index 9982a9a3..941cecde 100644
 @@ -577,28 +582,116 @@ function ManagedCodexSetup({
      );
    };
- 
+
 -  const setup = async (methodId = "chatgpt") => {
 +  const executeConfirmedInstall = async (
 +    action: { readonly kind: "setup"; readonly methodId: string } | { readonly kind: "update" },
@@ -1489,7 +1489,7 @@ index 9982a9a3..941cecde 100644
        },
      );
    };
- 
+
 +  const setup = async (methodId = "chatgpt") => {
 +    if (unavailable || busy) return;
 +    if (installed && !updateAvailable) {
@@ -1698,7 +1698,7 @@ index 892c9cd2..501d05d7 100644
 @@ -809,13 +828,27 @@ export function EnvironmentProviderSettings({
      }
    }
- 
+
 +  const displayedRows: ReadonlyArray<InstanceRow> =
 +    isXtworkDesktop() && !developerFeatures
 +      ? sortOrdinaryModeProviderRows(
@@ -1723,13 +1723,13 @@ index 892c9cd2..501d05d7 100644
 -    (targetInstanceMissing ? null : (rows[0] ?? null));
 +    displayedRows.find((row) => row.instanceId === selectedInstanceId) ??
 +    (targetInstanceMissing ? null : (displayedRows[0] ?? null));
- 
+
    const persistInstance = async (
      instanceId: ProviderInstanceId,
 @@ -961,6 +994,7 @@ export function EnvironmentProviderSettings({
      },
    );
- 
+
 +  const stableRefreshProviders = useStableCallback(refreshProviders);
    const stableUpdateModelPreferences = useStableCallback(updateModelPreferences);
    const stableToggleModelFavorite = useStableCallback(toggleModelFavorite);
@@ -1765,7 +1765,7 @@ index 892c9cd2..501d05d7 100644
    readonly selectInstance: (instanceId: ProviderInstanceId) => void;
 +  readonly refreshProviders: () => void;
  }
- 
+
  const NO_MODELS: ReadonlyArray<string> = [];
 @@ -1290,6 +1327,7 @@ const NO_MODELS: ReadonlyArray<string> = [];
  function ProviderInstanceRow({
@@ -1943,9 +1943,9 @@ index fffbe8dd..540f6dc3 100644
 +  archiveSha256: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
  });
  export type AcpRegistrySearchAgent = typeof AcpRegistrySearchAgent.Type;
- 
+
 @@ -82,6 +84,14 @@ export type AcpRegistrySearchResult = typeof AcpRegistrySearchResult.Type;
- 
+
  export const AcpRegistryPrepareInput = Schema.Struct({
    agentId: AcpRegistryAgentId,
 +  instanceId: Schema.optionalKey(ProviderInstanceId),
@@ -1958,7 +1958,7 @@ index fffbe8dd..540f6dc3 100644
 +  explicitConsent: Schema.optionalKey(Schema.Boolean),
  });
  export type AcpRegistryPrepareInput = typeof AcpRegistryPrepareInput.Type;
- 
+
 @@ -317,6 +327,7 @@ export const AcpRegistryOperationErrorReason = Schema.Literals([
    "checksum_mismatch",
    "download_failed",
@@ -1974,13 +1974,13 @@ index fffbe8dd..540f6dc3 100644
 +  "update_required",
  ]);
  export type AcpRegistryOperationErrorReason = typeof AcpRegistryOperationErrorReason.Type;
- 
+
 diff --git a/packages/contracts/src/providerSetup.ts b/packages/contracts/src/providerSetup.ts
 index 2693b8aa..e56c8f3e 100644
 --- a/packages/contracts/src/providerSetup.ts
 +++ b/packages/contracts/src/providerSetup.ts
 @@ -11,6 +11,10 @@ import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
- 
+
  export const ProviderSetupInput = Schema.Struct({
    instanceId: ProviderInstanceId,
 +  approvalToken: Schema.optionalKey(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256), Schema.isPattern(/^\S+$/))),
@@ -1989,7 +1989,7 @@ index 2693b8aa..e56c8f3e 100644
 +  explicitConsent: Schema.optionalKey(Schema.Boolean),
  });
  export type ProviderSetupInput = typeof ProviderSetupInput.Type;
- 
+
 @@ -169,6 +173,8 @@ export const ProviderInstallState = Schema.Struct({
    installedVersion: Schema.NullOr(TrimmedNonEmptyString),
    executablePath: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
@@ -2006,7 +2006,7 @@ index 453855e5..a1396173 100644
 @@ -1958,7 +1958,7 @@ describe("AcpRegistrySupport", () => {
      });
    });
- 
+
 -  it.effect("reserves a prepared binary until a configured instance inspects it", () => {
 +  it.effect("keeps a prepared binary reserved across passive inspect until resolved (M6)", () => {
      const agent = makeAgent({
@@ -2717,7 +2717,7 @@ index 05133475..88d050a0 100644
 @@ -469,6 +469,54 @@ export interface ResolvedAcpRegistryAgent {
    readonly spawn: AcpSessionRuntime.AcpSpawnInput;
  }
- 
+
 +export interface AcpInstallConsentKey {
 +  readonly instanceId: string;
 +  readonly source: string;
@@ -2811,7 +2811,7 @@ index 05133475..88d050a0 100644
 +    ) => Effect.Effect<AcpRegistryManagedAgentUninstallResult, AcpRegistryError>;
    }
  >()("@t3tools/provider-acp-registry/server/AcpRegistrySupport/AcpRegistryCatalog") {}
- 
+
 @@ -650,6 +713,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
    const httpClient = yield* HttpClient.HttpClient;
    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -2828,11 +2828,11 @@ index 05133475..88d050a0 100644
 +  const preparedBinaryReservations = yield* Ref.make<
 +    ReadonlyMap<string, ReadonlyMap<string, number>>
 +  >(new Map());
- 
+
    const managerBinDirectory = Effect.fn("AcpRegistryCatalog.managerBinDirectory")(function* (
      runner: string,
 @@ -698,36 +764,81 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
- 
+
    const reservePreparedBinary = Effect.fn("AcpRegistryCatalog.reservePreparedBinary")(function* (
      agentId: string,
 +    ownerId?: string,
@@ -2855,7 +2855,7 @@ index 05133475..88d050a0 100644
        return next;
      });
    });
- 
+
 -  const consumePreparedBinaryReservation = (agentId: string) =>
 +  const consumePreparedBinaryReservation = (agentId: string, ownerId?: string) =>
      Ref.update(preparedBinaryReservations, (current) => {
@@ -2879,7 +2879,7 @@ index 05133475..88d050a0 100644
 +      }
        return next;
      });
- 
+
 +  const activePreparedBinaryReservations = Effect.fn(
 +    "AcpRegistryCatalog.activePreparedBinaryReservations",
 +  )(function* (agentId: string, ignoreOwnerId?: string) {
@@ -2928,11 +2928,11 @@ index 05133475..88d050a0 100644
 +      return active.length > 0;
      },
    );
- 
+
 @@ -795,7 +906,9 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
        Effect.ignore,
      );
- 
+
 -  const fetchRegistry = Effect.fn("AcpRegistryCatalog.fetchRegistry")(function* () {
 +  const fetchRegistry = Effect.fn("AcpRegistryCatalog.fetchRegistry")(function* (options?: {
 +    readonly writeCache?: boolean;
@@ -2950,7 +2950,7 @@ index 05133475..88d050a0 100644
 +    }
      return registry;
    });
- 
+
 -  const refreshRegistry = Effect.fn("AcpRegistryCatalog.refreshRegistry")(function* () {
 +  const refreshRegistry = Effect.fn("AcpRegistryCatalog.refreshRegistry")(function* (options?: {
 +    readonly writeCache?: boolean;
@@ -2961,7 +2961,7 @@ index 05133475..88d050a0 100644
 @@ -866,7 +983,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
          const current = yield* Ref.get(registryRef);
          if (current !== undefined && currentRevision !== observedRevision) return current;
- 
+
 -        const { registry, fetched } = yield* fetchRegistry().pipe(
 +        const { registry, fetched } = yield* fetchRegistry(options).pipe(
            Effect.map((registry) => ({ registry, fetched: true })),
@@ -2970,14 +2970,14 @@ index 05133475..88d050a0 100644
 @@ -903,12 +1020,14 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
      return yield* refreshRegistry();
    });
- 
+
 -  const loadRegistry = Effect.fn("AcpRegistryCatalog.loadRegistry")(function* () {
 +  const loadRegistry = Effect.fn("AcpRegistryCatalog.loadRegistry")(function* (options?: {
 +    readonly writeCache?: boolean;
 +  }) {
      const current = yield* Ref.get(registryRef);
      if (current !== undefined) return current;
- 
+
      const cached = yield* readCachedRegistry;
 -    if (Option.isNone(cached)) return yield* refreshRegistry();
 +    if (Option.isNone(cached)) return yield* refreshRegistry(options);
@@ -2987,7 +2987,7 @@ index 05133475..88d050a0 100644
 @@ -1220,11 +1339,82 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
      },
    );
- 
+
 +  const hasOtherInstalledPackageVersion = Effect.fn(
 +    "AcpRegistryCatalog.hasOtherInstalledPackageVersion",
 +  )(function* (agentId: string, currentVersion: string) {
@@ -3069,7 +3069,7 @@ index 05133475..88d050a0 100644
      const managerPath = resolveExecutable(managerName, platform, environment);
 @@ -1238,16 +1428,9 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
      if (Option.isSome(receipt) && distribution === "npx") return receipt.value;
- 
+
      const packageRoot = packageInstallRoot(agent, distribution);
 -    yield* fileSystem.makeDirectory(packageRoot, { recursive: true }).pipe(
 -      Effect.mapError(
@@ -3099,7 +3099,7 @@ index 05133475..88d050a0 100644
 @@ -1266,16 +1449,46 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
        if (Option.isSome(installed)) return installed.value;
      }
- 
+
 -    const discover =
 -      distribution === "npx"
 -        ? () => discoverNpmGlobalPackage(agent, packageSpec, managerPath, packageEnvironment)
@@ -3122,7 +3122,7 @@ index 05133475..88d050a0 100644
 +        return existing.value;
 +      }
      }
- 
+
 +    // Never silently download or re-install missing/updated packages without explicit consent.
 +    const isUpdate = yield* hasOtherInstalledPackageVersion(agent.id, agent.version);
 +    yield* requirePrepareApproval({
@@ -3167,7 +3167,7 @@ index 05133475..88d050a0 100644
 @@ -1450,6 +1669,22 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
        );
      }
- 
+
 +    const isUpdate = yield* hasInstalledBinaryVersion(agent.id);
 +    const pinnedDigest =
 +      options?.expectedArchiveSha256?.trim().toLowerCase() ?? target.sha256?.trim().toLowerCase();
@@ -3252,7 +3252,7 @@ index 05133475..88d050a0 100644
        } satisfies AcpRegistrySearchResult;
      },
    );
- 
+
 +  const describeAgent: NonNullable<AcpRegistryCatalog["Service"]["describeAgent"]> = Effect.fn(
 +    "AcpRegistryCatalog.describeAgent",
 +  )(function* (agentId, preference = "auto") {
@@ -3417,7 +3417,7 @@ index 05133475..88d050a0 100644
                  Effect.mapError((cause) =>
 @@ -1831,28 +2186,52 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
        }
- 
+
        const runner = packageManagerFor(distribution.kind)!;
 -      const available =
 -        resolveExecutable(runner, platform, environment ?? hostEnvironment) !== undefined;
@@ -3479,7 +3479,7 @@ index 05133475..88d050a0 100644
 +      } as const;
      },
    );
- 
+
    const resolve: AcpRegistryCatalog["Service"]["resolve"] = Effect.fn("AcpRegistryCatalog.resolve")(
 -    function* (settings, cwd, environment) {
 +    function* (settings, cwd, environment, options) {
@@ -3494,7 +3494,7 @@ index 05133475..88d050a0 100644
 +      const registry = yield* loadRegistry({ writeCache: Option.isNone(consentGate) });
        const agent = yield* findAgent(registry, agentId);
        const distribution = yield* compatibleDistribution(agent, settings.distribution);
- 
+
 @@ -1908,6 +2287,10 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
              distribution.kind,
              distribution.packageName!,
@@ -3575,7 +3575,7 @@ index 05133475..88d050a0 100644
 @@ -2037,11 +2436,120 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
          }),
        );
- 
+
 +  const uninstallManagedAgent: NonNullable<AcpRegistryCatalog["Service"]["uninstallManagedAgent"]> = (
 +    input,
 +  ) =>

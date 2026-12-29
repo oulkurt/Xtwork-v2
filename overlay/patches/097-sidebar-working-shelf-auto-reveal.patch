@@ -304,11 +304,11 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
 +  useWorkingShelfShellSyncTokens,
 +  type WorkingShelfRevealState,
 +} from "./sidebar/workingShelfAutoReveal";
- 
+
  function sameSidebarProviderEntries(
    left: ReadonlyMap<string, SidebarProviderEntry>,
 @@ -375,6 +382,7 @@ type SidebarOptimisticDrop = {
- 
+
  interface SidebarThreadPartitionInput {
    readonly threads: readonly EnvironmentThreadShell[];
 +  readonly allThreads?: readonly EnvironmentThreadShell[] | undefined;
@@ -363,7 +363,7 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
    const projectExpandedById = useUiStateStore((store) => store.projectExpandedById);
    const setProjectExpanded = useUiStateStore((store) => store.setProjectExpanded);
 @@ -526,6 +539,32 @@ function useSidebarThreads(input: {
- 
+
    const { pinnedThreads, activeThreads, workingThreads, snoozedThreads, settledThreads } =
      partition;
 +  const [workingShelfRevealState, setWorkingShelfRevealState] = useState<WorkingShelfRevealState>(
@@ -432,5 +432,5 @@ diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sideb
        typeof window !== "undefined" && Boolean(window.desktopBridge) ? primaryEnvironmentId : null,
 +    isSearchingThreads,
    });
- 
+
    const hiddenDispatchedKeySignature = hiddenDispatchedThreadKeys.join("\0");

@@ -9,6 +9,8 @@ open '.build/desktop-dist/darwin-arm64/小瞳 Work v2.app'
 
 Set `XTWORK_DATA_DIR` for isolated profiles and `XTWORK_DEV_FALLBACK=1` for local Magpie routing.
 
+开发时请把上游源码改动保存在 `overlay/`。`node scripts/prepare.mjs` 会在重建前检查 `.build/t3code`。如果检测到手改，或旧工作区有改动却没有指纹，请先保存需要的内容。确认可以丢弃后，运行 `node scripts/prepare.mjs --force` 或设置 `XTWORK_FORCE_PREPARE=1` 重新生成。
+
 ## 数据与隐私
 
 桌面客户端在 **设置 → 关于 → 隐私政策（查看政策）**（`/settings/privacy`）内置了完整说明，**无需账号、断网也可查阅**。详细路径与细则见 [数据与隐私说明](docs/data-and-privacy.md)。

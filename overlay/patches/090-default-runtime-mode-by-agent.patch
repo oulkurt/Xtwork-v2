@@ -11,7 +11,7 @@ index 44d306c0..3264b49b 100644
 -    defaultRuntimeMode,
 -    managedPolicy,
 -  );
- 
+
    // Antigravity keeps unavailable selections so sign-out or a catalog change
    // cannot switch the user's model.
 @@ -492,6 +487,12 @@ export function NewTaskFlowProvider(
@@ -60,7 +60,7 @@ index 49a1dd84..6bdf69f0 100644
 +  type ServerProvider,
 +} from "@t3tools/contracts";
  import { msg } from "gt-react-native";
- 
+
  import { m, type MessageResolver } from "../../i18n/messages";
 @@ -67,12 +72,36 @@ export function withManagedRuntimeModeLimits(
   */
@@ -101,7 +101,7 @@ index 49a1dd84..6bdf69f0 100644
 +  }
 +  return draftMode;
  }
- 
+
  export function compatibleRuntimeModeForChoices(
 diff --git a/apps/server/src/mcp/toolkits/project/handlers.test.ts b/apps/server/src/mcp/toolkits/project/handlers.test.ts
 index 2bfcd896..f57ebddd 100644
@@ -202,7 +202,7 @@ index 62780634..ce925664 100644
    readonly refused?: Ref.Ref<DispatchModeRefusal | undefined>;
 +  readonly refuseQueuedBehindActive?: boolean;
  }
- 
+
  export const DispatchModeLimit = Context.Reference<DispatchModeLimitValue | undefined>(
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
 index c05ffd0b..7b13cb44 100644
@@ -449,12 +449,12 @@ index 50df4491..25149c04 100644
 +                  );
 +                }),
                );
- 
+
          const runSucceeded = result._tag === "Success";
 @@ -1497,6 +1516,102 @@ export const layer = Layer.effect(
        },
      );
- 
+
 +    const isMissingLeaderTableError = (cause: unknown): boolean => {
 +      const queue: unknown[] = [cause];
 +      const seen = new Set<unknown>();
@@ -967,7 +967,7 @@ index deaa5966..bb790fd9 100644
  import { useAtomValue } from "@effect/atom-react";
 -import { T, useGT, useMessages } from "gt-react";
 +import { T, useGT, useLocale, useMessages } from "gt-react";
- 
+
  import { shortcutLabelForCommand } from "../keybindings";
  import { useManagedPolicy } from "../state/managedPolicy";
 @@ -9,7 +9,10 @@ import { ComposerControl } from "./chat/ComposerControl";
@@ -1031,12 +1031,12 @@ index 039290b3..6310cb8c 100644
    runtimeModeConfig,
    resolveRuntimeModeOptions,
 @@ -450,6 +451,8 @@ export interface ChatComposerProps {
- 
+
    runtimeMode: RuntimeMode;
    defaultRuntimeMode?: RuntimeMode;
 +  fanoutPerAgentPermissions?: ReadonlyArray<FanoutPermissionEntry> | undefined;
 +  fanoutSupportedRuntimeModes?: ReadonlyArray<RuntimeMode> | undefined;
- 
+
    lockedProvider: ProviderDriverKind | null;
    providerStatuses: ServerProvider[];
 @@ -970,7 +973,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
@@ -1067,7 +1067,7 @@ index 54bf591b..76a15432 100644
  import { useComposerMenuState } from "./useComposerMenuState";
  import { ComposerPermissionsSection, type RuntimeModeOption } from "./ComposerFooterControls";
 +import type { FanoutPermissionEntry } from "./runtimeModeConfig";
- 
+
  export const CompactComposerControlsMenu = memo(function CompactComposerControlsMenu(props: {
    runtimeMode: RuntimeMode;
    runtimeModeOptions: ReadonlyArray<RuntimeModeOption>;
@@ -1092,7 +1092,7 @@ index 9fea6b8f..cf945d7a 100644
  import type { useComposerProviderModel } from "./useComposerProviderModel";
  import { resolveComposerControlsOwnership } from "./composerControlsOwnership";
 +import type { FanoutPermissionEntry } from "./runtimeModeConfig";
- 
+
  /**
   * The composer footer controls: the model picker (which also holds effort, speed and
 @@ -60,6 +61,7 @@ export function ComposerControlsBar(props: {
@@ -1155,7 +1155,7 @@ index 1df9cdbd..3ca061e7 100644
 -import { T, useGT, useMessages } from "gt-react";
 +import { T, useGT, useLocale, useMessages } from "gt-react";
  import { type ComponentProps, memo, useId, useRef, useState } from "react";
- 
+
  import { Menu as MenuPrimitive } from "@base-ui/react/menu";
 @@ -11,7 +11,14 @@ import { focusRequestedPermission, useComposerMenuProps } from "./composerEventS
  import { ComposerPrimaryActions } from "./ComposerPrimaryActions";
@@ -1171,7 +1171,7 @@ index 1df9cdbd..3ca061e7 100644
 +  runtimeModeConfig,
 +} from "./runtimeModeConfig";
  import { useComposerMenuState } from "./useComposerMenuState";
- 
+
  export type RuntimeModeOption = {
 @@ -21,6 +28,7 @@ export type RuntimeModeOption = {
  export const ComposerFooterModeControls = memo(function ComposerFooterModeControls(props: {
@@ -1316,7 +1316,7 @@ index 1d0227c0..1a50128f 100644
 +import { msg, T, useGT, useLocale, useMessages } from "gt-react";
  import { CheckIcon, ChevronRightIcon, ChevronUpIcon, WorkflowIcon } from "lucide-react";
  import { type KeyboardEvent, type ReactNode, use, useRef, useState } from "react";
- 
+
 @@ -25,6 +25,11 @@ import { Switch } from "../ui/switch";
  import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
  import type { ComposerControlSize } from "./ComposerControl";
@@ -1400,11 +1400,11 @@ index b4f77f2c..47343455 100644
 +  ShieldIcon,
    ShieldOffIcon,
  } from "lucide-react";
- 
+
 @@ -39,7 +40,36 @@ export const runtimeModeConfig: Record<
- 
+
  export const runtimeModeOptions = Object.keys(runtimeModeConfig) as RuntimeMode[];
- 
+
 -/** The modes a provider supports (all when it reports none) and the mode a thread really runs in. */
 +export interface FanoutPermissionEntry {
 +  readonly label: string;
@@ -1461,7 +1461,7 @@ index 77fdd4a4..1ecc855e 100644
      setPendingServerThreadEnvModeEntry,
 @@ -95,7 +97,7 @@ export function useComposerSelection(input: ComposerSelectionInput) {
    const applyThreadModelPick = useApplyThreadModelPick();
- 
+
    const handleRuntimeModeChange = (mode: RuntimeMode) => {
 -    if (mode === runtimeMode) return;
 +    if (!hasMixedFanoutPermissions && mode === runtimeMode) return;
@@ -1671,7 +1671,7 @@ index 18461f3c..72daebae 100644
  import { useNavigate } from "@tanstack/react-router";
 -import { T, useGT, useMessages } from "gt-react";
 +import { T, useGT, useLocale, useMessages } from "gt-react";
- 
+
  import { useClientSettings } from "../../hooks/useSettings";
  import {
 @@ -21,7 +21,12 @@ import { firstManagedDenial } from "../../state/managedPolicy";
@@ -1690,7 +1690,7 @@ index 18461f3c..72daebae 100644
  import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 @@ -46,6 +51,7 @@ import {
  } from "./useScopedSettings";
- 
+
  const WORKTREE_SUBMODULES_OPTIONS = ["recursive", "top-level", "none"] as const;
 +const FOLLOW_AGENT_RUNTIME_MODE = "follow-agent" as const;
  function isWorktreeSubmodules(value: string | null): value is WorktreeSubmodules {
@@ -1906,13 +1906,13 @@ index 1b94f43a..6a57b77d 100644
 +  "auto",
 +  "full-access",
 +];
- 
+
  const RUNTIME_MODE_RANK: Record<RuntimeMode, number> = {
    "approval-required": 0,
 @@ -42,6 +49,96 @@ const RUNTIME_MODE_RANK: Record<RuntimeMode, number> = {
  export const isRuntimeModeAbove = (mode: RuntimeMode, ceiling: RuntimeMode | undefined): boolean =>
    ceiling !== undefined && RUNTIME_MODE_RANK[mode] > RUNTIME_MODE_RANK[ceiling];
- 
+
 +export const isBuiltInXtworkAssistant = (
 +  instanceId: string | null | undefined,
 +  driver: string | null | undefined,
@@ -2048,7 +2048,7 @@ index cbeaa784..0c3e7431 100644
 +  defaultRuntimeMode: Schema.NullOr(RuntimeMode).pipe(
 +    Schema.withDecodingDefault(Effect.succeed(null)),
    ),
- 
+
    projectSettingsOverrides: Schema.Record(
 @@ -1911,7 +1912,7 @@ export const ServerSettingsPatch = Schema.Struct({
      Schema.Record(ProjectId, Schema.NullOr(Schema.Boolean)),
@@ -2074,7 +2074,7 @@ index 770fcff6..7ea87359 100644
 @@ -51,10 +51,16 @@ import {
    type PiDiscoveredCommands,
  } from "./commands.ts";
- 
+
 +export const PI_SUPPORTED_RUNTIME_MODES = [
 +  "approval-required",
 +  "auto-accept-edits",
@@ -2088,4 +2088,4 @@ index 770fcff6..7ea87359 100644
 +  supportedRuntimeModes: PI_SUPPORTED_RUNTIME_MODES,
    reportsContextWindow: true,
  } as const;
- 
+

@@ -443,9 +443,9 @@ index 61ad0efb..3cca9e60 100644
 +  findCompanyInvitationAnswerQuestionIds,
 +  stripCompanyInvitationIgnoringContextReferences,
 +} from "./companyInvitationSanitizer";
- 
+
  import type { ChatComposerHandle } from "./ChatComposer";
- 
+
 @@ -303,6 +308,7 @@ export function usePendingThreadRequests(input: {
    const dismissThreadUserInput = useAtomCommand(threadEnvironment.dismissUserInput, {
      reportFailure: false,
@@ -659,7 +659,7 @@ index d3569780..56949b40 100644
  } from "./lib/composerContextRecords";
  import type { ReviewCommentContext } from "./reviewCommentContext";
 +import { stripCompanyInvitationIgnoringContextReferences } from "./components/chat/companyInvitationSanitizer";
- 
+
  type AnswerContextRecord =
    | ThreadContextRecord
 @@ -94,14 +95,16 @@ export function carryDisplacedCustomAnswerIntoPrompt(
@@ -681,7 +681,7 @@ index d3569780..56949b40 100644
 -  return `${prompt.trimEnd()}${DISPLACED_ANSWER_SEPARATOR}${displaced}`;
 +  return `${safePrompt.trimEnd()}${DISPLACED_ANSWER_SEPARATOR}${displaced}`;
  }
- 
+
  /**
 diff --git a/apps/web/src/promptStashStore.ts b/apps/web/src/promptStashStore.ts
 index 0afb52eb..396a6663 100644
@@ -692,10 +692,10 @@ index 0afb52eb..396a6663 100644
 +import { stripCompanyInvitationIgnoringContextReferences } from "./components/chat/companyInvitationSanitizer";
  import * as Schema from "effect/Schema";
  import { create } from "zustand";
- 
+
 @@ -87,16 +88,35 @@ const { storage: baseStashStorage, durable: storageIsDurable } = resolveBaseStor
  const unpersistedFinalizedEntryIds = new Set<string>();
- 
+
  // Clear the composer only after a durable write; debounce cannot confirm durability.
 +function sanitizeStashEntry(entry: PromptStashEntry): PromptStashEntry | null {
 +  const safePrompt = stripCompanyInvitationIgnoringContextReferences(entry.prompt).cleaned;
@@ -763,7 +763,7 @@ index b024a390..6f881960 100644
    threadContextsReferencedByAnswer,
  } from "./pendingUserInput";
 +import { stripCompanyInvitationIgnoringContextReferences } from "./components/chat/companyInvitationSanitizer";
- 
+
  /** Edited question answers, keyed by `userInputDraftKey`; suggested answers are not stored. */
  export const usePendingUserInputAnswers = create<
 @@ -153,12 +154,15 @@ function returnUnsentAnswersToThreadDraft(
@@ -801,7 +801,7 @@ index b024a390..6f881960 100644
 +  if (threadContexts.length > 0) {
      store.addThreadContexts(target, threadContexts, { appendReference: false });
    }
- 
+
 diff --git a/packages/shared/package.json b/packages/shared/package.json
 index 947cde6c..f3678ccb 100644
 --- a/packages/shared/package.json

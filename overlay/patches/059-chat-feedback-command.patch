@@ -98,7 +98,7 @@ index ba1aacb8..9fcb6323 100644
 +        item.command !== "fd"),
    );
  }
- 
+
 diff --git a/apps/web/src/components/chat/useComposerMenuItems.ts b/apps/web/src/components/chat/useComposerMenuItems.ts
 index 9a211126..ad6144f3 100644
 --- a/apps/web/src/components/chat/useComposerMenuItems.ts
@@ -161,7 +161,7 @@ index a07d2657..01d654ee 100644
 @@ -462,6 +467,39 @@ export function useComposerSend(input: ComposerSendInput) {
        return;
      }
- 
+
 +    if (!directAnnotation && !queuedRunEdit.isEditing && !startsSideChat && !answeringQuestion) {
 +      const xtworkFeedbackCommand = parseFeedbackSlashCommand(promptAtSend);
 +      if (xtworkFeedbackCommand !== null) {
@@ -223,12 +223,12 @@ index 0a6de3de..d32c7dd1 100644
 +++ b/apps/web/src/composer-logic.ts
 @@ -26,7 +26,7 @@ import {
  } from "./keybindings";
- 
+
  export type ComposerTriggerKind = "path" | "pull-request" | "slash-command" | "skill";
 -export type ComposerSlashCommand = "model" | "side" | "btw" | "clear";
 +export type ComposerSlashCommand = "model" | "side" | "btw" | "clear" | "feedback" | "fd";
  export type ComposerSubmissionIntent = "foreground" | "background" | "alternate";
- 
+
  export interface ComposerTrigger {
 diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
 index 9e7600ea..ee940a0e 100644
@@ -249,7 +249,7 @@ index 769f7bd5..076fbabd 100644
 --- a/apps/web/src/routes/_chat.tsx
 +++ b/apps/web/src/routes/_chat.tsx
 @@ -3,6 +3,7 @@ import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
- 
+
  import { ThreadRouteView } from "../components/ThreadRouteView";
  import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIndicator";
 +import { GlobalFeedbackComposerHost } from "../components/feedback/GlobalFeedbackComposerHost";
@@ -275,7 +275,7 @@ index 8b0d3276..50fb50cf 100644
 +- Product feedback for T3 Code: when the user reports a bug in T3 Code itself or gives suggestions or feature requests for it, call \`app__prepare_feedback\` (\`category\`: \`bug\` | \`improvement\` | \`feature\`, concise \`title\`, clear \`body\`, \`attachCurrentThread: true\` for bugs) to create a local review draft card; never claim it was submitted remotely automatically.
  - Workspace tools may load late. Try the name once before you call it absent.`,
    `### Visuals and preview
- 
+
 diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
 index 423359ac..92a58ad4 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.ts
@@ -292,5 +292,5 @@ index 423359ac..92a58ad4 100644
 +    "app__prepare_feedback",
 +  ]);
    let deferOptionalTools = supportsExposure;
- 
+
    let started: Promise<void> | undefined;

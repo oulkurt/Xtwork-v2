@@ -5,7 +5,7 @@ index 1c3addbb..3914ccfe 100644
 @@ -334,7 +334,7 @@
          color: var(--boot-foreground, inherit);
        }
- 
+
 -      #boot-shell:not(:has(> #boot-error)) {
 +      #boot-shell:not([data-boot-error="true"]) {
          --app-region: drag;
@@ -13,7 +13,7 @@ index 1c3addbb..3914ccfe 100644
        }
 @@ -356,7 +356,17 @@
        }
- 
+
        /* App CSS locks body and #root scrolling once main loads, so the error screen scrolls itself. */
 +      #boot-shell[data-boot-error="true"] {
 +        --app-region: no-drag;
@@ -46,9 +46,9 @@ index 1c3addbb..3914ccfe 100644
 +        text-decoration-color: currentColor;
          text-underline-offset: 3px;
        }
- 
+
 @@ -548,7 +558,50 @@
- 
+
        #boot-error .boot-error-icon:hover {
          opacity: 1;
 -        background: color-mix(in srgb, currentColor 8%, transparent);
@@ -97,7 +97,7 @@ index 1c3addbb..3914ccfe 100644
 +        min-width: 0;
 +        opacity: 0.85;
        }
- 
+
        #boot-error-details {
 diff --git a/apps/web/src/bootstrap.ts b/apps/web/src/bootstrap.ts
 index b6f422c5..d3ecfd1a 100644
@@ -106,7 +106,7 @@ index b6f422c5..d3ecfd1a 100644
 @@ -1,3 +1,4 @@
 +import "./lib/webCompatPolyfills";
  import { showBootError } from "./lib/bootError";
- 
+
  // Shared dev chunks need the React refresh preamble first. Catch failures before React mounts.
 diff --git a/apps/web/src/bundledDev.test.ts b/apps/web/src/bundledDev.test.ts
 index 1a2b3c4d..5e6f7a8b 100644
@@ -128,7 +128,7 @@ index 078e36f6..1a2b3c4d 100644
 @@ -5,20 +5,13 @@ import { describe, expect, it, vi } from "vite-plus/test";
  import { page, userEvent } from "vite-plus/test/browser";
  import "~/index.css";
- 
+
 -// Prepare the real worker before tests; Vite's worker transform adds a large inline source map.
 -const { refresh, assetUrlState, pdfOpens, pdfWorkerUrl } = await vi.hoisted(async () => {
 -  const { default: source } = await import("pdfjs-dist/build/pdf.worker.min.mjs?raw");
@@ -140,7 +140,7 @@ index 078e36f6..1a2b3c4d 100644
 -    pdfWorkerUrl: URL.createObjectURL(new Blob([source], { type: "text/javascript" })),
    };
  });
- 
+
 -vi.mock(import("pdfjs-dist/build/pdf.worker.min.mjs?url"), () => ({
 -  default: pdfWorkerUrl,
 -}));
@@ -155,7 +155,7 @@ index 1b07f89e..1a2b3c4d 100644
 @@ -2,16 +2,6 @@ import { expect, it, vi } from "vite-plus/test";
  import { render } from "../../../test/render";
  import "~/index.css";
- 
+
 -// Vite serves the worker module through its transform with an inline source map (6.8 MB for
 -// a 1.3 MB file), which dominated this test under CPU contention. A blob of the raw file is the
 -// same code without the dev-server cost.
@@ -189,7 +189,7 @@ index 4c67d282..fbee7fe5 100644
 @@ -1,3 +1,4 @@
 +import "../../lib/webCompatPolyfills";
  import type { Database } from "sql.js";
- 
+
  import { boundedZip } from "@t3tools/client-runtime/zip/bounded-zip";
 diff --git a/apps/web/src/components/files/imageDecode.worker.ts b/apps/web/src/components/files/imageDecode.worker.ts
 index f19174b6..2c9ecd35 100644
@@ -198,7 +198,7 @@ index f19174b6..2c9ecd35 100644
 @@ -1,3 +1,4 @@
 +import "../../lib/webCompatPolyfills";
  import { PreviewError, previewFailure } from "./previewFailure";
- 
+
  const MAX_PIXELS = 32_000_000;
 diff --git a/apps/web/src/components/files/largeText.worker.ts b/apps/web/src/components/files/largeText.worker.ts
 index 83a1ddae..f9192490 100644
@@ -258,7 +258,7 @@ index 32e8aefb..64dc768b 100644
 +import { getDocument, GlobalWorkerOptions, PDFWorker } from "pdfjs-dist/legacy/build/pdf.mjs";
 +import workerUrl from "./pdf.worker.ts?worker&url";
  import fallbackUrl from "pdfjs-dist/wasm/openjpeg_nowasm_fallback.js?url";
- 
+
  GlobalWorkerOptions.workerSrc = workerUrl;
 diff --git a/apps/web/src/index.css b/apps/web/src/index.css
 index a3c9c381..22be0d75 100644
@@ -309,7 +309,7 @@ index 48483183..1ec8a2cf 100644
 --- a/apps/web/src/lib/bootError.ts
 +++ b/apps/web/src/lib/bootError.ts
 @@ -2,6 +2,8 @@ import type { DesktopBridge, DesktopUpdateState } from "@t3tools/contracts";
- 
+
  const DOWNLOAD_URL = "https://t3.codes/download";
  const ISSUE_URL = "https://github.com/pingdotgg/t3code/issues/new";
 +const WEBVIEW2_DOWNLOAD_URL = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
@@ -320,7 +320,7 @@ index 48483183..1ec8a2cf 100644
 @@ -130,6 +132,38 @@ export interface BootErrorEnvironment {
    readonly time: string;
  }
- 
+
 +export interface OutdatedWebView2Info {
 +  readonly majorVersion: number;
 +  readonly rawVersion: string;
@@ -361,7 +361,7 @@ index 48483183..1ec8a2cf 100644
    const bootShell = document.getElementById("boot-shell");
    if (!bootShell) return;
 +  bootShell.dataset.bootError = "true";
- 
+
    const bridge = window.desktopBridge;
    const environment = readEnvironment(bridge);
 @@ -391,36 +426,127 @@ export function showBootError(error: unknown) {
@@ -502,7 +502,7 @@ index 48483183..1ec8a2cf 100644
 +      ]),
 +    ],
 +  );
- 
+
    bootShell.replaceChildren(
      element("div", { id: "boot-error" }, [
        message,
@@ -542,7 +542,7 @@ index 1a2b3c4d..5e6f7a8b 100644
 @@ -505,6 +505,21 @@ export function themeColorToHex(value: string): string | null {
    return `${opaque}${alpha}`;
  }
- 
+
 +function supportsOklchCssColor(): boolean {
 +  return (
 +    typeof CSS !== "undefined" &&
@@ -569,7 +569,7 @@ index 1a2b3c4d..5e6f7a8b 100644
 +    root.style.setProperty(variable, toCompatibleCssColor(value));
    }
  }
- 
+
 @@ -1863,7 +1878,7 @@ function projectAppearanceLayers(
        }
      }

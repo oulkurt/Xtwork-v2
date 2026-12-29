@@ -36,7 +36,7 @@ index d2b5dcc..80e6208 100644
 +import { T, useGT, Var } from "gt-react";
 +import { formatPercent } from "@t3tools/shared/usageFormat";
  import { isModelCostUnknown, type ModelTotals } from "@t3tools/shared/usageMerge";
- 
+
  import { mergeAnsweredUsage, type EnvironmentUsageStatus } from "../../state/usage";
 @@ -23,6 +23,7 @@ import {
    speedCostSegments,
@@ -44,7 +44,7 @@ index d2b5dcc..80e6208 100644
  } from "./usageBreakdown";
 +import { useUsageDisplay } from "./usageDisplay";
  import { PROVIDER_PRESENTATION } from "./usageProviders";
- 
+
  export interface UsageChartWindow {
 @@ -50,7 +51,7 @@ export function UsageModelDialog({
    readonly onClose: () => void;
@@ -72,7 +72,7 @@ index d2b5dcc..80e6208 100644
 +    perMillion === null ? null : { label: gt("Per 1M tokens"), value: formatCost(perMillion) },
      hitRate === null ? null : { label: gt("Cache hit"), value: formatPercent(hitRate) },
    ].filter((stat) => stat !== null);
- 
+
 @@ -99,7 +98,9 @@ export function UsageModelDialog({
                {stats.map((stat) => (
                  <div key={stat.label} className="flex min-w-0 flex-col gap-0.5">
@@ -104,7 +104,7 @@ index d2b5dcc..80e6208 100644
                ) : null}
 @@ -160,13 +161,13 @@ export function UsageModelDialog({
  }
- 
+
  export function SpeedPremium({ premiumUsd }: { readonly premiumUsd: number }) {
 -  const locale = useLocale();
 +  const { formatCost } = useUsageDisplay();
@@ -216,7 +216,7 @@ index adb05af..7618afc 100644
 -  const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
 -    reportFailure: false,
 -  });
- 
+
    const canReadDiagnostics = selectedEnvironments.some(
      (environment) => environment.canReadDiagnostics,
 @@ -248,29 +237,6 @@ export function UsagePage() {
@@ -250,7 +250,7 @@ index adb05af..7618afc 100644
      if (
        event.defaultPrevented ||
 @@ -288,8 +254,8 @@ export function UsagePage() {
- 
+
      event.preventDefault();
      event.stopPropagation();
 -    if (metricOption) selectMetric(metricOption.value);
@@ -258,12 +258,12 @@ index adb05af..7618afc 100644
 +    if (metricOption) updatePreferences({ metric: metricOption.value });
 +    if (periodOption) selectWindow(periodOption.days);
    });
- 
+
    // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- window capture keydown listener for usage metric and period shortcuts
 @@ -301,15 +267,6 @@ export function UsagePage() {
    const refreshWindow = () => {
      if (refreshingRef.current) return;
- 
+
 -    if (showingLimits) {
 -      refreshingRef.current = true;
 -      setIsRefreshing(true);
@@ -297,7 +297,7 @@ index adb05af..7618afc 100644
 -  useEffect(() => {
 -    if (showingLimits && connectedLimitsEnvironments) autoRefreshLimits();
 -  }, [showingLimits, connectedLimitsEnvironments]);
- 
+
    const days = enumerateDays(shownWindow.sinceDay, shownWindow.untilDay);
    const hours =
 @@ -370,8 +310,11 @@ export function UsagePage() {
@@ -496,7 +496,7 @@ index adb05af..7618afc 100644
 +      </Button>
      </div>
    );
- 
+
 -  return (
 +  const page = (
      <AppRouteModal label={gt("Usage")}>
@@ -508,7 +508,7 @@ index adb05af..7618afc 100644
 +            <AppRouteModalClose />
 +          </div>
          </header>
- 
+
          <ScrollArea className="min-h-0 flex-1">
 @@ -524,19 +469,9 @@ export function UsagePage() {
              {selectedEnvironments.length === 0 ? (
@@ -590,7 +590,7 @@ index adb05af..7618afc 100644
    );
 +  return <UsageCnyRate value={currency === "CNY" ? cnyPerUsd : null}>{page}</UsageCnyRate>;
  }
- 
+
  function UsageOverview({
 @@ -613,6 +549,8 @@ function UsageOverview({
    hiddenProviders,
@@ -627,7 +627,7 @@ index adb05af..7618afc 100644
    );
 +  const unpricedLabel = merged.costQuality.unpricedShare === 1 ? gt("Unpriced") : null;
    const rankedProviders = rankProvidersByMetric(activeProviders, merged.providers, metric);
- 
+
    return (
 @@ -678,49 +619,16 @@ function UsageOverview({
            {message}
@@ -768,7 +768,7 @@ index adb05af..7618afc 100644
 +          )}
          </div>
        </section>
- 
+
 @@ -830,32 +744,27 @@ function UsageOverview({
          <h2 className="text-sm font-medium text-foreground">
            <T>Totals</T>
@@ -807,7 +807,7 @@ index adb05af..7618afc 100644
 -          />
          </dl>
        </section>
- 
+
 @@ -874,13 +783,13 @@ function UsageOverview({
                <UsageShareBar
                  label={gt("Cost by type")}
@@ -982,7 +982,7 @@ index adb05af..7618afc 100644
          />
        </section>
 @@ -1454,7 +1360,7 @@ function UsageSkeleton() {
- 
+
  function MetricSkeletons({ labels }: { readonly labels: readonly string[] }) {
    return (
 -    <div className="grid grid-cols-2 gap-x-6 gap-y-4 py-1 md:grid-cols-5">
@@ -997,7 +997,7 @@ index c01a8b9..0f2ffe5 100644
 @@ -30,6 +30,11 @@ describe("buildPeriodColumns", () => {
      ],
    ]);
- 
+
 +  it("converts chart costs without changing token counts", () => {
 +    expect(buildPeriodColumns(days, byDay, "cost", 7)[0]?.total).toBe(294);
 +    expect(buildPeriodColumns(days, byDay, "tokens", 7)[0]?.total).toBe(420);
@@ -1005,7 +1005,7 @@ index c01a8b9..0f2ffe5 100644
 +
    it("keeps band values absolute rather than cumulative", () => {
      const [first] = buildPeriodColumns(days, byDay, "cost");
- 
+
 diff --git a/apps/web/src/components/usage/UsageProviderChart.tsx b/apps/web/src/components/usage/UsageProviderChart.tsx
 index b19c479..b228af9 100644
 --- a/apps/web/src/components/usage/UsageProviderChart.tsx
@@ -1016,7 +1016,7 @@ index b19c479..b228af9 100644
 -import { T, useGT, useLocale, useMessages } from "gt-react";
 +import { T, useGT, useMessages } from "gt-react";
  import { useLayoutEffect, useRef, useState } from "react";
- 
+
  import type { DailyTotals, HourlyTotals } from "@t3tools/shared/usageMerge";
 -import {
 -  formatDayShort,
@@ -1030,7 +1030,7 @@ index b19c479..b228af9 100644
 +import { useUsageDisplay } from "./usageDisplay";
  import { PROVIDER_ORDER, PROVIDER_PRESENTATION } from "./usageProviders";
  import { observeResize } from "~/lib/observeResize";
- 
+
 @@ -54,22 +50,24 @@ function valueFor(
    totals: DailyTotals | HourlyTotals | undefined,
    provider: UsageProviderKind,
@@ -1042,7 +1042,7 @@ index b19c479..b228af9 100644
 -  return metric === "tokens" ? entry.totalTokens : entry.costUsd;
 +  return metric === "tokens" ? entry.totalTokens : entry.costUsd * costScale;
  }
- 
+
  export function buildPeriodColumns(
    periods: readonly string[],
    byPeriod: ReadonlyMap<string, DailyTotals | HourlyTotals>,
@@ -1084,7 +1084,7 @@ index b19c479..b228af9 100644
      loadingProviders,
 +    costScale,
    );
- 
+
    const toY = (value: number) => valueToY(value, scale.max);
    const seriesClassName = (loading: boolean) =>
      cn("transition-opacity", loading && "opacity-40 delay-150");
@@ -1103,7 +1103,7 @@ index b19c479..b228af9 100644
              ? scale.ticks.map((tick) => (
                  <span
 @@ -515,7 +515,7 @@ export function UsageProviderChart({
- 
+
        <div
          aria-hidden
 -        className="flex justify-between pl-16 text-3xs text-muted-foreground uppercase"
@@ -1118,7 +1118,7 @@ index 14fe700..debb481 100644
 @@ -43,7 +43,8 @@ describe("model rates", () => {
        unpricedTokens: 1_000_000,
      });
- 
+
 -    expect(cacheHitRate(mixed)).toBe(0.25);
 +    expect(cacheHitRate(mixed.tokens)).toBe(0.25);
 +    expect(cacheHitRate(model("empty", 0, 0).tokens)).toBeNull();
@@ -1131,7 +1131,7 @@ index a99027b..0905451 100644
 +++ b/apps/web/src/components/usage/usageBreakdown.ts
 @@ -23,7 +23,7 @@ export function modelShare(model: ModelTotals, metric: "cost" | "tokens"): numbe
  }
- 
+
  /** Returns null without input; cache writes count as misses because input was fully processed. */
 -export function cacheHitRate({ tokens }: ModelTotals): number | null {
 +export function cacheHitRate(tokens: UsageTokenTotals): number | null {
@@ -1139,7 +1139,7 @@ index a99027b..0905451 100644
    return input === 0 ? null : tokens.cachedInputTokens / input;
  }
 @@ -49,7 +49,7 @@ const TYPE_COLORS = {
- 
+
  export function costTypeSegments(cost: CategoryCost): readonly ShareSegment[] {
    return [
 -    { label: msg("Input"), value: cost.input, color: TYPE_COLORS.input },
@@ -1163,7 +1163,7 @@ index 075076a..51bbb89 100644
 @@ -32,14 +32,25 @@ describe("Usage page preferences", () => {
      expect(readUsagePagePreferences()).toEqual({ metric: "tokens", windowDays: 30 });
    });
- 
+
 +  it("retains filters and the period when retiring the limits view", () => {
 +    values.set(key, '{"metric":"limits","windowDays":90,"hiddenProviders":["claude"]}');
 +    expect(readUsagePagePreferences()).toEqual({
@@ -1194,10 +1194,10 @@ index 1aeaefc..886266a 100644
 @@ -1,21 +1,32 @@
  import { UsageProviderKind } from "@t3tools/contracts";
  import * as Schema from "effect/Schema";
- 
+
 +import type { UsageMetric } from "./usageShortcuts";
  import { getLocalStorageItem, setLocalStorageItem } from "../../hooks/useLocalStorage";
- 
+
 +export const CNY_RATE_RANGE = { minimum: 0.0001, maximum: Number.MAX_SAFE_INTEGER };
 +
  const STORAGE_KEY = "t3code:usage-page-preferences:v1";
@@ -1214,10 +1214,10 @@ index 1aeaefc..886266a 100644
 +};
 +
 +export const DEFAULT_CNY_PER_USD = 6.6808;
- 
+
 -const DEFAULT_PREFERENCES: UsagePagePreferences = { metric: "limits", windowDays: 30 };
 +const DEFAULT_PREFERENCES: UsagePagePreferences = { metric: "cost", windowDays: 30 };
- 
+
  export function readUsagePagePreferences(): UsagePagePreferences {
    try {
 -    return getLocalStorageItem(STORAGE_KEY, UsagePagePreferencesSchema) ?? DEFAULT_PREFERENCES;
@@ -1234,7 +1234,7 @@ index 64a81e2..79a564b 100644
 @@ -3,11 +3,10 @@ import type { KeybindingCommand, ResolvedKeybindingsConfig } from "@t3tools/cont
  import type { UsageChartMetric } from "./UsageProviderChart";
  import { resolveShortcutCommand, type ShortcutEventLike } from "../../keybindings";
- 
+
 -export type UsageMetric = UsageChartMetric | "limits";
 +export type UsageMetric = UsageChartMetric;
  export const METRIC_OPTIONS = [
@@ -1242,7 +1242,7 @@ index 64a81e2..79a564b 100644
    { value: "tokens", label: msg("Tokens"), command: "usage.tokens" },
 -  { value: "limits", label: msg("Limits"), command: "usage.limits" },
  ] as const satisfies readonly { value: UsageMetric; label: string; command: KeybindingCommand }[];
- 
+
  export const WINDOW_OPTIONS = [
 diff --git a/apps/web/src/i18n/translations/en.json b/apps/web/src/i18n/translations/en.json
 index e511620..85c42de 100644
@@ -1326,7 +1326,7 @@ index 79477fc..9b38336 100644
 +++ b/packages/shared/src/usageFormat.test.ts
 @@ -178,6 +178,14 @@ describe("hourly usage formatting", () => {
  });
- 
+
  describe("token formatting", () => {
 +  it("uses the language's own token units at each scale", () => {
 +    expect(formatTokens(4_270_000_000, "zh")).toBe("42.7亿");
@@ -1346,7 +1346,7 @@ index 45f46ce..72941e5 100644
 @@ -6,15 +6,6 @@ import {
    type UsageSummaryInput,
  } from "@t3tools/contracts";
- 
+
 -const CURRENCY = new Intl.NumberFormat("en-US", {
 -  style: "currency",
 -  currency: "USD",
@@ -1360,9 +1360,9 @@ index 45f46ce..72941e5 100644
  function formatLocale(locale: string | undefined): string {
    return locale === undefined || locale === "en" ? "en-US" : locale;
 @@ -22,15 +13,14 @@ function formatLocale(locale: string | undefined): string {
- 
+
  const numberFormatters = new Map<string, Intl.NumberFormat>();
- 
+
 -function numberFormatter(locale: string, currency: boolean): Intl.NumberFormat {
 -  if (locale === "en-US") return currency ? CURRENCY : INTEGER;
 +function numberFormatter(locale: string, currency?: "USD" | "CNY"): Intl.NumberFormat {
@@ -1379,18 +1379,18 @@ index 45f46ce..72941e5 100644
          })
 @@ -82,31 +72,30 @@ export function usageSourceMessages(
  }
- 
+
  export function formatUsd(value: number, locale?: string): string {
 -  return numberFormatter(formatLocale(locale), true).format(value);
 +  return numberFormatter(formatLocale(locale), "USD").format(value);
  }
- 
+
 -export function formatCount(value: number, locale?: string): string {
 -  return numberFormatter(formatLocale(locale), false).format(Math.round(value));
 +export function formatCny(value: number, locale?: string): string {
 +  return numberFormatter(formatLocale(locale), "CNY").format(value);
  }
- 
+
 -const TOKEN_SUFFIXES = ["K", "M", "B", "T"] as const;
 -
 -export function formatTokens(value: number): string {
@@ -1406,7 +1406,7 @@ index 45f46ce..72941e5 100644
 +export function formatCount(value: number, locale?: string): string {
 +  return numberFormatter(formatLocale(locale)).format(Math.round(value));
  }
- 
+
 -function trim(value: number): string {
 -  const abs = Math.abs(value);
 -  const digits = abs >= 100 ? 0 : abs >= 10 ? 1 : 2;
@@ -1425,5 +1425,5 @@ index 45f46ce..72941e5 100644
 +  if (locale === "zh" || locale?.startsWith("zh-")) return CHINESE_TOKENS.format(rounded);
 +  return Math.abs(rounded) < 1e3 ? formatCount(rounded) : ENGLISH_TOKENS.format(rounded);
  }
- 
+
  export function formatPercent(share: number, digits = 1): string {

@@ -3,9 +3,9 @@ index f748ec8b..b359035d 100644
 --- a/apps/web/src/components/GitHubStarPrompt.test.ts
 +++ b/apps/web/src/components/GitHubStarPrompt.test.ts
 @@ -3,197 +3,94 @@ import { describe, expect, it, vi } from "vite-plus/test";
- 
+
  import type { toastManager } from "./ui/toast";
- 
+
 -const { add, update, openExternal, commands, starred, page } = vi.hoisted(() => ({
 +const { add, update, openExternal, runAtomCommand, commands } = vi.hoisted(() => ({
    add: vi.fn<typeof toastManager.add>(),
@@ -33,10 +33,10 @@ index f748ec8b..b359035d 100644
 -  },
 -}));
 +vi.mock("@t3tools/client-runtime/state/runtime", () => ({ runAtomCommand }));
- 
+
  const environmentId = EnvironmentId.make("environment-1");
  const IDLE_MS = 30_000;
- 
+
 -function setup({ sent = 0, writable = true, alreadyStarred = false } = {}) {
 +function setup() {
    add.mockReset();
@@ -98,13 +98,13 @@ index f748ec8b..b359035d 100644
 -  };
 +  return { store, getItem, setItem, addEventListener };
  }
- 
+
 -// The toast's handlers ignore their click event.
 -const click = (props: unknown) => (props as { onClick: () => unknown }).onClick();
 -
  describe("recordPromptSent", () => {
    vi.useFakeTimers();
- 
+
 -  it("asks only after the focused page is idle", async () => {
 -    setup({ sent: 5 });
 -    (await startSession()).sendWithoutWaiting();
@@ -189,7 +189,7 @@ index f748ec8b..b359035d 100644
 +      vi.unstubAllGlobals();
 +    }
    });
- 
+
 -  it("skips an unavailable server check without permanently dismissing", async () => {
 -    const store = setup({ sent: 5 });
 -    starred.failed = true;
@@ -274,7 +274,7 @@ index 097289d9..7ee4b8a7 100644
 -import { msg } from "gt-react";
 -import { StarIcon } from "lucide-react";
 +import type { EnvironmentId } from "@t3tools/contracts";
- 
+
 -import { m } from "../i18n/messages";
 -import { getLocalStorageItem, setLocalStorageItem } from "../hooks/useLocalStorage";
 -import { readLocalApi } from "../localApi";
@@ -468,7 +468,7 @@ index eb5bacd3..e3ca0c13 100644
 +++ b/apps/web/src/components/desktopUpdate.logic.test.ts
 @@ -81,14 +81,14 @@ describe("desktop update button state", () => {
  });
- 
+
  describe("desktop update UI helpers", () => {
 -  it.each(["owner/repo/extra", "owner#notes/repo", "owner/repo?tab=notes"])(
 -    "falls back to upstream for an invalid configured repository: %s",
@@ -490,13 +490,13 @@ index b6018a59..a767a144 100644
 --- a/apps/web/src/components/desktopUpdate.logic.ts
 +++ b/apps/web/src/components/desktopUpdate.logic.ts
 @@ -5,7 +5,7 @@ import { m, type MessageResolver } from "../i18n/messages";
- 
+
  export type DesktopUpdateButtonAction = "download" | "install" | "none";
- 
+
 -const DEFAULT_DESKTOP_RELEASE_REPOSITORY = "pingdotgg/t3code";
 +const DEFAULT_DESKTOP_RELEASE_REPOSITORY = "oulkurt/xiaotong-work-releases";
  const GITHUB_REPOSITORY_SEGMENT = /^[A-Za-z0-9._-]+$/u;
- 
+
  function isValidRepositorySegment(value: string | undefined): value is string {
 diff --git a/apps/web/src/components/settings/MultipleAccountsNote.tsx b/apps/web/src/components/settings/MultipleAccountsNote.tsx
 index aad09156..e66920d4 100644
@@ -505,7 +505,7 @@ index aad09156..e66920d4 100644
 @@ -6,9 +6,6 @@ import { InfoIcon } from "lucide-react";
  import { serverEnvironment } from "../../state/server";
  import { Alert, AlertDescription } from "../ui/alert";
- 
+
 -const MULTIPLE_ACCOUNTS_FAQ_URL =
 -  "https://github.com/pingdotgg/t3code/blob/main/docs/user/faq.md#can-i-add-a-bunch-of-accounts-for-one-provider";
 -
@@ -1196,19 +1196,19 @@ index b12b5012..b28812f9 100644
 +      "https://github.com/oulkurt/Xtwork-v2-feedback/issues",
      );
    });
- 
+
 diff --git a/packages/contracts/src/environmentHttp.ts b/packages/contracts/src/environmentHttp.ts
 index 8b8cc6b9..50ca024f 100644
 --- a/packages/contracts/src/environmentHttp.ts
 +++ b/packages/contracts/src/environmentHttp.ts
 @@ -522,8 +522,8 @@ export const T3_CONNECT_TROUBLESHOOTING_SECTIONS = [
  export type T3ConnectTroubleshootingSection = (typeof T3_CONNECT_TROUBLESHOOTING_SECTIONS)[number];
- 
+
  /** Clients, the CLI, and server logs link here as "More info". */
 -export function t3ConnectTroubleshootingUrl(section: T3ConnectTroubleshootingSection): string {
 -  return `https://github.com/pingdotgg/t3code/blob/main/docs/user/t3-connect-troubleshooting.md#${section}`;
 +export function t3ConnectTroubleshootingUrl(_section: T3ConnectTroubleshootingSection): string {
 +  return "https://github.com/oulkurt/Xtwork-v2-feedback/issues";
  }
- 
+
  const REACHABILITY_SECTION = {

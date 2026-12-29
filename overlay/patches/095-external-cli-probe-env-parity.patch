@@ -32,7 +32,7 @@ index a70ea15a..e21d6e58 100644
  import * as Sink from "effect/Sink";
  import * as Stream from "effect/Stream";
 @@ -13,6 +19,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
- 
+
  import {
    applyPreferredCodexDefaultModel,
 +  checkCodexProviderStatus,
@@ -332,10 +332,10 @@ index 5606e413..a5e07c08 100644
 +  );
    const checkedAt = DateTime.formatIso(yield* DateTime.now);
    const emptyModels = emptyCodexModelsFromSettings(codexSettings);
- 
+
 @@ -1123,14 +1127,12 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
    }
- 
+
    const snapshot = probeResult.success.value;
 +  const effectiveCodexHome = codexSettings.homePath.trim()
 +    ? expandHomePath(codexSettings.homePath, yield* HostProcess.HomeDirectory)
@@ -381,7 +381,7 @@ index c772b79e..317aa9a0 100644
 +++ b/apps/server/src/provider/Drivers/ClaudeHome.test.ts
 @@ -1,6 +1,7 @@
  import * as NodeOS from "node:os";
- 
+
  import * as NodeServices from "@effect/platform-node/NodeServices";
 +import * as HostProcess from "@t3tools/shared/HostProcess";
  import { describe, expect, it } from "@effect/vitest";

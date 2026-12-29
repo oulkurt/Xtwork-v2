@@ -5,7 +5,7 @@ index e3d4ea43..6ff8dc4d 100644
 @@ -175,28 +175,54 @@ function stripClaudeContextWindowSuffix(value: string): string {
    return value.replace(/\[[^\]]*\]$/, "").trim();
  }
- 
+
 +function normalizeClaudeReportedModelId(value: string): string {
 +  return stripClaudeBackendDecoration(stripClaudeContextWindowSuffix(value)).toLowerCase();
 +}
@@ -80,7 +80,7 @@ index 6c6246b6..f0f2d20c 100644
 @@ -178,8 +177,15 @@ function formatClaudeSubscriptionAuthLabel(subscriptionType: string): string {
    return `Claude ${subscriptionLabel} Subscription`;
  }
- 
+
 +function hasPositiveAuthField(value: string | undefined): boolean {
 +  const trimmed = value?.trim();
 +  if (!trimmed) return false;
@@ -92,12 +92,12 @@ index 6c6246b6..f0f2d20c 100644
 -  return Boolean(apiKeySource) && apiKeySource !== "none";
 +  return hasPositiveAuthField(apiKeySource);
  }
- 
+
  function claudeAuthMetadata(input: {
 @@ -194,10 +200,19 @@ function claudeAuthMetadata(input: {
      };
    }
- 
+
 -  if (input.subscriptionType) {
 +  if (hasPositiveAuthField(input.subscriptionType)) {
 +    const subscriptionType = input.subscriptionType!.trim();
@@ -116,7 +116,7 @@ index 6c6246b6..f0f2d20c 100644
 +      label: toTitleCaseWords(authMethod),
      };
    }
- 
+
 @@ -207,22 +222,32 @@ function claudeAuthMetadata(input: {
  function apiProviderAuthMetadata(
    apiProvider: string | undefined,
@@ -131,7 +131,7 @@ index 6c6246b6..f0f2d20c 100644
 +  if (normalized === "foundry") return { type: "foundry", label: "Azure AI Foundry" };
 +  return { type: trimmed, label: toTitleCaseWords(trimmed) };
  }
- 
+
 -/** Probe completion only proves Claude started. Only tokenSource: "none" disproves auth. */
  function claudeAuthStatus(
    capabilities: Pick<
@@ -174,7 +174,7 @@ index 6c6246b6..f0f2d20c 100644
 -    claudeSettings.customModels,
 -  );
 +  const fallbackModels = claudeProviderModels([], claudeSettings.customModels);
- 
+
    if (!claudeSettings.enabled) {
      return buildServerProvider({
        presentation: CLAUDE_PRESENTATION,
@@ -264,7 +264,7 @@ index 6c6246b6..f0f2d20c 100644
 -      claudeSettings.customModels,
 -    );
 +    const models = claudeProviderModels([], claudeSettings.customModels);
- 
+
      if (!claudeSettings.enabled) {
        return buildServerProvider({
 diff --git a/apps/server/src/provider/Drivers/ClaudeDriver.ts b/apps/server/src/provider/Drivers/ClaudeDriver.ts
@@ -298,7 +298,7 @@ index e4e5443e..5bf4886b 100644
 @@ -1444,6 +1444,68 @@ it.layer(
            models: [previousProvider.models[0]],
          } satisfies ServerProvider;
- 
+
 +        if (driver === "claudeAgent") {
 +          assert.deepStrictEqual(
 +            ProviderRegistry.mergeProviderSnapshot(previousProvider, partialProvider).models,
@@ -366,7 +366,7 @@ index e4e5443e..5bf4886b 100644
            [...previousProvider.models],
 @@ -4276,7 +4338,7 @@ it.layer(
    });
- 
+
    describe("checkClaudeProviderStatus", () => {
 -    it.effect("adds models Claude Code reports that the catalog does not know", () =>
 +    it.effect("limits usable models to what Claude Code reports and resolves catalog entries it names", () =>
@@ -387,7 +387,7 @@ index e4e5443e..5bf4886b 100644
          );
 -        const catalogSlugs = new Set(BUNDLED_CLAUDE_MODEL_CATALOG.models.map((m) => m.model.slug));
 -        const added = status.models.filter((model) => !catalogSlugs.has(model.slug));
- 
+
 +        assert.strictEqual(status.status, "ready");
          assert.deepStrictEqual(
 -          added.map((model) => [model.slug, model.name, model.isCustom]),
@@ -421,7 +421,7 @@ index e4e5443e..5bf4886b 100644
 @@ -4342,6 +4417,94 @@ it.layer(
        ),
      );
- 
+
 +    it.effect("does not fall back to bundled static catalog models when an authenticated CLI reports no model list, while preserving custom models", () =>
 +      Effect.gen(function* () {
 +        const catalog: ClaudeModelCatalog = {
@@ -516,7 +516,7 @@ index e4e5443e..5bf4886b 100644
 @@ -4663,14 +4826,17 @@ it.layer(
        ),
      );
- 
+
 -    it.effect("keeps a CLI that says nothing about its account authenticated", () =>
 +    it.effect("reports a CLI whose account carries no evidence as unauthenticated with no usable models", () =>
        Effect.gen(function* () {
@@ -541,7 +541,7 @@ index 0871c031..4cfa69c5 100644
 +++ b/apps/server/src/provider/ProviderRegistry.ts
 @@ -220,10 +220,14 @@ const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean =>
    }
- 
+
    if (provider.driver === ProviderDriverKind.make("claudeAgent")) {
 +    if (!provider.enabled || provider.auth.status === "unauthenticated") return false;
      // Claude Code keeps one gateway model cache per Claude home, for one base URL at a time, so a
@@ -553,11 +553,11 @@ index 0871c031..4cfa69c5 100644
 +      !(provider.installed && provider.status === "ready")
 +    );
    }
- 
+
    const isAntigravity = provider.driver === ProviderDriverKind.make("antigravity");
 @@ -259,11 +263,18 @@ const shouldRetainMissingOpenCodeMetadata = (provider: ServerProvider): boolean
    shouldRetainMissingProviderModels(provider);
- 
+
  const mergeProviderModels = (
 +  previousProvider: ServerProvider,
    provider: ServerProvider,
@@ -647,7 +647,7 @@ index f90687bb..8fb06d8d 100644
 @@ -21,6 +21,20 @@ const isRetiredPiDefaultCatalogModel = (
    model: ServerProvider["models"][number],
  ): boolean => driver === "pi" && model.slug === "default";
- 
+
 +const hasClaudeAuthEvidence = (auth: ServerProvider["auth"]): boolean =>
 +  Boolean(
 +    auth.type?.trim() ||
@@ -666,7 +666,7 @@ index f90687bb..8fb06d8d 100644
    driver: ServerProvider["driver"],
    fallbackModels: ReadonlyArray<ServerProvider["models"][number]>,
 @@ -87,7 +101,8 @@ export const hydrateCachedProvider = (input: {
- 
+
    if (
      !input.fallbackProvider.enabled ||
 -    input.cachedProvider.enabled !== input.fallbackProvider.enabled

@@ -4,7 +4,7 @@ index 8b17dd5f..fdea1dfc 100644
 +++ b/apps/server/src/cli/config.test.ts
 @@ -535,7 +535,9 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
        );
- 
+
        expect(resolved).toMatchObject({
 -        otlpTracesUrl: "http://localhost:4318/v1/traces",
 +        otlpTracesUrl: undefined,
@@ -15,7 +15,7 @@ index 8b17dd5f..fdea1dfc 100644
          otlpLogsSource: "bootstrap",
 @@ -571,7 +573,9 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
        );
- 
+
        expect(resolved).toMatchObject({
 -        otlpTracesUrl: "http://localhost:4318/v1/traces",
 +        otlpTracesUrl: undefined,
@@ -26,13 +26,13 @@ index 8b17dd5f..fdea1dfc 100644
          otlpLogsSource: "settings",
 @@ -677,7 +681,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
        );
- 
+
        expect(resolved.otelEnvironment.disabled).toBe(false);
 -      expect(resolved.otlpTracesUrl).toBe("http://localhost:4318/v1/traces");
 +      expect(resolved.otlpTracesUrl).toBeUndefined();
      }),
    );
- 
+
 @@ -787,7 +791,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
          authorization: "Bearer abc==",
          "x-tenant": "t3",
@@ -41,11 +41,11 @@ index 8b17dd5f..fdea1dfc 100644
 +      expect(resolved.otlpTracesUrl).toBeUndefined();
      }),
    );
- 
+
 @@ -894,15 +898,15 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
            ),
          );
- 
+
 -        expect(resolved.otlpTracesUrl).toBe("http://t3:4318/v1/traces");
 +        expect(resolved.otlpTracesUrl).toBeUndefined();
          expect(resolved.otlpTracesExport.headers).toEqual({ "x-key": "secret" });
@@ -64,7 +64,7 @@ index 8b17dd5f..fdea1dfc 100644
 @@ -957,7 +961,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
            ),
          );
- 
+
 -        expect(resolved.otlpTracesUrl).toBe("http://t3:4318/v1/traces");
 +        expect(resolved.otlpTracesUrl).toBeUndefined();
          expect(resolved.otlpMetricsUrl).toBeUndefined();
@@ -79,13 +79,13 @@ index 1b0b8014..36482cf7 100644
  import { projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
  import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 +import { openCodeBuiltinMcpServerIdForThread } from "@t3tools/shared/t3McpToolPresentation";
- 
+
  import * as SqlitePersistence from "../persistence/Sqlite.ts";
  import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 @@ -1657,10 +1658,22 @@ it.effect("SQL shells flag only an active turn blocked solely on T3 thread waits
      yield* updateItem({ ...wait, status: "completed", completedAt: at });
      yield* assertBlocked(false);
- 
+
 +    const foreignOpenCodeDelegation = {
 +      ...wait,
 +      id: TurnItemId.make("item:thread-wait:foreign-opencode"),
@@ -175,7 +175,7 @@ index 0628030b..69704d21 100644
 +++ b/apps/server/src/project/ProjectSetupScriptRunner.test.ts
 @@ -354,12 +354,34 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("POSIX setup co
    );
- 
+
    it.live.each([
 -    { name: "an explicit exit", command: "exit 7", exitCode: 7 },
 -    { name: "a syntax error", command: "if then", exitCode: 2 },
@@ -286,7 +286,7 @@ index 4d3c2d54..88622a84 100644
 @@ -45,21 +44,6 @@ interface RecordedBatchRequest {
    } | null;
  }
- 
+
 -interface RecordedBatchBody {
 -  readonly batch: ReadonlyArray<{
 -    readonly event?: string;
@@ -308,7 +308,7 @@ index 4d3c2d54..88622a84 100644
 @@ -88,24 +72,6 @@ const respondWithStatus =
    (request) =>
      Effect.succeed(HttpClientResponse.fromWeb(request, new Response(null, { status })));
- 
+
 -/**
 - * Answers 503 for `minutes` after the first send, then 204. `answers` holds each
 - * answer with its time in ms after the first send (the test clock runs on across tests).
@@ -332,7 +332,7 @@ index 4d3c2d54..88622a84 100644
    for (let index = 0; index < 20; index += 1) {
 @@ -177,7 +143,7 @@ const sendFor = (
    });
- 
+
  it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService test", (it) => {
 -  it.effect("waits for desktop shell consent and honors a late telemetry opt-out", () =>
 +  it.effect("suppresses outbound telemetry even after desktop shell consent and opt-in", () =>
@@ -350,7 +350,7 @@ index 4d3c2d54..88622a84 100644
 +      assert.deepEqual(batches, []);
      }),
    );
- 
+
 -  it.effect("client owner reports cannot use up the server's owner cap", () =>
 +  it.effect("never sends outbound batches for client or server owner reports", () =>
      Effect.gen(function* () {
@@ -372,7 +372,7 @@ index 4d3c2d54..88622a84 100644
 +      assert.deepEqual(batches, []);
      }),
    );
- 
+
 -  it.effect("keeps a failed batch through a 20-minute outage and sends it once after", () =>
 +  it.effect("never retries or sends batches across a 20-minute simulated outage", () =>
      Effect.gen(function* () {
@@ -393,7 +393,7 @@ index 4d3c2d54..88622a84 100644
 +      assert.deepEqual(requests, []);
      }),
    );
- 
+
 -  it.effect("drops a batch that keeps failing for 30 minutes", () =>
 +  it.effect("never queues or retries batches across 60 minutes when endpoint rejects", () =>
      Effect.gen(function* () {
@@ -411,7 +411,7 @@ index 4d3c2d54..88622a84 100644
 +      assert.deepEqual(requests, []);
      }),
    );
- 
+
 -  it.effect(
 -    "sends nothing when a managed policy turns telemetry off, despite the environment",
 -    () =>
@@ -443,7 +443,7 @@ index 4d3c2d54..88622a84 100644
 +      assert.deepEqual(denied, []);
 +    }),
    );
- 
+
 -  it.effect("drops a batch the endpoint rejects without sending it again", () =>
 +  it.effect("sends no HTTP requests even when client would answer HTTP 400", () =>
      Effect.gen(function* () {
@@ -458,7 +458,7 @@ index 4d3c2d54..88622a84 100644
 +      assert.deepEqual(requests, []);
      }),
    );
- 
+
 -  it.effect("shutdown stops waiting for a telemetry endpoint that never answers", () =>
 +  it.effect("shutdown stops waiting cleanly with zero outbound telemetry", () =>
      Effect.gen(function* () {
@@ -467,7 +467,7 @@ index 4d3c2d54..88622a84 100644
 @@ -292,7 +255,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
      }),
    );
- 
+
 -  it.effect("flush drains all buffered events across multiple batches", () =>
 +  it.effect("flush completes without sending batches when telemetry layer is no-op", () =>
      Effect.gen(function* () {
@@ -476,7 +476,7 @@ index 4d3c2d54..88622a84 100644
 @@ -350,48 +313,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
          yield* analytics.flush;
        }).pipe(Effect.provide(layerRuntime));
- 
+
 -      const batchRequests = capturedRequests.filter(
 -        (request): request is RecordedBatchRequest & { readonly body: RecordedBatchBody } =>
 -          Array.isArray(request.body?.batch),
@@ -522,7 +522,7 @@ index 4d3c2d54..88622a84 100644
 +      assert.deepEqual(capturedRequests, []);
      }),
    );
- 
+
 diff --git a/apps/server/src/vcs/GitVcsDriver.test.ts b/apps/server/src/vcs/GitVcsDriver.test.ts
 index 06b34446..757cf2fc 100644
 --- a/apps/server/src/vcs/GitVcsDriver.test.ts
@@ -581,7 +581,7 @@ index 0bf6f31b..1bf21909 100644
 -      : []),
 +    ...(hostPlatform === "win32" ? ["-c", "core.fsyncMethod=batch"] : []),
    ] as const;
- 
+
    // Checkpoints must handle existing paths beyond Windows MAX_PATH, even when
 @@ -1121,6 +1119,17 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
          fileSystem

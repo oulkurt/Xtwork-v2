@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -167,7 +168,7 @@ func cleanPathEntryForOS(entry, goos string) string {
 		}
 		return replaced
 	}
-	return filepath.Clean(trimmed)
+	return path.Clean(trimmed)
 }
 
 func normalizePathKeyForOS(entry, goos string) string {

@@ -158,7 +158,7 @@ index 051e3090..cd740974 100644
          } catch {
 @@ -402,15 +301,15 @@
        }
- 
+
        body {
 -        background: #ffffff;
 -        color: #262626;
@@ -167,14 +167,14 @@ index 051e3090..cd740974 100644
          font-family:
            -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif;
        }
- 
+
        html.dark body {
 -        background: #000000;
 -        color: #f5f5f5;
 +        background: #141416;
 +        color: #e4e4e4;
        }
- 
+
        #boot-shell {
 @@ -420,13 +319,9 @@
          min-height: 100%;
@@ -191,11 +191,11 @@ index 051e3090..cd740974 100644
 +        background-image: var(--boot-wash, none);
 +        color: var(--boot-foreground, inherit);
        }
- 
+
        #boot-shell-card {
 @@ -453,8 +348,8 @@
        }
- 
+
        #boot-error {
 -        --boot-error-fg: #262626;
 -        --boot-error-bg: #ffffff;
@@ -206,14 +206,14 @@ index 051e3090..cd740974 100644
          flex-direction: column;
 @@ -467,8 +362,8 @@
        }
- 
+
        html.dark #boot-error {
 -        --boot-error-fg: #f5f5f5;
 -        --boot-error-bg: #000000;
 +        --boot-error-fg: #e4e4e4;
 +        --boot-error-bg: #141416;
        }
- 
+
        html[data-theme-selected="true"] #boot-error {
 diff --git a/apps/web/src/components/AppRouteModal.tsx b/apps/web/src/components/AppRouteModal.tsx
 index 1414b198..72da5f57 100644
@@ -282,7 +282,7 @@ index 4fde126c..8d507293 100644
 -import { BUILT_IN_THEMES } from "@t3tools/shared/themePalettes";
  import { msg, T, useGT, useMessages } from "gt-react";
  import { MonitorIcon, MoonIcon, PaletteIcon, SunIcon } from "lucide-react";
- 
+
 @@ -6,7 +5,7 @@ import { m } from "../i18n/messages";
  import { useCustomThemes } from "../hooks/useCustomThemes";
  import { useEnvironmentThemeDefinitions } from "../hooks/useEnvironmentTheme";
@@ -309,9 +309,9 @@ index d12ea950..5efe1863 100644
  import { T } from "gt-react";
 -import { type ReactNode } from "react";
 +import { type CSSProperties, type ReactNode } from "react";
- 
+
  import { Sheet, SheetHeader, SheetPopup, SheetTitle } from "./ui/sheet";
- 
+
 @@ -23,7 +23,13 @@ export function RightPanelSheet(props: {
          side="right"
          showCloseButton={false}
@@ -390,7 +390,7 @@ index 8f23f5be..41f2dbfe 100644
 +  type ThemeColors,
    type ThemeDefinition,
  } from "../../themePalette";
- 
+
 -const THEME_PREVIEW_ROLES = [
 -  "sidebar",
 -  "canvas",
@@ -417,7 +417,7 @@ index 8f23f5be..41f2dbfe 100644
  };
  export type ThemeMode = ThemeAppearance | "system";
 -export type ThemeCardPreviewColors = ThemeCardPreview["colors"];
- 
+
 -const STANDARD_THEME_PREVIEW_COLORS: Record<
 -  ThemeAppearance,
 -  Readonly<Record<ThemePreviewRole, string>>
@@ -444,7 +444,7 @@ index 8f23f5be..41f2dbfe 100644
 +): ThemeCardPreviewColors {
 +  return { ...colors, wash: getBuiltInThemeWash(id, mode) };
 +}
- 
+
  export const STANDARD_THEME_CARDS: ReadonlyArray<ThemeCardDefinition> = [
    {
      id: "default",
@@ -459,7 +459,7 @@ index 8f23f5be..41f2dbfe 100644
  ];
 @@ -75,50 +55,20 @@ export function previewColorsOf(
  }
- 
+
  export function getThemeCardDefinition(theme: ThemeDefinition): ThemeCardDefinition {
 +  const isBuiltIn = BUILT_IN_THEMES.some((definition) => definition === theme);
    return {
@@ -506,7 +506,7 @@ index 8f23f5be..41f2dbfe 100644
 +    })),
    };
  }
- 
+
 -function themePreviewEdgeShadow(mode: ThemeAppearance): string {
 -  return mode === "dark"
 -    ? "inset 0 0 0 1px rgb(255 255 255 / 0.14), 0 1px 2px rgb(0 0 0 / 0.18)"
@@ -730,7 +730,7 @@ index d600a7dc..4716ff3c 100644
  import { cn } from "../../lib/utils";
 +import { themeColorToHex } from "../../themePalette";
  import type { ThemeCardPreviewColors } from "./ThemePreviewCircles";
- 
+
 +function isDarkSurface(value: string): boolean {
 +  const hex = themeColorToHex(value);
 +  if (!hex) return false;
@@ -760,7 +760,7 @@ index d600a7dc..4716ff3c 100644
 +          boxShadow: `inset -1px 0 0 ${line}`,
 +        }}
        />
- 
+
 +      {colors.wash ? (
 +        <span
 +          className="absolute inset-y-[4%] left-[23%] right-[2%] rounded-md"
@@ -790,17 +790,17 @@ index 2467d890..31d7f862 100644
 @@ -90,8 +91,7 @@ function themeHalvesSignature(halves: ThemeHalves | null): string {
    return `${halves?.light ?? ""}|${halves?.dark ?? ""}`;
  }
- 
+
 -const THEME_COLOR_META_NAME = "theme-color";
 -const DYNAMIC_THEME_COLOR_SELECTOR = `meta[name="${THEME_COLOR_META_NAME}"][data-dynamic-theme-color="true"]`;
 +export { syncBrowserChromeTheme };
- 
+
  export class ThemeStorageError extends Schema.TaggedError<ThemeStorageError>()(
    "ThemeStorageError",
 @@ -241,68 +241,6 @@ function getStored(): Theme {
    }
  }
- 
+
 -function ensureThemeColorMetaTag(): HTMLMetaElement {
 -  let element = document.querySelector<HTMLMetaElement>(DYNAMIC_THEME_COLOR_SELECTOR);
 -  if (element) {
@@ -894,7 +894,7 @@ index 05541d39..9757df34 100644
    --workspace-titlebar-control-size: 1.75rem;
    --workspace-titlebar-control-gap: 0.75rem;
 @@ -154,15 +163,20 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
- 
+
  .wco {
    --native-titlebar-height: env(titlebar-area-height, 0px);
 -  --workspace-topbar-height: max(40px, env(titlebar-area-height, 52px));
@@ -918,12 +918,12 @@ index 05541d39..9757df34 100644
 +  --workspace-controls-right: var(--xtwork-window-controls-right);
 +  --workspace-native-controls-inset: var(--xtwork-window-controls-right);
  }
- 
+
  /* The font tokens are declared outside the inline theme so utilities reference
 @@ -751,135 +765,134 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
      display: none;
    }
- 
+
 -  /* Each maintainer palette gives the same line art its own material: rose
 -     vellum, forest drafting paper, marine cyanotype, copper, and violet ink.
 +  /* Each built-in palette tints the existing sidebar artwork.
@@ -944,7 +944,7 @@ index 05541d39..9757df34 100644
 +    --stage-art-secondary: #d38ab7;
 +    --stage-art-tertiary: #c8a9df;
 +    --stage-art-line: #f7eee4;
- 
+
      @variant dark {
 -      --stage-art-top: oklch(0.540689 0.143665 347.587);
 -      --stage-art-mid: oklch(0.396586 0.126592 347.6);
@@ -962,7 +962,7 @@ index 05541d39..9757df34 100644
 +      --stage-art-line: #f3e7f1;
      }
    }
- 
+
    html[data-theme-id="grove"] {
 -    --stage-art-top: oklch(0.751465 0.112731 157.313);
 -    --stage-art-mid: oklch(0.567105 0.11099 158.859);
@@ -992,7 +992,7 @@ index 05541d39..9757df34 100644
 +    --stage-night-secondary: #639b76;
 +    --stage-night-tertiary: #9ca260;
 +    --stage-night-line: #f3f2e2;
- 
+
      @variant dark {
 -      --stage-art-top: oklch(0.58719 0.09869 157.426);
 -      --stage-art-mid: oklch(0.454979 0.079031 159.756);
@@ -1024,7 +1024,7 @@ index 05541d39..9757df34 100644
 +      --stage-night-line: #e2eee5;
      }
    }
- 
+
    html[data-theme-id="ocean"] {
 -    --stage-art-top: oklch(0.792993 0.088072 220.421);
 -    --stage-art-mid: oklch(0.590296 0.116841 243.184);
@@ -1040,7 +1040,7 @@ index 05541d39..9757df34 100644
 +    --stage-art-secondary: #75b9c3;
 +    --stage-art-tertiary: #80c9c4;
 +    --stage-art-line: #ecf3f0;
- 
+
      @variant dark {
 -      --stage-art-top: oklch(0.59663 0.089167 233.427);
 -      --stage-art-mid: oklch(0.461094 0.084904 243.478);
@@ -1058,7 +1058,7 @@ index 05541d39..9757df34 100644
 +      --stage-art-line: #e3eff1;
      }
    }
- 
+
    html[data-theme-id="ember"] {
 -    --stage-art-top: oklch(0.782439 0.118806 52.569);
 -    --stage-art-mid: oklch(0.62863 0.15922 39.401);
@@ -1088,7 +1088,7 @@ index 05541d39..9757df34 100644
 +    --stage-night-secondary: #c5815e;
 +    --stage-night-tertiary: #c36744;
 +    --stage-night-line: #f8eedf;
- 
+
      @variant dark {
 -      --stage-art-top: oklch(0.597533 0.120694 43.455);
 -      --stage-art-mid: oklch(0.437763 0.101287 34.86);
@@ -1120,7 +1120,7 @@ index 05541d39..9757df34 100644
 +      --stage-night-line: #f5e1d6;
      }
    }
- 
+
    html[data-theme-id="iris"] {
 -    --stage-art-top: oklch(0.738305 0.113454 298.926);
 -    --stage-art-mid: oklch(0.551826 0.159189 294.531);
@@ -1136,7 +1136,7 @@ index 05541d39..9757df34 100644
 +    --stage-art-secondary: #b27dcc;
 +    --stage-art-tertiary: #d39ab7;
 +    --stage-art-line: #f6e3dc;
- 
+
      @variant dark {
 -      --stage-art-top: oklch(0.57297 0.145973 295.185);
 -      --stage-art-mid: oklch(0.419499 0.13752 292.131);
@@ -1154,11 +1154,11 @@ index 05541d39..9757df34 100644
 +      --stage-art-line: #efdeee;
      }
    }
- 
+
 @@ -1111,170 +1124,115 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
    animation-duration: 0s !important;
  }
- 
+
 +/* Keep the first paint of the default theme aligned with appearancePalettes.ts. */
  :root {
    color-scheme: light;
@@ -1273,7 +1273,7 @@ index 05541d39..9757df34 100644
 -  --terminal-selection-background: rgb(37 63 99 / 20%);
 +  --terminal-cursor: var(--primary);
 +  --terminal-selection-background: #cedffd;
- 
+
    @variant dark {
      color-scheme: dark;
 -    /* The canvas is true black, matching the sidebar. Raised surfaces keep the tone they had
@@ -1399,7 +1399,7 @@ index 05541d39..9757df34 100644
 +    --terminal-selection-background: #314262;
    }
  }
- 
+
 @@ -1323,7 +1281,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     independent; error, warning, and update roles are themeable below. */
  /* The non-empty marker adds enough specificity to outrank the generated root
@@ -1412,7 +1412,7 @@ index 05541d39..9757df34 100644
 @@ -1389,6 +1347,161 @@ html[data-theme-id]:not([data-theme-id=""]) {
    --terminal-selection-background: var(--app-theme-terminal-selection-background);
  }
- 
+
 +/* The window and settings sidebar show the wash beneath opaque work surfaces. */
 +html[data-xtwork-wash] body,
 +html[data-xtwork-wash] [data-xtwork-settings] {
@@ -1574,7 +1574,7 @@ index 05541d39..9757df34 100644
 @@ -1462,86 +1575,72 @@ html[data-theme-token-probe] *::after {
    top: calc(100% + 0.35rem);
  }
- 
+
 -/* Workspace actions use a small, separate chrome hierarchy. Keeping these
 -   roles explicit prevents the thread toolbar from falling back to the default
 -   dark-mode whites while preserving the same theme file across clients. */
@@ -1628,7 +1628,7 @@ index 05541d39..9757df34 100644
 +  border-color: color-mix(in oklab, var(--contrast-foreground) 14%, transparent);
 +  color: var(--contrast-foreground);
  }
- 
+
 -html[data-theme-id] [data-chat-header] [data-slot="button"]:hover,
 -html[data-theme-id] [data-chat-header] [data-slot="button"][data-pressed],
 -html[data-theme-id] [data-chat-header] [data-slot="menu-trigger"]:hover,
@@ -1657,7 +1657,7 @@ index 05541d39..9757df34 100644
 +  --control-icon-color: var(--contrast-foreground);
 +  color: var(--contrast-foreground);
  }
- 
+
 -html[data-theme-id] [data-chat-header] [data-slot="separator"] {
 -  background-color: var(--contrast-toolbar-border);
 +html:is([data-xtwork-theme-tokens], [data-theme-id], [data-xtwork-wash])
@@ -1666,7 +1666,7 @@ index 05541d39..9757df34 100644
 +  --control-icon-color: color-mix(in oklab, var(--contrast-foreground) 45%, transparent);
 +  color: color-mix(in oklab, var(--contrast-foreground) 45%, transparent);
  }
- 
+
  /* Chat code blocks join the other code surfaces on the code tokens. The
     default look keeps its secondary/input tints; themed palettes tint those
     surfaces with the accent, which fights syntax highlighting. */
@@ -1676,23 +1676,23 @@ index 05541d39..9757df34 100644
    border-color: var(--contrast-border);
    color: var(--code-foreground);
  }
- 
+
 -html[data-theme-id] .chat-markdown pre {
 +html:is([data-xtwork-theme-tokens], [data-theme-id]) .chat-markdown pre {
    background-color: var(--code-background);
    color: var(--code-foreground);
  }
- 
+
 -html[data-theme-id] :is(.chat-markdown, .composer-tiptap) .chat-markdown-codeblock pre {
 +html:is([data-xtwork-theme-tokens], [data-theme-id]) :is(.chat-markdown, .composer-tiptap) .chat-markdown-codeblock pre {
    background-color: transparent;
  }
- 
+
 -html[data-theme-id] :is(.chat-markdown, .composer-tiptap) .chat-markdown-codeblock-header {
 +html:is([data-xtwork-theme-tokens], [data-theme-id]) :is(.chat-markdown, .composer-tiptap) .chat-markdown-codeblock-header {
    color: color-mix(in srgb, var(--code-foreground) 72%, transparent);
  }
- 
+
 -/* T3 Chat renders inline code and compact chat artifacts with its translucent
 -   secondary surface flattened over the light chat canvas. The raw muted and
 -   secondary tokens are substantially darker than those visible pixels. */
@@ -1703,7 +1703,7 @@ index 05541d39..9757df34 100644
 @@ -1589,8 +1688,7 @@ html[data-theme-id] [data-app-sidebar] {
    }
  }
- 
+
 -/* T3 Chat's panel divider is deliberately pink, and its resize affordance
 -   keeps that color while hovered. Do not neutralize this branded edge. */
 +/* Keep the petal palette's tinted divider on hover. */
@@ -1711,7 +1711,7 @@ index 05541d39..9757df34 100644
    @variant dark {
      border-color: var(--contrast-sidebar-border);
 @@ -1599,7 +1697,9 @@ html[data-theme-id="t3-chat"] [data-app-sidebar] {
- 
+
  /* Recompute contrast wherever a subtree owns its own semantic color palette. */
  :root,
 -[data-app-sidebar] {
@@ -1726,7 +1726,7 @@ index c9753493..82b31a5e 100644
 --- a/apps/web/src/routes/_chat.settings.tsx
 +++ b/apps/web/src/routes/_chat.settings.tsx
 @@ -134,7 +134,7 @@ function SettingsContentLayout() {
- 
+
    return (
      <AppRouteModal label={gt("Settings")}>
 -      <div className="relative flex min-h-0 flex-1">
@@ -1740,7 +1740,7 @@ index 891096cb..f874e9ca 100644
 +++ b/apps/web/src/themeBoot.test.ts
 @@ -1,10 +1,12 @@
  import { describe, expect, it, vi } from "vite-plus/test";
- 
+
  import indexHtml from "../index.html?raw";
 +import { getBuiltInThemeWash } from "./appearancePalettes";
  import {
@@ -1753,7 +1753,7 @@ index 891096cb..f874e9ca 100644
    isKnownThemePreference,
 @@ -148,6 +150,20 @@ const CHARCOAL_DARK_ONLY = {
  };
- 
+
  describe("index.html boot script", () => {
 +  it.each(["light", "dark"] as const)("paints the default splash in %s mode", (mode) => {
 +    const boot = runBootScript({
@@ -1798,7 +1798,7 @@ index 891096cb..f874e9ca 100644
 +    expect(toCanonicalThemeColor(dark.bootVariables["--boot-background"])).toBe(
        getThemeColorsForMode(GROVE_THEME, "dark")!.canvas,
      );
- 
+
      const light = runBootScript({ storage, prefersDark: false });
      expect(light.isDark).toBe(false);
      expect(light.themeId).toBe("t3-chat");
@@ -1818,7 +1818,7 @@ index 891096cb..f874e9ca 100644
    });
 @@ -390,11 +407,16 @@ describe("index.html boot script", () => {
      });
- 
+
      expect(boot.themeId).toBe("partial");
 -    expect(boot.bootVariables["--boot-background"]).toBe(getDefaultThemeColors("dark").canvas);
 +    expect(toCanonicalThemeColor(boot.bootVariables["--boot-background"])).toBe(
@@ -1835,7 +1835,7 @@ index 891096cb..f874e9ca 100644
 +    expect(toCanonicalThemeColor(boot.backgroundColor)).toBe(DEFAULT_DARK_CHROME);
 +    expect(boot.metaContent).toBe(boot.backgroundColor);
    });
- 
+
    it("follows the OS appearance when storage is unavailable", () => {
 diff --git a/apps/web/src/themePalette.browser.test.ts b/apps/web/src/themePalette.browser.test.ts
 index 4204b069..6a2a0d1f 100644
@@ -1845,7 +1845,7 @@ index 4204b069..6a2a0d1f 100644
  import { converter } from "culori/fn";
 +import { page } from "vite-plus/test/browser";
  import { describe, expect, it } from "vite-plus/test";
- 
+
  import "~/index.css";
 -import { getStandardPaintedThemeColors } from "./themePalette";
 +import { applyAppearancePluginTheme } from "./appearancePlugin";
@@ -1865,12 +1865,12 @@ index 4204b069..6a2a0d1f 100644
 +  parseThemeFile,
 +  removeCustomTheme,
 +} from "./themePalette";
- 
+
  const toRgb = converter("rgb");
- 
+
 @@ -22,23 +39,30 @@ function paintedChannels(variable: string, canvas: readonly number[] = [0, 0, 0]
  }
- 
+
  describe("standard painted theme colors", () => {
 -  it("match the chip surfaces index.css paints", () => {
 +  it("match the surfaces and controls applied to index.css", () => {
@@ -2820,11 +2820,11 @@ index dd33895b..54c35397 100644
  import { describe, expect, it, vi } from "vite-plus/test";
  import { converter } from "culori/fn";
 -import { BUILT_IN_THEMES } from "@t3tools/shared/themePalettes";
- 
+
 +import { getBuiltInThemeWashSpec } from "./appearancePalettes";
  import { CONTEXT_CHIP_ACCENTS, contextChipColorVariable } from "./lib/contextChipAccents";
  import { appAtomRegistry } from "./rpc/atomRegistry";
- 
+
  import {
    applyThemePalette,
 +  BUILT_IN_THEMES,
@@ -2834,7 +2834,7 @@ index dd33895b..54c35397 100644
 @@ -65,6 +66,131 @@ function contrastRatio(first: string, second: string): number {
    return (lighter + 0.05) / (darker + 0.05);
  }
- 
+
 +describe("Xtwork appearance palettes", () => {
 +  it("uses Paper by default and displays the product theme names", () => {
 +    expect(asHex(getStandardThemeColors("light").canvas)).toBe("#f6f6f7");
@@ -2965,7 +2965,7 @@ index dd33895b..54c35397 100644
      const file = {
 @@ -654,10 +780,6 @@ describe("context chip colors", () => {
    });
- 
+
    it("reads at 5:1 on the standard surfaces as index.css paints them", () => {
 -    const painted = {
 -      light: ["#fcfcfc", "#ffffff", "#ebebed"],
@@ -3012,21 +3012,21 @@ index d04e7e16..5931d260 100644
    type ThemeAppearance,
 @@ -31,12 +23,13 @@ import {
  } from "./lib/contextChipAccents";
- 
+
  import { m } from "./i18n/messages";
 +import { BUILT_IN_PALETTES, getBuiltInThemeWash, PAPER_THEME_COLORS } from "./appearancePalettes";
  import { appAtomRegistry, subscribeAtomChanges } from "./rpc/atomRegistry";
  import { applyThemeBackground } from "./themeBackground";
  import { applyThemeCss } from "./themeCss";
  import { themeServerEnvironmentThemesAtom } from "./state/server";
- 
+
 -export { EMBER_THEME, GROVE_THEME, IRIS_THEME, OCEAN_THEME, T3_CHAT_THEME, THEME_COLOR_ROLES };
 +export { THEME_COLOR_ROLES };
  export type { ThemeAppearance, ThemeColorRole, ThemeColors, ThemeDefinition, ThemeVariants };
- 
+
  const T3_CHAT_THEME_ID = "t3-chat" as const;
 @@ -434,24 +427,13 @@ function legacyThemeMode(theme: ThemePreference): ThemeAppearance | null {
- 
+
  export function getStandardThemeColors(appearance: ThemeAppearance): ThemeColors {
    if (appearance === "dark") {
 -    return (standardDarkThemeColors ??= decodeThemeColors({
@@ -3038,7 +3038,7 @@ index d04e7e16..5931d260 100644
 -  return (standardLightThemeColors ??= decodeThemeColors(T3_CODE_LIGHT_THEME_COLORS));
 +  return (standardLightThemeColors ??= decodeThemeColors(PAPER_THEME_COLORS.light));
  }
- 
+
 -// index.css paints the light bubble a step darker than the shared palette mobile uses.
 -const STANDARD_WEB_PAINTED_COLORS: Record<ThemeAppearance, Partial<ThemeColors>> = {
 -  light: { messageSurface: "#ebebed" },
@@ -3050,13 +3050,13 @@ index d04e7e16..5931d260 100644
 -  return { ...getStandardThemeColors(appearance), ...STANDARD_WEB_PAINTED_COLORS[appearance] };
 -}
 +export const getStandardPaintedThemeColors = getStandardThemeColors;
- 
+
  type ThemeRgbColor = {
    r: number;
 @@ -1226,12 +1208,24 @@ export function updateThemeColorFamily(
    }
  }
- 
+
 -const BUILT_IN_THEME_DEFINITIONS: ReadonlyArray<ThemeDefinition> = BUILT_IN_THEMES;
 +export const T3_CHAT_THEME = canonicalizeThemeDefinition(BUILT_IN_PALETTES.petal);
 +export const GROVE_THEME = canonicalizeThemeDefinition(BUILT_IN_PALETTES.meadow);
@@ -3071,7 +3071,7 @@ index d04e7e16..5931d260 100644
 +  EMBER_THEME,
 +  IRIS_THEME,
 +];
- 
+
  export function getThemeDefinition(theme: ThemePreference): ThemeDefinition | null {
    const themeId = themeIdFromPreference(theme);
    return (
@@ -3081,7 +3081,7 @@ index d04e7e16..5931d260 100644
      getEnvironmentThemes().find((definition) => definition.id === themeId) ??
      null
 @@ -1240,10 +1234,7 @@ export function getThemeDefinition(theme: ThemePreference): ThemeDefinition | nu
- 
+
  export function themeAllowsSidebarArtwork(theme: ThemePreference): boolean {
    const themeId = themeIdFromPreference(theme);
 -  return (
@@ -3090,7 +3090,7 @@ index d04e7e16..5931d260 100644
 -  );
 +  return BUILT_IN_THEMES.find((definition) => definition.id === themeId)?.sidebarArtwork === true;
  }
- 
+
  /** Every selection path must check single-appearance themes to keep mix and appearance tiles in sync. */
 @@ -1375,7 +1366,7 @@ export function installCustomTheme(theme: ThemeDefinition): ThemeDefinition {
    }
@@ -3111,9 +3111,9 @@ index d04e7e16..5931d260 100644
      if (
        !storedThemeHasCollectionId(storedTheme, collectionId) &&
 @@ -1720,6 +1711,235 @@ export function getThemeColorVariable(role: ThemeColorRole): string {
- 
+
  export const THEME_PREVIEW_ID = "__preview";
- 
+
 +export type AppearancePluginLayer = Readonly<{
 +  tokens: Readonly<Partial<Record<ThemeColorRole, string>>>;
 +}>;
@@ -3349,7 +3349,7 @@ index d04e7e16..5931d260 100644
 @@ -1730,14 +1950,29 @@ export function applyThemeColorPreview(
    const root = document.documentElement;
    if (!root?.style) return;
- 
+
 -  root.dataset.themeId = THEME_PREVIEW_ID;
 -  root.classList.toggle("dark", appearance === "dark");
 +  const state = getOrCreateAppearanceRootState(root);
@@ -3378,12 +3378,12 @@ index d04e7e16..5931d260 100644
    setThemePreviewAppearance(appearance);
 +  syncBrowserChromeTheme();
  }
- 
+
  export function applyThemePalette(theme: ThemePreference, appearance?: ThemeAppearance): void {
 @@ -1751,22 +1986,36 @@ export function applyThemePalette(theme: ThemePreference, appearance?: ThemeAppe
    applyThemeCss(palette?.css);
    applyThemeBackground(palette?.id);
- 
+
 -  if (palette) {
 -    root.dataset.themeId = palette.id;
 -    const mode = appearance ?? legacyThemeMode(theme) ?? palette.appearance;
@@ -3416,7 +3416,7 @@ index d04e7e16..5931d260 100644
 +  state.baseTokens = nextBaseTokens;
 +  state.baseWash = wash;
 +  state.baseHadWashAttribute = wash !== undefined;
- 
+
 -  delete root.dataset.themeId;
 -  for (const variable of Object.values(APP_THEME_VARIABLES)) {
 -    root.style.removeProperty(variable);
@@ -3428,5 +3428,5 @@ index d04e7e16..5931d260 100644
 -  applyContextChipVariables(root, getStandardPaintedThemeColors(appearance ?? "light"));
 +  projectAppearanceLayers(root, state);
  }
- 
+
  export function resolveThemeAppearance(
