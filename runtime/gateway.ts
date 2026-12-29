@@ -20,7 +20,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import https from "node:https";
 import type { LookupFunction } from "node:net";
 import { Readable } from "node:stream";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, posix, resolve } from "node:path";
 import { createZstdDecompress } from "node:zlib";
 import {
   assertStrictOAuthDestination,
@@ -2037,7 +2037,7 @@ export function resolveBundledPiShellConfig(
     return { defaultTools: [...WINDOWS_DEFAULT_TOOLS] };
   }
   return {
-    shellPath: join(piDir, "pi-shell"),
+    shellPath: posix.join(piDir, "pi-shell"),
     defaultTools: [...POSIX_DEFAULT_TOOL_MODIFIERS],
   };
 }

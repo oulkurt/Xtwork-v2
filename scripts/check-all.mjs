@@ -19,7 +19,7 @@ function wineCommand() {
 }
 
 const windowsShellSteps =
-  process.platform === "win32"
+  process.platform === "win32" || process.env.XTWORK_SKIP_WINE_TESTS === "1"
     ? []
     : [
         {
