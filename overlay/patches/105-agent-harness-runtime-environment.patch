@@ -1267,7 +1267,7 @@ index e0fafefa..90a18769 100644
    let bridgeSourcePath = "/fixture/pi-t3-extension.ts";
    const transports: Array<{
      readonly url: string;
-@@ -95,17 +106,66 @@ export async function loadMcpBridge(
+@@ -95,17 +106,74 @@ export async function loadMcpBridge(
    );
    await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
      process: {
@@ -1290,13 +1290,19 @@ index e0fafefa..90a18769 100644
 +      const fileSet = new Set(
 +        (options.files ?? []).map((entry) => NodePath.win32.normalize(entry).toLowerCase()),
 +      );
++      const validPe = new Uint8Array(136);
++      validPe[0] = 0x4d;
++      validPe[1] = 0x5a;
++      new DataView(validPe.buffer).setUint32(0x3c, 0x80, true);
++      validPe[0x80] = 0x50;
++      validPe[0x81] = 0x45;
 +      let nextFd = 1;
 +      const openFds = new Map<number, string>();
 +      return {
 +        statSync: (target: string) => {
 +          const normalized = NodePath.win32.normalize(target).toLowerCase();
 +          if (fileSet.has(normalized)) {
-+            return { isFile: () => true };
++            return { isFile: () => true, size: validPe.byteLength };
 +          }
 +          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
 +        },
@@ -1309,11 +1315,13 @@ index e0fafefa..90a18769 100644
 +          openFds.set(fd, normalized);
 +          return fd;
 +        },
-+        readSync: (fd: number, buffer: Uint8Array) => {
++        readSync: (fd: number, buffer: Uint8Array, offset = 0, length = buffer.byteLength, position = 0) => {
 +          if (!openFds.has(fd)) return 0;
-+          buffer[0] = 0x4d;
-+          buffer[1] = 0x5a;
-+          return 2;
++          const start = typeof position === "number" ? position : 0;
++          if (start < 0 || start >= validPe.byteLength) return 0;
++          const count = Math.min(length, validPe.byteLength - start);
++          buffer.set(validPe.subarray(start, start + count), offset);
++          return count;
 +        },
 +        closeSync: (fd: number) => {
 +          openFds.delete(fd);
@@ -1334,7 +1342,7 @@ index e0fafefa..90a18769 100644
      Type: { Unsafe: (schema: unknown) => schema },
      fetch: async (
        url: string,
-@@ -147,6 +207,7 @@ export async function loadMcpBridge(
+@@ -147,6 +215,7 @@ export async function loadMcpBridge(
          activeTools = names.filter((name) => options.allowsTool?.(name) ?? true);
        },
        getAllTools: () => [
@@ -1346,7 +1354,7 @@ diff --git a/packages/provider-pi/src/server/mcpExtensionSource.test.ts b/packag
 index b535fc4d..e9ca51e9 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.test.ts
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.test.ts
-@@ -1396,4 +1396,538 @@ describe("Pi Windows shell tool credential isolation and fallback", () => {
+@@ -1396,4 +1396,586 @@ describe("Pi Windows shell tool credential isolation and fallback", () => {
      await bothShells.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
      assert.deepEqual(bothShells.getActiveTools(), ["read", "bash", "powershell", "edit", "write"]);
    });
@@ -1749,15 +1757,39 @@ index b535fc4d..e9ca51e9 100644
 +        env,
 +      },
 +      NodeCrypto: process.getBuiltinModule("node:crypto"),
-+      NodeFS: {
-+        statSync: (target: string) => {
-+          gitBashStatCalls += 1;
-+          if (fileSet.has(NodePath.win32.normalize(target).toLowerCase())) {
-+            return { isFile: () => true };
-+          }
-+          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-+        },
-+      },
++      NodeFS: (() => {
++        const validPe = createValidPeBytes();
++        const openFds = new Set<number>();
++        let nextFd = 1;
++        return {
++          statSync: (target: string) => {
++            gitBashStatCalls += 1;
++            if (fileSet.has(NodePath.win32.normalize(target).toLowerCase())) {
++              return { isFile: () => true, size: validPe.byteLength };
++            }
++            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
++          },
++          openSync: (target: string) => {
++            if (!fileSet.has(NodePath.win32.normalize(target).toLowerCase())) {
++              throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
++            }
++            const fd = nextFd++;
++            openFds.add(fd);
++            return fd;
++          },
++          readSync: (fd: number, buffer: Uint8Array, offset = 0, length = buffer.byteLength, position = 0) => {
++            if (!openFds.has(fd)) return 0;
++            const start = typeof position === "number" ? position : 0;
++            if (start < 0 || start >= validPe.byteLength) return 0;
++            const count = Math.min(length, validPe.byteLength - start);
++            buffer.set(validPe.subarray(start, start + count), offset);
++            return count;
++          },
++          closeSync: (fd: number) => {
++            openFds.delete(fd);
++          },
++        };
++      })(),
 +      NodeFSP,
 +      NodeOS,
 +      NodePath,
@@ -1829,17 +1861,41 @@ index b535fc4d..e9ca51e9 100644
 +        env,
 +      },
 +      NodeCrypto: process.getBuiltinModule("node:crypto"),
-+      NodeFS: {
-+        statSync: (target: string) => {
-+          if (target.endsWith("pwsh.exe") || target.endsWith("powershell.exe")) {
-+            shellStatCalls += 1;
-+          }
-+          if (target === "C:\\SecondDir\\pwsh.exe") {
-+            return { isFile: () => true };
-+          }
-+          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-+        },
-+      },
++      NodeFS: (() => {
++        const validPe = createValidPeBytes();
++        const openFds = new Set<number>();
++        let nextFd = 1;
++        return {
++          statSync: (target: string) => {
++            if (target.endsWith("pwsh.exe") || target.endsWith("powershell.exe")) {
++              shellStatCalls += 1;
++            }
++            if (target === "C:\\SecondDir\\pwsh.exe") {
++              return { isFile: () => true, size: validPe.byteLength };
++            }
++            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
++          },
++          openSync: (target: string) => {
++            if (target !== "C:\\SecondDir\\pwsh.exe") {
++              throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
++            }
++            const fd = nextFd++;
++            openFds.add(fd);
++            return fd;
++          },
++          readSync: (fd: number, buffer: Uint8Array, offset = 0, length = buffer.byteLength, position = 0) => {
++            if (!openFds.has(fd)) return 0;
++            const start = typeof position === "number" ? position : 0;
++            if (start < 0 || start >= validPe.byteLength) return 0;
++            const count = Math.min(length, validPe.byteLength - start);
++            buffer.set(validPe.subarray(start, start + count), offset);
++            return count;
++          },
++          closeSync: (fd: number) => {
++            openFds.delete(fd);
++          },
++        };
++      })(),
 +      NodeFSP,
 +      NodeOS,
 +      NodePath,

@@ -2,10 +2,22 @@ diff --git a/packages/provider-pi/src/server/mcpExtensionSource.test.ts b/packag
 index 3dc830ca..b535fc4d 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.test.ts
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.test.ts
-@@ -695,3 +695,705 @@ describe("Pi no-project workspace system prompt injection", () => {
+@@ -695,3 +695,1001 @@ describe("Pi no-project workspace system prompt injection", () => {
      }
    });
  });
++
++function createValidPeBytes(peOffset = 0x80): Uint8Array {
++  const buf = new Uint8Array(peOffset + 8);
++  buf[0] = 0x4d;
++  buf[1] = 0x5a;
++  new DataView(buf.buffer).setUint32(0x3c, peOffset, true);
++  buf[peOffset] = 0x50;
++  buf[peOffset + 1] = 0x45;
++  buf[peOffset + 2] = 0x00;
++  buf[peOffset + 3] = 0x00;
++  return buf;
++}
 +
 +describe("Pi Windows shell tool credential isolation and fallback", () => {
 +  async function loadWindowsExtension(options: {
@@ -17,15 +29,12 @@ index 3dc830ca..b535fc4d 100644
 +    readonly env?: Record<string, string>;
 +    readonly files?: ReadonlyArray<string>;
 +    readonly nonPeFiles?: ReadonlyArray<string>;
++    readonly rawFiles?: Record<string, Uint8Array>;
 +    readonly jsonFiles?: Record<string, string>;
++    readonly spawnBehavior?: "auto-close" | "wait-for-taskkill";
++    readonly onSpawn?: (command: string) => void;
 +  }) {
 +    const handlers = new Map<string, (...args: unknown[]) => unknown>();
-+    const bashExecCalls: Array<{
-+      readonly command: string;
-+      readonly cwd: string;
-+      readonly options: Record<string, unknown>;
-+      readonly shellPath?: string;
-+    }> = [];
 +    const spawnCalls: Array<{
 +      readonly command: string;
 +      readonly args: ReadonlyArray<string>;
@@ -39,14 +48,31 @@ index 3dc830ca..b535fc4d 100644
 +    const nonPeSet = new Set(
 +      (options.nonPeFiles ?? []).map((entry) => NodePath.win32.normalize(entry).toLowerCase()),
 +    );
++    const rawFileMap = new Map<string, Uint8Array>(
++      Object.entries(options.rawFiles ?? {}).map(([key, value]) => [
++        NodePath.win32.normalize(key).toLowerCase(),
++        value,
++      ]),
++    );
 +    const jsonMap = new Map<string, string>(
 +      Object.entries(options.jsonFiles ?? {}).map(([key, value]) => [
 +        NodePath.win32.normalize(key).toLowerCase(),
 +        value,
 +      ]),
 +    );
++    const validPeBytes = createValidPeBytes();
++    const nonPeBytes = new Uint8Array([0x40, 0x65, 0x63, 0x68, 0x6f]);
++    const resolveFileBytes = (normalized: string): Uint8Array | undefined => {
++      const raw = rawFileMap.get(normalized);
++      if (raw !== undefined) return raw;
++      if (fileSet.has(normalized)) return validPeBytes;
++      if (nonPeSet.has(normalized)) return nonPeBytes;
++      return undefined;
++    };
 +    let nextFd = 100;
-+    const openFds = new Map<number, string>();
++    const openFds = new Map<number, Uint8Array>();
++    let nextPid = 4242;
++    const pendingChildren = new Map<number, Array<(code: number | null) => void>>();
 +    const registeredTools: Array<{
 +      readonly name: string;
 +      readonly defaultActive?: boolean;
@@ -88,14 +114,32 @@ index 3dc830ca..b535fc4d 100644
 +      NodeChildProcess: {
 +        spawn: (command: string, args: ReadonlyArray<string>, spawnOptions: Record<string, unknown>) => {
 +          spawnCalls.push({ command, args: [...args], options: spawnOptions });
++          options.onSpawn?.(command);
 +          const closeHandlers: Array<(code: number | null) => void> = [];
 +          const stdoutHandlers: Array<(chunk: Uint8Array) => void> = [];
-+          queueMicrotask(() => {
-+            for (const fn of stdoutHandlers) fn(new TextEncoder().encode("ps-ok\n"));
-+            for (const fn of closeHandlers) fn(0);
-+          });
++          const isTaskkill = command.toLowerCase().endsWith("taskkill.exe");
++          const pid = nextPid++;
++          if (isTaskkill) {
++            const pidArgIndex = args.indexOf("/PID");
++            const targetPid = pidArgIndex !== -1 ? Number(args[pidArgIndex + 1]) : NaN;
++            queueMicrotask(() => {
++              const targetHandlers = pendingChildren.get(targetPid);
++              if (targetHandlers) {
++                pendingChildren.delete(targetPid);
++                for (const fn of targetHandlers) fn(1);
++              }
++              for (const fn of closeHandlers) fn(0);
++            });
++          } else if (options.spawnBehavior === "wait-for-taskkill") {
++            pendingChildren.set(pid, closeHandlers);
++          } else {
++            queueMicrotask(() => {
++              for (const fn of stdoutHandlers) fn(new TextEncoder().encode("ok\n"));
++              for (const fn of closeHandlers) fn(0);
++            });
++          }
 +          return {
-+            pid: 4242,
++            pid,
 +            stdout: { on: (_event: string, fn: (chunk: Uint8Array) => void) => stdoutHandlers.push(fn) },
 +            stderr: { on: () => {} },
 +            once: (event: string, fn: (...cbArgs: unknown[]) => void) => {
@@ -104,36 +148,41 @@ index 3dc830ca..b535fc4d 100644
 +          };
 +        },
 +      },
++      setTimeout: Reflect.get(globalThis, "setTimeout"),
++      clearTimeout: Reflect.get(globalThis, "clearTimeout"),
 +      NodeCrypto: process.getBuiltinModule("node:crypto"),
 +      NodeFS: {
 +        statSync: (target: string) => {
 +          statCalls.push(target);
 +          const normalized = NodePath.win32.normalize(target).toLowerCase();
-+          if (fileSet.has(normalized) || nonPeSet.has(normalized) || jsonMap.has(normalized)) {
-+            return { isFile: () => true };
++          const bytes = resolveFileBytes(normalized);
++          if (bytes !== undefined) {
++            return { isFile: () => true, size: bytes.byteLength };
++          }
++          const jsonContent = jsonMap.get(normalized);
++          if (jsonContent !== undefined) {
++            return { isFile: () => true, size: Buffer.byteLength(jsonContent, "utf8") };
 +          }
 +          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
 +        },
 +        openSync: (target: string) => {
 +          const normalized = NodePath.win32.normalize(target).toLowerCase();
-+          if (!fileSet.has(normalized) && !nonPeSet.has(normalized)) {
++          const bytes = resolveFileBytes(normalized);
++          if (bytes === undefined) {
 +            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
 +          }
 +          const fd = nextFd++;
-+          openFds.set(fd, normalized);
++          openFds.set(fd, bytes);
 +          return fd;
 +        },
-+        readSync: (fd: number, buffer: Uint8Array) => {
-+          const file = openFds.get(fd);
-+          if (!file) return 0;
-+          if (nonPeSet.has(file)) {
-+            buffer[0] = 0x40;
-+            buffer[1] = 0x65;
-+            return 2;
-+          }
-+          buffer[0] = 0x4d;
-+          buffer[1] = 0x5a;
-+          return 2;
++        readSync: (fd: number, buffer: Uint8Array, offset = 0, length = buffer.byteLength, position = 0) => {
++          const bytes = openFds.get(fd);
++          if (!bytes) return 0;
++          const start = typeof position === "number" ? position : 0;
++          if (start < 0 || start >= bytes.byteLength) return 0;
++          const count = Math.min(length, bytes.byteLength - start);
++          buffer.set(bytes.subarray(start, start + count), offset);
++          return count;
 +        },
 +        closeSync: (fd: number) => {
 +          openFds.delete(fd);
@@ -161,17 +210,9 @@ index 3dc830ca..b535fc4d 100644
 +        spawnHook: toolOptions?.spawnHook,
 +        operations: toolOptions?.operations,
 +      }),
-+      createLocalBashOperations: (localOptions?: { readonly shellPath?: string }) => ({
-+        exec: async (command: string, cwd: string, execOptions: Record<string, unknown>) => {
-+          bashExecCalls.push({
-+            command,
-+            cwd,
-+            options: execOptions,
-+            ...(localOptions?.shellPath ? { shellPath: localOptions.shellPath } : {}),
-+          });
-+          return { exitCode: 0 };
-+        },
-+      }),
++      createLocalBashOperations: () => {
++        throw new Error("Windows bash operations must not delegate to createLocalBashOperations");
++      },
 +      createBashToolDefinition: (
 +        _cwd: string,
 +        toolOptions?: { readonly spawnHook?: unknown; readonly operations?: unknown },
@@ -207,7 +248,6 @@ index 3dc830ca..b535fc4d 100644
 +    return {
 +      handlers,
 +      registeredTools,
-+      bashExecCalls,
 +      spawnCalls,
 +      statCalls,
 +      getShellConfigCalls: () => getShellConfigCalls,
@@ -357,9 +397,10 @@ index 3dc830ca..b535fc4d 100644
 +    assert.isDefined(eventResult?.operations);
 +    const execResult = await eventResult.operations!.exec("env", "C:\\work", {});
 +    assert.equal(execResult.exitCode, 0);
-+    assert.equal(ext.bashExecCalls.length, 1);
-+    assert.equal(ext.bashExecCalls[0]!.shellPath, gitBash);
-+    const passedEnv = ext.bashExecCalls[0]!.options.env as Record<string, string | undefined>;
++    assert.equal(ext.spawnCalls.length, 1);
++    assert.equal(ext.spawnCalls[0]!.command, gitBash);
++    assert.deepEqual(ext.spawnCalls[0]!.args, ["-c", "env"]);
++    const passedEnv = ext.spawnCalls[0]!.options.env as Record<string, string | undefined>;
 +    assert.equal("XTWORK_MODEL_GATEWAY_TOKEN" in passedEnv, false);
 +    assert.equal("XTWORK_MODEL_UPSTREAM_KEY_FILE" in passedEnv, false);
 +    assert.equal("T3_MCP_BEARER_TOKEN" in passedEnv, false);
@@ -397,7 +438,7 @@ index 3dc830ca..b535fc4d 100644
 +    }
 +    assert.isDefined(wslErr);
 +    assert.include(String((wslErr as { readonly message?: unknown })?.message), "WSL");
-+    assert.equal(wslOnly.bashExecCalls.length, 0);
++    assert.equal(wslOnly.spawnCalls.length, 0);
 +  });
 +
 +  it("upgrades resumed bash-only sessions to powershell when Git Bash is absent or invalid and blocks direct WSL, UNC, MSYS2, cmd, and non-PE bash execution", async () => {
@@ -450,7 +491,7 @@ index 3dc830ca..b535fc4d 100644
 +        err = error;
 +      }
 +      assert.isDefined(err, rejectedPath);
-+      assert.equal(invalidExt.bashExecCalls.length, 0, rejectedPath);
++      assert.equal(invalidExt.spawnCalls.length, 0, rejectedPath);
 +      assert.equal(invalidExt.getShellConfigCalls(), 0, rejectedPath);
 +    }
 +
@@ -487,9 +528,10 @@ index 3dc830ca..b535fc4d 100644
 +      },
 +    });
 +    assert.equal(result.exitCode, 0);
-+    assert.equal(withGitBash.bashExecCalls.length, 1);
-+    assert.equal(withGitBash.bashExecCalls[0]!.shellPath, "C:\\Program Files\\Git\\bin\\bash.exe");
-+    const passedEnv = withGitBash.bashExecCalls[0]!.options.env as Record<string, string | undefined>;
++    assert.equal(withGitBash.spawnCalls.length, 1);
++    assert.equal(withGitBash.spawnCalls[0]!.command, "C:\\Program Files\\Git\\bin\\bash.exe");
++    assert.deepEqual(withGitBash.spawnCalls[0]!.args, ["-c", "echo ok"]);
++    const passedEnv = withGitBash.spawnCalls[0]!.options.env as Record<string, string | undefined>;
 +    assert.equal(passedEnv.SAFE, "1");
 +    assert.equal(passedEnv.PYTHONUTF8, "1");
 +    assert.equal("XTWORK_MODEL_GATEWAY_TOKEN" in passedEnv, false);
@@ -514,6 +556,169 @@ index 3dc830ca..b535fc4d 100644
 +    assert.deepEqual(posix.registeredTools, []);
 +    await posix.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
 +    assert.deepEqual(posix.getActiveTools(), ["read", "bash", "edit", "write"]);
++  });
++
++  it("scrubs sensitive env vars from Windows bash taskkill cleanup on abort and timeout", async () => {
++    const gitFiles = [
++      "C:\\Program Files\\Git\\bin\\bash.exe",
++      "C:\\Program Files\\Git\\cmd\\git.exe",
++    ];
++    const secretEnv = {
++      ProgramFiles: "C:\\Program Files",
++      SystemRoot: "C:\\Windows",
++      SAFE_KEEP: "visible",
++      XTWORK_MODEL_GATEWAY_TOKEN: "gw-secret",
++      xtwork_model_upstream_key_file: "C:\\secret\\key",
++      T3_Mcp_Bearer_Token: "mcp-secret",
++      t3_mcp_url: "http://127.0.0.1:9999/mcp",
++    };
++
++    let resolveSpawned!: () => void;
++    const spawned = new Promise<void>((resolve) => {
++      resolveSpawned = resolve;
++    });
++    const cancelExt = await loadWindowsExtension({
++      platform: "win32",
++      activeTools: ["read", "bash", "edit", "write"],
++      env: secretEnv,
++      files: gitFiles,
++      spawnBehavior: "wait-for-taskkill",
++      onSpawn: (command) => {
++        if (command.toLowerCase().endsWith("bash.exe")) resolveSpawned();
++      },
++    });
++    const cancelBash = cancelExt.registeredTools.find((tool) => tool.name === "bash")!;
++    const controller = new AbortController();
++    const cancelPromise = cancelBash.operations!.exec("sleep 30", "C:\\work", {
++      signal: controller.signal,
++    });
++    await spawned;
++    controller.abort();
++    let cancelError: unknown;
++    try {
++      await cancelPromise;
++    } catch (error) {
++      cancelError = error;
++    }
++    assert.include(String((cancelError as { readonly message?: unknown })?.message), "aborted");
++    assert.equal(cancelExt.spawnCalls.length, 2);
++    assert.equal(cancelExt.spawnCalls[0]!.command, "C:\\Program Files\\Git\\bin\\bash.exe");
++    assert.deepEqual(cancelExt.spawnCalls[0]!.args, ["-c", "sleep 30"]);
++    assert.equal(cancelExt.spawnCalls[1]!.command, "C:\\Windows\\System32\\taskkill.exe");
++    assert.deepEqual(cancelExt.spawnCalls[1]!.args, ["/F", "/T", "/PID", "4242"]);
++    const cancelTaskkillEnv = cancelExt.spawnCalls[1]!.options.env as Record<string, string | undefined>;
++    assert.equal(cancelTaskkillEnv.SAFE_KEEP, "visible");
++    for (const key of Object.keys(cancelTaskkillEnv)) {
++      assert.notInclude(
++        [
++          "XTWORK_MODEL_GATEWAY_TOKEN",
++          "XTWORK_MODEL_UPSTREAM_KEY_FILE",
++          "T3_MCP_BEARER_TOKEN",
++          "T3_MCP_URL",
++        ],
++        key.toUpperCase(),
++      );
++    }
++
++    const timeoutExt = await loadWindowsExtension({
++      platform: "win32",
++      activeTools: ["read", "bash", "edit", "write"],
++      env: secretEnv,
++      files: gitFiles,
++      spawnBehavior: "wait-for-taskkill",
++    });
++    const timeoutBash = timeoutExt.registeredTools.find((tool) => tool.name === "bash")!;
++    let timeoutError: unknown;
++    try {
++      await timeoutBash.operations!.exec("sleep 30", "C:\\work", {
++        timeout: 0.02,
++      });
++    } catch (error) {
++      timeoutError = error;
++    }
++    assert.include(String((timeoutError as { readonly message?: unknown })?.message), "timeout:0.02");
++    assert.equal(timeoutExt.spawnCalls.length, 2);
++    assert.equal(timeoutExt.spawnCalls[1]!.command, "C:\\Windows\\System32\\taskkill.exe");
++    assert.deepEqual(timeoutExt.spawnCalls[1]!.args, ["/F", "/T", "/PID", "4242"]);
++    const timeoutTaskkillEnv = timeoutExt.spawnCalls[1]!.options.env as Record<string, string | undefined>;
++    assert.equal(timeoutTaskkillEnv.SAFE_KEEP, "visible");
++    for (const key of Object.keys(timeoutTaskkillEnv)) {
++      assert.notInclude(
++        [
++          "XTWORK_MODEL_GATEWAY_TOKEN",
++          "XTWORK_MODEL_UPSTREAM_KEY_FILE",
++          "T3_MCP_BEARER_TOKEN",
++          "T3_MCP_URL",
++        ],
++        key.toUpperCase(),
++      );
++    }
++  });
++
++  it("rejects 2-byte MZ stubs, malformed PE headers, and MSYS2 with pacman git while accepting git-bash.exe", async () => {
++    const twoByteMz = new Uint8Array([0x4d, 0x5a]);
++    const lowOffsetPe = new Uint8Array(128);
++    lowOffsetPe[0] = 0x4d;
++    lowOffsetPe[1] = 0x5a;
++    new DataView(lowOffsetPe.buffer).setUint32(0x3c, 0x20, true);
++    lowOffsetPe[0x20] = 0x50;
++    lowOffsetPe[0x21] = 0x45;
++
++    const oobOffsetPe = new Uint8Array(128);
++    oobOffsetPe[0] = 0x4d;
++    oobOffsetPe[1] = 0x5a;
++    new DataView(oobOffsetPe.buffer).setUint32(0x3c, 0x400, true);
++
++    const badSigPe = new Uint8Array(128);
++    badSigPe[0] = 0x4d;
++    badSigPe[1] = 0x5a;
++    new DataView(badSigPe.buffer).setUint32(0x3c, 0x40, true);
++    badSigPe[0x40] = 0x4e;
++    badSigPe[0x41] = 0x45;
++
++    for (const fakeBytes of [twoByteMz, lowOffsetPe, oobOffsetPe, badSigPe]) {
++      const fakePeExt = await loadWindowsExtension({
++        platform: "win32",
++        activeTools: ["read", "bash", "edit", "write"],
++        env: { ProgramFiles: "C:\\Program Files" },
++        files: ["C:\\Program Files\\Git\\cmd\\git.exe"],
++        rawFiles: {
++          "C:\\Program Files\\Git\\bin\\bash.exe": fakeBytes,
++        },
++      });
++      await fakePeExt.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
++      assert.deepEqual(fakePeExt.getActiveTools(), ["read", "powershell", "edit", "write"]);
++    }
++
++    const msys2WithPacmanGit = await loadWindowsExtension({
++      platform: "win32",
++      activeTools: ["read", "bash", "edit", "write"],
++      env: {
++        XTWORK_WINDOWS_BASH_PATH: "C:\\msys64\\usr\\bin\\bash.exe",
++        PATH: "C:\\msys64\\mingw64\\bin;C:\\msys64\\ucrt64\\bin;C:\\msys64\\usr\\bin",
++      },
++      files: [
++        "C:\\msys64\\usr\\bin\\bash.exe",
++        "C:\\msys64\\usr\\bin\\git.exe",
++        "C:\\msys64\\mingw64\\bin\\git.exe",
++        "C:\\msys64\\ucrt64\\bin\\git.exe",
++        "C:\\msys64\\msys2.exe",
++      ],
++      nonPeFiles: ["C:\\msys64\\msys2_shell.cmd"],
++    });
++    await msys2WithPacmanGit.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
++    assert.deepEqual(msys2WithPacmanGit.getActiveTools(), ["read", "powershell", "edit", "write"]);
++
++    const gitPortableLauncher = await loadWindowsExtension({
++      platform: "win32",
++      activeTools: ["read", "powershell", "edit", "write"],
++      env: {
++        XTWORK_WINDOWS_BASH_PATH: "D:\\GitPortable\\bin\\bash.exe",
++      },
++      files: ["D:\\GitPortable\\bin\\bash.exe", "D:\\GitPortable\\git-bash.exe"],
++    });
++    await gitPortableLauncher.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
++    assert.deepEqual(gitPortableLauncher.getActiveTools(), ["read", "bash", "edit", "write"]);
 +  });
 +
 +  it("reconciles legacy Windows powershell sessions to Git Bash while never overriding explicit --tools, --no-tools, settings defaultTools, or mode overrides", async () => {
@@ -582,6 +787,52 @@ index 3dc830ca..b535fc4d 100644
 +    await explicitNoTools.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
 +    assert.deepEqual(explicitNoTools.getActiveTools(), []);
 +
++    const legacyV023SettingsUpgraded = await loadWindowsExtension({
++      platform: "win32",
++      activeTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
++      env: {
++        ProgramFiles: "C:\\Program Files",
++        PI_CODING_AGENT_DIR: "C:\\Users\\dev\\.pi\\agent",
++      },
++      files: gitFiles,
++      jsonFiles: {
++        "C:\\Users\\dev\\.pi\\agent\\settings.json": JSON.stringify({
++          defaultTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
++          transport: "sse",
++        }),
++      },
++    });
++    await legacyV023SettingsUpgraded.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
++    assert.deepEqual(legacyV023SettingsUpgraded.getActiveTools(), [
++      "read",
++      "bash",
++      "edit",
++      "write",
++      "ls",
++      "find",
++      "grep",
++    ]);
++
++    const freshInstallUpgraded = await loadWindowsExtension({
++      platform: "win32",
++      activeTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
++      env: {
++        ProgramFiles: "C:\\Program Files",
++        PI_CODING_AGENT_DIR: "C:\\Users\\dev\\.pi\\agent",
++      },
++      files: gitFiles,
++    });
++    await freshInstallUpgraded.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
++    assert.deepEqual(freshInstallUpgraded.getActiveTools(), [
++      "read",
++      "bash",
++      "edit",
++      "write",
++      "ls",
++      "find",
++      "grep",
++    ]);
++
 +    const explicitGlobalSettingsPs = await loadWindowsExtension({
 +      platform: "win32",
 +      activeTools: ["read", "powershell", "edit", "write"],
@@ -598,6 +849,49 @@ index 3dc830ca..b535fc4d 100644
 +    });
 +    await explicitGlobalSettingsPs.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
 +    assert.deepEqual(explicitGlobalSettingsPs.getActiveTools(), ["read", "powershell", "edit", "write"]);
++
++    const explicitGlobalMinusBashPs = await loadWindowsExtension({
++      platform: "win32",
++      activeTools: ["read", "powershell", "edit", "write"],
++      env: {
++        ProgramFiles: "C:\\Program Files",
++        PI_CODING_AGENT_DIR: "C:\\Users\\dev\\.pi\\agent",
++      },
++      files: gitFiles,
++      jsonFiles: {
++        "C:\\Users\\dev\\.pi\\agent\\settings.json": JSON.stringify({
++          defaultTools: ["-bash", "+powershell"],
++        }),
++      },
++    });
++    await explicitGlobalMinusBashPs.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
++    assert.deepEqual(explicitGlobalMinusBashPs.getActiveTools(), ["read", "powershell", "edit", "write"]);
++
++    const explicitGlobalShellPathPs = await loadWindowsExtension({
++      platform: "win32",
++      activeTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
++      env: {
++        ProgramFiles: "C:\\Program Files",
++        PI_CODING_AGENT_DIR: "C:\\Users\\dev\\.pi\\agent",
++      },
++      files: gitFiles,
++      jsonFiles: {
++        "C:\\Users\\dev\\.pi\\agent\\settings.json": JSON.stringify({
++          defaultTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
++          shellPath: "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
++        }),
++      },
++    });
++    await explicitGlobalShellPathPs.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
++    assert.deepEqual(explicitGlobalShellPathPs.getActiveTools(), [
++      "read",
++      "powershell",
++      "edit",
++      "write",
++      "ls",
++      "find",
++      "grep",
++    ]);
 +
 +    const explicitProjectSettingsPs = await loadWindowsExtension({
 +      platform: "win32",
@@ -648,6 +942,7 @@ index 3dc830ca..b535fc4d 100644
 +      files: [
 +        "D:\\WinOS\\System32\\bash.exe",
 +        "D:\\自定义 工具\\Git\\ucrt64\\bin\\git.exe",
++        "D:\\自定义 工具\\Git\\cmd\\git.exe",
 +        "D:\\自定义 工具\\Git\\bin\\bash.exe",
 +      ],
 +    });
@@ -656,9 +951,10 @@ index 3dc830ca..b535fc4d 100644
 +    const derivedBashTool = derivedFromGitPath.registeredTools.find((tool) => tool.name === "bash")!;
 +    await derivedBashTool.operations!.exec("pwd", "C:\\work", { env: {} });
 +    assert.equal(
-+      derivedFromGitPath.bashExecCalls[0]!.shellPath,
++      derivedFromGitPath.spawnCalls[0]!.command,
 +      "D:\\自定义 工具\\Git\\bin\\bash.exe",
 +    );
++    assert.deepEqual(derivedFromGitPath.spawnCalls[0]!.args, ["-c", "pwd"]);
 +
 +    const forcedPowerShell = await loadWindowsExtension({
 +      platform: "win32",
@@ -717,14 +1013,14 @@ index 77f9905d..ca91be00 100644
 
  export const PI_T3_MCP_EXTENSION_SOURCE = `\
 -import { stripFrontmatter, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-+import { createBashToolDefinition, createLocalBashOperations, createPowerShellToolDefinition, stripFrontmatter, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
++import { createBashToolDefinition, createPowerShellToolDefinition, stripFrontmatter, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 +import * as NodeChildProcess from "node:child_process";
  import * as NodeCrypto from "node:crypto";
 +import * as NodeFS from "node:fs";
  import * as NodeFSP from "node:fs/promises";
  import * as NodePath from "node:path";
  import { Type } from "typebox";
-@@ -32,6 +34,397 @@ const RELOAD_SKILLS_COMMAND = ${JSON.stringify(PI_XTWORK_RELOAD_SKILLS_COMMAND)}
+@@ -32,6 +34,408 @@ const RELOAD_SKILLS_COMMAND = ${JSON.stringify(PI_XTWORK_RELOAD_SKILLS_COMMAND)}
  const PROTOCOL = "2025-06-18";
  const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
  const FILE_CHANGE_TOOLS = new Set(${JSON.stringify(PI_FILE_CHANGE_TOOLS)});
@@ -740,6 +1036,7 @@ index 77f9905d..ca91be00 100644
 +const POWERSHELL_ARGS = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"] as const;
 +const POWERSHELL_UTF8_PREFIX = "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\\n";
 +const POWERSHELL_EXIT_SUFFIX = "\\n;\\nif ($?) { exit 0 }\\nif (($LASTEXITCODE -eq 0) -and (\\"$($Error[0].FullyQualifiedErrorId)\\" -like \\"NativeCommandError*\\")) { exit 0 }\\nexit 1";
++const WINDOWS_LEGACY_POWERSHELL_DEFAULT_TOOLS = ["read", "powershell", "edit", "write", "ls", "find", "grep"] as const;
 +
 +function readEnvCaseInsensitive(source: NodeJS.ProcessEnv | undefined, name: string): string | undefined {
 +  if (!source) return undefined;
@@ -884,16 +1181,11 @@ index 77f9905d..ca91be00 100644
 +  const gitRoot = resolveGitForWindowsRoot(normalizedBashPath);
 +  if (!gitRoot) return false;
 +  if (!isExecutableFile(normalizedBashPath)) return false;
-+  const gitCandidates = [
-+    NodePath.win32.join(gitRoot, "cmd", "git.exe"),
-+    NodePath.win32.join(gitRoot, "bin", "git.exe"),
-+    NodePath.win32.join(gitRoot, "git.exe"),
-+    NodePath.win32.join(gitRoot, "mingw64", "bin", "git.exe"),
-+    NodePath.win32.join(gitRoot, "ucrt64", "bin", "git.exe"),
-+    NodePath.win32.join(gitRoot, "clangarm64", "bin", "git.exe"),
-+    NodePath.win32.join(gitRoot, "mingw32", "bin", "git.exe"),
-+  ];
-+  return gitCandidates.some((candidate) => isExecutableFile(candidate));
++  const hasCmdGit = isExecutableFile(NodePath.win32.join(gitRoot, "cmd", "git.exe"));
++  const hasGitBashLauncher = isExecutableFile(NodePath.win32.join(gitRoot, "git-bash.exe"));
++  if (!hasCmdGit && !hasGitBashLauncher) return false;
++  if (isExecutableFile(NodePath.win32.join(gitRoot, "msys2.exe")) && !hasGitBashLauncher) return false;
++  return true;
 +}
 +
 +function deriveGitBashCandidatesFromGitDir(dir: string): string[] {
@@ -1094,12 +1386,14 @@ index 77f9905d..ca91be00 100644
 +    if (!entry) continue;
 +    if (entry.startsWith("+")) {
 +      const name = entry.slice(1).trim();
-+      if (name && !result.includes(name)) result.push(name);
++      if (name && !result.some((item) => item.toLowerCase() === name.toLowerCase())) {
++        result.push(name);
++      }
 +    } else if (entry.startsWith("-")) {
 +      const name = entry.slice(1).trim();
-+      const idx = result.indexOf(name);
++      const idx = result.findIndex((item) => item.toLowerCase() === name.toLowerCase());
 +      if (idx !== -1) result.splice(idx, 1);
-+    } else if (!result.includes(entry)) {
++    } else if (!result.some((item) => item.toLowerCase() === entry.toLowerCase())) {
 +      result.push(entry);
 +    }
 +  }
@@ -1111,7 +1405,10 @@ index 77f9905d..ca91be00 100644
 +  override: ReadonlyArray<string> | undefined,
 +): string[] | undefined {
 +  if (override === undefined) return base ? [...base] : undefined;
-+  const isModifier = (entry: string) => entry.startsWith("+") || entry.startsWith("-");
++  const isModifier = (entry: string) => {
++    const trimmed = entry.trim();
++    return trimmed.startsWith("+") || trimmed.startsWith("-");
++  };
 +  const hasPlain = override.some((entry) => !isModifier(entry));
 +  if (hasPlain || override.length === 0) {
 +    const plain = override.filter((entry) => !isModifier(entry));
@@ -1119,10 +1416,20 @@ index 77f9905d..ca91be00 100644
 +  }
 +  return applyToolModifiersList(base ?? WINDOWS_DEFAULT_CODING_TOOLS, override);
 +}
++
++function isLegacyWindowsPowerShellSettings(settings: {
++  readonly defaultTools?: ReadonlyArray<string>;
++  readonly shellPath?: string;
++}): boolean {
++  if (settings.shellPath !== undefined) return false;
++  const tools = settings.defaultTools;
++  if (!tools || tools.length !== WINDOWS_LEGACY_POWERSHELL_DEFAULT_TOOLS.length) return false;
++  return WINDOWS_LEGACY_POWERSHELL_DEFAULT_TOOLS.every((tool, index) => tools[index] === tool);
++}
 
  type RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
 
-@@ -336,6 +729,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -336,6 +740,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
          );
        }
      }
@@ -1130,30 +1437,46 @@ index 77f9905d..ca91be00 100644
      if (endpoint !== undefined && token !== undefined && client !== undefined) {
        return undefined;
      }
-@@ -499,6 +893,292 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -499,6 +904,349 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
    const readOnlyWorkThread = !imSession && !teamSession && process.env.XTWORK_READONLY_WORK_THREAD === "1";
    const READ_ONLY_WORK_THREAD_BRIDGE_TOOLS = new Set(["navigator__task_update", "navigator__task_status"]);
 
 +  const isWindowsPeFileSync = (filePath: string): boolean => {
-+    if (typeof NodeFS === "undefined" || typeof NodeFS.statSync !== "function") return false;
++    if (
++      typeof NodeFS === "undefined" ||
++      typeof NodeFS.statSync !== "function" ||
++      typeof NodeFS.openSync !== "function" ||
++      typeof NodeFS.readSync !== "function" ||
++      typeof NodeFS.closeSync !== "function"
++    ) {
++      return false;
++    }
 +    let fd: number | undefined;
 +    try {
-+      if (!NodeFS.statSync(filePath).isFile()) return false;
-+      if (
-+        typeof NodeFS.openSync !== "function" ||
-+        typeof NodeFS.readSync !== "function" ||
-+        typeof NodeFS.closeSync !== "function"
-+      ) {
-+        return true;
-+      }
++      const stats = NodeFS.statSync(filePath);
++      if (!stats.isFile() || typeof stats.size !== "number" || stats.size < 64) return false;
 +      fd = NodeFS.openSync(filePath, "r");
-+      const header = new Uint8Array(2);
-+      const bytesRead = NodeFS.readSync(fd, header, 0, 2, 0);
-+      return bytesRead === 2 && header[0] === 0x4d && header[1] === 0x5a;
++      const dosHeader = new Uint8Array(64);
++      if (NodeFS.readSync(fd, dosHeader, 0, 64, 0) !== 64) return false;
++      if (dosHeader[0] !== 0x4d || dosHeader[1] !== 0x5a) return false;
++      const peOffset = new DataView(
++        dosHeader.buffer,
++        dosHeader.byteOffset,
++        dosHeader.byteLength,
++      ).getUint32(0x3c, true);
++      if (peOffset < 64 || peOffset + 4 > stats.size) return false;
++      const peSignature = new Uint8Array(4);
++      if (NodeFS.readSync(fd, peSignature, 0, 4, peOffset) !== 4) return false;
++      return (
++        peSignature[0] === 0x50 &&
++        peSignature[1] === 0x45 &&
++        peSignature[2] === 0x00 &&
++        peSignature[3] === 0x00
++      );
 +    } catch {
 +      return false;
 +    } finally {
-+      if (fd !== undefined && typeof NodeFS.closeSync === "function") {
++      if (fd !== undefined) {
 +        try {
 +          NodeFS.closeSync(fd);
 +        } catch {}
@@ -1161,14 +1484,28 @@ index 77f9905d..ca91be00 100644
 +    }
 +  };
 +
-+  const readSettingsDefaultToolsSync = (filePath: string): ReadonlyArray<string> | undefined => {
++  const readSettingsShellConfigSync = (
++    filePath: string,
++  ): { readonly defaultTools?: ReadonlyArray<string>; readonly shellPath?: string } | undefined => {
 +    if (typeof NodeFS === "undefined" || typeof NodeFS.readFileSync !== "function") return undefined;
 +    try {
 +      const parsed = JSON.parse(NodeFS.readFileSync(filePath, "utf8")) as {
 +        readonly defaultTools?: unknown;
++        readonly shellPath?: unknown;
 +      };
-+      if (!Array.isArray(parsed?.defaultTools)) return undefined;
-+      return parsed.defaultTools.filter((entry): entry is string => typeof entry === "string");
++      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
++      const defaultTools = Array.isArray(parsed.defaultTools)
++        ? parsed.defaultTools.filter((entry): entry is string => typeof entry === "string")
++        : undefined;
++      const shellPath =
++        typeof parsed.shellPath === "string" && parsed.shellPath.trim().length > 0
++          ? parsed.shellPath
++          : undefined;
++      if (defaultTools === undefined && shellPath === undefined) return undefined;
++      return {
++        ...(defaultTools !== undefined ? { defaultTools } : {}),
++        ...(shellPath !== undefined ? { shellPath } : {}),
++      };
 +    } catch {
 +      return undefined;
 +    }
@@ -1183,20 +1520,22 @@ index 77f9905d..ca91be00 100644
 +          readEnvCaseInsensitive(process.env, "HOME");
 +        return homeDir ? NodePath.win32.join(homeDir, ".pi", "agent") : undefined;
 +      })();
-+    const globalTools = agentDir
-+      ? readSettingsDefaultToolsSync(NodePath.win32.join(agentDir, "settings.json"))
++    const globalSettings = agentDir
++      ? readSettingsShellConfigSync(NodePath.win32.join(agentDir, "settings.json"))
 +      : undefined;
-+    const projectTools =
++    const projectSettings =
 +      cwd && cwd.trim().length > 0
-+        ? readSettingsDefaultToolsSync(NodePath.win32.join(cwd, ".pi", "settings.json"))
++        ? readSettingsShellConfigSync(NodePath.win32.join(cwd, ".pi", "settings.json"))
 +        : undefined;
-+    const effective = mergeSettingsDefaultTools(
-+      globalTools !== undefined ? mergeSettingsDefaultTools(undefined, globalTools) : undefined,
-+      projectTools,
-+    );
++    const isLegacyGlobal =
++      globalSettings !== undefined && isLegacyWindowsPowerShellSettings(globalSettings);
++    const globalEffective =
++      !isLegacyGlobal && globalSettings?.defaultTools !== undefined
++        ? mergeSettingsDefaultTools(undefined, globalSettings.defaultTools)
++        : undefined;
++    const effective = mergeSettingsDefaultTools(globalEffective, projectSettings?.defaultTools);
 +    if (effective === undefined) return false;
-+    const lower = effective.map((name) => name.toLowerCase());
-+    return lower.includes("powershell") && !lower.includes("bash");
++    return !effective.some((name) => name.toLowerCase() === "bash");
 +  };
 +
 +  let cachedWindowsGitBash: { readonly cacheKey: string; readonly executable: string | undefined } | undefined;
@@ -1283,118 +1622,143 @@ index 77f9905d..ca91be00 100644
 +      env: prepareWindowsShellEnv(context.env),
 +    });
 +    const cwd = typeof process.cwd === "function" ? process.cwd() : ".";
-+    const windowsBashOperations =
-+      typeof createLocalBashOperations === "function"
-+        ? {
-+            exec: async (
-+              command: string,
-+              execCwd: string,
-+              options: Parameters<ReturnType<typeof createLocalBashOperations>["exec"]>[2],
-+            ) => {
-+              const detectedBash = resolveDetectedWindowsGitBash();
-+              if (!detectedBash || isWslBashPath(detectedBash, process.env)) {
-+                throw new Error(
-+                  "Native Windows bash is unavailable (refusing to route to WSL bash.exe). Use the powershell tool instead.",
-+                );
-+              }
-+              const sanitizedOptions = {
-+                ...options,
-+                env: prepareWindowsShellEnv(options?.env ?? process.env),
-+              };
-+              return createLocalBashOperations({ shellPath: detectedBash }).exec(
-+                command,
-+                execCwd,
-+                sanitizedOptions,
++    const killWindowsProcessTree = (pid: number | undefined) => {
++      if (!pid) return;
++      const sysRoot =
++        normalizeWindowsDriveAbsolutePath(
++          readEnvCaseInsensitive(process.env, "SystemRoot") ?? readEnvCaseInsensitive(process.env, "windir"),
++        ) ?? "C:\\\\Windows";
++      try {
++        NodeChildProcess.spawn(
++          NodePath.win32.join(sysRoot, "System32", "taskkill.exe"),
++          ["/F", "/T", "/PID", String(pid)],
++          {
++            stdio: "ignore",
++            detached: true,
++            windowsHide: true,
++            env: scrubShellEnv(process.env),
++          },
++        ).once("error", () => {});
++      } catch {}
++    };
++    const runWindowsShellProcess = async (
++      executable: string,
++      args: ReadonlyArray<string>,
++      execCwd: string,
++      options: {
++        readonly onData?: (data: Uint8Array) => void;
++        readonly signal?: AbortSignal;
++        readonly timeout?: number;
++        readonly env?: NodeJS.ProcessEnv;
++      },
++      shellLabel: string,
++    ): Promise<{ readonly exitCode: number | null }> => {
++      if (options?.signal?.aborted) throw new Error("aborted");
++      try {
++        await NodeFSP.access(execCwd);
++      } catch {
++        throw new Error(
++          "Working directory does not exist: " + execCwd + "\\nCannot execute " + shellLabel + " commands.",
++        );
++      }
++      if (options?.signal?.aborted) throw new Error("aborted");
++      const sanitizedEnv = prepareWindowsShellEnv(options?.env ?? process.env);
++      const child = NodeChildProcess.spawn(executable, [...args], {
++        cwd: execCwd,
++        detached: false,
++        env: sanitizedEnv,
++        stdio: ["ignore", "pipe", "pipe"],
++        windowsHide: true,
++      });
++      let killed = false;
++      const killTreeOnce = () => {
++        if (killed) return;
++        killed = true;
++        killWindowsProcessTree(child.pid);
++      };
++      let timedOut = false;
++      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
++      const onAbort = () => killTreeOnce();
++      try {
++        if (typeof options?.timeout === "number" && Number.isFinite(options.timeout) && options.timeout > 0) {
++          timeoutHandle = setTimeout(() => {
++            timedOut = true;
++            killTreeOnce();
++          }, options.timeout * 1000);
++        }
++        if (typeof options?.onData === "function") {
++          child.stdout?.on("data", options.onData);
++          child.stderr?.on("data", options.onData);
++        }
++        if (options?.signal) {
++          if (options.signal.aborted) onAbort();
++          else options.signal.addEventListener("abort", onAbort, { once: true });
++        }
++        const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
++          child.once("error", rejectExit);
++          child.once("close", (code) => resolveExit(code));
++        });
++        if (options?.signal?.aborted) throw new Error("aborted");
++        if (timedOut) throw new Error("timeout:" + String(options?.timeout));
++        return { exitCode };
++      } finally {
++        if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
++        options?.signal?.removeEventListener("abort", onAbort);
++      }
++    };
++    const hasChildProcessSpawn =
++      typeof NodeChildProcess !== "undefined" && typeof NodeChildProcess.spawn === "function";
++    const windowsBashOperations = hasChildProcessSpawn
++      ? {
++          exec: async (
++            command: string,
++            execCwd: string,
++            options: {
++              readonly onData?: (data: Uint8Array) => void;
++              readonly signal?: AbortSignal;
++              readonly timeout?: number;
++              readonly env?: NodeJS.ProcessEnv;
++            },
++          ): Promise<{ readonly exitCode: number | null }> => {
++            const detectedBash = resolveDetectedWindowsGitBash();
++            if (!detectedBash || isWslBashPath(detectedBash, process.env)) {
++              throw new Error(
++                "Native Windows bash is unavailable (refusing to route to WSL bash.exe). Use the powershell tool instead.",
 +              );
++            }
++            return runWindowsShellProcess(detectedBash, ["-c", command], execCwd, options, "bash");
++          },
++        }
++      : undefined;
++    const windowsPowerShellOperations = hasChildProcessSpawn
++      ? {
++          exec: async (
++            command: string,
++            execCwd: string,
++            options: {
++              readonly onData?: (data: Uint8Array) => void;
++              readonly signal?: AbortSignal;
++              readonly timeout?: number;
++              readonly env?: NodeJS.ProcessEnv;
 +            },
-+          }
-+        : undefined;
-+    const windowsPowerShellOperations =
-+      typeof NodeChildProcess !== "undefined" && typeof NodeChildProcess.spawn === "function"
-+        ? {
-+            exec: async (
-+              command: string,
-+              execCwd: string,
-+              options: {
-+                readonly onData?: (data: Uint8Array) => void;
-+                readonly signal?: AbortSignal;
-+                readonly timeout?: number;
-+                readonly env?: NodeJS.ProcessEnv;
-+              },
-+            ): Promise<{ readonly exitCode: number | null }> => {
-+              if (options?.signal?.aborted) throw new Error("aborted");
-+              const psPath = resolveDetectedWindowsPowerShell();
-+              try {
-+                await NodeFSP.access(execCwd);
-+              } catch {
-+                throw new Error(
-+                  "Working directory does not exist: " + execCwd + "\\nCannot execute PowerShell commands.",
-+                );
-+              }
-+              const suffix =
-+                NodePath.win32.basename(psPath).toLowerCase() === "powershell.exe" &&
-+                !command.endsWith(String.fromCharCode(96))
-+                  ? POWERSHELL_EXIT_SUFFIX
-+                  : "";
-+              const fullCommand = POWERSHELL_UTF8_PREFIX + command + suffix;
-+              const sanitizedEnv = prepareWindowsShellEnv(options?.env ?? process.env);
-+              const child = NodeChildProcess.spawn(psPath, [...POWERSHELL_ARGS, fullCommand], {
-+                cwd: execCwd,
-+                detached: false,
-+                env: sanitizedEnv,
-+                stdio: ["ignore", "pipe", "pipe"],
-+                windowsHide: true,
-+              });
-+              const killTree = () => {
-+                if (!child.pid) return;
-+                const sysRoot =
-+                  normalizeWindowsDriveAbsolutePath(readEnvCaseInsensitive(process.env, "SystemRoot")) ??
-+                  "C:\\\\Windows";
-+                try {
-+                  NodeChildProcess.spawn(
-+                    NodePath.win32.join(sysRoot, "System32", "taskkill.exe"),
-+                    ["/F", "/T", "/PID", String(child.pid)],
-+                    {
-+                      stdio: "ignore",
-+                      detached: true,
-+                      windowsHide: true,
-+                      env: scrubShellEnv(process.env),
-+                    },
-+                  ).once("error", () => {});
-+                } catch {}
-+              };
-+              let timedOut = false;
-+              let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-+              const onAbort = () => killTree();
-+              try {
-+                if (typeof options?.timeout === "number" && Number.isFinite(options.timeout) && options.timeout > 0) {
-+                  timeoutHandle = setTimeout(() => {
-+                    timedOut = true;
-+                    killTree();
-+                  }, options.timeout * 1000);
-+                }
-+                if (typeof options?.onData === "function") {
-+                  child.stdout?.on("data", options.onData);
-+                  child.stderr?.on("data", options.onData);
-+                }
-+                if (options?.signal) {
-+                  if (options.signal.aborted) onAbort();
-+                  else options.signal.addEventListener("abort", onAbort, { once: true });
-+                }
-+                const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
-+                  child.once("error", rejectExit);
-+                  child.once("close", (code) => resolveExit(code));
-+                });
-+                if (options?.signal?.aborted) throw new Error("aborted");
-+                if (timedOut) throw new Error("timeout:" + String(options?.timeout));
-+                return { exitCode };
-+              } finally {
-+                if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
-+                options?.signal?.removeEventListener("abort", onAbort);
-+              }
-+            },
-+          }
-+        : undefined;
++          ): Promise<{ readonly exitCode: number | null }> => {
++            const psPath = resolveDetectedWindowsPowerShell();
++            const suffix =
++              NodePath.win32.basename(psPath).toLowerCase() === "powershell.exe" &&
++              !command.endsWith(String.fromCharCode(96))
++                ? POWERSHELL_EXIT_SUFFIX
++                : "";
++            const fullCommand = POWERSHELL_UTF8_PREFIX + command + suffix;
++            return runWindowsShellProcess(
++              psPath,
++              [...POWERSHELL_ARGS, fullCommand],
++              execCwd,
++              options,
++              "PowerShell",
++            );
++          },
++        }
++      : undefined;
 +    if (typeof pi.registerTool === "function") {
 +      if (typeof createPowerShellToolDefinition === "function") {
 +        pi.registerTool({
@@ -1423,7 +1787,7 @@ index 77f9905d..ca91be00 100644
    pi.on("tool_call", async (event, ctx) => {
      if (teamSession) {
        if (event.toolName === "tool_search" && hasBuiltinToolSearch()) return;
-@@ -565,6 +1245,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -565,6 +1313,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
 
    if (endpoint === undefined || token === undefined || client === undefined) {
      pi.on("session_start", async (_event, ctx) => {
@@ -1431,7 +1795,7 @@ index 77f9905d..ca91be00 100644
        ctx.ui.notify(
          "Workspace tools unavailable: T3_MCP_URL or T3_MCP_BEARER_TOKEN is missing.",
          "warning",
-@@ -682,9 +1363,13 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -682,9 +1431,13 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
    };
 
    // Tree navigation restores its saved loadout after session_start.
@@ -1446,7 +1810,7 @@ index 77f9905d..ca91be00 100644
      reconcileDiscovery(ctx);
      try {
        await ensureStarted();
-@@ -696,6 +1381,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -696,6 +1449,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
    });
 
    pi.on("before_agent_start", async (event, ctx) => {

@@ -2939,12 +2939,29 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
             SystemRoot: "C:\\Windows",
             PATH: `C:\\Windows\\System32;${gitDir}`,
           },
-          isFile: makeFs(["C:\\Windows\\System32\\bash.exe", `${gitDir}\\git.exe`, expectedBash]),
+          isFile: makeFs([
+            "C:\\Windows\\System32\\bash.exe",
+            `${gitDir}\\git.exe`,
+            `${rootDir}\\cmd\\git.exe`,
+            expectedBash,
+          ]),
         }),
         expectedBash,
         subdir,
       );
     }
+
+    assert.equal(
+      resolveWindowsGitBashPath({
+        platform: "win32",
+        env: {
+          SystemRoot: "C:\\Windows",
+          XTWORK_WINDOWS_BASH_PATH: "D:\\GitPortable\\bin\\bash.exe",
+        },
+        isFile: makeFs(["D:\\GitPortable\\bin\\bash.exe", "D:\\GitPortable\\git-bash.exe"]),
+      }),
+      "D:\\GitPortable\\bin\\bash.exe",
+    );
 
     assert.equal(
       resolveWindowsGitBashPath({
@@ -3044,7 +3061,7 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
         env: {
           SystemRoot: "D:\\WinOS",
           XTWORK_WINDOWS_BASH_PATH: candidate,
-          PATH: "\\\\server\\share\\Git\\bin;.\\Git\\bin;C:\\msys64\\usr\\bin",
+          PATH: "\\\\server\\share\\Git\\bin;.\\Git\\bin;C:\\msys64\\mingw64\\bin;C:\\msys64\\ucrt64\\bin;C:\\msys64\\usr\\bin",
         },
         isFile: trackingFs([
           candidate,
@@ -3053,6 +3070,10 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
           "C:\\Program Files\\Git\\cmd\\git.exe",
           "C:\\msys64\\usr\\bin\\bash.exe",
           "C:\\msys64\\usr\\bin\\git.exe",
+          "C:\\msys64\\mingw64\\bin\\git.exe",
+          "C:\\msys64\\ucrt64\\bin\\git.exe",
+          "C:\\msys64\\msys2.exe",
+          "C:\\msys64\\msys2_shell.cmd",
           "C:\\Tools\\bash.exe",
           "C:\\Custom\\bin\\bash.exe",
         ]),
@@ -3073,14 +3094,58 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
     const dir = mkdtempSync(join(tmpdir(), "xtwork-pe-check-"));
     try {
       const validPe = join(dir, "bash.exe");
+      const twoByteMz = join(dir, "two-byte-mz.exe");
+      const shortMz = join(dir, "short-mz.exe");
+      const lowOffsetPe = join(dir, "low-offset.exe");
+      const oobOffsetPe = join(dir, "oob-offset.exe");
+      const badSignaturePe = join(dir, "bad-sig.exe");
       const fakeScript = join(dir, "fake.exe");
       const emptyFile = join(dir, "empty.exe");
       const subDir = join(dir, "subdir");
-      writeFileSync(validPe, Buffer.from([0x4d, 0x5a, 0x90, 0x00]));
+
+      const validBuf = Buffer.alloc(136, 0);
+      validBuf[0] = 0x4d;
+      validBuf[1] = 0x5a;
+      validBuf.writeUInt32LE(0x80, 0x3c);
+      validBuf[0x80] = 0x50;
+      validBuf[0x81] = 0x45;
+      validBuf[0x82] = 0x00;
+      validBuf[0x83] = 0x00;
+
+      const lowOffsetBuf = Buffer.alloc(128, 0);
+      lowOffsetBuf[0] = 0x4d;
+      lowOffsetBuf[1] = 0x5a;
+      lowOffsetBuf.writeUInt32LE(0x20, 0x3c);
+      lowOffsetBuf[0x20] = 0x50;
+      lowOffsetBuf[0x21] = 0x45;
+
+      const oobOffsetBuf = Buffer.alloc(128, 0);
+      oobOffsetBuf[0] = 0x4d;
+      oobOffsetBuf[1] = 0x5a;
+      oobOffsetBuf.writeUInt32LE(0x400, 0x3c);
+
+      const badSigBuf = Buffer.alloc(128, 0);
+      badSigBuf[0] = 0x4d;
+      badSigBuf[1] = 0x5a;
+      badSigBuf.writeUInt32LE(0x40, 0x3c);
+      badSigBuf[0x40] = 0x4e;
+      badSigBuf[0x41] = 0x45;
+
+      writeFileSync(validPe, validBuf);
+      writeFileSync(twoByteMz, Buffer.from([0x4d, 0x5a]));
+      writeFileSync(shortMz, Buffer.from([0x4d, 0x5a, 0x90, 0x00]));
+      writeFileSync(lowOffsetPe, lowOffsetBuf);
+      writeFileSync(oobOffsetPe, oobOffsetBuf);
+      writeFileSync(badSignaturePe, badSigBuf);
       writeFileSync(fakeScript, "@echo off\r\necho fake\r\n");
       writeFileSync(emptyFile, "");
       mkdirSync(subDir);
       assert.equal(isWindowsPeFileSync(validPe), true);
+      assert.equal(isWindowsPeFileSync(twoByteMz), false);
+      assert.equal(isWindowsPeFileSync(shortMz), false);
+      assert.equal(isWindowsPeFileSync(lowOffsetPe), false);
+      assert.equal(isWindowsPeFileSync(oobOffsetPe), false);
+      assert.equal(isWindowsPeFileSync(badSignaturePe), false);
       assert.equal(isWindowsPeFileSync(fakeScript), false);
       assert.equal(isWindowsPeFileSync(emptyFile), false);
       assert.equal(isWindowsPeFileSync(subDir), false);
@@ -3200,6 +3265,182 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
         ]);
       } finally {
         await gitBashRuntime.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves explicit global Windows PowerShell settings across startup and updateChannels while smoothly upgrading legacy v0.2.3 defaults", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "xtwork-gw-win-explicit-ps-"));
+    try {
+      const piDir = join(dir, "pi");
+      mkdirSync(piDir, { recursive: true });
+      const binaryPath = join(piDir, "pi.cmd");
+      writeFileSync(binaryPath, "@echo off\r\n");
+      const gitBashExe = "C:\\Program Files\\Git\\bin\\bash.exe";
+      const gitCmdExe = "C:\\Program Files\\Git\\cmd\\git.exe";
+      const isGitFile = (filePath: string) => {
+        const lower = filePath.toLowerCase();
+        return lower === gitBashExe.toLowerCase() || lower === gitCmdExe.toLowerCase();
+      };
+      const gitEnv = {
+        SystemRoot: "C:\\Windows",
+        ProgramFiles: "C:\\Program Files",
+      };
+
+      const customPsDir = join(dir, "data-custom-ps");
+      mkdirSync(join(customPsDir, "runtime", "pi"), { recursive: true });
+      writeFileSync(
+        join(customPsDir, "runtime", "pi", "settings.json"),
+        JSON.stringify({ defaultTools: ["read", "powershell"] }),
+      );
+      const customPsRuntime = await startBundledPi(binaryPath, customPsDir, gitEnv, {
+        skipBinaryAccessCheck: true,
+        platform: "win32",
+        isFile: isGitFile,
+      });
+      try {
+        const initial = JSON.parse(
+          readFileSync(join(customPsRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.deepEqual(initial.defaultTools, ["read", "powershell"]);
+        assert.equal("shellPath" in initial, false);
+        await customPsRuntime.updateChannels([]);
+        const afterUpdate = JSON.parse(
+          readFileSync(join(customPsRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.deepEqual(afterUpdate.defaultTools, ["read", "powershell"]);
+        assert.equal("shellPath" in afterUpdate, false);
+      } finally {
+        await customPsRuntime.close();
+      }
+
+      const minusBashDir = join(dir, "data-minus-bash");
+      mkdirSync(join(minusBashDir, "runtime", "pi"), { recursive: true });
+      writeFileSync(
+        join(minusBashDir, "runtime", "pi", "settings.json"),
+        JSON.stringify({ defaultTools: ["-bash", "+powershell"] }),
+      );
+      const minusBashRuntime = await startBundledPi(binaryPath, minusBashDir, gitEnv, {
+        skipBinaryAccessCheck: true,
+        platform: "win32",
+        isFile: isGitFile,
+      });
+      try {
+        const initial = JSON.parse(
+          readFileSync(join(minusBashRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.deepEqual(initial.defaultTools, ["-bash", "+powershell"]);
+        assert.equal("shellPath" in initial, false);
+        await minusBashRuntime.updateChannels([]);
+        const afterUpdate = JSON.parse(
+          readFileSync(join(minusBashRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.deepEqual(afterUpdate.defaultTools, ["-bash", "+powershell"]);
+        assert.equal("shellPath" in afterUpdate, false);
+      } finally {
+        await minusBashRuntime.close();
+      }
+
+      const explicitShellDir = join(dir, "data-explicit-shell");
+      mkdirSync(join(explicitShellDir, "runtime", "pi"), { recursive: true });
+      writeFileSync(
+        join(explicitShellDir, "runtime", "pi", "settings.json"),
+        JSON.stringify({
+          defaultTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
+          shellPath: "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+        }),
+      );
+      const explicitShellRuntime = await startBundledPi(binaryPath, explicitShellDir, gitEnv, {
+        skipBinaryAccessCheck: true,
+        platform: "win32",
+        isFile: isGitFile,
+      });
+      try {
+        const initial = JSON.parse(
+          readFileSync(join(explicitShellRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.deepEqual(initial.defaultTools, [
+          "read",
+          "powershell",
+          "edit",
+          "write",
+          "ls",
+          "find",
+          "grep",
+        ]);
+        assert.equal(initial.shellPath, "C:\\Program Files\\PowerShell\\7\\pwsh.exe");
+      } finally {
+        await explicitShellRuntime.close();
+      }
+
+      const legacyDir = join(dir, "data-legacy-v023");
+      mkdirSync(join(legacyDir, "runtime", "pi"), { recursive: true });
+      writeFileSync(
+        join(legacyDir, "runtime", "pi", "settings.json"),
+        JSON.stringify({
+          defaultTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
+          transport: "sse",
+        }),
+      );
+      const legacyRuntime = await startBundledPi(binaryPath, legacyDir, gitEnv, {
+        skipBinaryAccessCheck: true,
+        platform: "win32",
+        isFile: isGitFile,
+      });
+      try {
+        const upgraded = JSON.parse(
+          readFileSync(join(legacyRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.equal(upgraded.shellPath, gitBashExe);
+        assert.deepEqual(upgraded.defaultTools, [
+          "read",
+          "bash",
+          "edit",
+          "write",
+          "ls",
+          "find",
+          "grep",
+        ]);
+      } finally {
+        await legacyRuntime.close();
+      }
+
+      const legacyForcedPsDir = join(dir, "data-legacy-forced-ps");
+      mkdirSync(join(legacyForcedPsDir, "runtime", "pi"), { recursive: true });
+      writeFileSync(
+        join(legacyForcedPsDir, "runtime", "pi", "settings.json"),
+        JSON.stringify({
+          defaultTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
+        }),
+      );
+      const legacyForcedPsRuntime = await startBundledPi(
+        binaryPath,
+        legacyForcedPsDir,
+        { ...gitEnv, XTWORK_WINDOWS_SHELL: "powershell" },
+        {
+          skipBinaryAccessCheck: true,
+          platform: "win32",
+          isFile: isGitFile,
+        },
+      );
+      try {
+        const kept = JSON.parse(
+          readFileSync(join(legacyForcedPsRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.equal("shellPath" in kept, false);
+        assert.deepEqual(kept.defaultTools, [
+          "read",
+          "powershell",
+          "edit",
+          "write",
+          "ls",
+          "find",
+          "grep",
+        ]);
+      } finally {
+        await legacyForcedPsRuntime.close();
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

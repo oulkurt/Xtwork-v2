@@ -7,12 +7,14 @@ import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { assertNoLeakedRuntimeBrand, assertNoLeakedUserVisibleBrand } from "./brandCatalog.mjs";
 import {
+  assertWindowsGitBashRpcSmokeResponse,
   bundleImBridge,
   isOpenArtifactsKitInstalled,
   parseDesktopTargetArg,
   precompressStaticClient,
   pruneBundledPiRuntime,
   pruneServerNodeModules,
+  runPiRpcRequest,
   stageOpenArtifactsRuntime,
   stageWindowsNodeDistribution,
   stripNpmPackageDocs,
@@ -476,26 +478,21 @@ if (isNativeHostTarget) {
         extPath,
         'import { Type } from "typebox";\nimport type { ExtensionAPI } from "@earendil-works/pi-coding-agent";\nexport default function (pi: ExtensionAPI) {\n  pi.registerTool({ name: "smoke_ping", label: "Smoke", description: "Smoke test", parameters: Type.Object({}), execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }) });\n}\n',
       );
-      const probe = spawnPackaged(
-        packagedPiBin,
-        ["--mode", "rpc", "--no-session", "--extension", extPath],
-        {
-          cwd: piSmoke,
-          env: {
-            ...minimalSmokeEnv(piSmoke),
-            PI_CODING_AGENT_DIR: join(piSmoke, "agent"),
-            PI_SKIP_VERSION_CHECK: "1",
-            PI_TELEMETRY: "0",
-          },
-          input: '{"id":"1","type":"get_state"}\n',
-          encoding: "utf8",
-          timeout: 15_000,
-          killSignal: "SIGKILL",
+      const probe = await runPiRpcRequest({
+        program: packagedPiBin,
+        args: ["--mode", "rpc", "--no-session", "--extension", extPath],
+        request: { id: "1", type: "get_state" },
+        cwd: piSmoke,
+        env: {
+          ...minimalSmokeEnv(piSmoke),
+          PI_CODING_AGENT_DIR: join(piSmoke, "agent"),
+          PI_SKIP_VERSION_CHECK: "1",
+          PI_TELEMETRY: "0",
         },
-      );
-      if (probe.error) throw probe.error;
-      const line = probe.stdout.split("\n").find((entry) => entry.includes('"type":"response"'));
-      if (probe.status !== 0 || !line) {
+        timeoutMs: 15_000,
+        isWindows,
+      });
+      if (probe.status !== 0 || !probe.response) {
         throw new Error(
           `Packaged Pi RPC extension smoke failed (status=${probe.status}): ${probe.stderr || probe.stdout}`,
         );
@@ -534,63 +531,37 @@ if (isNativeHostTarget) {
         };
         const smokeCommand =
           'echo ok && pwd && printf "utf8-ok" > "中文 文件.txt" && cat "中文 文件.txt" && printf "\n" && MSYS_NO_PATHCONV=1 cmd /c echo msys-ok && node -v && printf "PY=%s|GW=%s|T3T=%s|T3U=%s|UKF=%s|END\n" "${PYTHONUTF8:-}" "${XTWORK_MODEL_GATEWAY_TOKEN:-}" "${T3_MCP_BEARER_TOKEN:-}" "${T3_MCP_URL:-}" "${XTWORK_MODEL_UPSTREAM_KEY_FILE:-}"';
-        const bashProbe = spawnPackaged(
-          packagedPiBin,
-          ["--mode", "rpc", "--no-session", "--extension", extPath],
-          {
-            cwd: gitBashSmoke,
-            env: {
-              ...baseSmokeEnv,
-              ...(process.env.ProgramFiles ? { ProgramFiles: process.env.ProgramFiles } : {}),
-              ...(process.env["ProgramFiles(x86)"]
-                ? { "ProgramFiles(x86)": process.env["ProgramFiles(x86)"] }
-                : {}),
-              ...(process.env.LocalAppData ? { LocalAppData: process.env.LocalAppData } : {}),
-              PI_CODING_AGENT_DIR: agentDir,
-              PI_SKIP_VERSION_CHECK: "1",
-              PI_TELEMETRY: "0",
-              XTWORK_BUNDLED_NODE_BIN: bundledNodeBin,
-              XTWORK_WINDOWS_BASH_PATH: gitBashPath,
-              ...canaries,
-            },
-            input: `${JSON.stringify({ id: "win-bash-smoke", type: "bash", command: smokeCommand })}\n`,
-            encoding: "utf8",
-            timeout: 20_000,
-            killSignal: "SIGKILL",
-            windowsHide: true,
+        const bashProbe = await runPiRpcRequest({
+          program: packagedPiBin,
+          args: ["--mode", "rpc", "--no-session", "--extension", extPath],
+          request: { id: "win-bash-smoke", type: "bash", command: smokeCommand },
+          cwd: gitBashSmoke,
+          env: {
+            ...baseSmokeEnv,
+            ...(process.env.ProgramFiles ? { ProgramFiles: process.env.ProgramFiles } : {}),
+            ...(process.env["ProgramFiles(x86)"]
+              ? { "ProgramFiles(x86)": process.env["ProgramFiles(x86)"] }
+              : {}),
+            ...(process.env.LocalAppData ? { LocalAppData: process.env.LocalAppData } : {}),
+            PI_CODING_AGENT_DIR: agentDir,
+            PI_SKIP_VERSION_CHECK: "1",
+            PI_TELEMETRY: "0",
+            XTWORK_BUNDLED_NODE_BIN: bundledNodeBin,
+            XTWORK_WINDOWS_BASH_PATH: gitBashPath,
+            ...canaries,
           },
-        );
-        if (bashProbe.error) throw bashProbe.error;
-        const responses = (bashProbe.stdout ?? "")
-          .split(/\r?\n/)
-          .map((line) => line.trim())
-          .filter(Boolean)
-          .flatMap((line) => {
-            try {
-              return [JSON.parse(line)];
-            } catch {
-              return [];
-            }
-          });
-        const bashResponse = responses.find(
-          (entry) => entry?.type === "response" && entry?.id === "win-bash-smoke",
-        );
-        const out = typeof bashResponse?.data?.output === "string" ? bashResponse.data.output : "";
-        const lines = out.split(/\r?\n/).map((line) => line.trim());
-        const leakedCanary = Object.values(canaries).find((value) => out.includes(value));
-        if (
-          bashProbe.status !== 0 ||
-          bashResponse?.success !== true ||
-          bashResponse?.data?.exitCode !== 0 ||
-          !lines.includes("ok") ||
-          !lines.includes("utf8-ok") ||
-          !lines.includes("msys-ok") ||
-          !lines.includes(`v${lock.node}`) ||
-          !lines.includes("PY=1|GW=|T3T=|T3U=|UKF=|END") ||
-          leakedCanary !== undefined
-        ) {
+          timeoutMs: 20_000,
+          isWindows,
+          validateResponse: (response) => {
+            assertWindowsGitBashRpcSmokeResponse(response, {
+              expectedNodeVersion: lock.node,
+              canaries,
+            });
+          },
+        });
+        if (bashProbe.status !== 0 || !bashProbe.response) {
           throw new Error(
-            `Packaged Windows Git Bash smoke failed (status=${bashProbe.status}, leaked=${leakedCanary ?? "none"}): ${bashProbe.stderr || bashProbe.stdout}`,
+            `Packaged Windows Git Bash smoke failed (status=${bashProbe.status}): ${bashProbe.stderr || bashProbe.stdout}`,
           );
         }
         console.log(`Packaged Windows native Git Bash smoke verified via Pi RPC extension (${gitBashPath})`);

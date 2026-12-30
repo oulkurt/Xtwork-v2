@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import {
   cpSync,
   existsSync,
@@ -708,4 +709,179 @@ export function stageOpenArtifactsRuntime({
   });
   verifyPackedOpenArtifactsRuntime(runtimeDir);
   return { packed: true, runtimeDir, report: packed };
+}
+
+export function assertWindowsGitBashRpcSmokeResponse(
+  response,
+  { expectedNodeVersion, canaries },
+) {
+  const out = typeof response?.data?.output === "string" ? response.data.output : "";
+  const lines = out.split(/\r?\n/).map((line) => line.trim());
+  const leakedCanary = Object.values(canaries).find((value) => out.includes(value));
+  if (
+    response?.success !== true ||
+    response?.data?.exitCode !== 0 ||
+    !lines.includes("ok") ||
+    !lines.includes("utf8-ok") ||
+    !lines.includes("msys-ok") ||
+    !lines.includes(`v${expectedNodeVersion}`) ||
+    !lines.includes("PY=1|GW=|T3T=|T3U=|UKF=|END") ||
+    leakedCanary !== undefined
+  ) {
+    throw new Error(
+      `Packaged Windows Git Bash smoke failed (success=${String(response?.success)}, exitCode=${String(response?.data?.exitCode)}, leaked=${leakedCanary ?? "none"}): ${JSON.stringify(response)}`,
+    );
+  }
+}
+
+export function runPiRpcRequest({
+  program,
+  args,
+  request,
+  cwd,
+  env,
+  timeoutMs = 20_000,
+  isWindows = process.platform === "win32",
+  gracefulExitTimeoutMs = 5_000,
+  validateResponse,
+}) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const useCmdWrapper = isWindows && /\.cmd$/i.test(program);
+    const spawnCmd = useCmdWrapper
+      ? env?.ComSpec || process.env.ComSpec || "cmd.exe"
+      : program;
+    const spawnArgs = useCmdWrapper ? ["/d", "/c", program, ...args] : [...args];
+    const child = spawn(spawnCmd, spawnArgs, {
+      cwd,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    let lineBuffer = "";
+    let matchedResponse = null;
+    let stdinClosed = false;
+    let settled = false;
+    let exitTimer = null;
+
+    const cleanup = () => {
+      clearTimeout(overallTimer);
+      if (exitTimer !== null) {
+        clearTimeout(exitTimer);
+        exitTimer = null;
+      }
+    };
+
+    const killChild = () => {
+      try {
+        if (isWindows && child.pid) {
+          const sysRoot = env?.SystemRoot || process.env.SystemRoot || "C:\\Windows";
+          spawn(`${sysRoot}\\System32\\taskkill.exe`, ["/F", "/T", "/PID", String(child.pid)], {
+            stdio: "ignore",
+            windowsHide: true,
+          }).once("error", () => {});
+        } else {
+          child.kill("SIGKILL");
+        }
+      } catch {}
+    };
+
+    const finishResolve = (result) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolvePromise(result);
+    };
+
+    const finishReject = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      killChild();
+      rejectPromise(error);
+    };
+
+    const overallTimer = setTimeout(() => {
+      finishReject(
+        new Error(
+          `Pi RPC request "${String(request?.id ?? "")}" timed out after ${timeoutMs}ms (stdout=${stdout.trim()}, stderr=${stderr.trim()})`,
+        ),
+      );
+    }, timeoutMs);
+
+    const closeStdinAfterResponse = () => {
+      if (stdinClosed) return;
+      stdinClosed = true;
+      try {
+        child.stdin.end();
+      } catch {}
+      exitTimer = setTimeout(() => {
+        killChild();
+      }, gracefulExitTimeoutMs);
+    };
+
+    const inspectLine = (rawLine) => {
+      if (settled || matchedResponse !== null) return;
+      const trimmed = rawLine.trim();
+      if (!trimmed) return;
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+      if (parsed?.type === "response" && parsed?.id === request?.id) {
+        matchedResponse = parsed;
+        if (typeof validateResponse === "function") {
+          try {
+            validateResponse(parsed);
+          } catch (error) {
+            finishReject(error);
+            return;
+          }
+        }
+        closeStdinAfterResponse();
+      }
+    };
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+      lineBuffer += chunk;
+      const parts = lineBuffer.split(/\r?\n/);
+      lineBuffer = parts.pop() ?? "";
+      for (const part of parts) {
+        inspectLine(part);
+      }
+    });
+
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+
+    child.stdin.on("error", () => {});
+
+    child.once("error", (error) => {
+      finishReject(error);
+    });
+
+    child.once("close", (status, signal) => {
+      if (lineBuffer.trim()) {
+        inspectLine(lineBuffer);
+        lineBuffer = "";
+      }
+      if (settled) return;
+      finishResolve({
+        status,
+        signal,
+        stdout,
+        stderr,
+        response: matchedResponse,
+      });
+    });
+
+    child.stdin.write(`${JSON.stringify(request)}\n`);
+  });
 }

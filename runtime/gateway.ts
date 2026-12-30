@@ -2031,7 +2031,71 @@ const READ_ONLY_DIR_TOOLS = ["ls", "find", "grep"] as const;
 const WINDOWS_POWERSHELL_DEFAULT_TOOLS = ["read", "powershell", "edit", "write", ...READ_ONLY_DIR_TOOLS] as const;
 const WINDOWS_BASH_DEFAULT_TOOLS = ["read", "bash", "edit", "write", ...READ_ONLY_DIR_TOOLS] as const;
 const POSIX_DEFAULT_TOOL_MODIFIERS = READ_ONLY_DIR_TOOLS.map((tool) => `+${tool}`);
+const WINDOWS_DEFAULT_CODING_TOOLS = ["read", "bash", "edit", "write"] as const;
 const GIT_FOR_WINDOWS_SUBDIRS = new Set(["ucrt64", "clangarm64", "mingw64", "mingw32", "usr"]);
+
+function applyToolModifiersList(
+  base: readonly string[],
+  entries: readonly string[],
+): string[] {
+  const result = [...base];
+  for (const raw of entries) {
+    const entry = raw.trim();
+    if (!entry) continue;
+    if (entry.startsWith("+")) {
+      const name = entry.slice(1).trim();
+      if (name && !result.some((item) => item.toLowerCase() === name.toLowerCase())) {
+        result.push(name);
+      }
+    } else if (entry.startsWith("-")) {
+      const name = entry.slice(1).trim();
+      const idx = result.findIndex((item) => item.toLowerCase() === name.toLowerCase());
+      if (idx !== -1) result.splice(idx, 1);
+    } else if (!result.some((item) => item.toLowerCase() === entry.toLowerCase())) {
+      result.push(entry);
+    }
+  }
+  return result;
+}
+
+function mergeSettingsDefaultTools(
+  base: readonly string[] | undefined,
+  override: readonly string[] | undefined,
+): string[] | undefined {
+  if (override === undefined) return base ? [...base] : undefined;
+  const isModifier = (entry: string) => {
+    const trimmed = entry.trim();
+    return trimmed.startsWith("+") || trimmed.startsWith("-");
+  };
+  const hasPlain = override.some((entry) => !isModifier(entry));
+  if (hasPlain || override.length === 0) {
+    const plain = override.filter((entry) => !isModifier(entry));
+    return applyToolModifiersList(plain, override.filter(isModifier));
+  }
+  return applyToolModifiersList(base ?? WINDOWS_DEFAULT_CODING_TOOLS, override);
+}
+
+function isLegacyWindowsPowerShellSettings(settings: {
+  readonly defaultTools?: readonly string[];
+  readonly shellPath?: string;
+}): boolean {
+  if (settings.shellPath !== undefined) return false;
+  const tools = settings.defaultTools;
+  if (!tools || tools.length !== WINDOWS_POWERSHELL_DEFAULT_TOOLS.length) return false;
+  return WINDOWS_POWERSHELL_DEFAULT_TOOLS.every((tool, index) => tools[index] === tool);
+}
+
+function isExplicitWindowsPowerShellOrNonBashGlobalSettings(settings: {
+  readonly defaultTools?: readonly string[];
+  readonly shellPath?: string;
+}): boolean {
+  const tools = settings.defaultTools;
+  if (!tools) return false;
+  if (isLegacyWindowsPowerShellSettings(settings)) return false;
+  const effective = mergeSettingsDefaultTools(undefined, tools);
+  if (!effective) return false;
+  return !effective.some((name) => name.toLowerCase() === "bash");
+}
 
 export type WindowsShellMode = "auto" | "git-bash" | "powershell";
 
@@ -2051,11 +2115,22 @@ export interface ResolveBundledPiShellConfigOptions {
 export function isWindowsPeFileSync(filePath: string): boolean {
   let fd: number | undefined;
   try {
-    if (!statSync(filePath).isFile()) return false;
+    const stats = statSync(filePath);
+    if (!stats.isFile() || stats.size < 64) return false;
     fd = openSync(filePath, "r");
-    const header = Buffer.alloc(2);
-    const bytesRead = readSync(fd, header, 0, 2, 0);
-    return bytesRead === 2 && header[0] === 0x4d && header[1] === 0x5a;
+    const dosHeader = Buffer.alloc(64);
+    if (readSync(fd, dosHeader, 0, 64, 0) !== 64) return false;
+    if (dosHeader[0] !== 0x4d || dosHeader[1] !== 0x5a) return false;
+    const peOffset = dosHeader.readUInt32LE(0x3c);
+    if (peOffset < 64 || peOffset + 4 > stats.size) return false;
+    const peSignature = Buffer.alloc(4);
+    if (readSync(fd, peSignature, 0, 4, peOffset) !== 4) return false;
+    return (
+      peSignature[0] === 0x50 &&
+      peSignature[1] === 0x45 &&
+      peSignature[2] === 0x00 &&
+      peSignature[3] === 0x00
+    );
   } catch {
     return false;
   } finally {
@@ -2110,16 +2185,11 @@ function isValidGitForWindowsBash(
   const gitRoot = resolveGitForWindowsRoot(normalizedBashPath);
   if (!gitRoot) return false;
   if (!isExecutableFile(normalizedBashPath)) return false;
-  const gitCandidates = [
-    win32.join(gitRoot, "cmd", "git.exe"),
-    win32.join(gitRoot, "bin", "git.exe"),
-    win32.join(gitRoot, "git.exe"),
-    win32.join(gitRoot, "mingw64", "bin", "git.exe"),
-    win32.join(gitRoot, "ucrt64", "bin", "git.exe"),
-    win32.join(gitRoot, "clangarm64", "bin", "git.exe"),
-    win32.join(gitRoot, "mingw32", "bin", "git.exe"),
-  ];
-  return gitCandidates.some((candidate) => isExecutableFile(candidate));
+  const hasCmdGit = isExecutableFile(win32.join(gitRoot, "cmd", "git.exe"));
+  const hasGitBashLauncher = isExecutableFile(win32.join(gitRoot, "git-bash.exe"));
+  if (!hasCmdGit && !hasGitBashLauncher) return false;
+  if (isExecutableFile(win32.join(gitRoot, "msys2.exe")) && !hasGitBashLauncher) return false;
+  return true;
 }
 
 function collectWindowsPathDirs(env: NodeJS.ProcessEnv): string[] {
@@ -2302,7 +2372,8 @@ export async function startBundledPi(
   options: StartBundledPiOptions = {},
 ) {
   const launcher = resolve(binaryPath);
-  const shellConfig = resolveBundledPiShellConfig(dirname(launcher), options.platform ?? process.platform, {
+  const targetPlatform = options.platform ?? process.platform;
+  const shellConfig = resolveBundledPiShellConfig(dirname(launcher), targetPlatform, {
     env,
     ...(options.isFile ? { isFile: options.isFile } : {}),
     ...(options.readRegistryInstallPath
@@ -2415,11 +2486,33 @@ export async function startBundledPi(
       throw error;
     });
     const parsed: unknown = JSON.parse(raw);
-    const compaction =
-      parsed && typeof parsed === "object" && "compaction" in parsed ? parsed.compaction : undefined;
+    const existingObj =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : undefined;
+    const compaction = existingObj?.compaction;
+    const existingDefaultTools = Array.isArray(existingObj?.defaultTools)
+      ? existingObj.defaultTools.filter((entry): entry is string => typeof entry === "string")
+      : undefined;
+    const existingShellPath =
+      typeof existingObj?.shellPath === "string" && existingObj.shellPath.trim().length > 0
+        ? existingObj.shellPath
+        : undefined;
+    const preserveExplicitWindowsShell =
+      targetPlatform === "win32" &&
+      isExplicitWindowsPowerShellOrNonBashGlobalSettings({
+        ...(existingDefaultTools !== undefined ? { defaultTools: existingDefaultTools } : {}),
+        ...(existingShellPath !== undefined ? { shellPath: existingShellPath } : {}),
+      });
+    const effectiveShellConfig = preserveExplicitWindowsShell
+      ? {
+          ...(existingShellPath !== undefined ? { shellPath: existingShellPath } : {}),
+          defaultTools: existingDefaultTools,
+        }
+      : shellConfig;
     const parsedDefault = defaultSlug ? parseModelSlug(defaultSlug) : null;
     await writeRuntimeConfig(settingsPath, {
-      ...shellConfig,
+      ...effectiveShellConfig,
       // Deterministic HTTP/SSE transport ensures Codex & all channels route reliably via the local loopback proxy.
       transport: "sse",
       ...(compaction && typeof compaction === "object" && !Array.isArray(compaction) ? { compaction } : {}),
