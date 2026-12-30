@@ -1,5 +1,6 @@
 import "~/index.css";
 import { afterEach, expect, it, vi } from "vite-plus/test";
+import { userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import { XtworkLegacyImportSection } from "./XtworkLegacyImportSection";
 
@@ -1478,4 +1479,293 @@ it("submits execute with keep_scratch override when the last assignable workspac
   await expect.element(screen.getByRole("button", { name: "完成" })).toBeVisible();
   await expect.element(screen.getByRole("button", { name: "保存当前选择" })).not.toBeInTheDocument();
   expect(executePayloads).toHaveLength(1);
+});
+
+it("supports 3-tab wizard keyboard navigation, legacy skill sync with disabled-state inheritance, and grouped file verification", async () => {
+  vi.stubGlobal("desktopBridge", {
+    xtwork: true,
+    pickFolder: vi.fn(async () => null),
+  });
+
+  const skillExecutePayloads: Array<Record<string, unknown>> = [];
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+
+      if (url === "/api/xtwork/legacy-import/sources") {
+        return Response.json({
+          sources: [
+            {
+              sourceDir: "/Users/test/.xiaotong-work",
+              label: "小瞳 Work（正式版）",
+              sourceKind: "xiaotong-work",
+              hasConversations: true,
+              hasAgentSessions: false,
+              chatConversationCount: 1,
+              agentSessionCount: 0,
+              skillCount: 2,
+              workspaceFilesCount: 3,
+              memoryFileCount: 1,
+              indexDiagnostics: [],
+              calendarEventCount: 0,
+              calendarGroupCount: 0,
+              tagCount: 0,
+              calendarReminderCount: 0,
+            },
+          ],
+        });
+      }
+
+      if (url === "/api/xtwork/legacy-import/preview") {
+        return Response.json({
+          sourceDir: "/Users/test/.xiaotong-work",
+          label: "小瞳 Work（正式版）",
+          previewFingerprint: "conv-fp-1",
+          targetWorkspace: {
+            projectId: "proj-scratch",
+            title: "无项目工作区",
+            isScratch: true,
+            available: true,
+          },
+          modelStatus: { hasConfiguredModel: true },
+          indexDiagnostics: [],
+          counts: {
+            chat: {
+              total: 1,
+              importable: 1,
+              updatable: 0,
+              importAsCopy: 0,
+              alreadyImported: 0,
+              empty: 0,
+              corrupted: 0,
+              rawLines: 2,
+              messages: 2,
+              archived: 0,
+              pinned: 0,
+              withRelationships: 0,
+            },
+            agent: {
+              total: 0,
+              importable: 0,
+              updatable: 0,
+              importAsCopy: 0,
+              alreadyImported: 0,
+              empty: 0,
+              corrupted: 0,
+              rawLines: 0,
+              messages: 0,
+              archived: 0,
+              pinned: 0,
+              withRelationships: 0,
+            },
+            attachments: {
+              totalReferenced: 2,
+              importableImages: 1,
+              importableFiles: 0,
+              missing: 0,
+              blockedExternal: 1,
+              oversized: 0,
+            },
+          },
+          sessions: [],
+          attachmentVerification: {
+            totalReferenced: 2,
+            importableImages: 1,
+            importableFiles: 0,
+            missing: 0,
+            empty: 0,
+            oversized: 0,
+            symlinkBlocked: 0,
+            blockedExternal: 1,
+            remoteUnloaded: 0,
+            unreadable: 0,
+            groups: [
+              {
+                reason: "blocked_external",
+                count: 1,
+                items: [
+                  {
+                    sessionKey: "chat:c1",
+                    sessionTitle: "需求评审",
+                    filename: "design.pdf",
+                    reason: "blocked_external",
+                    detail: "附件「design.pdf」路径越界，已按安全策略跳过。",
+                  },
+                ],
+              },
+            ],
+          },
+          legacyAssetsSummary: {
+            skills: { activeCount: 1, inactiveCount: 1, defaultCount: 0, totalCount: 2 },
+            workspaceFiles: [
+              {
+                workspaceSlug: "proj-a",
+                workspaceName: "核心研发",
+                relativePath: "agent-workspaces/proj-a/workspace-files",
+                fileCount: 3,
+                totalBytes: 4096,
+              },
+            ],
+            workspaceFilesTotalCount: 3,
+            workspaceFilesTotalBytes: 4096,
+            memory: [
+              {
+                workspaceSlug: "proj-a",
+                workspaceName: "核心研发",
+                relativePath: "agent-workspaces/proj-a/memory",
+                fileCount: 1,
+                hasMemoryMd: true,
+              },
+            ],
+            memoryTotalFiles: 1,
+            notMigratedAssets: {
+              automationCount: 2,
+              mcpServerCount: 1,
+              hasPlanningDb: true,
+              hasVault: true,
+            },
+          },
+          notMigratedNotes: [],
+        });
+      }
+
+      if (url === "/api/xtwork/skills/import/preview") {
+        return Response.json({
+          sourceKind: "legacy",
+          previewFingerprint: "skill-fp-1",
+          conflictPolicy: body.conflictPolicy ?? "skip",
+          preserveLegacyDisabledState: body.preserveLegacyDisabledState !== false,
+          warnings: [],
+          candidates: [
+            {
+              candidateId: "s-active",
+              name: "代码审查",
+              description: "自动检查变更",
+              targetSlug: "skill-aaaaaaaa",
+              sourcePath: "/Users/test/.xiaotong-work/agent-workspaces/proj-a/skills/code-review",
+              sourceDisplayPath: "agent-workspaces/proj-a/skills/code-review",
+              sourceFileName: "SKILL.md",
+              originKind: "legacy-active",
+              workspaceName: "核心研发",
+              workspaceSlug: "proj-a",
+              originalEnabled: true,
+              companionFileCount: 1,
+              encoding: "utf-8",
+              status: "ready",
+              defaultSelected: true,
+              plannedAction: "import",
+              plannedSlug: "skill-aaaaaaaa",
+              repairs: [],
+              warnings: [],
+              contentFingerprint: "sfp-1",
+            },
+            {
+              candidateId: "s-inactive",
+              name: "legacy-paused",
+              description: "旧版已禁用技能",
+              targetSlug: "legacy-paused",
+              sourcePath: "/Users/test/.xiaotong-work/agent-workspaces/proj-a/skills-inactive/legacy-paused",
+              sourceDisplayPath: "agent-workspaces/proj-a/skills-inactive/legacy-paused",
+              sourceFileName: "SKILL.md",
+              originKind: "legacy-inactive",
+              workspaceName: "核心研发",
+              workspaceSlug: "proj-a",
+              originalEnabled: false,
+              companionFileCount: 0,
+              encoding: "utf-8",
+              status: "ready",
+              defaultSelected: true,
+              plannedAction: "import",
+              plannedSlug: "legacy-paused",
+              repairs: [],
+              warnings: [],
+              contentFingerprint: "sfp-2",
+            },
+          ],
+          summary: {
+            total: 2,
+            ready: 2,
+            needsRepair: 0,
+            invalid: 0,
+            conflicts: 0,
+            selectedDefault: 2,
+          },
+        });
+      }
+
+      if (url === "/api/xtwork/skills/import/execute") {
+        skillExecutePayloads.push(body);
+        return Response.json({
+          previewFingerprint: "skill-fp-1",
+          conflictPolicy: "skip",
+          summary: {
+            total: 2,
+            imported: 2,
+            overwritten: 0,
+            renamed: 0,
+            skipped: 0,
+            failed: 0,
+          },
+          items: [
+            {
+              candidateId: "s-active",
+              name: "代码审查",
+              slug: "skill-aaaaaaaa",
+              skillId: "personal:skill-aaaaaaaa",
+              sourcePath: "agent-workspaces/proj-a/skills/code-review",
+              status: "imported",
+              warnings: [],
+            },
+            {
+              candidateId: "s-inactive",
+              name: "legacy-paused",
+              slug: "legacy-paused",
+              skillId: "personal:legacy-paused",
+              sourcePath: "agent-workspaces/proj-a/skills-inactive/legacy-paused",
+              status: "imported",
+              preservedDisabled: true,
+              warnings: [],
+            },
+          ],
+        });
+      }
+
+      return Response.json({});
+    }),
+  );
+
+  await using screen = await render(
+    <XtworkLegacyImportSection sectionId="legacy-import-3tab" showCalendarAndVaultActions={false} />,
+  );
+
+  await screen.getByRole("button", { name: "检测本机旧版目录" }).click();
+  await expect.element(screen.getByText(/技能 2 个/)).toBeVisible();
+  await screen.getByRole("button", { name: "预览并导入对话：小瞳 Work（正式版）" }).click();
+
+  const convTab = screen.getByTestId("legacy-wizard-tab-conversations");
+  await expect.element(convTab).toBeVisible();
+  (convTab.element() as HTMLButtonElement).focus();
+  await userEvent.keyboard("{ArrowRight}");
+
+  await expect.element(screen.getByTestId("legacy-wizard-panel-skills")).toBeVisible();
+  await expect.element(screen.getByText("原已禁用")).toBeVisible();
+  await userEvent.click(screen.getByTestId("legacy-skills-sync-confirm"));
+
+  await expect.element(screen.getByTestId("legacy-skills-report")).toBeVisible();
+  await expect.element(screen.getByText("已保留禁用")).toBeVisible();
+  expect(skillExecutePayloads).toHaveLength(1);
+  expect(skillExecutePayloads[0]?.preserveLegacyDisabledState).toBe(true);
+
+  await userEvent.click(screen.getByTestId("legacy-wizard-tab-files"));
+  await expect.element(screen.getByTestId("legacy-wizard-panel-files")).toBeVisible();
+  const extGroup = screen.getByTestId("legacy-attachment-group-blocked_external");
+  await expect.element(extGroup).toBeVisible();
+  await userEvent.click(extGroup.getByText("外部路径跳过"));
+  await expect.element(screen.getByText("design.pdf")).toBeVisible();
+  await expect.element(screen.getByText("MEMORY.md")).toBeVisible();
+  await expect.element(screen.getByTestId("legacy-files-goto-skills")).toBeVisible();
+  await expect.element(screen.getByTestId("legacy-files-goto-plugins")).toBeVisible();
 });

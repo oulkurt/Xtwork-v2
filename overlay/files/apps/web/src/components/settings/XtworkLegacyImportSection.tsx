@@ -1,4 +1,9 @@
 import { useRouter } from "@tanstack/react-router";
+import type {
+  SkillImportConflictPolicy,
+  SkillImportPreviewResult,
+  SkillImportReport,
+} from "@t3tools/shared/xtworkSkills";
 import {
   AlertTriangleIcon,
   ArchiveIcon,
@@ -7,14 +12,24 @@ import {
   CheckCircle2Icon,
   ChevronRightIcon,
   DownloadIcon,
+  FilesIcon,
   FolderOpenIcon,
   Loader2Icon,
   MessageSquareIcon,
   PaperclipIcon,
   RefreshCwIcon,
+  SparklesIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  executeSkillsImport,
+  getSkillsErrorMessage,
+  isSkillImportDriftedError,
+  previewSkillsImport,
+} from "../../lib/xtworkSkillsApi";
+import { cn } from "../../lib/utils";
 import { usePrimaryEnvironmentId } from "../../state/environments";
+import { handleRovingKeyDown } from "../xtwork/useRovingTabIndex";
 import {
   dispatchPlanningChanged,
   importElectronCalendarData,
@@ -46,6 +61,7 @@ import {
   executeLegacyConversationImport,
   isLegacyImportDriftedError,
   previewLegacyConversationSource,
+  type LegacyAttachmentVerificationReason,
   type LegacyConversationImportResult,
   type LegacyConversationPreviewResult,
   type LegacyProjectOverride,
@@ -57,6 +73,42 @@ import {
   type LegacyWorkspaceSyncMode,
   type UnifiedLegacySourceSummary,
 } from "./legacyImportClient";
+
+type LegacyWizardTab = "conversations" | "skills" | "files";
+
+const LEGACY_WIZARD_TABS: readonly {
+  readonly id: LegacyWizardTab;
+  readonly label: string;
+}[] = [
+  { id: "conversations", label: "对话与项目" },
+  { id: "skills", label: "Skill 同步" },
+  { id: "files", label: "文件与附件核验" },
+];
+
+const SKILL_CONFLICT_POLICIES: readonly {
+  readonly value: SkillImportConflictPolicy;
+  readonly label: string;
+}[] = [
+  { value: "skip", label: "跳过" },
+  { value: "overwrite", label: "覆盖" },
+  { value: "rename", label: "副本" },
+];
+
+const ATTACHMENT_REASON_LABELS: Readonly<Record<LegacyAttachmentVerificationReason, string>> = {
+  blocked_external: "外部路径跳过",
+  symlink_blocked: "符号链接拦截",
+  missing: "文件缺失",
+  oversized: "超出体积限制",
+  empty: "空文件",
+  unreadable: "无法读取",
+  remote_unloaded: "远端未下载",
+};
+
+function formatCompactBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 const PREVIEW_ACTION_META: Readonly<
   Record<
@@ -278,10 +330,24 @@ export function XtworkLegacyImportSection({
   const [importDrifted, setImportDrifted] = useState(false);
   const [importResult, setImportResult] = useState<LegacyConversationImportResult | null>(null);
 
+  const [activeTab, setActiveTab] = useState<LegacyWizardTab>("conversations");
+  const [skillPolicy, setSkillPolicy] = useState<SkillImportConflictPolicy>("skip");
+  const [skillPreserveDisabled, setSkillPreserveDisabled] = useState(true);
+  const [skillPreviewLoading, setSkillPreviewLoading] = useState(false);
+  const [skillPreviewError, setSkillPreviewError] = useState<string | null>(null);
+  const [skillPreview, setSkillPreview] = useState<SkillImportPreviewResult | null>(null);
+  const [selectedSkillIds, setSelectedSkillIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [skillImporting, setSkillImporting] = useState(false);
+  const [skillImportError, setSkillImportError] = useState<string | null>(null);
+  const [skillDrifted, setSkillDrifted] = useState(false);
+  const [skillReport, setSkillReport] = useState<SkillImportReport | null>(null);
+
   const detectSeqRef = useRef(0);
   const detectAbortRef = useRef<AbortController | null>(null);
   const previewSeqRef = useRef(0);
   const previewAbortRef = useRef<AbortController | null>(null);
+  const skillPreviewSeqRef = useRef(0);
+  const skillPreviewAbortRef = useRef<AbortController | null>(null);
   const importLockRef = useRef(false);
   const triggerButtonRef = useRef<HTMLButtonElement | null>(null);
   const vaultTriggerButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -293,6 +359,7 @@ export function XtworkLegacyImportSection({
     return () => {
       detectAbortRef.current?.abort();
       previewAbortRef.current?.abort();
+      skillPreviewAbortRef.current?.abort();
     };
   }, []);
 
@@ -413,6 +480,119 @@ export function XtworkLegacyImportSection({
     [],
   );
 
+  const runSkillPreview = useCallback(
+    async (
+      source: UnifiedLegacySourceSummary,
+      nextPolicy: SkillImportConflictPolicy,
+      nextPreserveDisabled: boolean,
+    ) => {
+      skillPreviewAbortRef.current?.abort();
+      const controller = new AbortController();
+      skillPreviewAbortRef.current = controller;
+      const seq = ++skillPreviewSeqRef.current;
+
+      setSkillPreviewLoading(true);
+      setSkillPreviewError(null);
+      setSkillImportError(null);
+      setSkillDrifted(false);
+
+      try {
+        const result = await previewSkillsImport(
+          {
+            sourceKind: "legacy",
+            legacySourceDir: source.sourceDir,
+            conflictPolicy: nextPolicy,
+            preserveLegacyDisabledState: nextPreserveDisabled,
+          },
+          controller.signal,
+        );
+        if (seq !== skillPreviewSeqRef.current || controller.signal.aborted) return;
+        setSkillPreview(result);
+        setSelectedSkillIds(
+          new Set(
+            result.candidates
+              .filter((candidate) => candidate.defaultSelected)
+              .map((candidate) => candidate.candidateId),
+          ),
+        );
+      } catch (error) {
+        if (seq !== skillPreviewSeqRef.current || controller.signal.aborted) return;
+        setSkillPreview(null);
+        setSelectedSkillIds(new Set());
+        setSkillPreviewError(getSkillsErrorMessage(error, "扫描旧版技能失败，请重试。"));
+      } finally {
+        if (seq === skillPreviewSeqRef.current && !controller.signal.aborted) {
+          setSkillPreviewLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
+  const handleSelectWizardTab = (tab: LegacyWizardTab) => {
+    if (importing || skillImporting) return;
+    setActiveTab(tab);
+    if (
+      tab === "skills" &&
+      activeSource &&
+      skillPreview === null &&
+      !skillPreviewLoading &&
+      !skillReport
+    ) {
+      void runSkillPreview(activeSource, skillPolicy, skillPreserveDisabled);
+    }
+  };
+
+  const handleSkillPolicyChange = (nextPolicy: SkillImportConflictPolicy) => {
+    if (!activeSource || skillImporting || nextPolicy === skillPolicy) return;
+    setSkillPolicy(nextPolicy);
+    setSkillReport(null);
+    void runSkillPreview(activeSource, nextPolicy, skillPreserveDisabled);
+  };
+
+  const handleSkillPreserveDisabledChange = (checked: boolean) => {
+    if (!activeSource || skillImporting) return;
+    setSkillPreserveDisabled(checked);
+    setSkillReport(null);
+    void runSkillPreview(activeSource, skillPolicy, checked);
+  };
+
+  const handleExecuteSkillSync = async (overrideIds?: readonly string[]) => {
+    if (!activeSource || !skillPreview || skillImporting || skillPreviewLoading) return;
+    const ids = overrideIds ?? [...selectedSkillIds];
+    if (ids.length === 0) return;
+
+    setSkillImporting(true);
+    setSkillImportError(null);
+    setSkillDrifted(false);
+
+    try {
+      const result = await executeSkillsImport({
+        sourceKind: "legacy",
+        legacySourceDir: activeSource.sourceDir,
+        conflictPolicy: skillPolicy,
+        preserveLegacyDisabledState: skillPreserveDisabled,
+        expectedPreviewFingerprint: skillPreview.previewFingerprint,
+        selectedCandidateIds: ids,
+      });
+      setSkillReport(result);
+    } catch (error) {
+      if (isSkillImportDriftedError(error)) {
+        setSkillDrifted(true);
+      }
+      setSkillImportError(getSkillsErrorMessage(error, "同步旧版技能失败，请重试。"));
+    } finally {
+      setSkillImporting(false);
+    }
+  };
+
+  const navigateToSettingsPath = (to: "/settings/skills" | "/settings/plugins") => {
+    if (router) {
+      void router.navigate({ to });
+      handleCloseDialog(false);
+    }
+  };
+
   const handleOpenPreview = (
     source: UnifiedLegacySourceSummary,
     triggerEl?: HTMLButtonElement | null,
@@ -426,7 +606,12 @@ export function XtworkLegacyImportSection({
       includeArchived: true,
     };
     const emptyOverrides: Readonly<Record<string, LegacyProjectOverride>> = {};
+    const initialTab: LegacyWizardTab =
+      source.hasConversations || source.hasAgentSessions || source.indexDiagnostics.length > 0
+        ? "conversations"
+        : "skills";
     setActiveSource(source);
+    setActiveTab(initialTab);
     setOptions(initialOptions);
     setProjectOverrides(emptyOverrides);
     setPreview(null);
@@ -434,20 +619,39 @@ export function XtworkLegacyImportSection({
     setImportResult(null);
     setImportError(null);
     setImportDrifted(false);
+    setSkillPolicy("skip");
+    setSkillPreserveDisabled(true);
+    setSkillPreview(null);
+    setSkillPreviewError(null);
+    setSelectedSkillIds(new Set());
+    setSkillImportError(null);
+    setSkillDrifted(false);
+    setSkillReport(null);
     setLiveAnnouncement("");
     void runPreview(source, initialOptions, emptyOverrides);
+    if (initialTab === "skills") {
+      void runSkillPreview(source, "skip", true);
+    }
   };
 
   const handleCloseDialog = (restoreFocus = true) => {
-    if (importing) return;
+    if (importing || skillImporting) return;
     previewAbortRef.current?.abort();
+    skillPreviewAbortRef.current?.abort();
     setActiveSource(null);
+    setActiveTab("conversations");
     setProjectOverrides({});
     setPreview(null);
     setPreviewError(null);
     setImportError(null);
     setImportDrifted(false);
     setImportResult(null);
+    setSkillPreview(null);
+    setSkillPreviewError(null);
+    setSelectedSkillIds(new Set());
+    setSkillImportError(null);
+    setSkillDrifted(false);
+    setSkillReport(null);
     setLiveAnnouncement("");
     if (restoreFocus) {
       const target = triggerButtonRef.current;
@@ -768,17 +972,49 @@ export function XtworkLegacyImportSection({
     activeSource && (importDrifted || failedOutcomeKeys.length > 0),
   );
 
-  const resultDialogTitle = !importResult
-    ? isAllAlreadyImportedPreview
-      ? `所选 ${totalSkippedExistingPreview} 条会话已导入`
-      : "确认导入旧版对话"
-    : importResult.summary.failed > 0
-      ? succeededOutcomeCount > 0
-        ? `部分对话导入失败（${importResult.summary.failed} 条需处理）`
-        : "旧版对话导入失败"
-      : succeededOutcomeCount === 0 && hasPendingKeepScratchOverride
-        ? "已保存当前选择"
-        : "旧版对话导入完成";
+  const selectableSkillCandidates = useMemo(
+    () => (skillPreview?.candidates ?? []).filter((candidate) => candidate.status !== "invalid"),
+    [skillPreview],
+  );
+
+  const allSkillsChecked =
+    selectableSkillCandidates.length > 0 &&
+    selectableSkillCandidates.every((candidate) => selectedSkillIds.has(candidate.candidateId));
+
+  const failedSkillIds = useMemo(
+    () =>
+      (skillReport?.items ?? [])
+        .filter((item) => item.status === "failed")
+        .map((item) => item.candidateId),
+    [skillReport],
+  );
+
+  const detectedSkillTotal =
+    skillPreview?.summary.total ??
+    preview?.legacyAssetsSummary?.skills.totalCount ??
+    activeSource?.skillCount ??
+    0;
+
+  const resultDialogTitle =
+    activeTab === "skills"
+      ? skillReport
+        ? skillReport.summary.failed > 0
+          ? `Skill 同步完成（${skillReport.summary.failed} 项失败）`
+          : "旧版 Skill 同步完成"
+        : "同步旧版 Skill"
+      : activeTab === "files"
+        ? "文件与附件核验"
+        : !importResult
+          ? isAllAlreadyImportedPreview
+            ? `所选 ${totalSkippedExistingPreview} 条会话已导入`
+            : "确认导入旧版对话"
+          : importResult.summary.failed > 0
+            ? succeededOutcomeCount > 0
+              ? `部分对话导入失败（${importResult.summary.failed} 条需处理）`
+              : "旧版对话导入失败"
+            : succeededOutcomeCount === 0 && hasPendingKeepScratchOverride
+              ? "已保存当前选择"
+              : "旧版对话导入完成";
 
   if (!desktopSupported) {
     return (
@@ -890,13 +1126,17 @@ export function XtworkLegacyImportSection({
             const hasConversationData =
               source.hasConversations ||
               source.hasAgentSessions ||
-              source.indexDiagnostics.length > 0;
+              source.indexDiagnostics.length > 0 ||
+              (source.skillCount ?? 0) > 0;
             const summaryParts: string[] = [];
             if (source.hasConversations) {
               summaryParts.push(`普通对话 ${source.chatConversationCount} 条`);
             }
             if (source.hasAgentSessions) {
               summaryParts.push(`Agent 会话 ${source.agentSessionCount} 条`);
+            }
+            if ((source.skillCount ?? 0) > 0) {
+              summaryParts.push(`技能 ${source.skillCount} 个`);
             }
             if (showCalendarAndVaultActions && source.planningDbPath) {
               if (source.planningDbError) {
@@ -1040,7 +1280,7 @@ export function XtworkLegacyImportSection({
       >
         <DialogPopup
           className="flex max-h-[calc(100dvh-1.5rem)] max-w-xl flex-col overflow-hidden"
-          showCloseButton={!importing}
+          showCloseButton={!importing && !skillImporting}
           finalFocus={triggerButtonRef}
         >
           <DialogHeader className="shrink-0 pr-8">
@@ -1057,17 +1297,623 @@ export function XtworkLegacyImportSection({
                   <span className="whitespace-nowrap">来源：</span>
                   {activeSource.label}
                 </span>
-                <span className="whitespace-nowrap">{dialogTargetSummary}</span>
+                {activeTab === "conversations" ? (
+                  <span className="whitespace-nowrap">{dialogTargetSummary}</span>
+                ) : null}
               </DialogDescription>
             ) : null}
           </DialogHeader>
+
+          <div
+            role="tablist"
+            aria-label="旧版数据迁移分类"
+            data-testid="legacy-import-wizard-tabs"
+            className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border/70 px-6 pb-2"
+          >
+            {LEGACY_WIZARD_TABS.map((tab, index) => {
+              const selected = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  tabIndex={selected ? 0 : -1}
+                  disabled={importing || skillImporting}
+                  data-testid={`legacy-wizard-tab-${tab.id}`}
+                  onClick={() => handleSelectWizardTab(tab.id)}
+                  onKeyDown={(event) => {
+                    handleRovingKeyDown(
+                      event,
+                      index,
+                      LEGACY_WIZARD_TABS.length,
+                      (nextIndex) => {
+                        const nextTab = LEGACY_WIZARD_TABS[nextIndex];
+                        if (nextTab) handleSelectWizardTab(nextTab.id);
+                      },
+                      "horizontal",
+                    );
+                  }}
+                  className={cn(
+                    "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+                    selected
+                      ? "bg-foreground text-background"
+                      : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                  )}
+                >
+                  {tab.id === "conversations" ? (
+                    <MessageSquareIcon className="size-3.5 shrink-0" />
+                  ) : tab.id === "skills" ? (
+                    <SparklesIcon className="size-3.5 shrink-0" />
+                  ) : (
+                    <FilesIcon className="size-3.5 shrink-0" />
+                  )}
+                  <span>{tab.label}</span>
+                  {tab.id === "skills" && detectedSkillTotal > 0 ? (
+                    <span
+                      className={cn(
+                        "xtwork-tabular text-[11px]",
+                        selected ? "text-background/80" : "text-muted-foreground",
+                      )}
+                    >
+                      {detectedSkillTotal}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
 
           <span role="status" aria-live="polite" aria-atomic="true" className="sr-only">
             {liveAnnouncement}
           </span>
 
           <DialogPanel className="min-h-0 flex-1 space-y-3 overflow-y-auto">
-            {importResult ? (
+            {activeTab === "skills" ? (
+              <div className="space-y-3" data-testid="legacy-wizard-panel-skills">
+                {skillReport ? (
+                  <div className="xtwork-enter space-y-3" data-testid="legacy-skills-report">
+                    {skillImportError ? (
+                      <Alert variant={skillDrifted ? "warning" : "error"}>
+                        <AlertTriangleIcon />
+                        <AlertTitle>{skillDrifted ? "源内容已变化" : "重试失败"}</AlertTitle>
+                        <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                          <span>{skillImportError}</span>
+                          {skillDrifted && activeSource ? (
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              onClick={() =>
+                                void runSkillPreview(activeSource, skillPolicy, skillPreserveDisabled)
+                              }
+                            >
+                              刷新预览
+                            </Button>
+                          ) : null}
+                        </AlertDescription>
+                      </Alert>
+                    ) : null}
+
+                    <div className="xtwork-tabular flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                      <span className="inline-flex items-center gap-1 text-foreground">
+                        <CheckCircle2Icon className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                        导入 {skillReport.summary.imported}
+                      </span>
+                      {skillReport.summary.overwritten > 0 ? (
+                        <span>覆盖 {skillReport.summary.overwritten}</span>
+                      ) : null}
+                      {skillReport.summary.renamed > 0 ? (
+                        <span>副本 {skillReport.summary.renamed}</span>
+                      ) : null}
+                      {skillReport.summary.skipped > 0 ? (
+                        <span>跳过 {skillReport.summary.skipped}</span>
+                      ) : null}
+                      {skillReport.summary.failed > 0 ? (
+                        <span className="text-destructive">失败 {skillReport.summary.failed}</span>
+                      ) : null}
+                    </div>
+
+                    <div className="divide-y divide-border rounded-lg border border-border">
+                      {[...skillReport.items]
+                        .sort((a, b) => (a.status === "failed" ? 0 : 1) - (b.status === "failed" ? 0 : 1))
+                        .map((item) => (
+                          <div key={item.candidateId} className="space-y-1 px-3 py-2 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span className="truncate font-medium text-foreground">
+                                  {item.name}
+                                </span>
+                                <Badge
+                                  variant={
+                                    item.status === "failed"
+                                      ? "error"
+                                      : item.status === "skipped"
+                                        ? "outline"
+                                        : item.status === "renamed"
+                                          ? "secondary"
+                                          : "success"
+                                  }
+                                  size="sm"
+                                >
+                                  {item.status === "imported"
+                                    ? "已导入"
+                                    : item.status === "overwritten"
+                                      ? "已覆盖"
+                                      : item.status === "renamed"
+                                        ? "已建副本"
+                                        : item.status === "skipped"
+                                          ? "已跳过"
+                                          : "失败"}
+                                </Badge>
+                                {item.preservedDisabled ? (
+                                  <Badge variant="outline" size="sm">
+                                    已保留禁用
+                                  </Badge>
+                                ) : null}
+                              </div>
+                              <span className="truncate font-mono text-[11px] text-muted-foreground">
+                                {shortPathLabel(item.sourcePath)}
+                              </span>
+                            </div>
+                            {item.reason ? (
+                              <div
+                                role={item.status === "failed" ? "alert" : undefined}
+                                className={
+                                  item.status === "failed"
+                                    ? "text-destructive"
+                                    : "text-muted-foreground"
+                                }
+                              >
+                                {item.reason}
+                              </div>
+                            ) : null}
+                            {item.warnings.length > 0 ? (
+                              <ul className="space-y-0.5 text-amber-800 dark:text-amber-300">
+                                {item.warnings.map((warning, idx) => (
+                                  <li key={`${item.candidateId}:sw:${idx}`}>· {warning}</li>
+                                ))}
+                              </ul>
+                            ) : null}
+                          </div>
+                        ))}
+                    </div>
+                  </div>
+                ) : skillPreviewLoading ? (
+                  <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
+                    <Loader2Icon className="size-4 motion-safe:animate-spin" />
+                    <span>正在扫描旧版 Skill 目录…</span>
+                  </div>
+                ) : skillPreviewError ? (
+                  <Alert variant="error">
+                    <AlertTriangleIcon />
+                    <AlertTitle>扫描旧版 Skill 失败</AlertTitle>
+                    <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                      <span>{skillPreviewError}</span>
+                      {activeSource ? (
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          onClick={() =>
+                            void runSkillPreview(activeSource, skillPolicy, skillPreserveDisabled)
+                          }
+                        >
+                          重试
+                        </Button>
+                      ) : null}
+                    </AlertDescription>
+                  </Alert>
+                ) : skillPreview ? (
+                  <div className="xtwork-enter space-y-2.5">
+                    {skillImportError ? (
+                      <Alert variant={skillDrifted ? "warning" : "error"}>
+                        <AlertTriangleIcon />
+                        <AlertTitle>{skillDrifted ? "源内容已变化" : "同步失败"}</AlertTitle>
+                        <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                          <span>{skillImportError}</span>
+                          {skillDrifted && activeSource ? (
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              onClick={() =>
+                                void runSkillPreview(activeSource, skillPolicy, skillPreserveDisabled)
+                              }
+                            >
+                              刷新预览
+                            </Button>
+                          ) : null}
+                        </AlertDescription>
+                      </Alert>
+                    ) : null}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <label className="inline-flex cursor-pointer items-center gap-1.5">
+                          <Checkbox
+                            aria-label="全选旧版技能"
+                            checked={allSkillsChecked}
+                            disabled={skillImporting || selectableSkillCandidates.length === 0}
+                            onCheckedChange={(checked) => {
+                              if (checked === true) {
+                                setSelectedSkillIds(
+                                  new Set(selectableSkillCandidates.map((c) => c.candidateId)),
+                                );
+                              } else {
+                                setSelectedSkillIds(new Set());
+                              }
+                            }}
+                          />
+                          <span className="xtwork-tabular text-muted-foreground">
+                            已选 <strong className="text-foreground">{selectedSkillIds.size}</strong> /{" "}
+                            {skillPreview.summary.total}
+                          </span>
+                        </label>
+                        <label className="inline-flex cursor-pointer items-center gap-1.5">
+                          <Checkbox
+                            aria-label="保留原启用或禁用状态"
+                            checked={skillPreserveDisabled}
+                            disabled={skillImporting}
+                            onCheckedChange={(checked) =>
+                              handleSkillPreserveDisabledChange(checked === true)
+                            }
+                          />
+                          <span>保留原禁用状态</span>
+                        </label>
+                      </div>
+
+                      <div
+                        role="group"
+                        aria-label="旧版 Skill 冲突策略"
+                        className="inline-flex items-center gap-1"
+                      >
+                        {SKILL_CONFLICT_POLICIES.map((opt) => (
+                          <Button
+                            key={opt.value}
+                            type="button"
+                            size="xs"
+                            variant={skillPolicy === opt.value ? "secondary" : "outline"}
+                            aria-pressed={skillPolicy === opt.value}
+                            disabled={skillImporting}
+                            data-testid={`legacy-skill-policy-${opt.value}`}
+                            onClick={() => handleSkillPolicyChange(opt.value)}
+                          >
+                            {opt.label}
+                          </Button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {skillPreview.candidates.length === 0 ? (
+                      <div className="rounded-lg border border-dashed border-border py-8 text-center text-xs text-muted-foreground">
+                        该旧版目录中未发现可同步的 Skill
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-border rounded-lg border border-border">
+                        {skillPreview.candidates.map((candidate) => {
+                          const checked = selectedSkillIds.has(candidate.candidateId);
+                          const invalid = candidate.status === "invalid";
+                          return (
+                            <div
+                              key={candidate.candidateId}
+                              data-testid={`legacy-skill-row-${candidate.candidateId}`}
+                              className="space-y-1 px-3 py-2 text-xs"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <label
+                                  className={cn(
+                                    "flex min-w-0 items-center gap-2",
+                                    invalid ? "cursor-not-allowed opacity-65" : "cursor-pointer",
+                                  )}
+                                >
+                                  <Checkbox
+                                    aria-label={`选择旧版技能 ${candidate.name}`}
+                                    checked={checked}
+                                    disabled={invalid || skillImporting}
+                                    onCheckedChange={(value) => {
+                                      setSelectedSkillIds((current) => {
+                                        const next = new Set(current);
+                                        if (value === true) next.add(candidate.candidateId);
+                                        else next.delete(candidate.candidateId);
+                                        return next;
+                                      });
+                                    }}
+                                  />
+                                  <span className="truncate font-medium text-foreground">
+                                    {candidate.name}
+                                  </span>
+                                </label>
+                                <div className="flex shrink-0 flex-wrap items-center gap-1">
+                                  {candidate.workspaceName ? (
+                                    <Badge variant="outline" size="sm">
+                                      {candidate.workspaceName}
+                                    </Badge>
+                                  ) : null}
+                                  {candidate.originalEnabled === false ? (
+                                    <Badge variant="secondary" size="sm">
+                                      原已禁用
+                                    </Badge>
+                                  ) : null}
+                                  {candidate.status === "invalid" ? (
+                                    <Badge variant="error" size="sm">
+                                      无效
+                                    </Badge>
+                                  ) : candidate.conflictWith ? (
+                                    <Badge
+                                      variant={
+                                        candidate.plannedAction === "skip" ? "outline" : "warning"
+                                      }
+                                      size="sm"
+                                    >
+                                      {candidate.plannedAction === "skip"
+                                        ? "同名跳过"
+                                        : candidate.plannedAction === "overwrite"
+                                          ? "同名覆盖"
+                                          : "另存副本"}
+                                    </Badge>
+                                  ) : candidate.status === "needs_repair" ? (
+                                    <Badge variant="warning" size="sm">
+                                      自动修复
+                                    </Badge>
+                                  ) : (
+                                    <Badge variant="success" size="sm">
+                                      就绪
+                                    </Badge>
+                                  )}
+                                  {candidate.companionFileCount > 0 ? (
+                                    <span className="xtwork-tabular text-[11px] text-muted-foreground">
+                                      附属 {candidate.companionFileCount}
+                                    </span>
+                                  ) : null}
+                                </div>
+                              </div>
+                              {candidate.error ? (
+                                <div role="alert" className="pl-6 text-destructive">
+                                  {candidate.error}
+                                </div>
+                              ) : null}
+                              {candidate.warnings.length > 0 ? (
+                                <ul className="space-y-0.5 pl-6 text-amber-800 dark:text-amber-300">
+                                  {candidate.warnings.map((warning, idx) => (
+                                    <li key={`${candidate.candidateId}:lw:${idx}`}>· {warning}</li>
+                                  ))}
+                                </ul>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ) : null}
+              </div>
+            ) : activeTab === "files" ? (
+              <div className="space-y-3" data-testid="legacy-wizard-panel-files">
+                {previewLoading ? (
+                  <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
+                    <Loader2Icon className="size-4 motion-safe:animate-spin" />
+                    <span>正在核验附件与工作区文件…</span>
+                  </div>
+                ) : preview ? (
+                  <div className="xtwork-enter space-y-3">
+                    <div className="space-y-2 rounded-lg border border-border p-3 text-xs">
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-foreground">会话附件核验</span>
+                        <span className="xtwork-tabular text-muted-foreground">
+                          共 {preview.attachmentVerification?.totalReferenced ?? preview.counts.attachments.totalReferenced} 处引用
+                        </span>
+                      </div>
+                      <div className="xtwork-tabular flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+                        <span>
+                          图片{" "}
+                          <strong className="text-foreground">
+                            {preview.attachmentVerification?.importableImages ??
+                              preview.counts.attachments.importableImages}
+                          </strong>
+                        </span>
+                        <span>
+                          文件{" "}
+                          <strong className="text-foreground">
+                            {preview.attachmentVerification?.importableFiles ??
+                              preview.counts.attachments.importableFiles}
+                          </strong>
+                        </span>
+                        {(preview.attachmentVerification?.missing ?? preview.counts.attachments.missing) >
+                        0 ? (
+                          <span className="text-amber-800 dark:text-amber-300">
+                            缺失 {preview.attachmentVerification?.missing ?? preview.counts.attachments.missing}
+                          </span>
+                        ) : null}
+                        {(preview.attachmentVerification?.oversized ??
+                          preview.counts.attachments.oversized) > 0 ? (
+                          <span className="text-amber-800 dark:text-amber-300">
+                            超限 {preview.attachmentVerification?.oversized ?? preview.counts.attachments.oversized}
+                          </span>
+                        ) : null}
+                        {(preview.attachmentVerification?.blockedExternal ??
+                          preview.counts.attachments.blockedExternal) > 0 ? (
+                          <span className="text-amber-800 dark:text-amber-300">
+                            外部跳过{" "}
+                            {preview.attachmentVerification?.blockedExternal ??
+                              preview.counts.attachments.blockedExternal}
+                          </span>
+                        ) : null}
+                        {(preview.attachmentVerification?.symlinkBlocked ?? 0) > 0 ? (
+                          <span className="text-amber-800 dark:text-amber-300">
+                            软链拦截 {preview.attachmentVerification?.symlinkBlocked}
+                          </span>
+                        ) : null}
+                        {(preview.attachmentVerification?.empty ?? 0) > 0 ? (
+                          <span className="text-amber-800 dark:text-amber-300">
+                            空文件 {preview.attachmentVerification?.empty}
+                          </span>
+                        ) : null}
+                        {(preview.attachmentVerification?.unreadable ?? 0) > 0 ? (
+                          <span className="text-amber-800 dark:text-amber-300">
+                            读取失败 {preview.attachmentVerification?.unreadable}
+                          </span>
+                        ) : null}
+                      </div>
+
+                      {preview.attachmentVerification &&
+                      preview.attachmentVerification.groups.length > 0 ? (
+                        <div className="space-y-1.5 border-t border-border/70 pt-2">
+                          {preview.attachmentVerification.groups.map((group) => (
+                            <details
+                              key={group.reason}
+                              data-testid={`legacy-attachment-group-${group.reason}`}
+                              className="group"
+                            >
+                              <summary className="flex cursor-pointer list-none items-center justify-between gap-2 rounded-sm py-0.5 select-none hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+                                <span className="inline-flex items-center gap-1 font-medium text-amber-800 dark:text-amber-300">
+                                  <ChevronRightIcon
+                                    aria-hidden="true"
+                                    className="size-3.5 shrink-0 motion-safe:transition-transform group-open:rotate-90"
+                                  />
+                                  <span>{ATTACHMENT_REASON_LABELS[group.reason]}</span>
+                                </span>
+                                <span className="xtwork-tabular text-muted-foreground">
+                                  {group.count} 项
+                                </span>
+                              </summary>
+                              <ul className="mt-1 space-y-1 pl-4.5 text-[11px] text-muted-foreground">
+                                {group.items.map((item, idx) => (
+                                  <li key={`${group.reason}:${item.sessionKey}:${idx}`}>
+                                    <span className="font-medium text-foreground">
+                                      {item.filename}
+                                    </span>{" "}
+                                    · {item.sessionTitle}
+                                  </li>
+                                ))}
+                              </ul>
+                            </details>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+
+                    {preview.legacyAssetsSummary ? (
+                      <>
+                        {preview.legacyAssetsSummary.workspaceFiles.length > 0 ? (
+                          <div className="divide-y divide-border rounded-lg border border-border text-xs">
+                            <div className="flex items-center justify-between px-3 py-2">
+                              <span className="font-medium text-foreground">
+                                工作区共享文件（workspace-files/）
+                              </span>
+                              <span className="xtwork-tabular text-muted-foreground">
+                                {preview.legacyAssetsSummary.workspaceFilesTotalCount} 个 ·{" "}
+                                {formatCompactBytes(
+                                  preview.legacyAssetsSummary.workspaceFilesTotalBytes,
+                                )}
+                              </span>
+                            </div>
+                            {preview.legacyAssetsSummary.workspaceFiles.map((ws) => (
+                              <div
+                                key={ws.workspaceSlug}
+                                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"
+                              >
+                                <div className="min-w-0">
+                                  <span className="font-medium text-foreground">
+                                    {ws.workspaceName}
+                                  </span>
+                                  <div className="truncate font-mono text-[11px] text-muted-foreground">
+                                    {ws.relativePath}
+                                  </div>
+                                </div>
+                                <span className="xtwork-tabular shrink-0 text-muted-foreground">
+                                  {ws.fileCount} 个 · {formatCompactBytes(ws.totalBytes)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+
+                        {preview.legacyAssetsSummary.memory.length > 0 ? (
+                          <div className="divide-y divide-border rounded-lg border border-border text-xs">
+                            <div className="flex items-center justify-between px-3 py-2">
+                              <span className="font-medium text-foreground">
+                                工作区记忆（memory/）
+                              </span>
+                              <span className="xtwork-tabular text-muted-foreground">
+                                {preview.legacyAssetsSummary.memoryTotalFiles} 个文件
+                              </span>
+                            </div>
+                            {preview.legacyAssetsSummary.memory.map((mem) => (
+                              <div
+                                key={mem.workspaceSlug}
+                                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"
+                              >
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  <span className="font-medium text-foreground">
+                                    {mem.workspaceName}
+                                  </span>
+                                  {mem.hasMemoryMd ? (
+                                    <Badge variant="outline" size="sm">
+                                      MEMORY.md
+                                    </Badge>
+                                  ) : null}
+                                </div>
+                                <span className="xtwork-tabular shrink-0 text-muted-foreground">
+                                  {mem.fileCount} 个
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+
+                        <div className="space-y-2 rounded-lg border border-border p-3 text-xs">
+                          <span className="font-medium text-foreground">其他旧版资产</span>
+                          <div className="xtwork-tabular flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+                            <span>
+                              Skill {preview.legacyAssetsSummary.skills.totalCount} 个
+                            </span>
+                            {preview.legacyAssetsSummary.notMigratedAssets.automationCount > 0 ? (
+                              <span>
+                                定时任务 {preview.legacyAssetsSummary.notMigratedAssets.automationCount} 个（不迁移）
+                              </span>
+                            ) : null}
+                            {preview.legacyAssetsSummary.notMigratedAssets.mcpServerCount > 0 ? (
+                              <span>
+                                MCP {preview.legacyAssetsSummary.notMigratedAssets.mcpServerCount} 个（需重新配置）
+                              </span>
+                            ) : null}
+                            {preview.legacyAssetsSummary.notMigratedAssets.hasPlanningDb ? (
+                              <span>含日程库（planning.db）</span>
+                            ) : null}
+                            {preview.legacyAssetsSummary.notMigratedAssets.hasVault ? (
+                              <span>含笔记库</span>
+                            ) : null}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              data-testid="legacy-files-goto-skills"
+                              onClick={() => navigateToSettingsPath("/settings/skills")}
+                            >
+                              <ArrowUpRightIcon className="size-3.5" />
+                              打开技能设置
+                            </Button>
+                            {(preview.legacyAssetsSummary.notMigratedAssets.hasPlanningDb ||
+                              preview.legacyAssetsSummary.notMigratedAssets.hasVault) && (
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="outline"
+                                data-testid="legacy-files-goto-plugins"
+                                onClick={() => navigateToSettingsPath("/settings/plugins")}
+                              >
+                                <ArrowUpRightIcon className="size-3.5" />
+                                前往插件迁移日程与笔记库
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      </>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : importResult ? (
               <div className="xtwork-enter space-y-3">
                 {importError ? (
                   <Alert variant={importDrifted ? "warning" : "error"}>
@@ -1653,7 +2499,85 @@ export function XtworkLegacyImportSection({
           </DialogPanel>
 
           <DialogFooter className="shrink-0">
-            {importResult ? (
+            {activeTab === "skills" ? (
+              skillReport ? (
+                <>
+                  <DialogClose
+                    render={
+                      <Button
+                        variant={failedSkillIds.length > 0 ? "outline" : "default"}
+                        disabled={skillImporting}
+                      >
+                        完成
+                      </Button>
+                    }
+                  />
+                  {failedSkillIds.length > 0 ? (
+                    <Button
+                      variant="default"
+                      disabled={skillImporting}
+                      data-testid="legacy-skills-retry-failed"
+                      onClick={() => void handleExecuteSkillSync(failedSkillIds)}
+                    >
+                      {skillImporting ? (
+                        <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
+                      ) : (
+                        <RefreshCwIcon className="size-3.5" />
+                      )}
+                      重试失败项（{failedSkillIds.length}）
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="outline"
+                      disabled={skillImporting}
+                      onClick={() => navigateToSettingsPath("/settings/skills")}
+                    >
+                      <ArrowUpRightIcon className="size-3.5" />
+                      前往技能设置
+                    </Button>
+                  )}
+                </>
+              ) : (
+                <>
+                  <DialogClose
+                    render={
+                      <Button variant="outline" disabled={skillImporting}>
+                        取消
+                      </Button>
+                    }
+                  />
+                  <Button
+                    variant="default"
+                    disabled={
+                      skillImporting ||
+                      skillPreviewLoading ||
+                      !skillPreview ||
+                      selectedSkillIds.size === 0 ||
+                      skillDrifted
+                    }
+                    data-testid="legacy-skills-sync-confirm"
+                    onClick={() => void handleExecuteSkillSync()}
+                  >
+                    {skillImporting ? (
+                      <>
+                        <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
+                        同步中…
+                      </>
+                    ) : (
+                      `同步技能（${selectedSkillIds.size}）`
+                    )}
+                  </Button>
+                </>
+              )
+            ) : activeTab === "files" ? (
+              <DialogClose
+                render={
+                  <Button variant="default" disabled={importing || skillImporting}>
+                    完成
+                  </Button>
+                }
+              />
+            ) : importResult ? (
               <>
                 <DialogClose
                   render={

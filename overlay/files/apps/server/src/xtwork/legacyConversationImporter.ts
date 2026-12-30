@@ -3,8 +3,10 @@ import {
   constants as fsConstants,
   existsSync,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   unlinkSync,
@@ -83,13 +85,16 @@ import {
   isRecord,
   isWindowsDevicePath,
   normalizeLegacyProjectPath,
+  readContainedJsonFile,
   sha256BufferHex,
   sha256Hex,
   validateManagedImportedProjectLocation,
   validateSyncTargetProjectDirectory,
+  type LegacyAttachmentIssue,
   type LegacyProjectRootStatus,
   type SyncTargetDirectoryValidationResult,
 } from "./legacySourceSecurity.ts";
+import { quickCountLegacySkills } from "./skillImportCore.ts";
 
 const IMPORT_EVENT_PREFIX = "xtwork-legacy-import:v1";
 const WRITE_BATCH_SIZE = 150;
@@ -98,7 +103,9 @@ const IMPORTED_THREAD_SAFE_RUNTIME_MODE: RuntimeMode = "approval-required";
 export const LEGACY_NOT_MIGRATED_NOTES: ReadonlyArray<string> = [
   "旧版 Pi 后台进程与运行态不会迁移，导入后仅保留历史记录并在新版安全工作区中续聊。",
   "旧版模型 API 密钥、OAuth 凭据与账号登录态不会迁移，请在新版「模型渠道」中单独配置。",
-  "旧版定时自动任务不会迁移，相关历史会话会作为普通对话只读保留。",
+  "旧版定时自动任务（automations.json）与自定义 MCP 配置（mcp.json）不会自动迁移，相关历史会话会作为普通对话只读保留。",
+  "旧版 Skill 可在同向导「Skill 同步」标签页或「设置 → 技能」一键预览并同步，默认保留原启用/禁用状态且不修改旧版目录。",
+  "旧版工作区共享文件（workspace-files/）与工作区记忆（memory/）不会自动复制，可在「文件与附件核验」标签页核对数量并按需手动整理。",
   "旧版工作区目录权限不会自动信任或授予；仅在你预览确认的项目目录上创建或复用项目分组，默认运行模式仍为「需要批准」。旧版普通对话无项目归属，继续保留在「无项目工作区」。",
 ];
 
@@ -160,6 +167,9 @@ export interface UnifiedLegacySourceSummary {
   readonly hasAgentSessions: boolean;
   readonly chatConversationCount: number;
   readonly agentSessionCount: number;
+  readonly skillCount?: number | undefined;
+  readonly workspaceFilesCount?: number | undefined;
+  readonly memoryFileCount?: number | undefined;
   readonly indexDiagnostics: ReadonlyArray<LegacyIndexDiagnostic>;
   readonly planningDbPath?: string | undefined;
   readonly planningDbError?: string | undefined;
@@ -175,6 +185,72 @@ export interface UnifiedLegacySourceSummary {
   readonly vaultAllowAgentWrites?: boolean | undefined;
   readonly vaultRootOutsideSourceDir?: boolean | undefined;
   readonly vaultRequiresManualSelection?: boolean | undefined;
+}
+
+export type LegacyAttachmentVerificationReason = LegacyAttachmentIssue["reason"];
+
+export interface LegacyAttachmentVerificationItem {
+  readonly sessionKey: string;
+  readonly sessionTitle: string;
+  readonly filename: string;
+  readonly reason: LegacyAttachmentVerificationReason;
+  readonly detail: string;
+}
+
+export interface LegacyAttachmentVerificationGroup {
+  readonly reason: LegacyAttachmentVerificationReason;
+  readonly count: number;
+  readonly items: ReadonlyArray<LegacyAttachmentVerificationItem>;
+}
+
+export interface LegacyAttachmentVerificationSummary {
+  readonly totalReferenced: number;
+  readonly importableImages: number;
+  readonly importableFiles: number;
+  readonly missing: number;
+  readonly empty: number;
+  readonly oversized: number;
+  readonly symlinkBlocked: number;
+  readonly blockedExternal: number;
+  readonly remoteUnloaded: number;
+  readonly unreadable: number;
+  readonly groups: ReadonlyArray<LegacyAttachmentVerificationGroup>;
+}
+
+export interface LegacyWorkspaceFilesAssetSummary {
+  readonly workspaceSlug: string;
+  readonly workspaceName: string;
+  readonly relativePath: string;
+  readonly fileCount: number;
+  readonly totalBytes: number;
+}
+
+export interface LegacyWorkspaceMemoryAssetSummary {
+  readonly workspaceSlug: string;
+  readonly workspaceName: string;
+  readonly relativePath: string;
+  readonly fileCount: number;
+  readonly hasMemoryMd: boolean;
+}
+
+export interface LegacyAssetsSummary {
+  readonly skills: {
+    readonly activeCount: number;
+    readonly inactiveCount: number;
+    readonly defaultCount: number;
+    readonly totalCount: number;
+  };
+  readonly workspaceFiles: ReadonlyArray<LegacyWorkspaceFilesAssetSummary>;
+  readonly workspaceFilesTotalCount: number;
+  readonly workspaceFilesTotalBytes: number;
+  readonly memory: ReadonlyArray<LegacyWorkspaceMemoryAssetSummary>;
+  readonly memoryTotalFiles: number;
+  readonly notMigratedAssets: {
+    readonly automationCount: number;
+    readonly mcpServerCount: number;
+    readonly hasPlanningDb: boolean;
+    readonly hasVault: boolean;
+  };
 }
 
 export type LegacyProjectOverrideMode =
@@ -306,6 +382,8 @@ export interface LegacyConversationPreviewResult {
     readonly attachments: LegacyAttachmentStats;
   };
   readonly sessions: ReadonlyArray<LegacySessionPreviewItem>;
+  readonly attachmentVerification?: LegacyAttachmentVerificationSummary | undefined;
+  readonly legacyAssetsSummary?: LegacyAssetsSummary | undefined;
   readonly notMigratedNotes: ReadonlyArray<string>;
 }
 
@@ -963,6 +1041,283 @@ function sortSessionsParentsFirst(
     visit(session);
   }
   return ordered;
+}
+
+function countRegularFilesSafely(
+  rootDir: string,
+  maxDepth = 5,
+  maxEntries = 5000,
+): { readonly fileCount: number; readonly totalBytes: number; readonly hasMemoryMd: boolean } {
+  let rootLstat;
+  try {
+    rootLstat = lstatSync(rootDir);
+  } catch {
+    return { fileCount: 0, totalBytes: 0, hasMemoryMd: false };
+  }
+  if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+    return { fileCount: 0, totalBytes: 0, hasMemoryMd: false };
+  }
+  let fileCount = 0;
+  let totalBytes = 0;
+  let hasMemoryMd = false;
+  let visited = 0;
+
+  const walk = (dir: string, depth: number) => {
+    if (depth > maxDepth || visited >= maxEntries) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (visited >= maxEntries) break;
+      visited += 1;
+      if (entry.name === ".DS_Store" || entry.name === ".git" || entry.name === "node_modules") {
+        continue;
+      }
+      const fullPath = join(dir, entry.name);
+      let info;
+      try {
+        info = lstatSync(fullPath);
+      } catch {
+        continue;
+      }
+      if (info.isSymbolicLink()) continue;
+      if (info.isDirectory()) {
+        walk(fullPath, depth + 1);
+      } else if (info.isFile()) {
+        fileCount += 1;
+        totalBytes += info.size;
+        if (entry.name.toLowerCase() === "memory.md") {
+          hasMemoryMd = true;
+        }
+      }
+    }
+  };
+
+  walk(rootDir, 0);
+  return { fileCount, totalBytes, hasMemoryMd };
+}
+
+function readLegacyWorkspaceNameMapSync(realSourceDir: string): Map<string, string> {
+  const map = new Map<string, string>();
+  const read = readContainedJsonFile(realSourceDir, "agent-workspaces.json");
+  if (read.status !== "ok") return map;
+  const items = Array.isArray(read.data)
+    ? read.data
+    : isRecord(read.data) && Array.isArray(read.data.workspaces)
+      ? read.data.workspaces
+      : [];
+  for (const item of items) {
+    if (!isRecord(item)) continue;
+    const slug = typeof item.slug === "string" ? item.slug.trim() : "";
+    const name = typeof item.name === "string" ? item.name.trim() : "";
+    if (slug.length > 0 && name.length > 0) {
+      map.set(slug, name);
+    }
+  }
+  return map;
+}
+
+function inspectLegacyWorkspaceAssetsSync(realSourceDir: string): {
+  readonly workspaceFiles: ReadonlyArray<LegacyWorkspaceFilesAssetSummary>;
+  readonly workspaceFilesTotalCount: number;
+  readonly workspaceFilesTotalBytes: number;
+  readonly memory: ReadonlyArray<LegacyWorkspaceMemoryAssetSummary>;
+  readonly memoryTotalFiles: number;
+  readonly notMigratedAssets: LegacyAssetsSummary["notMigratedAssets"];
+} {
+  const nameBySlug = readLegacyWorkspaceNameMapSync(realSourceDir);
+  const workspaceFiles: LegacyWorkspaceFilesAssetSummary[] = [];
+  const memory: LegacyWorkspaceMemoryAssetSummary[] = [];
+  let workspaceFilesTotalCount = 0;
+  let workspaceFilesTotalBytes = 0;
+  let memoryTotalFiles = 0;
+  let mcpServerCount = 0;
+
+  const workspacesRoot = join(realSourceDir, "agent-workspaces");
+  let rootLstat;
+  try {
+    rootLstat = lstatSync(workspacesRoot);
+  } catch {
+    rootLstat = null;
+  }
+  if (rootLstat && !rootLstat.isSymbolicLink() && rootLstat.isDirectory()) {
+    let entries: ReadonlyArray<import("node:fs").Dirent> = [];
+    try {
+      entries = readdirSync(workspacesRoot, { withFileTypes: true }).sort((a, b) =>
+        a.name.localeCompare(b.name),
+      );
+    } catch {
+      entries = [];
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith(".")) continue;
+      const wsDir = join(workspacesRoot, entry.name);
+      let wsLstat;
+      try {
+        wsLstat = lstatSync(wsDir);
+      } catch {
+        continue;
+      }
+      if (wsLstat.isSymbolicLink() || !wsLstat.isDirectory()) continue;
+      const wsName = nameBySlug.get(entry.name) ?? entry.name;
+
+      const filesStats = countRegularFilesSafely(join(wsDir, "workspace-files"));
+      if (filesStats.fileCount > 0) {
+        workspaceFilesTotalCount += filesStats.fileCount;
+        workspaceFilesTotalBytes += filesStats.totalBytes;
+        workspaceFiles.push({
+          workspaceSlug: entry.name,
+          workspaceName: wsName,
+          relativePath: `agent-workspaces/${entry.name}/workspace-files`,
+          fileCount: filesStats.fileCount,
+          totalBytes: filesStats.totalBytes,
+        });
+      }
+
+      const directMemory = countRegularFilesSafely(join(wsDir, "memory"));
+      const claudeMemory = countRegularFilesSafely(join(wsDir, ".claude", "memory"));
+      const memFiles = directMemory.fileCount + claudeMemory.fileCount;
+      if (memFiles > 0) {
+        memoryTotalFiles += memFiles;
+        memory.push({
+          workspaceSlug: entry.name,
+          workspaceName: wsName,
+          relativePath:
+            directMemory.fileCount > 0
+              ? `agent-workspaces/${entry.name}/memory`
+              : `agent-workspaces/${entry.name}/.claude/memory`,
+          fileCount: memFiles,
+          hasMemoryMd: directMemory.hasMemoryMd || claudeMemory.hasMemoryMd,
+        });
+      }
+
+      const mcpPath = join(wsDir, "mcp.json");
+      try {
+        const mcpStat = lstatSync(mcpPath);
+        if (!mcpStat.isSymbolicLink() && mcpStat.isFile() && mcpStat.size <= 1024 * 1024) {
+          const parsedMcp: unknown = JSON.parse(readFileSync(mcpPath, "utf8"));
+          if (isRecord(parsedMcp) && isRecord(parsedMcp.mcpServers)) {
+            mcpServerCount += Object.keys(parsedMcp.mcpServers).length;
+          } else if (isRecord(parsedMcp) && isRecord(parsedMcp.servers)) {
+            mcpServerCount += Object.keys(parsedMcp.servers).length;
+          }
+        }
+      } catch {}
+    }
+  }
+
+  let automationCount = 0;
+  const automationsRead = readContainedJsonFile(realSourceDir, "automations.json");
+  if (automationsRead.status === "ok") {
+    if (Array.isArray(automationsRead.data)) {
+      automationCount = automationsRead.data.length;
+    } else if (isRecord(automationsRead.data) && Array.isArray(automationsRead.data.automations)) {
+      automationCount = automationsRead.data.automations.length;
+    }
+  }
+
+  const checkRegularEntry = (name: string, kind: "file" | "dir"): boolean => {
+    try {
+      const info = lstatSync(join(realSourceDir, name));
+      if (info.isSymbolicLink()) return false;
+      return kind === "file" ? info.isFile() : info.isDirectory();
+    } catch {
+      return false;
+    }
+  };
+
+  return {
+    workspaceFiles,
+    workspaceFilesTotalCount,
+    workspaceFilesTotalBytes,
+    memory,
+    memoryTotalFiles,
+    notMigratedAssets: {
+      automationCount,
+      mcpServerCount,
+      hasPlanningDb: checkRegularEntry("planning.db", "file"),
+      hasVault: checkRegularEntry("vault.json", "file") || checkRegularEntry("vault", "dir"),
+    },
+  };
+}
+
+function buildAttachmentVerificationSummary(
+  conversations: ReadonlyArray<ParsedLegacyConversation>,
+  totals: {
+    readonly totalReferenced: number;
+    readonly importableImages: number;
+    readonly importableFiles: number;
+  },
+): LegacyAttachmentVerificationSummary {
+  const MAX_ITEMS_PER_REASON = 50;
+  const itemsByReason = new Map<LegacyAttachmentVerificationReason, LegacyAttachmentVerificationItem[]>();
+  const countsByReason: Record<LegacyAttachmentVerificationReason, number> = {
+    missing: 0,
+    empty: 0,
+    oversized: 0,
+    symlink_blocked: 0,
+    blocked_external: 0,
+    remote_unloaded: 0,
+    unreadable: 0,
+  };
+
+  for (const conv of conversations) {
+    for (const entry of conv.entries) {
+      if (entry.type !== "user_message" && entry.type !== "assistant_message") continue;
+      for (const issue of entry.attachmentIssues) {
+        countsByReason[issue.reason] += 1;
+        const list = itemsByReason.get(issue.reason) ?? [];
+        if (list.length < MAX_ITEMS_PER_REASON) {
+          list.push({
+            sessionKey: conv.sessionKey,
+            sessionTitle: conv.title,
+            filename: sanitizeAttachmentDisplayName(issue.filename, "attachment"),
+            reason: issue.reason,
+            detail: issue.detail,
+          });
+          itemsByReason.set(issue.reason, list);
+        }
+      }
+    }
+  }
+
+  const reasonOrder: readonly LegacyAttachmentVerificationReason[] = [
+    "blocked_external",
+    "symlink_blocked",
+    "missing",
+    "oversized",
+    "empty",
+    "unreadable",
+    "remote_unloaded",
+  ];
+  const groups: LegacyAttachmentVerificationGroup[] = [];
+  for (const reason of reasonOrder) {
+    const count = countsByReason[reason];
+    if (count > 0) {
+      groups.push({
+        reason,
+        count,
+        items: itemsByReason.get(reason) ?? [],
+      });
+    }
+  }
+
+  return {
+    totalReferenced: totals.totalReferenced,
+    importableImages: totals.importableImages,
+    importableFiles: totals.importableFiles,
+    missing: countsByReason.missing,
+    empty: countsByReason.empty,
+    oversized: countsByReason.oversized,
+    symlinkBlocked: countsByReason.symlink_blocked,
+    blockedExternal: countsByReason.blocked_external,
+    remoteUnloaded: countsByReason.remote_unloaded,
+    unreadable: countsByReason.unreadable,
+    groups,
+  };
 }
 
 function sanitizeAttachmentDisplayName(rawName: string, fallback: string): string {
@@ -2392,7 +2747,9 @@ const make = Effect.gen(function* () {
             homeDir: options?.homeDir,
           })
         : null;
-      if (!convInfo && !electronInfo) continue;
+      const skillStats = yield* Effect.promise(() => quickCountLegacySkills(validated.realDir));
+      const extraAssets = inspectLegacyWorkspaceAssetsSync(validated.realDir);
+      if (!convInfo && !electronInfo && skillStats.totalCount === 0) continue;
 
       results.push({
         sourceDir: validated.realDir,
@@ -2402,6 +2759,9 @@ const make = Effect.gen(function* () {
         hasAgentSessions: convInfo?.hasAgentSessions ?? false,
         chatConversationCount: convInfo?.chatConversationCount ?? 0,
         agentSessionCount: convInfo?.agentSessionCount ?? 0,
+        skillCount: skillStats.totalCount,
+        workspaceFilesCount: extraAssets.workspaceFilesTotalCount,
+        memoryFileCount: extraAssets.memoryTotalFiles,
         indexDiagnostics: convInfo?.indexDiagnostics ?? [],
         planningDbPath: electronInfo?.planningDbPath,
         planningDbError: electronInfo?.planningDbError,
@@ -2660,6 +3020,27 @@ const make = Effect.gen(function* () {
       workspaces: projectPlansMap,
     });
 
+    const [skillCounts, extraAssets] = yield* Effect.promise(async () => [
+      await quickCountLegacySkills(inspected.sourceDir),
+      inspectLegacyWorkspaceAssetsSync(inspected.sourceDir),
+    ] as const);
+
+    const attachmentVerification = buildAttachmentVerificationSummary(filteredConversations, {
+      totalReferenced,
+      importableImages,
+      importableFiles,
+    });
+
+    const legacyAssetsSummary: LegacyAssetsSummary = {
+      skills: skillCounts,
+      workspaceFiles: extraAssets.workspaceFiles,
+      workspaceFilesTotalCount: extraAssets.workspaceFilesTotalCount,
+      workspaceFilesTotalBytes: extraAssets.workspaceFilesTotalBytes,
+      memory: extraAssets.memory,
+      memoryTotalFiles: extraAssets.memoryTotalFiles,
+      notMigratedAssets: extraAssets.notMigratedAssets,
+    };
+
     return {
       sourceDir: inspected.sourceDir,
       label: inspected.label,
@@ -2685,6 +3066,8 @@ const make = Effect.gen(function* () {
         },
       },
       sessions,
+      attachmentVerification,
+      legacyAssetsSummary,
       notMigratedNotes: LEGACY_NOT_MIGRATED_NOTES,
     };
   });

@@ -15,6 +15,7 @@ import {
   AlertTriangleIcon,
   BotIcon,
   ChevronDownIcon,
+  ChevronRightIcon,
   Code2Icon,
   FolderOpenIcon,
   LayersIcon,
@@ -25,10 +26,11 @@ import {
   StoreIcon,
   TerminalIcon,
   Trash2Icon,
+  UploadIcon,
   UserIcon,
   XIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
 import {
   deletePersonalSkill,
   fetchSkillDetail,
@@ -53,6 +55,7 @@ import { formatMiddleTruncatePath } from "../xtwork/formatMiddleTruncatePath";
 import "../xtwork/xtworkMotion.css";
 import { SettingsGroup } from "./SettingsGroup";
 import { SettingsPageContainer } from "./settingsLayout";
+import { XtworkSkillImportDialog } from "./XtworkSkillImportDialog";
 
 type SkillCategoryFilter = "all" | SkillSourceId;
 
@@ -225,6 +228,9 @@ export function XtworkSkillsSettings() {
   const [detailById, setDetailById] = useState<Readonly<Record<string, SkillDetailEntry>>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingSkillId, setDeletingSkillId] = useState<string | null>(null);
+  const [importDialogOpen, setImportDialogOpen] = useState(false);
+  const [droppedImportFiles, setDroppedImportFiles] = useState<readonly File[] | null>(null);
+  const [pageDragActive, setPageDragActive] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const draggingRangeRef = useRef(false);
@@ -596,8 +602,41 @@ export function XtworkSkillsSettings() {
         return matchesSkillQuery(skill, normalizedQuery);
       })
     : [];
+  const diagnostics = snapshot?.diagnostics;
+  const skippedCount = diagnostics?.skipped.length ?? 0;
+  const shadowedCount = diagnostics?.shadowed.length ?? 0;
+  const hasDiagnostics = skippedCount + shadowedCount > 0;
+
+  const handlePageDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (!Array.from(event.dataTransfer.types).includes("Files")) return;
+    event.preventDefault();
+    setPageDragActive(true);
+  };
+
+  const handlePageDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+    setPageDragActive(false);
+  };
+
+  const handlePageDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setPageDragActive(false);
+    const archiveFiles = Array.from(event.dataTransfer.files).filter((file) => {
+      const lower = file.name.toLowerCase();
+      return lower.endsWith(".zip") || lower.endsWith(".skill");
+    });
+    if (archiveFiles.length === 0) return;
+    setDroppedImportFiles(archiveFiles);
+    setImportDialogOpen(true);
+  };
 
   return (
+    <div
+      onDragOver={handlePageDragOver}
+      onDragLeave={handlePageDragLeave}
+      onDrop={handlePageDrop}
+      className={cn(pageDragActive && "rounded-xl ring-2 ring-primary/50")}
+    >
     <SettingsPageContainer className="gap-6">
       <header className="space-y-1 px-0.5">
         <h1 className="xtwork-cjk-heading text-xl font-semibold tracking-tight text-foreground">
@@ -836,7 +875,17 @@ export function XtworkSkillsSettings() {
                   </Badge>
                 ) : null}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="default"
+                  data-testid="skills-import-button"
+                  onClick={() => setImportDialogOpen(true)}
+                >
+                  <UploadIcon className="size-3.5" />
+                  <span>导入技能</span>
+                </Button>
                 <Button
                   type="button"
                   size="xs"
@@ -861,6 +910,63 @@ export function XtworkSkillsSettings() {
                 </Button>
               </div>
             </div>
+
+            {hasDiagnostics && diagnostics ? (
+              <details
+                data-testid="skills-diagnostics-bar"
+                className="group rounded-lg border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-xs text-amber-900 dark:border-amber-400/25 dark:bg-amber-400/10 dark:text-amber-200"
+              >
+                <summary className="flex cursor-pointer list-none items-center justify-between gap-2 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    <ChevronRightIcon
+                      aria-hidden="true"
+                      className="size-3.5 shrink-0 motion-safe:transition-transform group-open:rotate-90"
+                    />
+                    <span className="xtwork-tabular">
+                      {[
+                        skippedCount > 0 ? `已跳过 ${skippedCount} 个无效技能` : null,
+                        shadowedCount > 0 ? `${shadowedCount} 个同名技能被高优先级覆盖` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                  </span>
+                  <span className="text-[11px] opacity-80 group-open:hidden">查看详情</span>
+                </summary>
+                <div className="mt-2 space-y-1.5 border-t border-amber-500/20 pt-2">
+                  {diagnostics.skipped.map((entry, idx) => (
+                    <div
+                      key={`skipped:${entry.path}:${idx}`}
+                      className="flex flex-wrap items-baseline justify-between gap-2"
+                    >
+                      <span className="min-w-0 break-words">
+                        <Badge variant="outline" size="sm" className="mr-1.5">
+                          {SKILL_SOURCE_LABELS[entry.source]}
+                        </Badge>
+                        {entry.reason}
+                      </span>
+                      <code className="shrink-0 font-mono text-[11px] opacity-80">
+                        {formatMiddleTruncatePath(entry.path)}
+                      </code>
+                    </div>
+                  ))}
+                  {diagnostics.shadowed.map((entry, idx) => (
+                    <div
+                      key={`shadowed:${entry.shadowedPath}:${idx}`}
+                      className="flex flex-wrap items-baseline justify-between gap-2"
+                    >
+                      <span className="min-w-0 break-words">
+                        <strong>{entry.name}</strong>：{SKILL_SOURCE_LABELS[entry.shadowedSource]} 被{" "}
+                        {SKILL_SOURCE_LABELS[entry.winnerSource]} 覆盖
+                      </span>
+                      <code className="shrink-0 font-mono text-[11px] opacity-80">
+                        {formatMiddleTruncatePath(entry.shadowedPath)}
+                      </code>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            ) : null}
 
             {snapshot.enabledCount > HIGH_ENABLED_SKILLS_WARNING_THRESHOLD ? (
               <div
@@ -1171,5 +1277,17 @@ export function XtworkSkillsSettings() {
         </>
       ) : null}
     </SettingsPageContainer>
+
+    <XtworkSkillImportDialog
+      open={importDialogOpen}
+      onOpenChange={setImportDialogOpen}
+      initialDroppedFiles={droppedImportFiles}
+      onClearInitialDroppedFiles={() => setDroppedImportFiles(null)}
+      onImportCompleted={(nextSnapshot) => {
+        setSnapshot(nextSnapshot);
+        invalidateAndRefetchExpanded(nextSnapshot);
+      }}
+    />
+    </div>
   );
 }

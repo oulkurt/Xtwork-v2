@@ -5,6 +5,8 @@ import {
 import {
   isExternalSkillFolderKey,
   type ExternalSkillFolderKey,
+  type SkillImportConflictPolicy,
+  type SkillImportSourceKind,
   type XtworkSkillExtractionConfig,
 } from "@t3tools/shared/xtworkSkills";
 import * as ByteSize from "effect/ByteSize";
@@ -14,6 +16,7 @@ import { Headers, HttpRouter, HttpServerRequest, HttpServerResponse } from "effe
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { EnvironmentAuth, parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import {
@@ -24,6 +27,12 @@ import {
   type MakeSkillExtractionServiceOptions,
   type SkillExtractionService,
 } from "./skillExtractionService.ts";
+import {
+  MAX_ARCHIVE_COMPRESSED_BYTES,
+  type SkillImportExecuteInput,
+  type SkillImportSourceRequest,
+  type UploadedArchiveInput,
+} from "./skillImportCore.ts";
 import {
   SkillsServiceError,
   XtworkSkills,
@@ -51,6 +60,215 @@ export {
 const ROUTE_BASE = "/api/xtwork/skills";
 const HEARTBEAT_INTERVAL = Duration.seconds(25);
 const MAX_BODY_SIZE = ByteSize.mebibytes(2);
+const DEFAULT_MAX_IMPORT_BODY_BYTES = 70 * 1024 * 1024;
+const VALID_IMPORT_SOURCE_KINDS = new Set<SkillImportSourceKind>([
+  "directory",
+  "directories",
+  "archive",
+  "legacy",
+]);
+const VALID_CONFLICT_POLICIES = new Set<SkillImportConflictPolicy>([
+  "skip",
+  "overwrite",
+  "rename",
+]);
+
+const decodeJsonText = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
+
+export interface ServeSkillsOptions {
+  readonly maxImportBodyBytes?: number;
+}
+
+const readBoundedJsonObject = Effect.fnUntraced(function* (
+  request: HttpServerRequest.HttpServerRequest,
+  maxBytes: number,
+) {
+  const contentLengthHeader = request.headers["content-length"];
+  if (typeof contentLengthHeader === "string") {
+    const declared = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return {
+        ok: false as const,
+        status: 413,
+        code: "PAYLOAD_TOO_LARGE",
+        message: "请求体超过大小限制。",
+      };
+    }
+  }
+
+  let totalBytes = 0;
+  const chunks: Uint8Array[] = [];
+  let exceeded = false;
+
+  const streamRead = yield* Stream.runForEach(request.stream, (chunk) => {
+    totalBytes += chunk.byteLength;
+    if (totalBytes > maxBytes) {
+      exceeded = true;
+      return Effect.fail("PAYLOAD_TOO_LARGE" as const);
+    }
+    chunks.push(chunk);
+    return Effect.void;
+  }).pipe(
+    Effect.as("ok" as const),
+    Effect.orElseSucceed(() => "err" as const),
+  );
+
+  if (exceeded) {
+    return {
+      ok: false as const,
+      status: 413,
+      code: "PAYLOAD_TOO_LARGE",
+      message: "请求体超过大小限制。",
+    };
+  }
+  if (streamRead === "err") {
+    return {
+      ok: false as const,
+      status: 400,
+      code: "INVALID_JSON",
+      message: "读取请求体失败。",
+    };
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  const text = new TextDecoder("utf-8").decode(combined);
+  const parsedOpt = yield* decodeJsonText(text).pipe(Effect.option);
+  if (Option.isNone(parsedOpt) || !isRecord(parsedOpt.value)) {
+    return {
+      ok: false as const,
+      status: 400,
+      code: "INVALID_JSON",
+      message: "请求体必须为有效 JSON 对象。",
+    };
+  }
+  return { ok: true as const, value: parsedOpt.value };
+});
+
+function parseStringArrayField(
+  raw: unknown,
+  fieldName: string,
+  maxItems: number,
+):
+  | { readonly ok: true; readonly value: readonly string[] | undefined }
+  | { readonly ok: false; readonly message: string } {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (!Array.isArray(raw)) {
+    return { ok: false, message: `${fieldName} 必须为字符串数组。` };
+  }
+  if (raw.length > maxItems) {
+    return { ok: false, message: `${fieldName} 数量超过上限（最多 ${maxItems} 项）。` };
+  }
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string" || item.trim().length === 0) {
+      return { ok: false, message: `${fieldName} 包含无效字符串项。` };
+    }
+    out.push(item.trim());
+  }
+  return { ok: true, value: out };
+}
+
+function parseImportSourceRequest(
+  body: Record<string, unknown>,
+):
+  | { readonly ok: true; readonly request: SkillImportSourceRequest }
+  | { readonly ok: false; readonly status: number; readonly message: string; readonly code?: string } {
+  const sourceKindRaw = body.sourceKind;
+  if (
+    typeof sourceKindRaw !== "string" ||
+    !VALID_IMPORT_SOURCE_KINDS.has(sourceKindRaw as SkillImportSourceKind)
+  ) {
+    return { ok: false, status: 400, message: "无效的导入来源类型 sourceKind。" };
+  }
+  const sourceKind = sourceKindRaw as SkillImportSourceKind;
+
+  let conflictPolicy: SkillImportConflictPolicy | undefined;
+  if (body.conflictPolicy !== undefined) {
+    if (
+      typeof body.conflictPolicy !== "string" ||
+      !VALID_CONFLICT_POLICIES.has(body.conflictPolicy as SkillImportConflictPolicy)
+    ) {
+      return { ok: false, status: 400, message: "无效的冲突处理策略 conflictPolicy。" };
+    }
+    conflictPolicy = body.conflictPolicy as SkillImportConflictPolicy;
+  }
+
+  let preserveLegacyDisabledState: boolean | undefined;
+  if (body.preserveLegacyDisabledState !== undefined) {
+    if (typeof body.preserveLegacyDisabledState !== "boolean") {
+      return { ok: false, status: 400, message: "preserveLegacyDisabledState 必须为布尔值。" };
+    }
+    preserveLegacyDisabledState = body.preserveLegacyDisabledState;
+  }
+
+  const directoryPath =
+    typeof body.directoryPath === "string" && body.directoryPath.trim().length > 0
+      ? body.directoryPath.trim()
+      : undefined;
+  const legacySourceDir =
+    typeof body.legacySourceDir === "string" && body.legacySourceDir.trim().length > 0
+      ? body.legacySourceDir.trim()
+      : undefined;
+
+  const directoryPathsParsed = parseStringArrayField(body.directoryPaths, "directoryPaths", 200);
+  if (!directoryPathsParsed.ok) {
+    return { ok: false, status: 400, message: directoryPathsParsed.message };
+  }
+  const archivePathsParsed = parseStringArrayField(body.archivePaths, "archivePaths", 50);
+  if (!archivePathsParsed.ok) {
+    return { ok: false, status: 400, message: archivePathsParsed.message };
+  }
+
+  let archives: UploadedArchiveInput[] | undefined;
+  if (body.archives !== undefined) {
+    if (!Array.isArray(body.archives)) {
+      return { ok: false, status: 400, message: "archives 必须为数组。" };
+    }
+    if (body.archives.length > 20) {
+      return { ok: false, status: 400, message: "单次最多上传 20 个归档包。" };
+    }
+    archives = [];
+    for (const item of body.archives) {
+      if (!isRecord(item) || typeof item.name !== "string" || typeof item.contentBase64 !== "string") {
+        return { ok: false, status: 400, message: "归档包上传项格式无效。" };
+      }
+      const trimmedName = item.name.trim();
+      if (trimmedName.length === 0) {
+        return { ok: false, status: 400, message: "归档包文件名不能为空。" };
+      }
+      const bytes = Buffer.from(item.contentBase64, "base64");
+      if (bytes.byteLength > MAX_ARCHIVE_COMPRESSED_BYTES) {
+        return {
+          ok: false,
+          status: 413,
+          code: "ZIP_BOMB_LIMIT",
+          message: `归档包「${trimmedName}」超过 50 MB 大小上限。`,
+        };
+      }
+      archives.push({ name: trimmedName, bytes });
+    }
+  }
+
+  return {
+    ok: true,
+    request: {
+      sourceKind,
+      ...(directoryPath !== undefined ? { directoryPath } : {}),
+      ...(directoryPathsParsed.value !== undefined ? { directoryPaths: directoryPathsParsed.value } : {}),
+      ...(archivePathsParsed.value !== undefined ? { archivePaths: archivePathsParsed.value } : {}),
+      ...(archives !== undefined ? { archives } : {}),
+      ...(legacySourceDir !== undefined ? { legacySourceDir } : {}),
+      ...(conflictPolicy !== undefined ? { conflictPolicy } : {}),
+      ...(preserveLegacyDisabledState !== undefined ? { preserveLegacyDisabledState } : {}),
+    },
+  };
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -171,7 +389,11 @@ function makeSseResponse(service: SkillsService) {
   });
 }
 
-export const serveSkills = Effect.fnUntraced(function* (service: SkillsService) {
+export const serveSkillsWithOptions = Effect.fnUntraced(function* (
+  service: SkillsService,
+  options?: ServeSkillsOptions,
+) {
+  const maxImportBodyBytes = options?.maxImportBodyBytes ?? DEFAULT_MAX_IMPORT_BODY_BYTES;
   const request = yield* HttpServerRequest.HttpServerRequest;
   if (parseBearerToken(request) === null) {
     return errorResponse("请先连接本机服务。", 401);
@@ -217,6 +439,11 @@ export const serveSkills = Effect.fnUntraced(function* (service: SkillsService) 
 
     if (suffix === "events") {
       return makeSseResponse(service);
+    }
+
+    if (suffix === "diagnostics") {
+      const diagnostics = yield* service.getDiagnostics();
+      return jsonResponse({ diagnostics });
     }
 
     if (suffix === "suggestions") {
@@ -296,6 +523,62 @@ export const serveSkills = Effect.fnUntraced(function* (service: SkillsService) 
       return yield* service.openPersonalFolder().pipe(
         Effect.match({
           onSuccess: (result) => jsonResponse(result),
+          onFailure: serviceErrorResponse,
+        }),
+      );
+    }
+
+    if (suffix === "import/preview") {
+      const bodyResult = yield* readBoundedJsonObject(request, maxImportBodyBytes);
+      if (!bodyResult.ok) {
+        return errorResponse(bodyResult.message, bodyResult.status, bodyResult.code);
+      }
+      const parsed = parseImportSourceRequest(bodyResult.value);
+      if (!parsed.ok) {
+        return errorResponse(parsed.message, parsed.status, parsed.code);
+      }
+      return yield* service.previewImport(parsed.request).pipe(
+        Effect.match({
+          onSuccess: (preview) => jsonResponse(preview),
+          onFailure: serviceErrorResponse,
+        }),
+      );
+    }
+
+    if (suffix === "import/execute") {
+      const bodyResult = yield* readBoundedJsonObject(request, maxImportBodyBytes);
+      if (!bodyResult.ok) {
+        return errorResponse(bodyResult.message, bodyResult.status, bodyResult.code);
+      }
+      const parsed = parseImportSourceRequest(bodyResult.value);
+      if (!parsed.ok) {
+        return errorResponse(parsed.message, parsed.status, parsed.code);
+      }
+      const expectedPreviewFingerprint =
+        typeof bodyResult.value.expectedPreviewFingerprint === "string"
+          ? bodyResult.value.expectedPreviewFingerprint.trim()
+          : "";
+      if (expectedPreviewFingerprint.length === 0) {
+        return errorResponse("请先预览并确认本次技能导入后再执行。", 400, "MISSING_PREVIEW_FINGERPRINT");
+      }
+      const selectedParsed = parseStringArrayField(
+        bodyResult.value.selectedCandidateIds,
+        "selectedCandidateIds",
+        2000,
+      );
+      if (!selectedParsed.ok) {
+        return errorResponse(selectedParsed.message, 400);
+      }
+      const executeInput: SkillImportExecuteInput = {
+        ...parsed.request,
+        expectedPreviewFingerprint,
+        ...(selectedParsed.value !== undefined
+          ? { selectedCandidateIds: selectedParsed.value }
+          : {}),
+      };
+      return yield* service.executeImport(executeInput).pipe(
+        Effect.match({
+          onSuccess: (report) => jsonResponse(report),
           onFailure: serviceErrorResponse,
         }),
       );
@@ -381,6 +664,9 @@ export const serveSkills = Effect.fnUntraced(function* (service: SkillsService) 
 
   return errorResponse("不支持的请求方法。", 405);
 });
+
+export const serveSkills = (service: SkillsService) =>
+  serveSkillsWithOptions(service, undefined);
 
 export const layer = skillExtractionLayer.pipe(Layer.provideMerge(skillsServiceLayer));
 

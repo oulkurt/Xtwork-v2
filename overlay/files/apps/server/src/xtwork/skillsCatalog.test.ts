@@ -601,4 +601,61 @@ describe("skillsCatalog", () => {
     );
     expect(existsSync(join(written.dirPath, ".state", "skills", "repo"))).toBe(false);
   });
+
+  it("reports skipped and shadowed diagnostics, supports case-insensitive skill.md, and isolates Win32 junction failures", async () => {
+    const root = makeTempDir("xtwork-skills-diag-");
+    const homeDir = join(root, "home");
+    const personalDir = join(root, "base", "skills");
+    const bundledDir = join(root, "bundled");
+    const activeDir = join(root, "active-skills");
+
+    mkdirSync(join(personalDir, "lower-case"), { recursive: true });
+    writeFileSync(
+      join(personalDir, "lower-case", "skill.md"),
+      "---\nname: shared-name\ndescription: Personal wins\n---\n\nRun.\n",
+    );
+    mkdirSync(join(personalDir, "broken-fm"), { recursive: true });
+    writeFileSync(join(personalDir, "broken-fm", "SKILL.md"), "No frontmatter at all\n");
+    mkdirSync(join(personalDir, "bad-utf8"), { recursive: true });
+    writeFileSync(join(personalDir, "bad-utf8", "SKILL.md"), Buffer.from([0xd6, 0xdc, 0xb1, 0xa8]));
+    writeSkill(join(bundledDir, "dup"), "shared-name", "Shadowed bundled skill");
+    writeSkill(join(personalDir, "healthy-two"), "healthy-two", "Healthy skill two");
+
+    const scan = await scanSkillsCatalog({
+      personalDir,
+      bundledSkillsDir: bundledDir,
+      homeDir,
+      config: DEFAULT_XTWORK_SKILLS_CONFIG,
+    });
+
+    expect(scan.snapshot.totalCount).toBe(2);
+    expect(scan.snapshot.diagnostics?.skipped.some((s) => s.code === "invalid_frontmatter")).toBe(
+      true,
+    );
+    expect(scan.snapshot.diagnostics?.skipped.some((s) => s.code === "encoding_error")).toBe(true);
+    expect(scan.snapshot.diagnostics?.shadowed).toHaveLength(1);
+    expect(scan.snapshot.diagnostics?.shadowed[0]?.winnerSource).toBe("personal");
+    expect(scan.snapshot.diagnostics?.shadowed[0]?.shadowedSource).toBe("bundled");
+
+    const entries = [...scan.entriesById.values()];
+    const linkedTargets: string[] = [];
+    const reconciled = await reconcileActiveSkillsDir(activeDir, entries, {
+      platform: "win32",
+      symlinkFn: async (target, linkPath, type) => {
+        expect(type).toBe("junction");
+        if (target.includes("lower-case")) {
+          const err = Object.assign(new Error("UNC junction unsupported"), { code: "EINVAL" });
+          throw err;
+        }
+        linkedTargets.push(linkPath);
+      },
+    });
+
+    expect(reconciled.activeCount).toBe(1);
+    expect(reconciled.added).toHaveLength(1);
+    expect(reconciled.failed).toHaveLength(1);
+    expect(reconciled.failed[0]?.code).toBe("EINVAL");
+    expect(reconciled.failed[0]?.reason).toContain("Windows 目录联接");
+    expect(linkedTargets).toHaveLength(1);
+  });
 });

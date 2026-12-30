@@ -17,6 +17,9 @@ export interface UnifiedLegacySourceSummary {
   readonly hasAgentSessions: boolean;
   readonly chatConversationCount: number;
   readonly agentSessionCount: number;
+  readonly skillCount?: number | undefined;
+  readonly workspaceFilesCount?: number | undefined;
+  readonly memoryFileCount?: number | undefined;
   readonly indexDiagnostics: ReadonlyArray<LegacyIndexDiagnostic>;
   readonly planningDbPath?: string | undefined;
   readonly planningDbError?: string | undefined;
@@ -41,6 +44,79 @@ export interface LegacyAttachmentStats {
   readonly missing: number;
   readonly blockedExternal: number;
   readonly oversized: number;
+}
+
+export type LegacyAttachmentVerificationReason =
+  | "missing"
+  | "blocked_external"
+  | "symlink_blocked"
+  | "oversized"
+  | "empty"
+  | "remote_unloaded"
+  | "unreadable";
+
+export interface LegacyAttachmentVerificationItem {
+  readonly sessionKey: string;
+  readonly sessionTitle: string;
+  readonly filename: string;
+  readonly reason: LegacyAttachmentVerificationReason;
+  readonly detail: string;
+}
+
+export interface LegacyAttachmentVerificationGroup {
+  readonly reason: LegacyAttachmentVerificationReason;
+  readonly count: number;
+  readonly items: ReadonlyArray<LegacyAttachmentVerificationItem>;
+}
+
+export interface LegacyAttachmentVerificationSummary {
+  readonly totalReferenced: number;
+  readonly importableImages: number;
+  readonly importableFiles: number;
+  readonly missing: number;
+  readonly empty: number;
+  readonly oversized: number;
+  readonly symlinkBlocked: number;
+  readonly blockedExternal: number;
+  readonly remoteUnloaded: number;
+  readonly unreadable: number;
+  readonly groups: ReadonlyArray<LegacyAttachmentVerificationGroup>;
+}
+
+export interface LegacyWorkspaceFilesAssetSummary {
+  readonly workspaceSlug: string;
+  readonly workspaceName: string;
+  readonly relativePath: string;
+  readonly fileCount: number;
+  readonly totalBytes: number;
+}
+
+export interface LegacyWorkspaceMemoryAssetSummary {
+  readonly workspaceSlug: string;
+  readonly workspaceName: string;
+  readonly relativePath: string;
+  readonly fileCount: number;
+  readonly hasMemoryMd: boolean;
+}
+
+export interface LegacyAssetsSummary {
+  readonly skills: {
+    readonly activeCount: number;
+    readonly inactiveCount: number;
+    readonly defaultCount: number;
+    readonly totalCount: number;
+  };
+  readonly workspaceFiles: ReadonlyArray<LegacyWorkspaceFilesAssetSummary>;
+  readonly workspaceFilesTotalCount: number;
+  readonly workspaceFilesTotalBytes: number;
+  readonly memory: ReadonlyArray<LegacyWorkspaceMemoryAssetSummary>;
+  readonly memoryTotalFiles: number;
+  readonly notMigratedAssets: {
+    readonly automationCount: number;
+    readonly mcpServerCount: number;
+    readonly hasPlanningDb: boolean;
+    readonly hasVault: boolean;
+  };
 }
 
 export type LegacyProjectRootStatus =
@@ -182,6 +258,8 @@ export interface LegacyConversationPreviewResult {
     readonly attachments: LegacyAttachmentStats;
   };
   readonly sessions: ReadonlyArray<LegacySessionPreviewItem>;
+  readonly attachmentVerification?: LegacyAttachmentVerificationSummary | undefined;
+  readonly legacyAssetsSummary?: LegacyAssetsSummary | undefined;
   readonly notMigratedNotes: ReadonlyArray<string>;
 }
 
