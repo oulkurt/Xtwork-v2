@@ -10,9 +10,16 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
-import { resolveXtworkNavigatorCallerRole } from "../im/XtworkImService.ts";
+import {
+  isProtectedXtworkThread,
+  resolveXtworkNavigatorCallerRole,
+} from "../im/XtworkImService.ts";
 import { evaluateWritePolicy, isInsideRegisteredArtifactRoot } from "./artifactsEnforcer.ts";
-import { XtworkArtifacts, type ArtifactToolCaller } from "./artifactsService.ts";
+import {
+  XtworkArtifacts,
+  type ArtifactToolCaller,
+  type ArtifactsService,
+} from "./artifactsService.ts";
 
 export function isHtmlRenderToolName(name: string): boolean {
   return name === "html_render" || name === "t3_html_render" || name === "xtwork_html_render";
@@ -73,14 +80,29 @@ const INTERNAL_REPORT_INPUT_SCHEMA = {
 
 function resolveCaller(
   invocation: McpInvocationContext.McpInvocationScope | undefined,
+  artifacts?: ArtifactsService,
 ): ArtifactToolCaller | undefined {
   const thread = invocation?.thread;
   if (thread === undefined) return undefined;
-  const readOnly = resolveXtworkNavigatorCallerRole({ thread }) === "read_only_work_thread";
+  const threadId = String(thread.threadId);
+  const runId = thread.runId !== undefined ? String(thread.runId) : undefined;
+  const role = resolveXtworkNavigatorCallerRole(invocation);
+  const constraint =
+    runId !== undefined && typeof artifacts?.getRunConstraint === "function"
+      ? artifacts.getRunConstraint(threadId, runId)
+      : undefined;
+  const readOnly =
+    role === "read_only_work_thread" ||
+    role === "protected" ||
+    role === "external" ||
+    isProtectedXtworkThread(threadId) ||
+    constraint?.readOnly === true ||
+    constraint?.protected === true;
   return {
-    threadId: String(thread.threadId),
-    workspace: "",
-    ...(thread.runId !== undefined ? { runId: String(thread.runId) } : {}),
+    threadId,
+    workspace: constraint?.workspace ?? "",
+    ...(runId !== undefined ? { runId } : {}),
+    ...(constraint?.projectId !== undefined ? { projectId: constraint.projectId } : {}),
     ...(readOnly ? { readOnly: true } : {}),
   };
 }
@@ -158,7 +180,7 @@ export const layer = Layer.effectDiscard(
           const invocation = Option.getOrUndefined(
             yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
           );
-          const caller = resolveCaller(invocation);
+          const caller = resolveCaller(invocation, artifacts);
           if (caller === undefined) {
             return toolError("Open Artifacts 工具只能在小瞳会话内调用。");
           }
@@ -196,7 +218,21 @@ export const layer = Layer.effectDiscard(
         const invocation = Option.getOrUndefined(
           yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
         );
-        const caller = resolveCaller(invocation);
+        const caller = resolveCaller(invocation, artifacts);
+        if (
+          caller !== undefined &&
+          (caller.readOnly === true || !artifacts.isRunWriteAllowed(caller))
+        ) {
+          const deniedPayload = {
+            allowed: false,
+            reason: "当前会话为只读或受保护模式，禁止直接写入文件。",
+          };
+          return new McpSchema.CallToolResult({
+            isError: false,
+            content: [{ type: "text", text: JSON.stringify(deniedPayload) }],
+            structuredContent: deniedPayload,
+          });
+        }
         const record = isRecord(input) ? input : {};
         const toolName =
           (typeof record.tool_name === "string" && record.tool_name) ||
@@ -252,9 +288,12 @@ export const layer = Layer.effectDiscard(
         const invocation = Option.getOrUndefined(
           yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
         );
-        const caller = resolveCaller(invocation);
+        const caller = resolveCaller(invocation, artifacts);
         if (caller === undefined) {
           return toolError("artifact__report_writes 只能在小瞳会话内调用。");
+        }
+        if (caller.readOnly === true || !artifacts.isRunWriteAllowed(caller)) {
+          return toolError("当前会话为只读或受保护模式，无法上报文件写入。");
         }
         const record = isRecord(input) ? input : {};
         const rawPaths = Array.isArray(record.paths)

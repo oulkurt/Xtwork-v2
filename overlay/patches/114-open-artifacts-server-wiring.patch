@@ -34,7 +34,22 @@ diff --git a/apps/server/src/server.ts b/apps/server/src/server.ts
 index 117ce12..b978b6a 100644
 --- a/apps/server/src/server.ts
 +++ b/apps/server/src/server.ts
-@@ -101,6 +101,8 @@ import * as XtworkProviderProvisioner from "./xtwork/providerProvisioner.ts";
+@@ -15,12 +15,13 @@ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
+ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+ import * as NodeServices from "@effect/platform-node/NodeServices";
+-import { EnvironmentHttpApi, type RepositoryIdentity } from "@t3tools/contracts";
++import { EnvironmentHttpApi, ThreadId, type RepositoryIdentity } from "@t3tools/contracts";
+ import * as HostProcess from "@t3tools/shared/HostProcess";
+ import * as Cause from "effect/Cause";
+ import * as Duration from "effect/Duration";
+ import * as Deferred from "effect/Deferred";
+ import * as Effect from "effect/Effect";
+ import * as Option from "effect/Option";
+ import * as Layer from "effect/Layer";
+ import * as Stream from "effect/Stream";
++import * as SqlClient from "effect/sql/SqlClient";
+ import { FetchHttpClient, HttpRouter, HttpServer, HttpServerRequest } from "effect/http";
+@@ -101,6 +102,8 @@ import * as XtworkProviderProvisioner from "./xtwork/providerProvisioner.ts";
  import * as XtworkModelChannels from "./xtwork/modelChannelsRoutes.ts";
  import * as XtworkFeedbackRoutes from "./xtwork/feedbackRoutes.ts";
  import * as XtworkFeedbackService from "./xtwork/feedbackService.ts";
@@ -43,18 +58,47 @@ index 117ce12..b978b6a 100644
  import * as XtworkTeamRoutes from "./xtwork/teamRoutes.ts";
  import * as XtworkTeamService from "./xtwork/teamService.ts";
  import * as XtworkMcpRoutes from "./xtwork/mcpRoutes.ts";
-@@ -624,12 +626,23 @@ const layerScheduledTaskWebhookOrigin = Layer.effect(
+@@ -624,12 +627,52 @@ const layerScheduledTaskWebhookOrigin = Layer.effect(
    }),
  );
 
 +const openArtifactsRuntimeDir = process.env.XTWORK_OPEN_ARTIFACTS_RUNTIME_DIR?.trim();
 +const layerXtworkArtifacts = Layer.effect(
 +  XtworkArtifactsService.XtworkArtifacts,
-+  XtworkArtifactsService.makeService(
-+    openArtifactsRuntimeDir !== undefined && openArtifactsRuntimeDir !== ""
-+      ? { runtimeDir: openArtifactsRuntimeDir }
-+      : undefined,
-+  ),
++  Effect.gen(function* () {
++    const projections = yield* ProjectionStoreV2.ProjectionStoreV2;
++    const sql = yield* SqlClient.SqlClient;
++    const ownerWakeReceiver = yield* XtworkArtifactsService.makeDurableOwnerWakeReceiver({
++      sql,
++      verifyThreadOwnership: ({ threadId, projectId }) =>
++        projections.getThreadShell(ThreadId.make(threadId)).pipe(
++          Effect.map((shell) => {
++            if (shell === null || shell.archivedAt !== null || shell.deletedAt !== null) {
++              return { valid: false, reason: "thread_unavailable" } as const;
++            }
++            if (projectId !== null && shell.projectId !== projectId) {
++              return { valid: false, reason: "project_mismatch" } as const;
++            }
++            return { valid: true } as const;
++          }),
++          Effect.orElseSucceed(
++            () => ({ valid: false, reason: "thread_lookup_failed" }) as const,
++          ),
++        ),
++    });
++    return yield* XtworkArtifactsService.makeService({
++      ...(openArtifactsRuntimeDir !== undefined && openArtifactsRuntimeDir !== ""
++        ? { runtimeDir: openArtifactsRuntimeDir }
++        : {}),
++      sql,
++      dispatchOwnerWake: ownerWakeReceiver.receive,
++      verifyOwnerWakeOwnership: ownerWakeReceiver.verifyOwnership,
++      onArtifactInvalidated: ownerWakeReceiver.invalidateArtifact,
++    });
++  }),
++).pipe(
++  Layer.provide(ProjectionStoreV2.layer),
++  Layer.provide(SqlitePersistence.layerConfig),
 +);
 +
  const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(

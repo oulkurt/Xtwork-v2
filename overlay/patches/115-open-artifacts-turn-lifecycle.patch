@@ -49,8 +49,8 @@ index 06eed8e..bea5df7 100644
 @@ -7,6 +7,7 @@
  import {
    isProtectedXtworkThread,
++  READ_ONLY_WORK_THREAD_POLICY_DIGEST,
    recordXtworkNativeThreadPolicy,
-+  resolveXtworkNavigatorCallerRole,
    resolveXtworkNavigatorTurnContext,
    resolveXtworkProviderPolicy,
    verifyXtworkWorkThreadTurnStart,
@@ -70,7 +70,7 @@ index 06eed8e..bea5df7 100644
      const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
      const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
 
-@@ -1216,6 +1218,43 @@ export const layer: Layer.Layer<
+@@ -1216,6 +1218,69 @@ export const layer: Layer.Layer<
            }),
          );
        });
@@ -82,19 +82,43 @@ index 06eed8e..bea5df7 100644
 +              .isScratchProject(projection.thread.projectId)
 +              .pipe(Effect.orElseSucceed(() => false))
 +          : false;
++        const isProtectedSession =
++          xtworkPolicy.protected ||
++          xtworkPolicy.failClosed ||
++          workThreadStartCheck.protected === true ||
++          isProtectedXtworkThread(projection.thread.id);
 +        const isReadOnlyWorkThread =
-+          resolveXtworkNavigatorCallerRole({ thread: { threadId: projection.thread.id } }) ===
-+          "read_only_work_thread";
++          workThreadStartCheck.workspaceMode === "read" ||
++          xtworkPolicy.policyDigest === READ_ONLY_WORK_THREAD_POLICY_DIGEST;
++        const openArtifactsReadOnly = isProtectedSession || isReadOnlyWorkThread;
++        const openArtifactsPolicyVersion = [
++          workThreadStartCheck.policyVersion ?? "standard",
++          xtworkPolicy.policyDigest ?? "none",
++          isProtectedSession ? "protected" : "open",
++          openArtifactsReadOnly ? "ro" : "rw",
++        ].join("|");
++        openArtifacts.recordRunConstraint({
++          threadId: projection.thread.id,
++          runId: run.id,
++          attemptId: attempt.id,
++          workspace: activeCwd,
++          projectId: projection.thread.projectId,
++          readOnly: openArtifactsReadOnly,
++          protected: isProtectedSession,
++          policyVersion: openArtifactsPolicyVersion,
++          verified: !xtworkPolicy.failClosed,
++        });
 +        yield* openArtifacts
 +          .attachSession({
 +            threadId: projection.thread.id,
 +            workspace: activeCwd,
 +            title: projection.thread.title,
-+            readOnly:
-+              xtworkPolicy.protected ||
-+              isProtectedXtworkThread(projection.thread.id) ||
-+              isReadOnlyWorkThread,
++            readOnly: openArtifactsReadOnly,
++            protected: isProtectedSession,
 +            projectId: projection.thread.projectId,
++            runId: run.id,
++            attemptId: attempt.id,
++            policyVersion: openArtifactsPolicyVersion,
 +          })
 +          .pipe(
 +            Effect.catch((error) =>
@@ -109,12 +133,14 @@ index 06eed8e..bea5df7 100644
 +          workspace: isScratchSession ? "" : activeCwd,
 +          projectId: projection.thread.projectId,
 +          scratchCwd: activeCwd,
++          readOnly: openArtifactsReadOnly,
++          runId: run.id,
 +        });
 +      });
        const tokenCap = yield* handoffTokenCapConfig.pipe(
          Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
        );
-@@ -2195,6 +2228,7 @@ export const layer: Layer.Layer<
+@@ -2195,6 +2254,7 @@ export const layer: Layer.Layer<
              restartNote,
              externalRuntimeEnvironmentInstructions,
              noProjectWorkspaceInstructions,
@@ -122,7 +148,7 @@ index 06eed8e..bea5df7 100644
              codingAgentInstructions,
              compact || goalCommand ? "" : navigatorInstructions,
            ]
-@@ -2291,6 +2325,7 @@ export const layer: Layer.Layer<
+@@ -2291,6 +2351,7 @@ export const layer: Layer.Layer<
          restartNote === "" &&
          externalRuntimeEnvironmentInstructions === "" &&
          noProjectWorkspaceInstructions === "" &&
@@ -134,16 +160,22 @@ diff --git a/apps/server/src/orchestration-v2/RunFinalizationService.ts b/apps/s
 index 2cbe0ad..c3d6eaf 100644
 --- a/apps/server/src/orchestration-v2/RunFinalizationService.ts
 +++ b/apps/server/src/orchestration-v2/RunFinalizationService.ts
-@@ -12,6 +12,8 @@ import * as ProjectService from "../project/ProjectService.ts";
+@@ -12,6 +12,14 @@ import * as ProjectService from "../project/ProjectService.ts";
  import * as PullRequestService from "../pullRequest/PullRequestService.ts";
  import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
  import * as WorkspaceEntries from "../workspace/WorkspaceEntries.ts";
++import {
++  isProtectedXtworkThread,
++  READ_ONLY_WORK_THREAD_POLICY_DIGEST,
++  resolveXtworkProviderPolicy,
++  verifyXtworkWorkThreadTurnStart,
++} from "../im/XtworkImService.ts";
 +import { finalizeTurnWithEnforcer } from "../xtwork/artifactsEnforcer.ts";
 +import { XtworkArtifacts } from "../xtwork/artifactsService.ts";
  import * as CheckpointCapture from "./CheckpointCaptureService.ts";
  import * as ProjectionStore from "./ProjectionStore.ts";
 
-@@ -57,6 +59,7 @@ const make = Effect.gen(function* () {
+@@ -57,6 +65,7 @@ const make = Effect.gen(function* () {
    const checkpointCapture = yield* CheckpointCapture.CheckpointCaptureServiceV2;
    const projections = yield* ProjectionStore.ProjectionStoreV2;
    const observer = yield* RunFinalizationObserver;
@@ -151,13 +183,14 @@ index 2cbe0ad..c3d6eaf 100644
    const refreshes = yield* FiberSet.make<void>();
 
    const finalize: RunFinalizationService["Service"]["finalize"] = Effect.fn(
-@@ -91,6 +94,69 @@ const make = Effect.gen(function* () {
+@@ -91,6 +100,107 @@ const make = Effect.gen(function* () {
          FiberSet.run(refreshes),
        );
      }
 +    if (openArtifacts !== undefined && cwd !== undefined) {
++      const initialRunConstraint = openArtifacts.getRunConstraint(input.threadId, input.runId);
 +      yield* Effect.gen(function* () {
-+        const [messages, threadShell] = yield* Effect.all(
++        const [messages, threadShell, turnRunRecords] = yield* Effect.all(
 +          [
 +            projections
 +              .getThreadRecords(input.threadId, ["messages"], {
@@ -169,6 +202,9 @@ index 2cbe0ad..c3d6eaf 100644
 +                Effect.orElseSucceed(() => null),
 +              ),
 +            projections.getThreadShell(input.threadId).pipe(Effect.orElseSucceed(() => null)),
++            projections
++              .getThreadRecords(input.threadId, ["runs"])
++              .pipe(Effect.orElseSucceed(() => null)),
 +          ],
 +          { concurrency: "unbounded" },
 +        );
@@ -182,18 +218,52 @@ index 2cbe0ad..c3d6eaf 100644
 +          );
 +        })();
 +        const finalText = typeof finalMessage?.text === "string" ? finalMessage.text : "";
-+        const turnRunRecords = yield* projections
-+          .getThreadRecords(input.threadId, ["runs"])
-+          .pipe(Effect.orElseSucceed(() => null));
 +        const turnRun = turnRunRecords?.runs.find((run) => run.id === input.runId);
 +        const turnStartedAtMs =
 +          turnRun?.startedAt?.epochMilliseconds ?? turnRun?.requestedAt.epochMilliseconds;
++        const activeConstraint =
++          openArtifacts.getRunConstraint(input.threadId, input.runId) ?? initialRunConstraint;
++        const livePolicy = resolveXtworkProviderPolicy(input.threadId, input.runId);
++        const liveStartCheck =
++          threadShell !== null && turnRun !== undefined
++            ? yield* verifyXtworkWorkThreadTurnStart({
++                threadId: input.threadId,
++                projectId: threadShell.projectId,
++                providerInstanceId: turnRun.modelSelection.instanceId,
++              })
++            : { allowed: false, reason: "missing_thread_or_run_projection" };
++        const normalizeWs = (value: string) => {
++          const trimmed = value.trim().replace(/\\/gu, "/").replace(/\/+$/u, "");
++          return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
++        };
++        const constraintMismatch =
++          activeConstraint === undefined ||
++          !activeConstraint.verified ||
++          activeConstraint.readOnly ||
++          activeConstraint.protected ||
++          normalizeWs(activeConstraint.workspace) !== normalizeWs(cwd) ||
++          (activeConstraint.projectId !== null &&
++            (threadShell === null || threadShell.projectId !== activeConstraint.projectId));
++        const effectiveReadOnly =
++          constraintMismatch ||
++          threadShell === null ||
++          turnRun === undefined ||
++          isProtectedXtworkThread(input.threadId) ||
++          livePolicy.protected ||
++          livePolicy.failClosed ||
++          livePolicy.policyDigest === READ_ONLY_WORK_THREAD_POLICY_DIGEST ||
++          !liveStartCheck.allowed ||
++          liveStartCheck.workspaceMode === "read" ||
++          liveStartCheck.protected === true;
 +        yield* finalizeTurnWithEnforcer(openArtifacts, {
 +          threadId: input.threadId,
 +          runId: input.runId,
 +          workspace: cwd,
 +          text: finalText,
-+          scanStrayFiles: true,
++          scanStrayFiles: !effectiveReadOnly,
++          readOnly: effectiveReadOnly,
++          runConstraint: activeConstraint ?? null,
++          requireRunAuthorization: true,
 +          ...(turnStartedAtMs !== undefined ? { turnStartedAtMs } : {}),
 +          ...(threadShell !== null ? { projectId: threadShell.projectId } : {}),
 +          ...(finalMessage !== undefined ? { messageId: finalMessage.id } : {}),
@@ -207,7 +277,7 @@ index 2cbe0ad..c3d6eaf 100644
 +          ),
 +        );
 +        yield* openArtifacts
-+          .markSessionIdle({ threadId: input.threadId, workspace: cwd })
++          .markSessionIdle({ threadId: input.threadId, workspace: cwd, runId: input.runId })
 +          .pipe(
 +            Effect.catch((error) =>
 +              Effect.logWarning("Open Artifacts idle status update failed", {
