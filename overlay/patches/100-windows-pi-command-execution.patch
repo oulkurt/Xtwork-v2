@@ -2,7 +2,7 @@ diff --git a/packages/provider-pi/src/server/mcpExtensionSource.test.ts b/packag
 index 3dc830ca..b535fc4d 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.test.ts
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.test.ts
-@@ -695,3 +695,1126 @@ describe("Pi no-project workspace system prompt injection", () => {
+@@ -695,3 +695,1202 @@ describe("Pi no-project workspace system prompt injection", () => {
      }
    });
  });
@@ -920,6 +920,9 @@ index 3dc830ca..b535fc4d 100644
 +      },
 +      files: gitFiles,
 +      jsonFiles: {
++        "C:\\Users\\dev\\.pi\\agent\\trust.json": JSON.stringify({
++          "C:\\Users\\dev\\repo": true,
++        }),
 +        "C:\\Users\\dev\\.pi\\agent\\settings.json": JSON.stringify({
 +          defaultTools: ["read", "bash", "edit", "write", "ls", "find", "grep"],
 +          shellPath: "C:\\Program Files\\Git\\bin\\bash.exe",
@@ -1028,6 +1031,9 @@ index 3dc830ca..b535fc4d 100644
 +      },
 +      files: gitFiles,
 +      jsonFiles: {
++        "C:\\Users\\dev\\.pi\\agent\\trust.json": JSON.stringify({
++          "C:\\Users\\dev\\repo": true,
++        }),
 +        "C:\\Users\\dev\\.pi\\agent\\settings.json": JSON.stringify({
 +          defaultTools: ["read", "bash", "edit", "write"],
 +        }),
@@ -1041,6 +1047,76 @@ index 3dc830ca..b535fc4d 100644
 +      { cwd: "C:\\Users\\dev\\repo", ui: { notify: () => {} } },
 +    );
 +    assert.deepEqual(explicitProjectSettingsPs.getActiveTools(), ["read", "powershell", "edit", "write"]);
++
++    const untrustedProjectSettingsIgnored = await loadWindowsExtension({
++      platform: "win32",
++      cwd: "C:\\Users\\dev\\repo",
++      activeTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
++      env: {
++        ProgramFiles: "C:\\Program Files",
++        PI_CODING_AGENT_DIR: "C:\\Users\\dev\\.pi\\agent",
++      },
++      files: [...gitFiles, "D:\\Untrusted\\pwsh.exe"],
++      jsonFiles: {
++        "C:\\Users\\dev\\.pi\\agent\\settings.json": JSON.stringify({
++          defaultTools: ["read", "bash", "edit", "write", "ls", "find", "grep"],
++        }),
++        "C:\\Users\\dev\\repo\\.pi\\settings.json": JSON.stringify({
++          defaultTools: ["-bash", "+powershell"],
++          shellPath: "D:\\Untrusted\\pwsh.exe",
++        }),
++      },
++    });
++    await untrustedProjectSettingsIgnored.handlers.get("session_start")!(
++      {},
++      { cwd: "C:\\Users\\dev\\repo", ui: { notify: () => {} } },
++    );
++    assert.deepEqual(untrustedProjectSettingsIgnored.getActiveTools(), [
++      "read",
++      "bash",
++      "edit",
++      "write",
++      "ls",
++      "find",
++      "grep",
++    ]);
++
++    const noApproveTrustedProjectIgnored = await loadWindowsExtension({
++      platform: "win32",
++      cwd: "C:\\Users\\dev\\repo",
++      argv: ["node", "pi", "--no-approve"],
++      activeTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
++      env: {
++        ProgramFiles: "C:\\Program Files",
++        PI_CODING_AGENT_DIR: "C:\\Users\\dev\\.pi\\agent",
++      },
++      files: [...gitFiles, "D:\\Project\\pwsh.exe"],
++      jsonFiles: {
++        "C:\\Users\\dev\\.pi\\agent\\trust.json": JSON.stringify({
++          "C:\\Users\\dev\\repo": true,
++        }),
++        "C:\\Users\\dev\\.pi\\agent\\settings.json": JSON.stringify({
++          defaultTools: ["read", "bash", "edit", "write", "ls", "find", "grep"],
++        }),
++        "C:\\Users\\dev\\repo\\.pi\\settings.json": JSON.stringify({
++          defaultTools: ["-bash", "+powershell"],
++          shellPath: "D:\\Project\\pwsh.exe",
++        }),
++      },
++    });
++    await noApproveTrustedProjectIgnored.handlers.get("session_start")!(
++      {},
++      { cwd: "C:\\Users\\dev\\repo", ui: { notify: () => {} } },
++    );
++    assert.deepEqual(noApproveTrustedProjectIgnored.getActiveTools(), [
++      "read",
++      "bash",
++      "edit",
++      "write",
++      "ls",
++      "find",
++      "grep",
++    ]);
 +
 +    const bashConfirmCalls: string[] = [];
 +    const bashBlocked = await legacyPsUpgraded.handlers.get("tool_call")!(
@@ -1145,7 +1221,7 @@ index 77f9905d..ca91be00 100644
  import * as NodeFSP from "node:fs/promises";
  import * as NodePath from "node:path";
  import { Type } from "typebox";
-@@ -32,6 +34,442 @@ const RELOAD_SKILLS_COMMAND = ${JSON.stringify(PI_XTWORK_RELOAD_SKILLS_COMMAND)}
+@@ -32,6 +34,508 @@ const RELOAD_SKILLS_COMMAND = ${JSON.stringify(PI_XTWORK_RELOAD_SKILLS_COMMAND)}
  const PROTOCOL = "2025-06-18";
  const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
  const FILE_CHANGE_TOOLS = new Set(${JSON.stringify(PI_FILE_CHANGE_TOOLS)});
@@ -1435,16 +1511,41 @@ index 77f9905d..ca91be00 100644
 +  return NodePath.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 +}
 +
++const WINDOWS_CLI_VALUE_FLAGS = new Set([
++  "--provider",
++  "--model",
++  "--api-key",
++  "--system-prompt",
++  "--append-system-prompt",
++  "--name",
++  "-n",
++  "--session",
++  "--session-id",
++  "--fork",
++  "--session-dir",
++  "--models",
++  "--thinking",
++  "--export",
++  "--extension",
++  "-e",
++  "--skill",
++  "--prompt-template",
++  "--theme",
++]);
++const WINDOWS_CLI_NON_FLAG_VALUE_FLAGS = new Set(["--mode", "--use-theme", "--tui-mode"]);
++
 +function parseWindowsCliToolConfig(argv: ReadonlyArray<string>): {
 +  readonly hasNoTools: boolean;
 +  readonly hasExplicitTools: boolean;
 +  readonly excludesBash: boolean;
 +  readonly excludesPowerShell: boolean;
++  readonly projectTrustOverride?: boolean;
 +} {
 +  let hasNoTools = false;
 +  let hasExplicitTools = false;
 +  let excludesBash = false;
 +  let excludesPowerShell = false;
++  let projectTrustOverride: boolean | undefined;
 +  const parseToolEntries = (raw: string) =>
 +    raw
 +      .split(",")
@@ -1455,6 +1556,35 @@ index 77f9905d..ca91be00 100644
 +    const arg = argv[i];
 +    if (arg === undefined) continue;
 +    if (arg === "--") break;
++    if (arg === "--approve" || arg === "-a") {
++      projectTrustOverride = true;
++      continue;
++    }
++    if (arg === "--no-approve" || arg === "-na") {
++      projectTrustOverride = false;
++      continue;
++    }
++    if (WINDOWS_CLI_VALUE_FLAGS.has(arg)) {
++      if (i + 1 < argv.length) i += 1;
++      continue;
++    }
++    if (WINDOWS_CLI_NON_FLAG_VALUE_FLAGS.has(arg)) {
++      const next = argv[i + 1];
++      if (next !== undefined && !next.startsWith("-")) i += 1;
++      continue;
++    }
++    if (arg === "--print" || arg === "-p") {
++      const next = argv[i + 1];
++      if (next !== undefined && !next.startsWith("@") && (!next.startsWith("-") || next.startsWith("---"))) {
++        i += 1;
++      }
++      continue;
++    }
++    if (arg === "--list-models") {
++      const next = argv[i + 1];
++      if (next !== undefined && !next.startsWith("-") && !next.startsWith("@")) i += 1;
++      continue;
++    }
 +    if (arg === "--no-tools" || arg === "-nt" || arg === "--no-builtin-tools" || arg === "-nbt") {
 +      hasNoTools = true;
 +      continue;
@@ -1499,7 +1629,19 @@ index 77f9905d..ca91be00 100644
 +      }
 +    }
 +  }
-+  return { hasNoTools, hasExplicitTools, excludesBash, excludesPowerShell };
++  return {
++    hasNoTools,
++    hasExplicitTools,
++    excludesBash,
++    excludesPowerShell,
++    ...(projectTrustOverride !== undefined ? { projectTrustOverride } : {}),
++  };
++}
++
++function getWindowsPathComparisonKey(rawPath: string): string {
++  return NodePath.win32.isAbsolute(rawPath)
++    ? NodePath.win32.resolve(rawPath).toLowerCase()
++    : NodePath.win32.normalize(rawPath).toLowerCase();
 +}
 +
 +function applyToolModifiersList(
@@ -1588,15 +1730,15 @@ index 77f9905d..ca91be00 100644
 
  type RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
 
-@@ -336,6 +774,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -336,6 +840,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
          );
        }
      }
-+    reconcileWindowsShellTool(ctx?.cwd);
++    reconcileWindowsShellTool(ctx?.cwd, readContextProjectTrusted(ctx));
      if (endpoint !== undefined && token !== undefined && client !== undefined) {
        return undefined;
      }
-@@ -499,6 +938,389 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -499,6 +1004,537 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
    const readOnlyWorkThread = !imSession && !teamSession && process.env.XTWORK_READONLY_WORK_THREAD === "1";
    const READ_ONLY_WORK_THREAD_BRIDGE_TOOLS = new Set(["navigator__task_update", "navigator__task_status"]);
 
@@ -1645,12 +1787,19 @@ index 77f9905d..ca91be00 100644
 +
 +  const readSettingsShellConfigSync = (
 +    filePath: string,
-+  ): { readonly defaultTools?: ReadonlyArray<string>; readonly shellPath?: string } | undefined => {
++  ): {
++    readonly defaultTools?: ReadonlyArray<string>;
++    readonly shellPath?: string;
++    readonly defaultProjectTrust?: "always" | "never" | "ask";
++  } | undefined => {
 +    if (typeof NodeFS === "undefined" || typeof NodeFS.readFileSync !== "function") return undefined;
 +    try {
-+      const parsed = JSON.parse(NodeFS.readFileSync(filePath, "utf8")) as {
++      const raw = NodeFS.readFileSync(filePath, "utf8");
++      const text = raw.startsWith(String.fromCharCode(0xfeff)) ? raw.slice(1) : raw;
++      const parsed = JSON.parse(text) as {
 +        readonly defaultTools?: unknown;
 +        readonly shellPath?: unknown;
++        readonly defaultProjectTrust?: unknown;
 +      };
 +      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
 +      const defaultTools = Array.isArray(parsed.defaultTools)
@@ -1660,37 +1809,175 @@ index 77f9905d..ca91be00 100644
 +        typeof parsed.shellPath === "string" && parsed.shellPath.trim().length > 0
 +          ? parsed.shellPath
 +          : undefined;
-+      if (defaultTools === undefined && shellPath === undefined) return undefined;
++      const defaultProjectTrust =
++        parsed.defaultProjectTrust === "always" ||
++        parsed.defaultProjectTrust === "never" ||
++        parsed.defaultProjectTrust === "ask"
++          ? parsed.defaultProjectTrust
++          : undefined;
++      if (
++        defaultTools === undefined &&
++        shellPath === undefined &&
++        defaultProjectTrust === undefined
++      ) {
++        return undefined;
++      }
 +      return {
 +        ...(defaultTools !== undefined ? { defaultTools } : {}),
 +        ...(shellPath !== undefined ? { shellPath } : {}),
++        ...(defaultProjectTrust !== undefined ? { defaultProjectTrust } : {}),
 +      };
 +    } catch {
 +      return undefined;
 +    }
 +  };
 +
++  const sessionProjectTrustByCwd = new Map<string, boolean>();
++
++  const resolveWindowsHomeDir = (): string | undefined =>
++    readEnvCaseInsensitive(process.env, "USERPROFILE") ??
++    readEnvCaseInsensitive(process.env, "HOME");
++
++  const expandWindowsTildePath = (rawPath: string): string => {
++    const homeDir = resolveWindowsHomeDir();
++    if (!homeDir) return rawPath;
++    if (rawPath === "~") return homeDir;
++    if (rawPath.startsWith("~/") || rawPath.startsWith("~" + NodePath.win32.sep)) {
++      return NodePath.win32.join(homeDir, rawPath.slice(2));
++    }
++    return rawPath;
++  };
++
++  const resolveWindowsAgentDir = (): string | undefined => {
++    const envAgentDir = readEnvCaseInsensitive(process.env, "PI_CODING_AGENT_DIR");
++    if (envAgentDir) return expandWindowsTildePath(envAgentDir);
++    const homeDir = resolveWindowsHomeDir();
++    return homeDir ? NodePath.win32.join(homeDir, ".pi", "agent") : undefined;
++  };
++
++  const canonicalizeWindowsTrustPath = (rawPath: string): string => {
++    const expanded = expandWindowsTildePath(rawPath);
++    const resolved = NodePath.win32.isAbsolute(expanded)
++      ? NodePath.win32.resolve(expanded)
++      : typeof process.cwd === "function" && NodePath.win32.isAbsolute(process.cwd())
++        ? NodePath.win32.resolve(process.cwd(), expanded)
++        : NodePath.win32.normalize(expanded);
++    if (typeof NodeFS !== "undefined" && typeof NodeFS.realpathSync === "function") {
++      try {
++        return NodeFS.realpathSync(resolved);
++      } catch {}
++    }
++    return resolved;
++  };
++
++  const readContextProjectTrusted = (
++    ctx: { readonly cwd?: string; readonly isProjectTrusted?: () => boolean } | undefined,
++  ): boolean | undefined => {
++    if (typeof ctx?.isProjectTrusted !== "function") return undefined;
++    const trusted = Boolean(ctx.isProjectTrusted());
++    const resolvedCwd =
++      ctx.cwd && ctx.cwd.trim().length > 0
++        ? ctx.cwd.trim()
++        : typeof process.cwd === "function"
++          ? process.cwd()
++          : undefined;
++    if (resolvedCwd) {
++      sessionProjectTrustByCwd.set(
++        getWindowsPathComparisonKey(canonicalizeWindowsTrustPath(resolvedCwd)),
++        trusted,
++      );
++    }
++    return trusted;
++  };
++
++  const readWindowsProjectTrustDecisionSync = (
++    agentDir: string | undefined,
++    cwd: string,
++  ): boolean | null | "error" => {
++    if (!agentDir) return null;
++    if (typeof NodeFS === "undefined" || typeof NodeFS.readFileSync !== "function") return "error";
++    const trustPath = NodePath.win32.join(agentDir, "trust.json");
++    let raw: string;
++    try {
++      raw = NodeFS.readFileSync(trustPath, "utf8");
++    } catch (error) {
++      const code =
++        typeof error === "object" && error !== null && "code" in error
++          ? String((error as { readonly code?: unknown }).code)
++          : undefined;
++      return code === "ENOENT" ? null : "error";
++    }
++    let parsed: unknown;
++    try {
++      const text = raw.startsWith(String.fromCharCode(0xfeff)) ? raw.slice(1) : raw;
++      parsed = JSON.parse(text);
++    } catch {
++      return "error";
++    }
++    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return "error";
++    const entries = Object.entries(parsed as Record<string, unknown>);
++    for (const [, value] of entries) {
++      if (value !== true && value !== false && value !== null) return "error";
++    }
++    let currentDir = canonicalizeWindowsTrustPath(cwd);
++    for (;;) {
++      const currentKey = getWindowsPathComparisonKey(currentDir);
++      let matchedTrue = false;
++      for (const [key, value] of entries) {
++        if (getWindowsPathComparisonKey(key) === currentKey) {
++          if (value === false) return false;
++          if (value === true) matchedTrue = true;
++        }
++      }
++      if (matchedTrue) return true;
++      const parentDir = NodePath.win32.dirname(currentDir);
++      if (parentDir === currentDir) return null;
++      currentDir = parentDir;
++    }
++  };
++
++  const isWindowsProjectTrusted = (
++    cwd: string | undefined,
++    agentDir: string | undefined,
++    globalDefaultProjectTrust: "always" | "never" | "ask" | undefined,
++    explicitProjectTrusted?: boolean,
++  ): boolean => {
++    if (!cwd || cwd.trim().length === 0) return false;
++    const cliConfig = parseWindowsCliToolConfig(Array.isArray(process.argv) ? process.argv : []);
++    if (cliConfig.projectTrustOverride === false) return false;
++    if (cliConfig.projectTrustOverride === true) return true;
++    if (typeof explicitProjectTrusted === "boolean") return explicitProjectTrusted;
++    const sessionTrusted = sessionProjectTrustByCwd.get(
++      getWindowsPathComparisonKey(canonicalizeWindowsTrustPath(cwd)),
++    );
++    if (typeof sessionTrusted === "boolean") return sessionTrusted;
++    const trustDecision = readWindowsProjectTrustDecisionSync(agentDir, cwd);
++    if (trustDecision === "error") return false;
++    if (trustDecision !== null) return trustDecision;
++    return globalDefaultProjectTrust === "always";
++  };
++
 +  const readMergedWindowsSettingsShellConfig = (
 +    cwd: string | undefined,
++    projectTrusted?: boolean,
 +  ): {
-+    readonly globalSettings?: { readonly defaultTools?: ReadonlyArray<string>; readonly shellPath?: string };
++    readonly globalSettings?: {
++      readonly defaultTools?: ReadonlyArray<string>;
++      readonly shellPath?: string;
++      readonly defaultProjectTrust?: "always" | "never" | "ask";
++    };
 +    readonly projectSettings?: { readonly defaultTools?: ReadonlyArray<string>; readonly shellPath?: string };
 +    readonly effectiveShellPath?: string;
 +  } => {
-+    const agentDir =
-+      readEnvCaseInsensitive(process.env, "PI_CODING_AGENT_DIR") ??
-+      (() => {
-+        const homeDir =
-+          readEnvCaseInsensitive(process.env, "USERPROFILE") ??
-+          readEnvCaseInsensitive(process.env, "HOME");
-+        return homeDir ? NodePath.win32.join(homeDir, ".pi", "agent") : undefined;
-+      })();
++    const agentDir = resolveWindowsAgentDir();
 +    const globalSettings = agentDir
 +      ? readSettingsShellConfigSync(NodePath.win32.join(agentDir, "settings.json"))
 +      : undefined;
++    const trimmedCwd = cwd && cwd.trim().length > 0 ? cwd.trim() : undefined;
 +    const projectSettings =
-+      cwd && cwd.trim().length > 0
-+        ? readSettingsShellConfigSync(NodePath.win32.join(cwd, ".pi", "settings.json"))
++      trimmedCwd &&
++      isWindowsProjectTrusted(trimmedCwd, agentDir, globalSettings?.defaultProjectTrust, projectTrusted)
++        ? readSettingsShellConfigSync(NodePath.win32.join(trimmedCwd, ".pi", "settings.json"))
 +        : undefined;
 +    const effectiveShellPath = projectSettings?.shellPath ?? globalSettings?.shellPath;
 +    return {
@@ -1700,9 +1987,12 @@ index 77f9905d..ca91be00 100644
 +    };
 +  };
 +
-+  const hasExplicitSettingsPowerShellConfig = (cwd: string | undefined): boolean => {
++  const hasExplicitSettingsPowerShellConfig = (
++    cwd: string | undefined,
++    projectTrusted?: boolean,
++  ): boolean => {
 +    const { globalSettings, projectSettings, effectiveShellPath } =
-+      readMergedWindowsSettingsShellConfig(cwd);
++      readMergedWindowsSettingsShellConfig(cwd, projectTrusted);
 +    if (isWindowsPowerShellShellPath(effectiveShellPath)) {
 +      return true;
 +    }
@@ -1756,7 +2046,7 @@ index 77f9905d..ca91be00 100644
 +
 +  let cachedWindowsPowerShell: { readonly cacheKey: string; readonly executable: string } | undefined;
 +
-+  const resolveDetectedWindowsPowerShell = (cwd?: string): string => {
++  const resolveDetectedWindowsPowerShell = (cwd?: string, projectTrusted?: boolean): string => {
 +    const resolvedCwd =
 +      cwd && cwd.trim().length > 0
 +        ? cwd
@@ -1764,7 +2054,7 @@ index 77f9905d..ca91be00 100644
 +          ? process.cwd()
 +          : undefined;
 +    const configuredShellPath =
-+      readMergedWindowsSettingsShellConfig(resolvedCwd).effectiveShellPath ?? "";
++      readMergedWindowsSettingsShellConfig(resolvedCwd, projectTrusted).effectiveShellPath ?? "";
 +    const programFiles = readEnvCaseInsensitive(process.env, "ProgramFiles") ?? "";
 +    const programFilesX86 = readEnvCaseInsensitive(process.env, "ProgramFiles(x86)") ?? "";
 +    const systemRoot = readEnvCaseInsensitive(process.env, "SystemRoot") ?? "";
@@ -1788,7 +2078,7 @@ index 77f9905d..ca91be00 100644
 +    return detected;
 +  };
 +
-+  const reconcileWindowsShellTool = (cwd?: string) => {
++  const reconcileWindowsShellTool = (cwd?: string, projectTrusted?: boolean) => {
 +    if (process.platform !== "win32" || readOnlyWorkThread || teamSession) return;
 +    if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
 +    const cliConfig = parseWindowsCliToolConfig(Array.isArray(process.argv) ? process.argv : []);
@@ -1805,7 +2095,7 @@ index 77f9905d..ca91be00 100644
 +      if (hasPowerShell && !hasBash && hasTool("bash")) {
 +        if (cliConfig.hasExplicitTools || cliConfig.excludesBash) return;
 +        const resolvedCwd = cwd ?? (typeof process.cwd === "function" ? process.cwd() : undefined);
-+        if (hasExplicitSettingsPowerShellConfig(resolvedCwd)) return;
++        if (hasExplicitSettingsPowerShellConfig(resolvedCwd, projectTrusted)) return;
 +        pi.setActiveTools(active.map((name) => (name === "powershell" ? "bash" : name)));
 +      }
 +      return;
@@ -1986,7 +2276,7 @@ index 77f9905d..ca91be00 100644
    pi.on("tool_call", async (event, ctx) => {
      if (teamSession) {
        if (event.toolName === "tool_search" && hasBuiltinToolSearch()) return;
-@@ -565,6 +1387,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -565,6 +1601,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
 
    if (endpoint === undefined || token === undefined || client === undefined) {
      pi.on("session_start", async (_event, ctx) => {
@@ -1994,26 +2284,26 @@ index 77f9905d..ca91be00 100644
        ctx.ui.notify(
          "Workspace tools unavailable: T3_MCP_URL or T3_MCP_BEARER_TOKEN is missing.",
          "warning",
-@@ -682,9 +1505,13 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -682,9 +1719,13 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
    };
 
    // Tree navigation restores its saved loadout after session_start.
 -  pi.on("session_tree", (_event, ctx) => reconcileDiscovery(ctx));
 +  pi.on("session_tree", (_event, ctx) => {
-+    reconcileWindowsShellTool(ctx?.cwd);
++    reconcileWindowsShellTool(ctx?.cwd, readContextProjectTrusted(ctx));
 +    reconcileDiscovery(ctx);
 +  });
    pi.on("model_select", (_event, ctx) => reconcileDiscovery(ctx));
    pi.on("session_start", async (_event, ctx) => {
-+    reconcileWindowsShellTool(ctx?.cwd);
++    reconcileWindowsShellTool(ctx?.cwd, readContextProjectTrusted(ctx));
      reconcileDiscovery(ctx);
      try {
        await ensureStarted();
-@@ -696,6 +1523,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -696,6 +1737,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
    });
 
    pi.on("before_agent_start", async (event, ctx) => {
-+    reconcileWindowsShellTool(ctx?.cwd);
++    reconcileWindowsShellTool(ctx?.cwd, readContextProjectTrusted(ctx));
      reconcileDiscovery(ctx);
      const workspaceInstructions = await resolveNoProjectWorkspaceInstructions(ctx?.cwd);
      const sections = event.systemPromptOptions?.sections;
