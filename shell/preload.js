@@ -172,6 +172,8 @@
       return true;
     },
     pickFolder: (options = {}) => call("PickFolder", options),
+    pickFolders: (options = {}) => call("PickFolders", options),
+    pickFiles: (options = {}) => call("PickFiles", options),
     toLocalBackendPath: nothing,
     pickProjectFavicon: nothing,
     pickThemeFiles: nothing,

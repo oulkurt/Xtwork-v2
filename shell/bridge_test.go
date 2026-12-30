@@ -1119,3 +1119,125 @@ function mountPreload({ origin, locationOrigin, topMatchesWindow, handler, start
 		t.Fatalf("preload.js composer drafts runtime verification failed: %v: %s", err, string(out))
 	}
 }
+
+func TestPickFoldersAndPickFiles(t *testing.T) {
+	t.Run("PickFolders rejects non-primary environments without opening dialog", func(t *testing.T) {
+		called := false
+		desktop := &Desktop{
+			openDialog: func(mygo.OpenDialogOptions) ([]string, error) {
+				called = true
+				return []string{"/tmp/a"}, nil
+			},
+		}
+		got, err := desktop.PickFolders(folderOptions{TargetEnvironmentID: "ssh-remote"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if called {
+			t.Fatal("dialog must not open for non-primary target environment")
+		}
+		if got == nil || len(got) != 0 {
+			t.Fatalf("expected non-nil empty slice, got %#v", got)
+		}
+	})
+
+	t.Run("PickFolders passes multi-directory options and returns empty slice on cancel", func(t *testing.T) {
+		var captured mygo.OpenDialogOptions
+		desktop := &Desktop{
+			openDialog: func(opts mygo.OpenDialogOptions) ([]string, error) {
+				captured = opts
+				return []string{"/tmp/skill-a", "/tmp/skill-b"}, nil
+			},
+		}
+		got, err := desktop.PickFolders(folderOptions{InitialPath: "/tmp", TargetEnvironmentID: "primary"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !captured.Directory || !captured.Multiple || captured.DefaultPath != "/tmp" {
+			t.Fatalf("unexpected OpenDialogOptions: %+v", captured)
+		}
+		if len(got) != 2 || got[0] != "/tmp/skill-a" || got[1] != "/tmp/skill-b" {
+			t.Fatalf("unexpected returned paths: %#v", got)
+		}
+
+		desktop.openDialog = func(mygo.OpenDialogOptions) ([]string, error) {
+			return nil, nil
+		}
+		cancelled, err := desktop.PickFolders(folderOptions{})
+		if err != nil {
+			t.Fatalf("unexpected cancel error: %v", err)
+		}
+		if cancelled == nil || len(cancelled) != 0 {
+			t.Fatalf("expected empty non-nil slice on cancel, got %#v", cancelled)
+		}
+	})
+
+	t.Run("PickFiles validates environment, applies default and custom filters, and handles cancel", func(t *testing.T) {
+		called := false
+		desktop := &Desktop{
+			openDialog: func(mygo.OpenDialogOptions) ([]string, error) {
+				called = true
+				return []string{"/tmp/a.zip"}, nil
+			},
+		}
+		rejected, err := desktop.PickFiles(pickFilesOptions{TargetEnvironmentID: "remote-1"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if called || rejected == nil || len(rejected) != 0 {
+			t.Fatalf("expected non-primary rejection without dialog, called=%v got=%#v", called, rejected)
+		}
+
+		var captured mygo.OpenDialogOptions
+		desktop.openDialog = func(opts mygo.OpenDialogOptions) ([]string, error) {
+			captured = opts
+			return []string{"/tmp/pack.zip", "/tmp/demo.skill"}, nil
+		}
+		got, err := desktop.PickFiles(pickFilesOptions{InitialPath: "/tmp"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if captured.Directory || !captured.Multiple || len(captured.Filters) != 1 {
+			t.Fatalf("unexpected default PickFiles options: %+v", captured)
+		}
+		if len(captured.Filters[0].Extensions) != 2 || captured.Filters[0].Extensions[0] != "zip" || captured.Filters[0].Extensions[1] != "skill" {
+			t.Fatalf("unexpected default filters: %+v", captured.Filters)
+		}
+		if len(got) != 2 || got[0] != "/tmp/pack.zip" || got[1] != "/tmp/demo.skill" {
+			t.Fatalf("unexpected PickFiles result: %#v", got)
+		}
+
+		single := false
+		desktop.openDialog = func(opts mygo.OpenDialogOptions) ([]string, error) {
+			captured = opts
+			return nil, nil
+		}
+		cancelled, err := desktop.PickFiles(pickFilesOptions{
+			Multiple: &single,
+			Filters:  []fileFilterOption{{Name: "Archives", Extensions: []string{".ZIP", " .skill "}}},
+		})
+		if err != nil {
+			t.Fatalf("unexpected cancel error: %v", err)
+		}
+		if captured.Multiple {
+			t.Fatal("expected Multiple=false when explicitly disabled")
+		}
+		if len(captured.Filters) != 1 || captured.Filters[0].Extensions[0] != "zip" || captured.Filters[0].Extensions[1] != "skill" {
+			t.Fatalf("expected normalized filter extensions, got %+v", captured.Filters)
+		}
+		if cancelled == nil || len(cancelled) != 0 {
+			t.Fatalf("expected empty non-nil slice on cancel, got %#v", cancelled)
+		}
+	})
+}
+
+func TestPreloadExposesMultiPickBridge(t *testing.T) {
+	for _, needle := range []string{
+		`pickFolders: (options = {}) => call("PickFolders", options)`,
+		`pickFiles: (options = {}) => call("PickFiles", options)`,
+	} {
+		if !strings.Contains(preload, needle) {
+			t.Fatalf("preload.js missing expected snippet: %s", needle)
+		}
+	}
+}

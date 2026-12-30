@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off extendsNativeError:off
 import { createHash, randomBytes } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import {
   chmod,
   copyFile,
@@ -25,11 +25,15 @@ import {
   HIGH_ENABLED_SKILLS_WARNING_THRESHOLD,
   SKILL_SOURCE_IDS,
   SKILL_SOURCE_PRECEDENCE,
+  deriveStableSkillSlug,
   isValidSkillSlug,
   normalizeSkillSlug,
   normalizeXtworkSkillsConfig,
   parseSkillFrontmatter,
   type ParsedSkillFrontmatter,
+  type SkillCatalogDiagnostics,
+  type SkillCatalogShadowedEntry,
+  type SkillCatalogSkippedEntry,
   type SkillDetail,
   type SkillExtractionSuggestion,
   type SkillFolderStatus,
@@ -95,11 +99,26 @@ export interface SkillsSuggestionsStoreData {
   readonly suggestions: readonly SkillExtractionSuggestion[];
 }
 
+export interface ReconcileActiveSkillFailure {
+  readonly skillId: string;
+  readonly name: string;
+  readonly dirPath: string;
+  readonly source: SkillSourceId;
+  readonly code: string;
+  readonly reason: string;
+}
+
+export interface ReconcileActiveSkillsOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly symlinkFn?: (target: string, path: string, type?: string) => Promise<void>;
+}
+
 export interface ReconcileActiveSkillsResult {
   readonly activeCount: number;
   readonly added: readonly string[];
   readonly removed: readonly string[];
   readonly kept: readonly string[];
+  readonly failed: readonly ReconcileActiveSkillFailure[];
   readonly revision: string;
 }
 
@@ -130,9 +149,16 @@ interface DiscoveredSkillCandidate {
   readonly parsed: Extract<ParsedSkillFrontmatter, { readonly ok: true }>;
 }
 
+interface RootScanSkipped {
+  readonly path: string;
+  readonly code: SkillCatalogSkippedEntry["code"];
+  readonly reason: string;
+}
+
 interface RootScanOutcome {
   readonly exists: boolean;
   readonly candidates: readonly DiscoveredSkillCandidate[];
+  readonly skipped: readonly RootScanSkipped[];
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -167,34 +193,112 @@ async function isExistingDirectory(dirPath: string): Promise<boolean> {
   }
 }
 
+export async function findSkillManifestFilename(dirPath: string): Promise<string | null> {
+  let entries;
+  try {
+    entries = await readdir(dirPath, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  let fallback: string | null = null;
+  for (const entry of entries) {
+    if (entry.name === "SKILL.md") {
+      return entry.name;
+    }
+    if (fallback === null && entry.name.toLowerCase() === "skill.md") {
+      fallback = entry.name;
+    }
+  }
+  return fallback;
+}
+
+type TryReadSkillResult =
+  | { readonly kind: "found"; readonly candidate: DiscoveredSkillCandidate }
+  | { readonly kind: "none" }
+  | { readonly kind: "skipped"; readonly skipped: RootScanSkipped };
+
 async function tryReadSkillCandidate(
   rootDir: string,
   dirPath: string,
-): Promise<DiscoveredSkillCandidate | null> {
-  const filePath = join(dirPath, "SKILL.md");
+): Promise<TryReadSkillResult> {
+  const manifestName = await findSkillManifestFilename(dirPath);
+  if (manifestName === null) {
+    return { kind: "none" };
+  }
+  const filePath = join(dirPath, manifestName);
   let fileInfo;
   try {
     fileInfo = await stat(filePath);
-    if (!fileInfo.isFile()) return null;
+    if (!fileInfo.isFile()) return { kind: "none" };
   } catch {
-    return null;
+    const linkInfo = await lstat(filePath).catch(() => null);
+    if (linkInfo?.isSymbolicLink()) {
+      return {
+        kind: "skipped",
+        skipped: {
+          path: resolve(filePath),
+          code: "symlink_broken",
+          reason: "SKILL.md 符号链接目标不存在或无法访问。",
+        },
+      };
+    }
+    return {
+      kind: "skipped",
+      skipped: {
+        path: resolve(filePath),
+        code: "read_error",
+        reason: "无法访问 SKILL.md 文件。",
+      },
+    };
+  }
+  let rawBytes: Buffer;
+  try {
+    rawBytes = await readFile(filePath);
+  } catch {
+    return {
+      kind: "skipped",
+      skipped: {
+        path: resolve(filePath),
+        code: "read_error",
+        reason: "读取 SKILL.md 文件失败。",
+      },
+    };
   }
   let raw: string;
   try {
-    raw = await readFile(filePath, "utf8");
+    raw = new TextDecoder("utf-8", { fatal: true }).decode(rawBytes);
   } catch {
-    return null;
+    return {
+      kind: "skipped",
+      skipped: {
+        path: resolve(filePath),
+        code: "encoding_error",
+        reason: "SKILL.md 不是有效的 UTF-8 编码，请通过「导入技能」自动转码后导入。",
+      },
+    };
   }
   const parsed = parseSkillFrontmatter(raw);
-  if (!parsed.ok) return null;
+  if (!parsed.ok) {
+    return {
+      kind: "skipped",
+      skipped: {
+        path: resolve(filePath),
+        code: "invalid_frontmatter",
+        reason: `SKILL.md 格式不符合规范（${parsed.error}），可通过「导入技能」自动修复。`,
+      },
+    };
+  }
   const realFilePath = await realpath(filePath).catch(() => resolve(filePath));
   return {
-    rootDir,
-    dirPath: resolve(dirPath),
-    filePath: resolve(filePath),
-    realFilePath,
-    updatedAt: fileInfo.mtime.toISOString(),
-    parsed,
+    kind: "found",
+    candidate: {
+      rootDir,
+      dirPath: resolve(dirPath),
+      filePath: resolve(filePath),
+      realFilePath,
+      updatedAt: fileInfo.mtime.toISOString(),
+      parsed,
+    },
   };
 }
 
@@ -204,10 +308,11 @@ export async function scanSkillDirectory(
 ): Promise<RootScanOutcome> {
   const resolvedRoot = resolve(rootDir);
   if (!(await isExistingDirectory(resolvedRoot))) {
-    return { exists: false, candidates: [] };
+    return { exists: false, candidates: [], skipped: [] };
   }
 
   const candidates: DiscoveredSkillCandidate[] = [];
+  const skipped: RootScanSkipped[] = [];
   const rootReal = await realpath(resolvedRoot).catch(() => resolvedRoot);
 
   const walk = async (
@@ -231,6 +336,14 @@ export async function scanSkillDirectory(
       try {
         childStat = await stat(childPath);
       } catch {
+        const linkStat = await lstat(childPath).catch(() => null);
+        if (linkStat?.isSymbolicLink()) {
+          skipped.push({
+            path: resolve(childPath),
+            code: "symlink_broken",
+            reason: "技能目录符号链接失效或目标不存在。",
+          });
+        }
         continue;
       }
       if (!childStat.isDirectory()) continue;
@@ -238,9 +351,13 @@ export async function scanSkillDirectory(
       const childReal = await realpath(childPath).catch(() => resolve(childPath));
       if (ancestors.has(childReal)) continue;
 
-      const candidate = await tryReadSkillCandidate(resolvedRoot, childPath);
-      if (candidate !== null) {
-        candidates.push(candidate);
+      const result = await tryReadSkillCandidate(resolvedRoot, childPath);
+      if (result.kind === "found") {
+        candidates.push(result.candidate);
+        continue;
+      }
+      if (result.kind === "skipped") {
+        skipped.push(result.skipped);
         continue;
       }
 
@@ -253,7 +370,7 @@ export async function scanSkillDirectory(
   };
 
   await walk(resolvedRoot, 0, new Set([rootReal]));
-  return { exists: true, candidates };
+  return { exists: true, candidates, skipped };
 }
 
 function collectInstallPathsFromPluginsJson(raw: unknown): string[] {
@@ -316,17 +433,18 @@ export async function scanClaudePluginsRoot(
 ): Promise<RootScanOutcome> {
   const resolvedRoot = resolve(pluginsRootDir);
   if (!(await isExistingDirectory(resolvedRoot))) {
-    return { exists: false, candidates: [] };
+    return { exists: false, candidates: [], skipped: [] };
   }
 
   const manifestPath = join(resolvedRoot, "installed_plugins.json");
   const parsedManifest = await readJsonFileSafe<unknown>(manifestPath);
   if (parsedManifest === null) {
-    return { exists: true, candidates: [] };
+    return { exists: true, candidates: [], skipped: [] };
   }
 
   const installPaths = collectInstallPathsFromPluginsJson(parsedManifest);
   const candidates: DiscoveredSkillCandidate[] = [];
+  const skipped: RootScanSkipped[] = [];
   const seenFiles = new Set<string>();
 
   for (const installPath of installPaths) {
@@ -337,9 +455,10 @@ export async function scanClaudePluginsRoot(
       seenFiles.add(candidate.realFilePath);
       candidates.push(candidate);
     }
+    skipped.push(...outcome.skipped);
   }
 
-  return { exists: true, candidates };
+  return { exists: true, candidates, skipped };
 }
 
 export function buildStableSkillId(
@@ -348,8 +467,16 @@ export function buildStableSkillId(
   rootDir: string,
 ): string {
   if (source === "bundled" || source === "personal") {
-    const rel = relative(resolve(rootDir), resolve(dirPath)).replaceAll("\\", "/");
-    const identifier = rel.length > 0 && !rel.startsWith("..") ? rel : basename(dirPath);
+    const resolvedRoot = resolve(rootDir);
+    const resolvedDir = resolve(dirPath);
+    let rel = relative(resolvedRoot, resolvedDir).replaceAll("\\", "/");
+    if (rel.length === 0 || rel.startsWith("..") || isAbsolute(rel)) {
+      try {
+        rel = relative(realpathSync(resolvedRoot), realpathSync(resolvedDir)).replaceAll("\\", "/");
+      } catch {}
+    }
+    const identifier =
+      rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel) ? rel : basename(dirPath);
     return `${source}:${identifier}`;
   }
   return `${source}:${sha256Hex(resolve(dirPath)).slice(0, 16)}`;
@@ -394,6 +521,7 @@ export async function scanSkillsCatalog(
           return {
             source: spec.source,
             candidates: [] as DiscoveredSkillCandidate[],
+            skipped: [] as RootScanSkipped[],
             status: {
               key: spec.key,
               source: spec.source,
@@ -413,6 +541,7 @@ export async function scanSkillsCatalog(
           ),
         );
         const folderCandidates: DiscoveredSkillCandidate[] = [];
+        const folderSkipped: RootScanSkipped[] = [];
         const folderSeenReal = new Set<string>();
         for (const outcome of rootOutcomes) {
           for (const candidate of outcome.candidates) {
@@ -420,10 +549,12 @@ export async function scanSkillsCatalog(
             folderSeenReal.add(candidate.realFilePath);
             folderCandidates.push(candidate);
           }
+          folderSkipped.push(...outcome.skipped);
         }
         return {
           source: spec.source,
           candidates: folderCandidates,
+          skipped: folderSkipped,
           status: {
             key: spec.key,
             source: spec.source,
@@ -438,9 +569,18 @@ export async function scanSkillsCatalog(
     ),
   ]);
 
+  const skippedDiagnostics: SkillCatalogSkippedEntry[] = [];
+  const shadowedDiagnostics: SkillCatalogShadowedEntry[] = [];
+
   candidatesBySource.set("personal", [...personalOutcome.candidates]);
+  for (const item of personalOutcome.skipped) {
+    skippedDiagnostics.push({ ...item, source: "personal" });
+  }
   if (bundledOutcome !== undefined) {
     candidatesBySource.set("bundled", [...bundledOutcome.candidates]);
+    for (const item of bundledOutcome.skipped) {
+      skippedDiagnostics.push({ ...item, source: "bundled" });
+    }
   }
 
   const folderStatuses: SkillFolderStatus[] = [];
@@ -448,12 +588,15 @@ export async function scanSkillsCatalog(
     if (item.candidates.length > 0) {
       candidatesBySource.get(item.source)?.push(...item.candidates);
     }
+    for (const skippedItem of item.skipped) {
+      skippedDiagnostics.push({ ...skippedItem, source: item.source });
+    }
     folderStatuses.push(item.status);
   }
 
   const disabledSet = new Set(config.disabledSkillIds);
   const seenRealFiles = new Set<string>();
-  const seenLowerNames = new Set<string>();
+  const winnerByLowerName = new Map<string, { readonly source: SkillSourceId; readonly path: string }>();
   const entriesById = new Map<string, SkillCatalogEntry>();
   const skills: SkillSummary[] = [];
   const countsBySource = buildEmptySourceCounts();
@@ -463,10 +606,20 @@ export async function scanSkillsCatalog(
     for (const candidate of candidates) {
       if (seenRealFiles.has(candidate.realFilePath)) continue;
       const lowerName = candidate.parsed.name.trim().toLowerCase();
-      if (seenLowerNames.has(lowerName)) continue;
+      const winner = winnerByLowerName.get(lowerName);
+      if (winner !== undefined) {
+        shadowedDiagnostics.push({
+          name: candidate.parsed.name,
+          winnerSource: winner.source,
+          winnerPath: winner.path,
+          shadowedSource: source,
+          shadowedPath: candidate.dirPath,
+        });
+        continue;
+      }
 
       seenRealFiles.add(candidate.realFilePath);
-      seenLowerNames.add(lowerName);
+      winnerByLowerName.set(lowerName, { source, path: candidate.dirPath });
 
       const id = buildStableSkillId(source, candidate.dirPath, candidate.rootDir);
       const isPersonal = source === "personal";
@@ -508,6 +661,11 @@ export async function scanSkillsCatalog(
     );
   }
 
+  const diagnostics: SkillCatalogDiagnostics = {
+    skipped: skippedDiagnostics,
+    shadowed: shadowedDiagnostics,
+  };
+
   const snapshot: SkillsCatalogSnapshot = {
     skills,
     countsBySource,
@@ -517,6 +675,7 @@ export async function scanSkillsCatalog(
     folders: folderStatuses,
     config,
     warnings,
+    diagnostics,
   };
 
   return { snapshot, entriesById };
@@ -560,7 +719,7 @@ function buildDesiredActiveEntries(
     const baseSlug =
       normalizeSkillSlug(entry.summary.name) ||
       normalizeSkillSlug(basename(entry.dirPath)) ||
-      "skill";
+      deriveStableSkillSlug(entry.summary.name, entry.summary.id);
     let candidate = baseSlug;
     let attempt = 0;
     while (desired.has(candidate)) {
@@ -656,17 +815,24 @@ async function removeActiveEntrySafely(entryPath: string): Promise<void> {
 export async function reconcileActiveSkillsDir(
   activeSkillsDir: string,
   enabledEntries: readonly SkillCatalogEntry[],
+  options?: ReconcileActiveSkillsOptions,
 ): Promise<ReconcileActiveSkillsResult> {
   const resolvedActiveDir = await ensureRealActiveSkillsDir(activeSkillsDir);
+  const platform = options?.platform ?? process.platform;
+  const createSymlink =
+    options?.symlinkFn ??
+    ((target: string, path: string, type?: string) => symlink(target, path, type));
 
   const desiredEntries = buildDesiredActiveEntries(enabledEntries);
   const existingNames = await readdir(resolvedActiveDir).catch(() => [] as string[]);
-  const linkType = process.platform === "win32" ? "junction" : "dir";
+  const linkType = platform === "win32" ? "junction" : "dir";
 
   const added: string[] = [];
   const removed: string[] = [];
   const kept: string[] = [];
+  const failed: ReconcileActiveSkillFailure[] = [];
   const satisfied = new Set<string>();
+  const projectedEntries = new Map<string, SkillCatalogEntry>();
 
   for (const existingName of existingNames) {
     const linkPath = join(resolvedActiveDir, existingName);
@@ -694,6 +860,7 @@ export async function reconcileActiveSkillsDir(
       ) {
         kept.push(existingName);
         satisfied.add(existingName);
+        projectedEntries.set(existingName, desiredEntry);
         continue;
       }
     }
@@ -705,11 +872,29 @@ export async function reconcileActiveSkillsDir(
   for (const [linkName, entry] of desiredEntries.entries()) {
     if (satisfied.has(linkName)) continue;
     const linkPath = join(resolvedActiveDir, linkName);
-    await symlink(resolve(entry.dirPath), linkPath, linkType);
-    added.push(linkName);
+    try {
+      await createSymlink(resolve(entry.dirPath), linkPath, linkType);
+      added.push(linkName);
+      projectedEntries.set(linkName, entry);
+    } catch (error) {
+      const errCode = (error as NodeJS.ErrnoException | null)?.code ?? "SYMLINK_ERROR";
+      await removeActiveEntrySafely(linkPath).catch(() => undefined);
+      const reason =
+        platform === "win32"
+          ? `无法为技能「${entry.summary.name}」创建 Windows 目录联接（${errCode}，可能位于 UNC 网络路径或跨权限目录），已跳过该项以保证其余技能正常加载。`
+          : `无法为技能「${entry.summary.name}」创建生效目录链接（${errCode}），已跳过该项。`;
+      failed.push({
+        skillId: entry.summary.id,
+        name: entry.summary.name,
+        dirPath: entry.dirPath,
+        source: entry.summary.source,
+        code: errCode,
+        reason,
+      });
+    }
   }
 
-  const revision = await computeActiveSkillsRevision(desiredEntries);
+  const revision = await computeActiveSkillsRevision(projectedEntries);
   const revisionPath = join(dirname(resolvedActiveDir), ACTIVE_SKILLS_REVISION_FILENAME);
   const previousRevision = await readJsonFileSafe<{ readonly revision?: unknown }>(revisionPath);
   if (previousRevision?.revision !== revision) {
@@ -720,10 +905,11 @@ export async function reconcileActiveSkillsDir(
   }
 
   return {
-    activeCount: desiredEntries.size,
+    activeCount: projectedEntries.size,
     added,
     removed,
     kept,
+    failed,
     revision,
   };
 }
@@ -920,13 +1106,17 @@ export async function verifySkillSourceDirOnDisk(dirPath: string): Promise<strin
   if (realDir === null) return null;
   const dirInfo = await stat(realDir).catch(() => null);
   if (dirInfo === null || !dirInfo.isDirectory()) return null;
-  const skillMdInfo = await stat(join(realDir, "SKILL.md")).catch(() => null);
+  const manifestName = await findSkillManifestFilename(realDir);
+  if (manifestName === null) return null;
+  const skillMdInfo = await stat(join(realDir, manifestName)).catch(() => null);
   if (skillMdInfo === null || !skillMdInfo.isFile()) return null;
   return realDir;
 }
 
 export async function readSkillFrontmatterNameOnDisk(dirPath: string): Promise<string | null> {
-  const raw = await readFile(join(dirPath, "SKILL.md"), "utf8").catch(() => null);
+  const manifestName = await findSkillManifestFilename(dirPath);
+  if (manifestName === null) return null;
+  const raw = await readFile(join(dirPath, manifestName), "utf8").catch(() => null);
   if (raw === null) return null;
   const parsed = parseSkillFrontmatter(raw);
   return parsed.ok ? parsed.name : null;

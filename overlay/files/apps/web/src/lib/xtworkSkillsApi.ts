@@ -1,6 +1,11 @@
 import type {
+  SkillCatalogDiagnostics,
   SkillDetail,
   SkillExtractionSuggestion,
+  SkillImportConflictPolicy,
+  SkillImportPreviewResult,
+  SkillImportReport,
+  SkillImportSourceKind,
   SkillsCatalogSnapshot,
   SkillsStreamEvent,
   XtworkSkillExtractionConfig,
@@ -57,6 +62,102 @@ export type AcceptSkillSuggestionResponse = {
 export type DismissSkillSuggestionResponse = {
   readonly suggestion: SkillExtractionSuggestion;
 };
+
+export type UploadedSkillArchivePayload = {
+  readonly name: string;
+  readonly contentBase64: string;
+};
+
+export type SkillImportPreviewInput = {
+  readonly sourceKind: SkillImportSourceKind;
+  readonly directoryPath?: string | undefined;
+  readonly directoryPaths?: readonly string[] | undefined;
+  readonly archivePaths?: readonly string[] | undefined;
+  readonly archives?: readonly UploadedSkillArchivePayload[] | undefined;
+  readonly legacySourceDir?: string | undefined;
+  readonly conflictPolicy?: SkillImportConflictPolicy | undefined;
+  readonly preserveLegacyDisabledState?: boolean | undefined;
+};
+
+export type SkillImportExecuteInput = SkillImportPreviewInput & {
+  readonly expectedPreviewFingerprint: string;
+  readonly selectedCandidateIds?: readonly string[] | undefined;
+};
+
+export type DesktopMultiPickBridge = {
+  readonly pickFolder?: (options?: {
+    readonly initialPath?: string;
+    readonly targetEnvironmentId?: string;
+  }) => Promise<string | null>;
+  readonly pickFolders?: (options?: {
+    readonly initialPath?: string;
+    readonly targetEnvironmentId?: string;
+  }) => Promise<readonly string[]>;
+  readonly pickFiles?: (options?: {
+    readonly initialPath?: string;
+    readonly targetEnvironmentId?: string;
+    readonly filters?: readonly {
+      readonly name: string;
+      readonly extensions: readonly string[];
+    }[];
+    readonly multiple?: boolean;
+  }) => Promise<readonly string[]>;
+};
+
+export const MAX_UPLOADED_SKILL_ARCHIVE_BYTES = 50 * 1024 * 1024;
+
+export function getDesktopMultiPickBridge(): DesktopMultiPickBridge | undefined {
+  if (typeof window === "undefined") return undefined;
+  return (window as unknown as { desktopBridge?: DesktopMultiPickBridge }).desktopBridge;
+}
+
+export function isSkillImportDriftedError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const record = error as { readonly status?: unknown; readonly code?: unknown };
+  return record.code === "PREVIEW_DRIFTED" || record.status === 409;
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let offset = 0; offset < bytes.byteLength; offset += chunkSize) {
+    const slice = bytes.subarray(offset, offset + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+export async function readSkillArchiveFilesForImport(
+  files: readonly File[],
+): Promise<readonly UploadedSkillArchivePayload[]> {
+  const payloads: UploadedSkillArchivePayload[] = [];
+  for (const file of files) {
+    const lower = file.name.toLowerCase();
+    if (!lower.endsWith(".zip") && !lower.endsWith(".skill")) {
+      throw createSkillsApiError(
+        `仅支持 .zip 或 .skill 归档包（当前：${file.name}）。`,
+        400,
+        "INVALID_ARCHIVE",
+      );
+    }
+    if (file.size <= 0) {
+      throw createSkillsApiError(`归档包「${file.name}」为空。`, 400, "INVALID_ARCHIVE");
+    }
+    if (file.size > MAX_UPLOADED_SKILL_ARCHIVE_BYTES) {
+      throw createSkillsApiError(
+        `归档包「${file.name}」超过 50 MB 大小限制。`,
+        413,
+        "ZIP_BOMB_LIMIT",
+      );
+    }
+    const buffer = await file.arrayBuffer();
+    payloads.push({
+      name: file.name,
+      contentBase64: uint8ArrayToBase64(new Uint8Array(buffer)),
+    });
+  }
+  return payloads;
+}
 
 function createSkillsApiError(
   message: string,
@@ -277,6 +378,42 @@ export async function openPersonalSkillsFolder(): Promise<OpenSkillsFolderRespon
     opened: payload.opened === true,
     path: typeof payload.path === "string" ? payload.path : "",
   };
+}
+
+export async function fetchSkillsDiagnostics(
+  signal?: AbortSignal,
+): Promise<SkillCatalogDiagnostics> {
+  const payload = await skillsRequest<Record<string, unknown>>(
+    "diagnostics",
+    signal ? { signal } : {},
+  );
+  const raw = asRecord(payload.diagnostics) ?? payload;
+  return {
+    skipped: Array.isArray(raw.skipped) ? raw.skipped : [],
+    shadowed: Array.isArray(raw.shadowed) ? raw.shadowed : [],
+  };
+}
+
+export async function previewSkillsImport(
+  input: SkillImportPreviewInput,
+  signal?: AbortSignal,
+): Promise<SkillImportPreviewResult> {
+  return await skillsRequest<SkillImportPreviewResult>("import/preview", {
+    method: "POST",
+    body: input,
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export async function executeSkillsImport(
+  input: SkillImportExecuteInput,
+  signal?: AbortSignal,
+): Promise<SkillImportReport> {
+  return await skillsRequest<SkillImportReport>("import/execute", {
+    method: "POST",
+    body: input,
+    ...(signal ? { signal } : {}),
+  });
 }
 
 export async function fetchThreadSkillSuggestion(

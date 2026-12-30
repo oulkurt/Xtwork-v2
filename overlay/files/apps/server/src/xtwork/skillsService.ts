@@ -4,14 +4,20 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
+  deriveStableSkillSlug,
   isValidSkillSlug,
+  isWindowsReservedSkillSegment,
   normalizeSkillSlug,
   normalizeXtworkSkillsConfig,
   parseSkillFrontmatter,
   rewriteSkillFrontmatterName,
   type ExternalSkillFolderKey,
+  type SkillCatalogDiagnostics,
+  type SkillCatalogSkippedEntry,
   type SkillDetail,
   type SkillExtractionSuggestion,
+  type SkillImportPreviewResult,
+  type SkillImportReport,
   type SkillsCatalogSnapshot,
   type SkillsStreamEvent,
   type XtworkSkillExtractionConfig,
@@ -47,11 +53,19 @@ import {
   writePersonalSkill,
   writeSkillsConfig,
   writeSuggestionsStore,
+  type ReconcileActiveSkillFailure,
   type SkillCatalogEntry,
   type SkillCatalogScanResult,
   type SkillsSuggestionsStoreData,
   type ThreadExtractionCursor,
 } from "./skillsCatalog.ts";
+import {
+  SkillImportError,
+  executeSkillImport,
+  previewSkillImport,
+  type SkillImportExecuteInput,
+  type SkillImportSourceRequest,
+} from "./skillImportCore.ts";
 
 export class SkillsServiceError extends Schema.TaggedError<
   SkillsServiceError,
@@ -103,7 +117,14 @@ export interface SkillsService {
   readonly activeSkillsDir: string;
   readonly bundledSkillsDir: string | undefined;
   readonly getSnapshot: () => Effect.Effect<SkillsCatalogSnapshot>;
+  readonly getDiagnostics: () => Effect.Effect<SkillCatalogDiagnostics>;
   readonly getConfig: () => Effect.Effect<XtworkSkillsConfig>;
+  readonly previewImport: (
+    input: SkillImportSourceRequest,
+  ) => Effect.Effect<SkillImportPreviewResult, SkillsServiceError>;
+  readonly executeImport: (
+    input: SkillImportExecuteInput,
+  ) => Effect.Effect<SkillImportReport, SkillsServiceError>;
   readonly getSkillDetail: (id: string) => Effect.Effect<SkillDetail, SkillsServiceError>;
   readonly refresh: (reason?: string) => Effect.Effect<SkillsCatalogSnapshot, SkillsServiceError>;
   readonly updateConfig: (
@@ -184,6 +205,8 @@ export interface MakeSkillsServiceOptions {
   readonly homeDir?: string;
   readonly externalLauncher?: ExternalLauncher["Service"];
   readonly reconcileActiveSkills?: typeof reconcileActiveSkillsDir;
+  readonly writeSkillsConfig?: typeof writeSkillsConfig;
+  readonly importRenameDir?: (oldPath: string, newPath: string) => Promise<void>;
 }
 
 function normalizeNonEmpty(value: unknown): string | undefined {
@@ -196,6 +219,13 @@ const isSkillsServiceError = Schema.is(SkillsServiceError);
 
 function mapCatalogError(error: unknown, fallbackMessage: string): SkillsServiceError {
   if (isSkillsServiceError(error)) return error;
+  if (error instanceof SkillImportError) {
+    return new SkillsServiceError({
+      status: error.status,
+      message: error.message,
+      code: error.code,
+    });
+  }
   if (error instanceof SkillsCatalogError) {
     const status =
       error.code === "FORBIDDEN_DELETE"
@@ -222,12 +252,23 @@ function mapCatalogError(error: unknown, fallbackMessage: string): SkillsService
 function resolveRequestedPersonalSlug(rawName: string): string | null {
   const trimmed = rawName.trim();
   if (trimmed.length === 0) return null;
-  if (trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("..")) {
+  if (
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("..") ||
+    trimmed.includes("\0") ||
+    isWindowsReservedSkillSegment(trimmed)
+  ) {
     return null;
   }
   if (isValidSkillSlug(trimmed)) return trimmed;
   const normalized = normalizeSkillSlug(trimmed);
-  return isValidSkillSlug(normalized) ? normalized : null;
+  if (isValidSkillSlug(normalized)) return normalized;
+  if (/[\p{L}\p{N}]/u.test(trimmed)) {
+    const derived = deriveStableSkillSlug(trimmed);
+    return isValidSkillSlug(derived) ? derived : null;
+  }
+  return null;
 }
 
 function resolveCopyOnWriteCandidateSlug(
@@ -289,6 +330,8 @@ export const makeSkillsService = Effect.fnUntraced(function* (
 
   const externalLauncher = options?.externalLauncher ?? Option.getOrUndefined(launcherOpt);
   const reconcileActiveSkillsFn = options?.reconcileActiveSkills ?? reconcileActiveSkillsDir;
+  const writeSkillsConfigFn = options?.writeSkillsConfig ?? writeSkillsConfig;
+  const importRenameDirFn = options?.importRenameDir;
   const configPath = join(personalDir, SKILLS_CONFIG_FILENAME);
   const suggestionsPath = join(personalDir, SKILLS_SUGGESTIONS_FILENAME);
 
@@ -351,6 +394,30 @@ export const makeSkillsService = Effect.fnUntraced(function* (
     return enabled;
   };
 
+  const attachReconcileFailures = (
+    state: SkillCatalogScanResult,
+    failures: readonly ReconcileActiveSkillFailure[] | undefined,
+  ): SkillCatalogScanResult => {
+    if (!failures || failures.length === 0) return state;
+    const existingDiagnostics = state.snapshot.diagnostics ?? { skipped: [], shadowed: [] };
+    const extraSkipped: SkillCatalogSkippedEntry[] = failures.map((item) => ({
+      path: item.dirPath,
+      source: item.source,
+      code: "junction_failed",
+      reason: item.reason,
+    }));
+    return {
+      ...state,
+      snapshot: {
+        ...state.snapshot,
+        diagnostics: {
+          skipped: [...existingDiagnostics.skipped, ...extraSkipped],
+          shadowed: existingDiagnostics.shadowed,
+        },
+      },
+    };
+  };
+
   const loadInitialCatalogUnsafe = Effect.fnUntraced(function* () {
     if (catalogLoaded) return;
     const scanned = yield* Effect.promise(() =>
@@ -361,12 +428,14 @@ export const makeSkillsService = Effect.fnUntraced(function* (
         config: currentConfig,
       }),
     );
-    catalogState = scanned;
-    catalogLoaded = true;
-    yield* Effect.tryPromise({
+    const reconcileOutcome = yield* Effect.tryPromise({
       try: () => reconcileActiveSkillsFn(activeSkillsDir, collectEnabledEntries(scanned)),
       catch: (error) => mapCatalogError(error, "初始化技能目录映射失败。"),
-    }).pipe(Effect.ignore);
+    }).pipe(Effect.option);
+    catalogState = Option.isSome(reconcileOutcome)
+      ? attachReconcileFailures(scanned, reconcileOutcome.value.failed)
+      : scanned;
+    catalogLoaded = true;
   });
 
   const ensureCatalogLoaded = Effect.fnUntraced(function* () {
@@ -392,19 +461,108 @@ export const makeSkillsService = Effect.fnUntraced(function* (
         }),
       catch: (error) => mapCatalogError(error, "扫描技能目录失败。"),
     });
-    yield* Effect.tryPromise({
+    const reconcileOutcome = yield* Effect.tryPromise({
       try: () => reconcileActiveSkillsFn(activeSkillsDir, collectEnabledEntries(nextState)),
       catch: (error) => mapCatalogError(error, "同步生效技能目录失败。"),
     });
+    const mergedState = attachReconcileFailures(nextState, reconcileOutcome.failed);
     currentConfig = config;
-    catalogState = nextState;
+    catalogState = mergedState;
     catalogLoaded = true;
-    return nextState;
+    return mergedState;
   });
 
   const getSnapshot = Effect.fnUntraced(function* () {
     yield* ensureCatalogLoaded();
     return catalogState.snapshot;
+  });
+
+  const getDiagnostics = Effect.fnUntraced(function* () {
+    yield* ensureCatalogLoaded();
+    return catalogState.snapshot.diagnostics ?? { skipped: [], shadowed: [] };
+  });
+
+  const previewImport = Effect.fnUntraced(function* (input: SkillImportSourceRequest) {
+    yield* ensureCatalogLoaded();
+    return yield* Effect.tryPromise({
+      try: () => previewSkillImport(input, catalogState.snapshot.skills, { personalDir }),
+      catch: (error) => mapCatalogError(error, "预览技能导入失败。"),
+    });
+  });
+
+  const executeImport = Effect.fnUntraced(function* (input: SkillImportExecuteInput) {
+    const outcome = yield* catalogLock.withPermits(1)(
+      Effect.gen(function* () {
+        yield* loadInitialCatalogUnsafe();
+        let pendingNewDisabledSkillId: string | null = null;
+        const beforeWriteDisabledSkill = async (skillId: string): Promise<boolean> => {
+          const wasAlreadyDisabled = currentConfig.disabledSkillIds.includes(skillId);
+          if (wasAlreadyDisabled) {
+            pendingNewDisabledSkillId = null;
+            return false;
+          }
+          try {
+            const nextConfig = await writeSkillsConfigFn(configPath, {
+              ...currentConfig,
+              disabledSkillIds: [...currentConfig.disabledSkillIds, skillId],
+            });
+            currentConfig = nextConfig;
+            pendingNewDisabledSkillId = skillId;
+            return true;
+          } catch (error) {
+            const detail = error instanceof Error && error.message.length > 0 ? `：${error.message}` : "";
+            throw new SkillImportError(
+              "IO_ERROR",
+              `保存旧版技能禁用状态失败，已取消写入目标目录${detail}`,
+              500,
+            );
+          }
+        };
+        const rollbackDisabledSkill = async (skillId: string): Promise<void> => {
+          if (
+            pendingNewDisabledSkillId !== skillId ||
+            !currentConfig.disabledSkillIds.includes(skillId)
+          ) {
+            return;
+          }
+          const nextConfig = await writeSkillsConfigFn(configPath, {
+            ...currentConfig,
+            disabledSkillIds: currentConfig.disabledSkillIds.filter((id) => id !== skillId),
+          });
+          currentConfig = nextConfig;
+          pendingNewDisabledSkillId = null;
+        };
+
+        const execution = yield* Effect.tryPromise({
+          try: () =>
+            executeSkillImport(input, {
+              personalDir,
+              existingSkills: catalogState.snapshot.skills,
+              beforeWriteDisabledSkill,
+              rollbackDisabledSkill,
+              ...(importRenameDirFn !== undefined ? { renameDir: importRenameDirFn } : {}),
+            }),
+          catch: (error) => mapCatalogError(error, "执行技能导入失败。"),
+        });
+
+        const nextState = execution.importedAny
+          ? yield* scanAndReconcileUnsafe(currentConfig)
+          : catalogState;
+
+        return {
+          importedAny: execution.importedAny,
+          report: {
+            ...execution.report,
+            snapshot: nextState.snapshot,
+          } satisfies SkillImportReport,
+        };
+      }),
+    );
+
+    if (outcome.importedAny) {
+      yield* emitSkillsChanged("skills_imported");
+    }
+    return outcome.report;
   });
 
   const getConfig = Effect.fnUntraced(function* () {
@@ -1303,7 +1461,10 @@ export const makeSkillsService = Effect.fnUntraced(function* (
     activeSkillsDir,
     bundledSkillsDir,
     getSnapshot,
+    getDiagnostics,
     getConfig,
+    previewImport,
+    executeImport,
     getSkillDetail,
     refresh,
     updateConfig,

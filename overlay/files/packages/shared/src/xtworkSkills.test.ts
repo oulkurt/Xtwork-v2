@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vite-plus/test";
 import {
   DEFAULT_SKILL_EXTRACTION_MIN_TOOL_CALLS,
@@ -12,10 +14,13 @@ import {
   SKILL_SOURCE_PRECEDENCE,
   isExternalSkillFolderKey,
   isSkillSourceId,
+  deriveStableSkillSlug,
   isValidSkillSlug,
+  isWindowsReservedSkillSegment,
   normalizeSkillSlug,
   normalizeXtworkSkillsConfig,
   parseSkillFrontmatter,
+  parseSkillFrontmatterLenient,
   rewriteSkillFrontmatterName,
   shouldTriggerSkillExtraction,
 } from "./xtworkSkills.ts";
@@ -640,5 +645,158 @@ describe("shouldTriggerSkillExtraction", () => {
     });
 
     expect(rewriteSkillFrontmatterName("No frontmatter", "clean-name")).toBeNull();
+  });
+});
+
+describe("deriveStableSkillSlug and Windows reserved device guards", () => {
+  it("rejects Windows reserved device names and trailing dots or spaces", () => {
+    for (const reserved of [
+      "con",
+      "prn",
+      "aux",
+      "nul",
+      "com1",
+      "com9",
+      "lpt1",
+      "lpt9",
+    ]) {
+      expect(isValidSkillSlug(reserved)).toBe(false);
+      expect(normalizeSkillSlug(reserved)).toBe("");
+      expect(normalizeSkillSlug(reserved.toUpperCase())).toBe("");
+      expect(isWindowsReservedSkillSegment(reserved)).toBe(true);
+      expect(isWindowsReservedSkillSegment(`${reserved.toUpperCase()}.txt`)).toBe(true);
+      const derived = deriveStableSkillSlug(reserved);
+      expect(derived).toMatch(/^skill-[0-9a-f]{8}$/);
+      expect(isValidSkillSlug(derived)).toBe(true);
+    }
+
+    expect(isWindowsReservedSkillSegment("trailing.")).toBe(true);
+    expect(isWindowsReservedSkillSegment("trailing ")).toBe(true);
+    expect(isWindowsReservedSkillSegment("normal-skill")).toBe(false);
+  });
+
+  it("generates stable sha256-based slugs for Chinese and non-ASCII skill names without collapsing to bare skill", () => {
+    const slugA = deriveStableSkillSlug("周报生成");
+    const slugB = deriveStableSkillSlug("会议纪要整理");
+    const expectedA = `skill-${createHash("sha256").update("周报生成").digest("hex").slice(0, 8)}`;
+    const expectedB = `skill-${createHash("sha256").update("会议纪要整理").digest("hex").slice(0, 8)}`;
+
+    expect(slugA).toBe(expectedA);
+    expect(slugB).toBe(expectedB);
+    expect(slugA).not.toBe("skill");
+    expect(slugA).not.toBe(slugB);
+    expect(isValidSkillSlug(slugA)).toBe(true);
+    expect(isValidSkillSlug(slugB)).toBe(true);
+    expect(deriveStableSkillSlug("My_Custom Skill")).toBe("my-custom-skill");
+  });
+});
+
+describe("parseSkillFrontmatter lenient diagnostic mode", () => {
+  it("repairs missing frontmatter using first heading and body paragraph", () => {
+    const result = parseSkillFrontmatter(
+      "# 周报生成\n\n自动汇总本周研发提交与风险事项，输出结构化 Markdown 周报。\n\n## 步骤\n1. 读取日志",
+      { mode: "lenient", fallbackName: "fallback-folder" },
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.name).toBe("周报生成");
+    expect(result.description).toContain("自动汇总本周研发提交与风险事项");
+    expect(result.repairs).toEqual([
+      "missing_frontmatter",
+      "missing_name",
+      "missing_description",
+    ]);
+    expect(result.needsNormalization).toBe(true);
+    const strictCheck = parseSkillFrontmatter(result.normalizedMarkdown);
+    expect(strictCheck.ok).toBe(true);
+    if (strictCheck.ok) {
+      expect(strictCheck.name).toBe("周报生成");
+    }
+  });
+
+  it("supports title, summary, allowed_tools aliases, unquoted colons, block scalars, BOM and CRLF", () => {
+    const markdown = [
+      "\uFEFF---",
+      "title: 报告助手",
+      "summary: 用于：多场景报告生成: 自动整理要点",
+      "allowed_tools: Read, Grep",
+      "group: 效率",
+      "version: 1.2.0",
+      "---",
+      "",
+      "执行指南正文。",
+    ].join("\r\n");
+
+    const result = parseSkillFrontmatterLenient(markdown, "report-helper");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.name).toBe("报告助手");
+    expect(result.description).toBe("用于：多场景报告生成: 自动整理要点");
+    expect(result.allowedTools).toEqual(["Read", "Grep"]);
+    expect(result.group).toBe("效率");
+    expect(result.version).toBe("1.2.0");
+    expect(result.repairs).toEqual([
+      "bom_stripped",
+      "crlf_normalized",
+      "aliased_title_to_name",
+      "aliased_summary_to_description",
+      "aliased_allowed_tools",
+    ]);
+    const strict = parseSkillFrontmatter(result.normalizedMarkdown);
+    expect(strict.ok).toBe(true);
+  });
+
+  it("supports literal and folded multiline block scalars and missing name or description fallbacks", () => {
+    const blockDoc = [
+      "---",
+      "description: >-",
+      "  First line of",
+      "  folded summary.",
+      "---",
+      "",
+      "Body instructions.",
+    ].join("\n");
+    const missingName = parseSkillFrontmatterLenient(blockDoc, "folder-slug");
+    expect(missingName.ok).toBe(true);
+    if (!missingName.ok) return;
+    expect(missingName.name).toBe("folder-slug");
+    expect(missingName.description).toBe("First line of folded summary.");
+    expect(missingName.repairs).toContain("missing_name");
+    expect(parseSkillFrontmatter(missingName.normalizedMarkdown).ok).toBe(true);
+
+    const literalDoc = [
+      "---",
+      "name: literal-skill",
+      "description: |-",
+      "  Line A",
+      "  Line B",
+      "---",
+      "",
+      "Steps here.",
+    ].join("\n");
+    const literalRes = parseSkillFrontmatterLenient(literalDoc);
+    expect(literalRes.ok).toBe(true);
+    if (!literalRes.ok) return;
+    expect(literalRes.description).toBe("Line A\nLine B");
+    expect(literalRes.needsNormalization).toBe(false);
+  });
+
+  it("recovers unterminated frontmatter and rejects empty or binary content", () => {
+    const unterminated = "---\nname: broken-fm\ndescription: still readable\n\n# Body\nDo work.";
+    const recovered = parseSkillFrontmatterLenient(unterminated, "fallback");
+    expect(recovered.ok).toBe(true);
+    if (recovered.ok) {
+      expect(recovered.name).toBe("broken-fm");
+      expect(recovered.repairs).toContain("unterminated_frontmatter");
+      expect(parseSkillFrontmatter(recovered.normalizedMarkdown).ok).toBe(true);
+    }
+
+    const emptyRes = parseSkillFrontmatterLenient("   \r\n  ");
+    expect(emptyRes.ok).toBe(false);
+    if (!emptyRes.ok) expect(emptyRes.code).toBe("empty_content");
+
+    const binaryRes = parseSkillFrontmatterLenient("abc\0def");
+    expect(binaryRes.ok).toBe(false);
+    if (!binaryRes.ok) expect(binaryRes.code).toBe("binary_content");
   });
 });

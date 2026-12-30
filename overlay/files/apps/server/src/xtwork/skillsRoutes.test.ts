@@ -22,6 +22,7 @@ import {
   makeSkillsService,
   route as skillsRouteLayer,
   serveSkills,
+  serveSkillsWithOptions,
   type SkillsService,
 } from "./skillsRoutes.ts";
 
@@ -544,6 +545,217 @@ it.layer(NodeServices.layer)("skillsRoutes", (it) => {
         } finally {
           yield* Effect.promise(() => dispose());
         }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it.effect("serves diagnostics and import preview/execute with 401/403/413/409 guards, disabled inheritance, and skills_changed SSE", () =>
+    Effect.gen(function* () {
+      const root = mkdtempSync(join(tmpdir(), "xtwork-skills-import-routes-"));
+      try {
+        const baseDir = join(root, "base");
+        const homeDir = join(root, "home");
+        const bundledDir = join(root, "bundled");
+        const legacyDir = join(root, "legacy");
+        writeSkill(join(bundledDir, "dup"), "dup-skill", "Bundled dup");
+        writeSkill(join(baseDir, "skills", "dup"), "dup-skill", "Personal dup");
+        mkdirSync(join(baseDir, "skills", "invalid-one"), { recursive: true });
+        writeFileSync(join(baseDir, "skills", "invalid-one", "SKILL.md"), "missing frontmatter");
+
+        mkdirSync(join(legacyDir, "agent-workspaces", "ws-a", "skills", "imported-a"), {
+          recursive: true,
+        });
+        writeFileSync(
+          join(legacyDir, "agent-workspaces", "ws-a", "skills", "imported-a", "SKILL.md"),
+          "# 导入技能A\n\n自动补全描述正文。\n",
+        );
+        mkdirSync(join(legacyDir, "agent-workspaces", "ws-a", "skills-inactive", "paused-b"), {
+          recursive: true,
+        });
+        writeFileSync(
+          join(legacyDir, "agent-workspaces", "ws-a", "skills-inactive", "paused-b", "SKILL.md"),
+          "---\nname: paused-b\ndescription: Paused in v1\n---\n\nBody.\n",
+        );
+
+        const service = yield* makeSkillsService({
+          baseDir,
+          bundledSkillsDir: bundledDir,
+          homeDir,
+        });
+
+        const diagUnauth = yield* invokeRoute(service, {
+          method: "GET",
+          path: "/api/xtwork/skills/diagnostics",
+        });
+        expect(diagUnauth.status).toBe(401);
+
+        const diagRemoteViewer = yield* invokeRoute(service, {
+          method: "GET",
+          path: "/api/xtwork/skills/diagnostics",
+          token: "remote",
+          subject: "remote-viewer",
+          scopes: [AuthOrchestrationReadScope],
+        });
+        expect(diagRemoteViewer.status).toBe(403);
+
+        const diagDesktopReadOnly = yield* invokeRoute(service, {
+          method: "GET",
+          path: "/api/xtwork/skills/diagnostics",
+          token: "desktop-ro",
+          subject: "desktop-bootstrap",
+          scopes: [AuthOrchestrationReadScope],
+        });
+        expect(diagDesktopReadOnly.status).toBe(403);
+
+        const listRemoteViewer = yield* invokeRoute(service, {
+          method: "GET",
+          path: "/api/xtwork/skills",
+          token: "remote",
+          subject: "remote-viewer",
+          scopes: [AuthOrchestrationReadScope],
+        });
+        expect(listRemoteViewer.status).toBe(200);
+        expect(listRemoteViewer.body.diagnostics).toBeUndefined();
+        expect(JSON.stringify(listRemoteViewer.body)).not.toContain("invalid-one");
+
+        const listDesktopReadOnly = yield* invokeRoute(service, {
+          method: "GET",
+          path: "/api/xtwork/skills",
+          token: "desktop-ro",
+          subject: "desktop-bootstrap",
+          scopes: [AuthOrchestrationReadScope],
+        });
+        expect(listDesktopReadOnly.status).toBe(200);
+        expect(listDesktopReadOnly.body.diagnostics).toBeUndefined();
+        expect(JSON.stringify(listDesktopReadOnly.body)).not.toContain("invalid-one");
+
+        const listDesktopOperator = yield* invokeRoute(service, {
+          method: "GET",
+          path: "/api/xtwork/skills",
+          token: "desktop",
+        });
+        expect(listDesktopOperator.status).toBe(200);
+        expect(listDesktopOperator.body.diagnostics).toBeDefined();
+
+        const diagOk = yield* invokeRoute(service, {
+          method: "GET",
+          path: "/api/xtwork/skills/diagnostics",
+          token: "desktop",
+        });
+        expect(diagOk.status).toBe(200);
+        const diagPayload = diagOk.body.diagnostics as {
+          readonly skipped: ReadonlyArray<unknown>;
+          readonly shadowed: ReadonlyArray<unknown>;
+        };
+        expect(diagPayload.skipped.length).toBeGreaterThanOrEqual(1);
+        expect(diagPayload.shadowed.length).toBe(1);
+
+        const remotePreview = yield* invokeRoute(service, {
+          method: "POST",
+          path: "/api/xtwork/skills/import/preview",
+          token: "tok",
+          subject: "remote-client",
+          body: { sourceKind: "legacy", legacySourceDir: legacyDir },
+        });
+        expect(remotePreview.status).toBe(403);
+
+        const oversizedReq = HttpServerRequest.fromWeb(
+          new Request("http://127.0.0.1:3773/api/xtwork/skills/import/preview", {
+            method: "POST",
+            headers: {
+              authorization: "Bearer desktop",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              sourceKind: "legacy",
+              legacySourceDir: legacyDir,
+              padding: "x".repeat(400),
+            }),
+          }),
+        );
+        const oversizedRes = yield* serveSkillsWithOptions(service, { maxImportBodyBytes: 128 }).pipe(
+          Effect.provideService(HttpServerRequest.HttpServerRequest, oversizedReq),
+          Effect.provide(
+            makeFakeAuth("desktop-bootstrap", [
+              AuthOrchestrationReadScope,
+              AuthOrchestrationOperateScope,
+            ]),
+          ),
+        );
+        expect(oversizedRes.status).toBe(413);
+
+        const previewRes = yield* invokeRoute(service, {
+          method: "POST",
+          path: "/api/xtwork/skills/import/preview",
+          token: "desktop",
+          body: {
+            sourceKind: "legacy",
+            legacySourceDir: legacyDir,
+            conflictPolicy: "skip",
+            preserveLegacyDisabledState: true,
+          },
+        });
+        expect(previewRes.status).toBe(200);
+        const previewFingerprint = previewRes.body.previewFingerprint as string;
+        expect(typeof previewFingerprint).toBe("string");
+
+        const driftRes = yield* invokeRoute(service, {
+          method: "POST",
+          path: "/api/xtwork/skills/import/execute",
+          token: "desktop",
+          body: {
+            sourceKind: "legacy",
+            legacySourceDir: legacyDir,
+            conflictPolicy: "skip",
+            preserveLegacyDisabledState: true,
+            expectedPreviewFingerprint: "stale-fingerprint",
+          },
+        });
+        expect(driftRes.status).toBe(409);
+
+        const eventFiber = yield* service
+          .subscribeEvents()
+          .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped);
+        yield* Effect.yieldNow;
+
+        const execRes = yield* invokeRoute(service, {
+          method: "POST",
+          path: "/api/xtwork/skills/import/execute",
+          token: "desktop",
+          body: {
+            sourceKind: "legacy",
+            legacySourceDir: legacyDir,
+            conflictPolicy: "skip",
+            preserveLegacyDisabledState: true,
+            expectedPreviewFingerprint: previewFingerprint,
+          },
+        });
+        expect(execRes.status).toBe(200);
+        const summary = execRes.body.summary as { readonly imported: number; readonly failed: number };
+        expect(summary.imported).toBe(2);
+        expect(summary.failed).toBe(0);
+
+        const events = yield* Fiber.join(eventFiber);
+        expect(events[0]?.type).toBe("skills_changed");
+
+        const afterSnapshot = yield* service.getSnapshot();
+        const pausedSkill = afterSnapshot.skills.find((s) => s.id === "personal:paused-b");
+        expect(pausedSkill?.enabled).toBe(false);
+
+        const demoDir = join(root, "demo");
+        writeSkill(demoDir, "demo-skill", "Demo");
+        const trailingSpaceRes = yield* invokeRoute(service, {
+          method: "POST",
+          path: "/api/xtwork/skills/import/preview",
+          token: "desktop",
+          body: {
+            sourceKind: "directory",
+            directoryPath: `${demoDir} `,
+          },
+        });
+        expect(trailingSpaceRes.status).toBe(400);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

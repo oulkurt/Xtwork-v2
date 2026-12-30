@@ -507,3 +507,58 @@ it("shows high-enabled-skills notice when threshold is exceeded and reloads cata
 
   await expect.element(screen.getByTestId("skill-card-personal:live-added-skill")).toBeVisible();
 });
+
+it("shows collapsible diagnostics bar only when skipped or shadowed items exist and opens the batch import dialog", async () => {
+  const fixtures = baseSkillFixtures();
+  const config: XtworkSkillsConfig = { ...DEFAULT_XTWORK_SKILLS_CONFIG };
+  const snapshotWithDiagnostics: SkillsCatalogSnapshot = {
+    ...buildSnapshot(fixtures, config),
+    diagnostics: {
+      skipped: [
+        {
+          path: "/Users/test/.xtwork/skills/broken-skill/SKILL.md",
+          source: "personal",
+          code: "invalid_frontmatter",
+          reason: "SKILL.md 格式不符合规范，可通过「导入技能」自动修复。",
+        },
+      ],
+      shadowed: [
+        {
+          name: "weekly-report",
+          winnerSource: "personal",
+          winnerPath: "/Users/test/.xtwork/skills/weekly-report",
+          shadowedSource: "codex",
+          shadowedPath: "/Users/test/.codex/skills/weekly-report",
+        },
+      ],
+    },
+  };
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = parseUrl(input);
+      if (url.pathname === "/api/xtwork/skills/events") {
+        return createHoldOpenSseResponse(init?.signal);
+      }
+      if (url.pathname === "/api/xtwork/skills" && (!init?.method || init.method === "GET")) {
+        return Response.json(snapshotWithDiagnostics);
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    }),
+  );
+
+  await using screen = await render(<XtworkSkillsSettings />);
+
+  const diagBar = screen.getByTestId("skills-diagnostics-bar");
+  await expect.element(diagBar).toBeVisible();
+  await expect
+    .element(diagBar.getByText("已跳过 1 个无效技能 · 1 个同名技能被高优先级覆盖"))
+    .toBeVisible();
+
+  await userEvent.click(diagBar.getByText("查看详情"));
+  await expect.element(screen.getByText(/Codex CLI 被 个人技能 覆盖/)).toBeVisible();
+
+  await userEvent.click(screen.getByTestId("skills-import-button"));
+  await expect.element(screen.getByTestId("skill-import-dialog")).toBeVisible();
+});

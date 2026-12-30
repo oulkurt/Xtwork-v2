@@ -47,6 +47,7 @@ type Desktop struct {
 	micPermCheck      func() string
 	micPermRequest    func(context.Context) string
 	openSysSettings   func(string) bool
+	openDialog        func(mygo.OpenDialogOptions) ([]string, error)
 }
 
 func (d *Desktop) currentWindow() *mygo.Window {
@@ -184,18 +185,112 @@ type folderOptions struct {
 	TargetEnvironmentID string `json:"targetEnvironmentId"`
 }
 
+type fileFilterOption struct {
+	Name       string   `json:"name"`
+	Extensions []string `json:"extensions"`
+}
+
+type pickFilesOptions struct {
+	InitialPath         string             `json:"initialPath"`
+	TargetEnvironmentID string             `json:"targetEnvironmentId"`
+	Filters             []fileFilterOption `json:"filters"`
+	Multiple            *bool              `json:"multiple"`
+}
+
+func (d *Desktop) openDialogOrDefault(opts mygo.OpenDialogOptions) ([]string, error) {
+	if d.openDialog != nil {
+		return d.openDialog(opts)
+	}
+	return mygo.Dialog.Open(opts)
+}
+
+func normalizePickFileFilters(raw []fileFilterOption) []mygo.FileFilter {
+	if len(raw) == 0 {
+		return []mygo.FileFilter{
+			{Name: "Skill Packages", Extensions: []string{"zip", "skill"}},
+		}
+	}
+	out := make([]mygo.FileFilter, 0, len(raw))
+	for _, f := range raw {
+		exts := make([]string, 0, len(f.Extensions))
+		for _, ext := range f.Extensions {
+			cleaned := strings.TrimPrefix(strings.TrimSpace(strings.ToLower(ext)), ".")
+			if cleaned != "" {
+				exts = append(exts, cleaned)
+			}
+		}
+		if len(exts) == 0 {
+			continue
+		}
+		name := strings.TrimSpace(f.Name)
+		if name == "" {
+			name = "Files"
+		}
+		out = append(out, mygo.FileFilter{Name: name, Extensions: exts})
+	}
+	if len(out) == 0 {
+		return []mygo.FileFilter{
+			{Name: "Skill Packages", Extensions: []string{"zip", "skill"}},
+		}
+	}
+	return out
+}
+
 func (d *Desktop) PickFolder(opts folderOptions) (*string, error) {
 	if opts.TargetEnvironmentID != "" && opts.TargetEnvironmentID != "primary" {
-		// T3's local folder chooser is only available for this process's machine.
 		return nil, nil
 	}
-	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+	paths, err := d.openDialogOrDefault(mygo.OpenDialogOptions{
 		Parent: d.currentWindow(), DefaultPath: opts.InitialPath, Directory: true, CreateDirectories: true,
 	})
 	if err != nil || len(paths) == 0 {
 		return nil, err
 	}
 	return &paths[0], nil
+}
+
+func (d *Desktop) PickFolders(opts folderOptions) ([]string, error) {
+	if opts.TargetEnvironmentID != "" && opts.TargetEnvironmentID != "primary" {
+		return []string{}, nil
+	}
+	paths, err := d.openDialogOrDefault(mygo.OpenDialogOptions{
+		Parent:            d.currentWindow(),
+		DefaultPath:       opts.InitialPath,
+		Directory:         true,
+		Multiple:          true,
+		CreateDirectories: false,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(paths) == 0 {
+		return []string{}, nil
+	}
+	return paths, nil
+}
+
+func (d *Desktop) PickFiles(opts pickFilesOptions) ([]string, error) {
+	if opts.TargetEnvironmentID != "" && opts.TargetEnvironmentID != "primary" {
+		return []string{}, nil
+	}
+	multiple := true
+	if opts.Multiple != nil {
+		multiple = *opts.Multiple
+	}
+	paths, err := d.openDialogOrDefault(mygo.OpenDialogOptions{
+		Parent:      d.currentWindow(),
+		DefaultPath: opts.InitialPath,
+		Directory:   false,
+		Multiple:    multiple,
+		Filters:     normalizePickFileFilters(opts.Filters),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(paths) == 0 {
+		return []string{}, nil
+	}
+	return paths, nil
 }
 
 type contextMenuItem struct {

@@ -690,6 +690,14 @@ function buildMetadataNotice(input: {
   return parts.join(" · ");
 }
 
+function extractCrossPlatformSafeFilename(rawName: string, fallback: string): string {
+  const base = basename(rawName.replaceAll("\\", "/"))
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .trim()
+    .slice(0, 120);
+  return base.length > 0 ? base : fallback;
+}
+
 async function resolveChatMessageAttachments(input: {
   readonly conversationId: string;
   readonly msgId: string;
@@ -706,10 +714,11 @@ async function resolveChatMessageAttachments(input: {
     const att = input.attachments![aIdx]!;
     const extracted = extractChatAttachmentRelativeSegments(input.conversationId, att.localPath);
     if ("blockedExternal" in extracted) {
+      const safeName = extractCrossPlatformSafeFilename(att.filename, "attachment");
       attachmentIssues.push({
-        filename: basename(att.filename),
+        filename: safeName,
         reason: "blocked_external",
-        detail: `附件「${basename(att.filename)}」路径位于当前对话附件目录之外，已按安全策略跳过。`,
+        detail: `附件「${safeName}」路径位于当前对话附件目录之外，已按安全策略跳过。`,
       });
       continue;
     }
@@ -2134,7 +2143,7 @@ async function parseAgentSession(input: {
               ref.rawPath,
             );
             if ("blockedExternal" in rel) {
-              const name = basename(ref.label.replaceAll("\\", "/")).trim() || "外部文件";
+              const name = extractCrossPlatformSafeFilename(ref.label, "外部文件");
               attachmentIssues.push({
                 filename: name,
                 reason: "blocked_external",
