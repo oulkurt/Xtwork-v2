@@ -149,6 +149,8 @@ const READ_ONLY_TOOL_ACTIONS: Readonly<Record<string, ReadonlySet<string>>> = {
   ArtifactComments: new Set(["read"]),
 };
 
+export type { ArtifactRecord };
+
 export interface ArtifactsService {
   readonly attachSession: (input: AttachSessionInput) => Effect.Effect<void, ArtifactsServiceError>;
   readonly markSessionIdle: (input: {
@@ -201,6 +203,18 @@ export interface ArtifactsService {
     readonly threadId?: string | null;
   }) => Effect.Effect<{ readonly opened: boolean; readonly viewUrl: string | null }, ArtifactsServiceError>;
   readonly recordArtifact: (record: ArtifactRecord) => Effect.Effect<void, ArtifactsServiceError>;
+  readonly persistThreadProjectReassignment: (input: {
+    readonly threadId: string;
+    readonly fromProjectId?: string | null | undefined;
+    readonly toProjectId: string | null;
+  }) => Effect.Effect<ReadonlyArray<ArtifactRecord>, ArtifactsServiceError>;
+  readonly syncReassignedThreadProject: (input: {
+    readonly threadId: string;
+    readonly fromProjectId?: string | null | undefined;
+    readonly toProjectId: string | null;
+    readonly toWorkspaceRoot?: string | null | undefined;
+    readonly persistedRecords?: ReadonlyArray<ArtifactRecord> | undefined;
+  }) => Effect.Effect<{ readonly updatedCount: number }>;
   readonly reassignThreadProject: (input: {
     readonly threadId: string;
     readonly fromProjectId?: string | null | undefined;
@@ -1398,22 +1412,27 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     emitEvent({ type: "artifact_upserted", artifact: record });
   });
 
-  const reassignThreadProject = Effect.fnUntraced(function* (input: {
+  const matchesReassignedProject = (
+    projectId: string | null,
+    fromProjectId: string | null | undefined,
+  ): boolean => {
+    if (fromProjectId === undefined) return true;
+    if (projectId === null) return true;
+    return projectId === fromProjectId;
+  };
+
+  const persistThreadProjectReassignment = Effect.fnUntraced(function* (input: {
     readonly threadId: string;
     readonly fromProjectId?: string | null | undefined;
     readonly toProjectId: string | null;
-    readonly toWorkspaceRoot?: string | null | undefined;
   }) {
     const threadId = normalizeNonEmpty(input.threadId);
     if (threadId === undefined) {
-      return { updatedCount: 0 };
+      return [] as ReadonlyArray<ArtifactRecord>;
     }
     const filterFromProject = input.fromProjectId !== undefined;
     const expectedFromProjectId = input.fromProjectId ?? null;
-    const matchesPreviousProject = (projectId: string | null): boolean =>
-      !filterFromProject || projectId === expectedFromProjectId;
-    const nextWorkspaceRoot = normalizeNonEmpty(input.toWorkspaceRoot);
-    const updatedById = new Map<string, ArtifactRecord>();
+    const persistedRecords: ArtifactRecord[] = [];
 
     if (sqlAvailable && sql !== undefined) {
       const existingRows = yield* sql<ArtifactRow>`
@@ -1452,7 +1471,7 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
             UPDATE xtwork_artifacts
             SET project_id = ${input.toProjectId}
             WHERE thread_id = ${threadId}
-              AND project_id = ${expectedFromProjectId}
+              AND (project_id = ${expectedFromProjectId} OR project_id IS NULL)
               AND deleted_at IS NULL
           `.pipe(
             Effect.mapError(
@@ -1485,18 +1504,52 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
 
       for (const row of existingRows) {
         const record = rowToRecord(row);
-        if (record === undefined || !matchesPreviousProject(record.projectId ?? null)) continue;
-        const nextRecord: ArtifactRecord = {
+        if (
+          record === undefined ||
+          !matchesReassignedProject(record.projectId ?? null, input.fromProjectId)
+        ) {
+          continue;
+        }
+        persistedRecords.push({
           ...record,
           projectId: input.toProjectId,
-        };
-        memoryStore.set(nextRecord.artifactId, nextRecord);
-        updatedById.set(nextRecord.artifactId, nextRecord);
+        });
       }
     }
 
+    return persistedRecords as ReadonlyArray<ArtifactRecord>;
+  });
+
+  const syncReassignedThreadProject = Effect.fnUntraced(function* (input: {
+    readonly threadId: string;
+    readonly fromProjectId?: string | null | undefined;
+    readonly toProjectId: string | null;
+    readonly toWorkspaceRoot?: string | null | undefined;
+    readonly persistedRecords?: ReadonlyArray<ArtifactRecord> | undefined;
+  }) {
+    const threadId = normalizeNonEmpty(input.threadId);
+    if (threadId === undefined) {
+      return { updatedCount: 0 };
+    }
+    const nextWorkspaceRoot = normalizeNonEmpty(input.toWorkspaceRoot);
+    const updatedById = new Map<string, ArtifactRecord>();
+
+    for (const persisted of input.persistedRecords ?? []) {
+      const nextRecord: ArtifactRecord = {
+        ...persisted,
+        projectId: input.toProjectId,
+      };
+      memoryStore.set(nextRecord.artifactId, nextRecord);
+      updatedById.set(nextRecord.artifactId, nextRecord);
+    }
+
     for (const record of memoryStore.values()) {
-      if (record.threadId !== threadId || !matchesPreviousProject(record.projectId ?? null)) continue;
+      if (
+        record.threadId !== threadId ||
+        !matchesReassignedProject(record.projectId ?? null, input.fromProjectId)
+      ) {
+        continue;
+      }
       const nextRecord: ArtifactRecord = {
         ...record,
         projectId: input.toProjectId,
@@ -1513,7 +1566,8 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
           try: () => harness.detach({ session: threadId, workspace: tracked.workspace }),
           catch: () => undefined,
         }).pipe(Effect.ignore);
-        yield* Effect.tryPromise({
+        sessions.delete(threadId);
+        const reattached = yield* Effect.tryPromise({
           try: () =>
             harness.attach({
               session: threadId,
@@ -1523,21 +1577,58 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
               role: "agent",
               ...(tracked.readOnly ? { may: { create: false, modify: false, remove: false } } : {}),
             }),
-          catch: () => undefined,
-        }).pipe(Effect.ignore);
+          catch: () =>
+            new ArtifactsServiceError({
+              status: 503,
+              message: "Open Artifacts 会话重挂失败。",
+              code: "ARTIFACTS_ATTACH_FAILED",
+            }),
+        }).pipe(
+          Effect.as(true),
+          Effect.orElseSucceed(() => false),
+        );
+        if (reattached) {
+          sessions.set(threadId, {
+            workspace: targetWorkspace,
+            readOnly: tracked.readOnly,
+            projectId: input.toProjectId,
+            title: tracked.title,
+          });
+        }
+      } else {
+        sessions.set(threadId, {
+          workspace: targetWorkspace,
+          readOnly: tracked.readOnly,
+          projectId: input.toProjectId,
+          title: tracked.title,
+        });
       }
-      sessions.set(threadId, {
-        workspace: targetWorkspace,
-        readOnly: tracked.readOnly,
-        projectId: input.toProjectId,
-        title: tracked.title,
-      });
     }
 
     for (const updated of updatedById.values()) {
       emitEvent({ type: "artifact_upserted", artifact: updated });
     }
     return { updatedCount: updatedById.size };
+  });
+
+  const reassignThreadProject = Effect.fnUntraced(function* (input: {
+    readonly threadId: string;
+    readonly fromProjectId?: string | null | undefined;
+    readonly toProjectId: string | null;
+    readonly toWorkspaceRoot?: string | null | undefined;
+  }) {
+    const persistedRecords = yield* persistThreadProjectReassignment({
+      threadId: input.threadId,
+      fromProjectId: input.fromProjectId,
+      toProjectId: input.toProjectId,
+    });
+    return yield* syncReassignedThreadProject({
+      threadId: input.threadId,
+      fromProjectId: input.fromProjectId,
+      toProjectId: input.toProjectId,
+      toWorkspaceRoot: input.toWorkspaceRoot,
+      persistedRecords,
+    });
   });
 
   const listToolDefinitions = Effect.fnUntraced(function* () {
@@ -1824,6 +1915,8 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     exportArtifact,
     openArtifact,
     recordArtifact,
+    persistThreadProjectReassignment,
+    syncReassignedThreadProject,
     reassignThreadProject,
     listToolDefinitions,
     getSettingsStatus,

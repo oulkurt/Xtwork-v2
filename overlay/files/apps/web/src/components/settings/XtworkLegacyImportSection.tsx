@@ -686,6 +686,15 @@ export function XtworkLegacyImportSection({
       preview.counts.agent.importAsCopy
     : 0;
   const totalActionable = totalWritePreview + totalAssignProjectPreview;
+  const hasPendingKeepScratchOverride = Boolean(
+    preview &&
+      workspaceGroups.some(
+        (group) =>
+          projectOverrides[group.workspaceId]?.mode === "keep_scratch" &&
+          group.effectiveMode === "keep_scratch" &&
+          group.skipExistingCount > 0,
+      ),
+  );
 
   const totalMessagesPreview = preview
     ? preview.counts.chat.messages + preview.counts.agent.messages
@@ -722,7 +731,9 @@ export function XtworkLegacyImportSection({
       ? `确认补全归属（${totalAssignProjectPreview} 条会话）`
       : totalAssignProjectPreview > 0
         ? `确认导入与补全（${totalActionable} 条会话）`
-        : `确认导入（${totalActionable} 条会话）`;
+        : totalActionable === 0 && hasPendingKeepScratchOverride
+          ? "保存当前选择"
+          : `确认导入（${totalActionable} 条会话）`;
   const isValidNoWritablePreview = Boolean(
     !importResult &&
       !previewLoading &&
@@ -731,7 +742,8 @@ export function XtworkLegacyImportSection({
       !importDrifted &&
       preview &&
       !scratchUnavailableBlocked &&
-      totalActionable === 0,
+      totalActionable === 0 &&
+      !hasPendingKeepScratchOverride,
   );
   const isAllAlreadyImportedPreview = Boolean(
     isValidNoWritablePreview &&
@@ -764,7 +776,9 @@ export function XtworkLegacyImportSection({
       ? succeededOutcomeCount > 0
         ? `部分对话导入失败（${importResult.summary.failed} 条需处理）`
         : "旧版对话导入失败"
-      : "旧版对话导入完成";
+      : succeededOutcomeCount === 0 && hasPendingKeepScratchOverride
+        ? "已保存当前选择"
+        : "旧版对话导入完成";
 
   if (!desktopSupported) {
     return (
@@ -1706,7 +1720,7 @@ export function XtworkLegacyImportSection({
                     previewLoading ||
                     !preview ||
                     scratchUnavailableBlocked ||
-                    totalActionable === 0 ||
+                    (totalActionable === 0 && !hasPendingKeepScratchOverride) ||
                     importDrifted
                   }
                   className="xtwork-press"
@@ -1715,7 +1729,9 @@ export function XtworkLegacyImportSection({
                   {importing ? (
                     <>
                       <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
-                      正在导入…
+                      {totalActionable === 0 && hasPendingKeepScratchOverride
+                        ? "正在保存…"
+                        : "正在导入…"}
                     </>
                   ) : (
                     confirmButtonLabel

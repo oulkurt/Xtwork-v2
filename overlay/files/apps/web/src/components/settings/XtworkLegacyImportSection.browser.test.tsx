@@ -1230,3 +1230,252 @@ it("deduplicates merged target project count across dialog subtitle and workspac
   await expect.element(screen.getByText("→ 1 个项目")).toBeVisible();
   await expect.element(screen.getByTestId("legacy-workspace-sync-count")).toHaveTextContent("1 个项目");
 });
+
+it("submits execute with keep_scratch override when the last assignable workspace is switched to keep_scratch so reopening no longer prompts backfill", async () => {
+  vi.stubGlobal("desktopBridge", {
+    xtwork: true,
+    pickFolder: vi.fn(async () => null),
+  });
+
+  let persistedKeepScratch = false;
+  let previewSeq = 0;
+  const executePayloads: Array<{
+    readonly expectedPreviewFingerprint?: string;
+    readonly projectOverrides?: ReadonlyArray<{ readonly workspaceId: string; readonly mode: string }>;
+  }> = [];
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/api/xtwork/legacy-import/sources")) {
+        return Response.json({
+          sources: [
+            {
+              sourceDir: "/Users/test/.xiaotong-work",
+              label: "小瞳 Work（正式版）",
+              sourceKind: "xiaotong-work",
+              hasConversations: false,
+              hasAgentSessions: true,
+              chatConversationCount: 0,
+              agentSessionCount: 1,
+              indexDiagnostics: [],
+              calendarEventCount: 0,
+              calendarGroupCount: 0,
+              tagCount: 0,
+              calendarReminderCount: 0,
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/api/xtwork/legacy-import/preview")) {
+        previewSeq += 1;
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          readonly projectOverrides?: ReadonlyArray<{ readonly workspaceId: string; readonly mode: string }>;
+        };
+        const override = body.projectOverrides?.find((item) => item.workspaceId === "ws-last");
+        const keepScratchActive = override?.mode === "keep_scratch";
+        const effectiveMode = keepScratchActive ? "keep_scratch" : "create_bound";
+        const assignable = !persistedKeepScratch && !keepScratchActive ? 1 : 0;
+        const alreadyImported = assignable === 0 ? 1 : 0;
+        return Response.json({
+          sourceDir: "/Users/test/.xiaotong-work",
+          label: "小瞳 Work（正式版）",
+          previewFingerprint: `fp-keep-scratch-v${previewSeq}`,
+          targetWorkspace: {
+            projectId: "proj-scratch",
+            title: "无项目工作区",
+            isScratch: true,
+            available: true,
+          },
+          needsScratchWorkspace: true,
+          workspaces: [
+            {
+              workspaceId: "ws-last",
+              name: "最后待补全项目",
+              rootKind: "local",
+              originalRootPath: "/Users/test/Projects/last-project",
+              rootStatus: "available",
+              suggestedMode: "create_bound",
+              effectiveMode,
+              effectiveTitle: keepScratchActive ? "无项目工作区" : "最后待补全项目",
+              effectiveTargetPath: keepScratchActive
+                ? undefined
+                : "/Users/test/Projects/last-project",
+              sessionCount: 1,
+              importCount: 0,
+              updateCount: 0,
+              assignProjectCount: assignable,
+              skipExistingCount: alreadyImported,
+              archivedCount: 0,
+            },
+          ],
+          modelStatus: { hasConfiguredModel: true },
+          indexDiagnostics: [],
+          counts: {
+            chat: {
+              total: 0,
+              importable: 0,
+              updatable: 0,
+              importAsCopy: 0,
+              assignableProject: 0,
+              alreadyImported: 0,
+              empty: 0,
+              corrupted: 0,
+              rawLines: 0,
+              messages: 0,
+              archived: 0,
+              pinned: 0,
+              withRelationships: 0,
+            },
+            agent: {
+              total: 1,
+              importable: 0,
+              updatable: 0,
+              importAsCopy: 0,
+              assignableProject: assignable,
+              alreadyImported,
+              empty: 0,
+              corrupted: 0,
+              rawLines: 2,
+              messages: 2,
+              archived: 0,
+              pinned: 0,
+              withRelationships: 0,
+            },
+            attachments: {
+              totalReferenced: 0,
+              importableImages: 0,
+              importableFiles: 0,
+              missing: 0,
+              blockedExternal: 0,
+              oversized: 0,
+            },
+          },
+          sessions: [
+            {
+              sessionKey: "agent:s-last",
+              kind: "agent",
+              sourceSessionId: "s-last",
+              title: "最后待补全会话",
+              action: assignable === 1 ? "assign_project" : "skip_existing",
+              workspaceId: "ws-last",
+              workspaceName: "最后待补全项目",
+              targetProjectTitle: keepScratchActive || persistedKeepScratch ? "无项目工作区" : "最后待补全项目",
+              orphaned: false,
+              missingRecordFile: false,
+              rawLineCount: 2,
+              corruptedLineCount: 0,
+              messageCount: 2,
+              newMessageCount: 0,
+              archived: false,
+              pinned: false,
+              starred: false,
+              hasContextDivider: false,
+              attachmentStats: {
+                totalReferenced: 0,
+                importableImages: 0,
+                importableFiles: 0,
+                missing: 0,
+                blockedExternal: 0,
+                oversized: 0,
+              },
+              warnings: [],
+            },
+          ],
+          notMigratedNotes: [],
+        });
+      }
+      if (url.endsWith("/api/xtwork/legacy-import/execute")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          readonly expectedPreviewFingerprint?: string;
+          readonly projectOverrides?: ReadonlyArray<{ readonly workspaceId: string; readonly mode: string }>;
+        };
+        executePayloads.push(body);
+        if (
+          body.projectOverrides?.some(
+            (item) => item.workspaceId === "ws-last" && item.mode === "keep_scratch",
+          )
+        ) {
+          persistedKeepScratch = true;
+        }
+        return Response.json({
+          sourceDir: "/Users/test/.xiaotong-work",
+          label: "小瞳 Work（正式版）",
+          targetProjectId: "proj-scratch",
+          targetProjectTitle: "无项目工作区",
+          summary: {
+            total: 1,
+            imported: 0,
+            updated: 0,
+            importedAsCopy: 0,
+            projectAssigned: 0,
+            projectsSynced: 0,
+            skippedExisting: 1,
+            skippedEmpty: 0,
+            failed: 0,
+            messagesImported: 0,
+            rawLinesProcessed: 2,
+            corruptedLines: 0,
+            attachmentsImported: 0,
+            attachmentsMissing: 0,
+            attachmentsBlockedExternal: 0,
+          },
+          syncedProjects: [],
+          items: [
+            {
+              sessionKey: "agent:s-last",
+              kind: "agent",
+              sourceSessionId: "s-last",
+              title: "最后待补全会话",
+              status: "skipped_existing",
+              threadId: "legacy-agent-s-last",
+              projectId: "proj-scratch",
+              projectTitle: "无项目工作区",
+              archived: false,
+              pinned: false,
+              messageCount: 0,
+              rawLineCount: 2,
+              corruptedLineCount: 0,
+              attachmentsImported: 0,
+              attachmentsMissing: 0,
+              attachmentsBlockedExternal: 0,
+              warnings: [],
+            },
+          ],
+        });
+      }
+      return Response.json({});
+    }),
+  );
+
+  await using screen = await render(
+    <XtworkLegacyImportSection sectionId="legacy-import-keep-scratch" showCalendarAndVaultActions={false} />,
+  );
+
+  await screen.getByRole("button", { name: "检测本机旧版目录" }).click();
+  await screen.getByRole("button", { name: "预览并导入对话：小瞳 Work（正式版）" }).click();
+
+  await expect.element(screen.getByRole("button", { name: "确认补全归属（1 条会话）" })).toBeVisible();
+
+  await screen.getByRole("button", { name: "归入无项目工作区：最后待补全项目" }).click();
+
+  const saveButton = screen.getByRole("button", { name: "保存当前选择" });
+  await expect.element(saveButton).toBeVisible();
+  await expect.element(saveButton).toBeEnabled();
+  await saveButton.click();
+
+  expect(executePayloads).toHaveLength(1);
+  expect(executePayloads[0]?.projectOverrides).toEqual([
+    { workspaceId: "ws-last", mode: "keep_scratch" },
+  ]);
+
+  await expect.element(screen.getByText("已保存当前选择")).toBeVisible();
+  await screen.getByRole("button", { name: "完成" }).click();
+
+  await screen.getByRole("button", { name: "预览并导入对话：小瞳 Work（正式版）" }).click();
+  await expect.element(screen.getByText("所选 1 条会话已导入")).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "完成" })).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "保存当前选择" })).not.toBeInTheDocument();
+  expect(executePayloads).toHaveLength(1);
+});

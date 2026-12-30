@@ -52,7 +52,7 @@ import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecuto
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { XtworkArtifacts } from "./artifactsService.ts";
+import { type ArtifactRecord, XtworkArtifacts } from "./artifactsService.ts";
 import { PI_INHERIT_MODEL, PI_INSTANCE_ID } from "./bundledPiSettings.ts";
 import { inspectElectronSourceDir, type PlanningDbReadErrorCode } from "./electronImporter.ts";
 import {
@@ -3131,8 +3131,18 @@ const make = Effect.gen(function* () {
                 message: ensuredDir.error,
               });
             }
+            const cleanupUnboundManagedDir = () =>
+              projectService.getByWorkspaceRoot(ensuredDir.realPath).pipe(
+                Effect.option,
+                Effect.tap((existing) =>
+                  Option.isSome(existing) && Option.isNone(existing.value)
+                    ? Effect.sync(() => ensuredDir.cleanup())
+                    : Effect.void,
+                ),
+                Effect.asVoid,
+              );
             if (ensuredDir.canonicalPathKey !== plan.effectiveCanonicalKey) {
-              ensuredDir.cleanup();
+              yield* cleanupUnboundManagedDir();
               return yield* new LegacyImportPreviewDriftedError({
                 message: `托管分组「${plan.effectiveTitle}」的目录在预览后发生变化，请刷新预览后重试。`,
               });
@@ -3148,7 +3158,6 @@ const make = Effect.gen(function* () {
                 ),
               );
             if (Option.isSome(concurrentExisting)) {
-              ensuredDir.cleanup();
               return yield* new LegacyImportPreviewDriftedError({
                 message: `托管分组目录在预览后已被项目「${concurrentExisting.value.title}」占用，已取消写入，请刷新预览确认后再导入。`,
               });
@@ -3166,7 +3175,11 @@ const make = Effect.gen(function* () {
                 workspaceRoot: ensuredDir.realPath,
               })
               .pipe(
-                Effect.tapError(() => Effect.sync(() => ensuredDir.cleanup())),
+                Effect.tapError((error) =>
+                  error._tag === "ProjectConflictError"
+                    ? Effect.void
+                    : cleanupUnboundManagedDir(),
+                ),
                 Effect.mapError((error) =>
                   error._tag === "ProjectConflictError"
                     ? new LegacyImportPreviewDriftedError({
@@ -3178,7 +3191,7 @@ const make = Effect.gen(function* () {
                 ),
               );
             if (yield* managedFolders.isScratchProject(created.id)) {
-              ensuredDir.cleanup();
+              yield* cleanupUnboundManagedDir();
               return yield* new LegacyImportExecutionError({
                 message: `托管分组「${plan.effectiveTitle}」与无项目工作区冲突，已拒绝绑定。`,
               });
@@ -3401,7 +3414,7 @@ const make = Effect.gen(function* () {
             yield* threadCommandExecutor.withLock(
               targetThreadId,
               Effect.gen(function* () {
-                const oldProjectId = yield* eventSink.withProviderBatch(
+                const reassignment = yield* eventSink.withProviderBatch(
                   Effect.gen(function* () {
                     const currentLedgerRows = yield* sql<{
                       readonly content_hash: string;
@@ -3482,7 +3495,23 @@ const make = Effect.gen(function* () {
                       ],
                     });
 
-                    if (artifactsService === undefined) {
+                    let persistedArtifacts: ReadonlyArray<ArtifactRecord> | undefined;
+                    if (artifactsService !== undefined) {
+                      persistedArtifacts = yield* artifactsService
+                        .persistThreadProjectReassignment({
+                          threadId: targetThreadId,
+                          fromProjectId: prevProjectId,
+                          toProjectId: assignedProject.projectId,
+                        })
+                        .pipe(
+                          Effect.mapError(
+                            () =>
+                              new LegacyImportExecutionError({
+                                message: "同步更新对话关联产物项目归属失败，请重试。",
+                              }),
+                          ),
+                        );
+                    } else {
                       const artifactsTableRows = yield* sql<{ readonly name: string }>`
                         SELECT name
                         FROM sqlite_master
@@ -3491,12 +3520,19 @@ const make = Effect.gen(function* () {
                         LIMIT 1
                       `;
                       if (artifactsTableRows.length > 0) {
-                        yield* sql`
-                          UPDATE xtwork_artifacts
-                          SET project_id = ${assignedProject.projectId}
+                        const pendingArtifactRows = yield* sql<{ readonly artifact_id: string }>`
+                          SELECT artifact_id
+                          FROM xtwork_artifacts
                           WHERE thread_id = ${targetThreadId}
-                            AND project_id = ${prevProjectId}
+                            AND (project_id = ${prevProjectId} OR project_id IS NULL)
+                            AND deleted_at IS NULL
+                          LIMIT 1
                         `;
+                        if (pendingArtifactRows.length > 0) {
+                          return yield* new LegacyImportExecutionError({
+                            message: "产物服务不可用，无法安全迁移对话关联产物归属，请稍后重试。",
+                          });
+                        }
                       }
                     }
 
@@ -3511,26 +3547,18 @@ const make = Effect.gen(function* () {
                         updated_at = ${nowIso}
                       WHERE ledger_key = ${ledgerKey}
                     `;
-                    return prevProjectId;
+                    return { prevProjectId, persistedArtifacts };
                   }),
                 );
 
                 if (artifactsService !== undefined) {
-                  yield* artifactsService
-                    .reassignThreadProject({
-                      threadId: targetThreadId,
-                      fromProjectId: oldProjectId,
-                      toProjectId: assignedProject.projectId,
-                      toWorkspaceRoot: assignedProject.workspaceRoot,
-                    })
-                    .pipe(
-                      Effect.mapError(
-                        () =>
-                          new LegacyImportExecutionError({
-                            message: "同步更新对话关联产物项目归属失败，请重试。",
-                          }),
-                      ),
-                    );
+                  yield* artifactsService.syncReassignedThreadProject({
+                    threadId: targetThreadId,
+                    fromProjectId: reassignment.prevProjectId,
+                    toProjectId: assignedProject.projectId,
+                    toWorkspaceRoot: assignedProject.workspaceRoot,
+                    persistedRecords: reassignment.persistedArtifacts,
+                  });
                 }
               }),
             );
