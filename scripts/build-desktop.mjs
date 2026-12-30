@@ -505,6 +505,55 @@ if (isNativeHostTarget) {
       rmSync(piSmoke, { recursive: true, force: true });
     }
   }
+  if (isWindows) {
+    const { resolveWindowsGitBashPath } = await import("../runtime/gateway.ts");
+    const gitBashPath = resolveWindowsGitBashPath({ platform: "win32", env: process.env });
+    if (!gitBashPath) {
+      console.log("Packaged Windows Git Bash smoke skipped (native Git Bash not installed)");
+    } else {
+      const gitBashSmoke = mkdtempSync(join(tmpdir(), "xtwork-git-bash-小瞳 空格-"));
+      try {
+        const bundledNodeBin = join(appResources, "node", "bin");
+        const baseSmokeEnv = minimalSmokeEnv(gitBashSmoke);
+        const bashProbe = spawnSync(
+          gitBashPath,
+          [
+            "-c",
+            'echo ok && pwd && printf "utf8-ok" > "中文 文件.txt" && cat "中文 文件.txt" && printf "\n" && MSYS_NO_PATHCONV=1 cmd /c echo msys-ok && node -v && printf "PY=%s|GW=%s\n" "${PYTHONUTF8:-}" "${XTWORK_MODEL_GATEWAY_TOKEN:-}"',
+          ],
+          {
+            cwd: gitBashSmoke,
+            env: {
+              ...baseSmokeEnv,
+              PATH: `${baseSmokeEnv.PATH};${bundledNodeBin}`,
+              PYTHONUTF8: "1",
+            },
+            encoding: "utf8",
+            timeout: 15_000,
+            killSignal: "SIGKILL",
+            windowsHide: true,
+          },
+        );
+        if (bashProbe.error) throw bashProbe.error;
+        const out = bashProbe.stdout ?? "";
+        if (
+          bashProbe.status !== 0 ||
+          !out.includes("ok") ||
+          !out.includes("utf8-ok") ||
+          !out.includes("msys-ok") ||
+          !out.includes(`v${lock.node}`) ||
+          !out.includes("PY=1|GW=")
+        ) {
+          throw new Error(
+            `Packaged Windows Git Bash smoke failed (status=${bashProbe.status}): ${bashProbe.stderr || out}`,
+          );
+        }
+        console.log(`Packaged Windows native Git Bash smoke verified (${gitBashPath})`);
+      } finally {
+        rmSync(gitBashSmoke, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      }
+    }
+  }
   {
     const nodeSmoke = mkdtempSync(join(tmpdir(), "xtwork-node-smoke-"));
     try {

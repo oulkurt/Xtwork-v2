@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { describe, it } from "node:test";
 import { zstdCompressSync } from "node:zlib";
 import {
@@ -25,7 +25,10 @@ import {
   extractZhipuCodingTeamApiToken,
   GATEWAY_TOKEN_HEADER,
   type GatewayChannelConfig,
+  isWslBashPath,
   resolveFallbackModel,
+  resolveWindowsGitBashPath,
+  resolveWindowsShellMode,
   rewriteDeepSeekV4AnthropicBody,
   resolveBundledPiShellConfig,
   startBundledPi,
@@ -2761,19 +2764,192 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
     }
   });
 
-  it("resolves the pi shell config to pi-shell with read-only dir tools on posix and powershell plus read-only dir tools on windows", () => {
-    const piDir = join(tmpdir(), "app", "runtime", "pi");
+  it("resolves the pi shell config to pi-shell on posix and prefers native Git Bash with PowerShell fallback on windows", () => {
+    const piDir = "/app/runtime/pi";
     for (const platform of ["darwin", "linux"] as const) {
       assert.deepEqual(resolveBundledPiShellConfig(piDir, platform), {
-        shellPath: join(piDir, "pi-shell"),
+        shellPath: posix.join(piDir, "pi-shell"),
         defaultTools: ["+ls", "+find", "+grep"],
       });
     }
-    const windowsConfig = resolveBundledPiShellConfig("C:\\app\\runtime\\pi", "win32");
-    assert.deepEqual(windowsConfig, {
+    const fallbackConfig = resolveBundledPiShellConfig("C:\\app\\runtime\\pi", "win32", {
+      env: { ProgramFiles: "C:\\Program Files", SystemRoot: "C:\\Windows" },
+      isFile: () => false,
+    });
+    assert.deepEqual(fallbackConfig, {
       defaultTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
     });
-    assert.equal("shellPath" in windowsConfig, false);
+    assert.equal("shellPath" in fallbackConfig, false);
+
+    const gitBashExe = "C:\\Program Files\\Git\\bin\\bash.exe";
+    const gitBashConfig = resolveBundledPiShellConfig("C:\\app\\runtime\\pi", "win32", {
+      env: { ProgramFiles: "C:\\Program Files", SystemRoot: "C:\\Windows" },
+      isFile: (filePath) => filePath.toLowerCase() === gitBashExe.toLowerCase(),
+    });
+    assert.deepEqual(gitBashConfig, {
+      shellPath: gitBashExe,
+      defaultTools: ["read", "bash", "edit", "write", "ls", "find", "grep"],
+    });
+
+    const forcedPowerShellConfig = resolveBundledPiShellConfig("C:\\app\\runtime\\pi", "win32", {
+      env: {
+        ProgramFiles: "C:\\Program Files",
+        SystemRoot: "C:\\Windows",
+        XTWORK_WINDOWS_SHELL: "powershell",
+      },
+      isFile: (filePath) => filePath.toLowerCase() === gitBashExe.toLowerCase(),
+    });
+    assert.deepEqual(forcedPowerShellConfig, {
+      defaultTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
+    });
+    assert.equal("shellPath" in forcedPowerShellConfig, false);
+  });
+
+  it("resolves native Windows Git Bash by precedence, derives from git.exe on PATH, preserves Unicode paths, and excludes all WSL variants", () => {
+    const makeFs = (files: readonly string[]) => {
+      const normalized = new Set(files.map((entry) => entry.toLowerCase()));
+      return (filePath: string) => normalized.has(filePath.toLowerCase());
+    };
+
+    assert.equal(resolveWindowsShellMode({}), "auto");
+    assert.equal(resolveWindowsShellMode({ xtwork_windows_shell: "Git-Bash" }), "git-bash");
+    assert.equal(resolveWindowsShellMode({ XTWORK_WINDOWS_SHELL: "PowerShell" }), "powershell");
+    assert.equal(resolveWindowsShellMode({ XTWORK_WINDOWS_SHELL: "unknown" }), "auto");
+
+    for (const wslPath of [
+      "C:\\Windows\\System32\\bash.exe",
+      "c:\\windows\\sysnative\\bash.exe",
+      "C:\\WINDOWS\\SysWOW64\\BASH.EXE",
+      "C:\\Windows\\System32\\bash",
+      "C:\\Users\\张三\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe",
+      "D:\\CustomWin\\System32\\bash.exe",
+      "D:\\CustomWin\\Sysnative\\bash.exe",
+      "D:\\CustomWin\\SysWOW64\\bash.exe",
+    ]) {
+      assert.equal(isWslBashPath(wslPath, { SystemRoot: "D:\\CustomWin" }), true, wslPath);
+    }
+    assert.equal(isWslBashPath("C:\\Program Files\\Git\\bin\\bash.exe", { SystemRoot: "C:\\Windows" }), false);
+    assert.equal(isWslBashPath("C:\\用户\\张三\\Git\\bin\\bash.exe", { SystemRoot: "C:\\Windows" }), false);
+
+    assert.equal(
+      resolveWindowsGitBashPath({
+        platform: "darwin",
+        env: { ProgramFiles: "C:\\Program Files" },
+        isFile: () => true,
+      }),
+      undefined,
+    );
+
+    const unicodeExplicit = "C:\\用户\\张三\\Git\\bin\\bash.exe";
+    assert.equal(
+      resolveWindowsGitBashPath({
+        platform: "win32",
+        env: {
+          XTWORK_WINDOWS_BASH_PATH: unicodeExplicit,
+          ProgramFiles: "C:\\Program Files",
+          SystemRoot: "C:\\Windows",
+        },
+        isFile: makeFs([unicodeExplicit, "C:\\Program Files\\Git\\bin\\bash.exe"]),
+      }),
+      unicodeExplicit,
+    );
+
+    assert.equal(
+      resolveWindowsGitBashPath({
+        platform: "win32",
+        env: {
+          XTWORK_WINDOWS_BASH_PATH: "C:\\Windows\\System32\\bash.exe",
+          ProgramFiles: "C:\\Program Files",
+          SystemRoot: "C:\\Windows",
+        },
+        isFile: makeFs(["C:\\Windows\\System32\\bash.exe", "C:\\Program Files\\Git\\bin\\bash.exe"]),
+      }),
+      "C:\\Program Files\\Git\\bin\\bash.exe",
+    );
+
+    const pf = "C:\\Program Files\\Git\\bin\\bash.exe";
+    const pf86 = "C:\\Program Files (x86)\\Git\\bin\\bash.exe";
+    const localApp = "C:\\Users\\张三\\AppData\\Local\\Programs\\Git\\bin\\bash.exe";
+    const standardEnv = {
+      ProgramFiles: "C:\\Program Files",
+      "ProgramFiles(x86)": "C:\\Program Files (x86)",
+      LocalAppData: "C:\\Users\\张三\\AppData\\Local",
+      SystemRoot: "C:\\Windows",
+    };
+    assert.equal(
+      resolveWindowsGitBashPath({ platform: "win32", env: standardEnv, isFile: makeFs([pf, pf86, localApp]) }),
+      pf,
+    );
+    assert.equal(
+      resolveWindowsGitBashPath({ platform: "win32", env: standardEnv, isFile: makeFs([pf86, localApp]) }),
+      pf86,
+    );
+    assert.equal(
+      resolveWindowsGitBashPath({ platform: "win32", env: standardEnv, isFile: makeFs([localApp]) }),
+      localApp,
+    );
+
+    for (const subdir of ["cmd", "bin", "mingw64\\bin", "ucrt64\\bin", "clangarm64\\bin", "mingw32\\bin"]) {
+      const rootDir = "D:\\工具 目录\\Git";
+      const gitDir = `${rootDir}\\${subdir}`;
+      const expectedBash = `${rootDir}\\bin\\bash.exe`;
+      assert.equal(
+        resolveWindowsGitBashPath({
+          platform: "win32",
+          env: {
+            SystemRoot: "C:\\Windows",
+            PATH: `C:\\Windows\\System32;${gitDir}`,
+          },
+          isFile: makeFs(["C:\\Windows\\System32\\bash.exe", `${gitDir}\\git.exe`, expectedBash]),
+        }),
+        expectedBash,
+        subdir,
+      );
+    }
+
+    assert.equal(
+      resolveWindowsGitBashPath({
+        platform: "win32",
+        env: {
+          SystemRoot: "D:\\WinOS",
+          PATH: "D:\\WinOS\\System32;C:\\Users\\dev\\AppData\\Local\\Microsoft\\WindowsApps;D:\\PortableGit\\usr\\bin",
+        },
+        isFile: makeFs([
+          "D:\\WinOS\\System32\\bash.exe",
+          "C:\\Users\\dev\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe",
+          "D:\\PortableGit\\usr\\bin\\bash.exe",
+          "D:\\PortableGit\\bin\\bash.exe",
+        ]),
+      }),
+      "D:\\PortableGit\\bin\\bash.exe",
+    );
+
+    assert.equal(
+      resolveWindowsGitBashPath({
+        platform: "win32",
+        env: {
+          SystemRoot: "C:\\Windows",
+          PATH: "C:\\Windows\\System32;C:\\Windows\\Sysnative;C:\\Windows\\SysWOW64;C:\\Users\\dev\\AppData\\Local\\Microsoft\\WindowsApps",
+        },
+        isFile: makeFs([
+          "C:\\Windows\\System32\\bash.exe",
+          "C:\\Windows\\Sysnative\\bash.exe",
+          "C:\\Windows\\SysWOW64\\bash.exe",
+          "C:\\Users\\dev\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe",
+        ]),
+      }),
+      undefined,
+    );
+
+    assert.equal(
+      resolveWindowsGitBashPath({
+        platform: "win32",
+        env: { SystemRoot: "C:\\Windows" },
+        isFile: makeFs(["E:\\Dev\\Git\\bin\\bash.exe"]),
+        readRegistryInstallPath: () => "E:\\Dev\\Git",
+      }),
+      "E:\\Dev\\Git\\bin\\bash.exe",
+    );
   });
 
   it("keeps only explicit compaction settings across startup, channel changes and rollback", async () => {
@@ -2813,21 +2989,28 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
     }
   });
 
-  it("compiles settings.json with the powershell and read-only dir tools and no shellPath on windows", async () => {
+  it("compiles settings.json with Git Bash shellPath when present and falls back to powershell without shellPath on windows", async () => {
     const dir = mkdtempSync(join(tmpdir(), "xtwork-gw-winsettings-"));
     try {
       const piDir = join(dir, "pi");
       mkdirSync(piDir, { recursive: true });
       const binaryPath = join(piDir, "pi.cmd");
       writeFileSync(binaryPath, "@echo off\r\n");
-      const dataDir = join(dir, "data");
-      const runtime = await startBundledPi(binaryPath, dataDir, {}, {
-        skipBinaryAccessCheck: true,
-        platform: "win32",
-      });
+
+      const fallbackDataDir = join(dir, "data-fallback");
+      const fallbackRuntime = await startBundledPi(
+        binaryPath,
+        fallbackDataDir,
+        { SystemRoot: "C:\\Windows" },
+        {
+          skipBinaryAccessCheck: true,
+          platform: "win32",
+          isFile: () => false,
+        },
+      );
       try {
         const settings = JSON.parse(
-          readFileSync(join(runtime.agentDir, "settings.json"), "utf8"),
+          readFileSync(join(fallbackRuntime.agentDir, "settings.json"), "utf8"),
         ) as Record<string, unknown>;
         assert.deepEqual(settings.defaultTools, [
           "read",
@@ -2840,7 +3023,41 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
         ]);
         assert.equal("shellPath" in settings, false);
       } finally {
-        await runtime.close();
+        await fallbackRuntime.close();
+      }
+
+      const gitBashExe = "C:\\用户\\张三\\Git\\bin\\bash.exe";
+      const gitBashDataDir = join(dir, "data-gitbash");
+      const gitBashRuntime = await startBundledPi(
+        binaryPath,
+        gitBashDataDir,
+        {
+          SystemRoot: "C:\\Windows",
+          XTWORK_WINDOWS_BASH_PATH: gitBashExe,
+        },
+        {
+          skipBinaryAccessCheck: true,
+          platform: "win32",
+          isFile: (filePath) => filePath.toLowerCase() === gitBashExe.toLowerCase(),
+        },
+      );
+      try {
+        const settings = JSON.parse(
+          readFileSync(join(gitBashRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.equal(settings.shellPath, gitBashExe);
+        assert.equal(String(settings.shellPath).toLowerCase().endsWith(".exe"), true);
+        assert.deepEqual(settings.defaultTools, [
+          "read",
+          "bash",
+          "edit",
+          "write",
+          "ls",
+          "find",
+          "grep",
+        ]);
+      } finally {
+        await gitBashRuntime.close();
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -2863,7 +3080,7 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
         const settings = JSON.parse(
           readFileSync(join(runtime.agentDir, "settings.json"), "utf8"),
         ) as Record<string, unknown>;
-        assert.equal(settings.shellPath, join(piDir, "pi-shell"));
+        assert.equal(settings.shellPath, posix.join(piDir, "pi-shell"));
         assert.deepEqual(settings.defaultTools, ["+ls", "+find", "+grep"]);
       } finally {
         await runtime.close();
@@ -3181,6 +3398,10 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
       Xtwork_Bundled_Node_Bin: "C:\\Program Files\\小瞳 Work\\resources\\node\\bin",
       PSModulePath: "C:\\Program Files\\WindowsPowerShell\\Modules",
       pythonutf8: "0",
+      MSYS_NO_PATHCONV: "1",
+      msys2_arg_conv_excl: "*",
+      xtwork_windows_shell: "git-bash",
+      XTWORK_WINDOWS_BASH_PATH: "C:\\用户\\张三\\Git\\bin\\bash.exe",
       GH_TOKEN: "ghp-leaked",
       OPENAI_API_KEY: "sk-win-leaked",
     };
@@ -3193,6 +3414,10 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
     assert.equal(winEnv.SystemRoot, "C:\\Windows");
     assert.equal(winEnv.PSModulePath, "C:\\Program Files\\WindowsPowerShell\\Modules");
     assert.equal(winEnv.pythonutf8, "0");
+    assert.equal(winEnv.MSYS_NO_PATHCONV, "1");
+    assert.equal(winEnv.msys2_arg_conv_excl, "*");
+    assert.equal(winEnv.xtwork_windows_shell, "git-bash");
+    assert.equal(winEnv.XTWORK_WINDOWS_BASH_PATH, "C:\\用户\\张三\\Git\\bin\\bash.exe");
     assert.equal("GH_TOKEN" in winEnv, false);
     assert.equal("OPENAI_API_KEY" in winEnv, false);
   });

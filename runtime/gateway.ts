@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalFetch:off globalDate:off -- The standalone gateway uses Node HTTP streams.
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
-import { constants } from "node:fs";
+import { constants, statSync } from "node:fs";
 import {
   access,
   lstat,
@@ -20,7 +20,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import https from "node:https";
 import type { LookupFunction } from "node:net";
 import { Readable } from "node:stream";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, posix, resolve, win32 } from "node:path";
 import { createZstdDecompress } from "node:zlib";
 import {
   assertStrictOAuthDestination,
@@ -2008,6 +2008,8 @@ export interface StartBundledPiOptions {
   /** Skip executable permission checks on `binaryPath` / `pi-shell` (for unit tests). */
   readonly skipBinaryAccessCheck?: boolean;
   readonly platform?: NodeJS.Platform;
+  readonly isFile?: (filePath: string) => boolean;
+  readonly readRegistryInstallPath?: () => string | undefined;
   /** Optional lifecycle hook invoked right before atomically committing a Pi config file (for tests). */
   readonly onBeforeCommitFile?: (file: "settings.json" | "models.json") => void | Promise<void>;
 }
@@ -2026,18 +2028,211 @@ function shouldEnableDevFallback(
 }
 
 const READ_ONLY_DIR_TOOLS = ["ls", "find", "grep"] as const;
-const WINDOWS_DEFAULT_TOOLS = ["read", "powershell", "edit", "write", ...READ_ONLY_DIR_TOOLS] as const;
+const WINDOWS_POWERSHELL_DEFAULT_TOOLS = ["read", "powershell", "edit", "write", ...READ_ONLY_DIR_TOOLS] as const;
+const WINDOWS_BASH_DEFAULT_TOOLS = ["read", "bash", "edit", "write", ...READ_ONLY_DIR_TOOLS] as const;
 const POSIX_DEFAULT_TOOL_MODIFIERS = READ_ONLY_DIR_TOOLS.map((tool) => `+${tool}`);
+const GIT_FOR_WINDOWS_SUBDIRS = new Set(["ucrt64", "clangarm64", "mingw64", "mingw32", "usr"]);
+
+export type WindowsShellMode = "auto" | "git-bash" | "powershell";
+
+export interface ResolveWindowsGitBashOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly isFile?: (filePath: string) => boolean;
+  readonly readRegistryInstallPath?: () => string | undefined;
+}
+
+export interface ResolveBundledPiShellConfigOptions {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly isFile?: (filePath: string) => boolean;
+  readonly readRegistryInstallPath?: () => string | undefined;
+}
+
+function isRegularFileSync(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function readWindowsEnv(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  const direct = env[name];
+  if (typeof direct === "string" && direct.trim().length > 0) return direct.trim();
+  const upper = name.toUpperCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() === upper && typeof value === "string" && value.trim().length > 0) {
+      return value.trim();
+    }
+  }
+  return undefined;
+}
+
+function collectWindowsPathDirs(env: NodeJS.ProcessEnv): string[] {
+  const dirs: string[] = [];
+  const seen = new Set<string>();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() !== "PATH" || typeof value !== "string" || value.trim().length === 0) {
+      continue;
+    }
+    for (const rawEntry of value.split(";")) {
+      const cleaned = rawEntry.trim().replace(/^"+|"+$/gu, "").trim();
+      if (!cleaned) continue;
+      const normalized = win32.normalize(cleaned);
+      const dedupKey = (/^[a-z]:\\$/iu.test(normalized)
+        ? normalized
+        : normalized.replace(/[\\/]+$/u, "")
+      ).toLowerCase();
+      if (!dedupKey || seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      dirs.push(cleaned);
+    }
+  }
+  return dirs;
+}
+
+export function resolveWindowsShellMode(env: NodeJS.ProcessEnv = process.env): WindowsShellMode {
+  const raw = readWindowsEnv(env, "XTWORK_WINDOWS_SHELL")?.toLowerCase();
+  if (raw === "powershell" || raw === "git-bash" || raw === "auto") {
+    return raw;
+  }
+  return "auto";
+}
+
+export function isWslBashPath(
+  shellPath: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!shellPath) return false;
+  const cleaned = shellPath.trim().replace(/^"+|"+$/gu, "").trim();
+  if (!cleaned) return false;
+  const normalized = win32.normalize(cleaned).toLowerCase();
+  const segments = normalized.split("\\").filter((segment) => segment.length > 0);
+  const base = segments.at(-1);
+  if (base !== "bash.exe" && base !== "bash") return false;
+  if (segments.includes("windowsapps")) return true;
+  const systemRoot = readWindowsEnv(env, "SystemRoot") ?? readWindowsEnv(env, "windir");
+  if (systemRoot && /^[a-z]:[\\/]/i.test(systemRoot)) {
+    const matchedSystemRoot = ["system32", "sysnative", "syswow64"].some(
+      (dir) =>
+        normalized === win32.join(systemRoot, dir, "bash.exe").toLowerCase() ||
+        normalized === win32.join(systemRoot, dir, "bash").toLowerCase(),
+    );
+    if (matchedSystemRoot) return true;
+  }
+  return /^[a-z]:\\windows\\(?:system32|sysnative|syswow64)\\bash(?:\.exe)?$/.test(normalized);
+}
+
+function deriveGitBashCandidatesFromGitDir(dir: string): string[] {
+  const normalized = win32.normalize(dir).replace(/[\\/]+$/u, "");
+  const leaf = win32.basename(normalized).toLowerCase();
+  const parent = win32.dirname(normalized);
+  const parentLeaf = win32.basename(parent).toLowerCase();
+  const candidates: string[] = [];
+  if (leaf === "bin" && GIT_FOR_WINDOWS_SUBDIRS.has(parentLeaf)) {
+    candidates.push(win32.join(win32.dirname(parent), "bin", "bash.exe"));
+  }
+  if (leaf === "cmd" || leaf === "bin" || GIT_FOR_WINDOWS_SUBDIRS.has(leaf)) {
+    candidates.push(win32.join(parent, "bin", "bash.exe"));
+  }
+  return candidates;
+}
+
+export function resolveWindowsGitBashPath(
+  options: ResolveWindowsGitBashOptions = {},
+): string | undefined {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "win32") return undefined;
+  const env = options.env ?? process.env;
+  const isFile = options.isFile ?? isRegularFileSync;
+  const seen = new Set<string>();
+  const tryCandidate = (raw: string | undefined): string | undefined => {
+    if (!raw) return undefined;
+    const cleaned = raw.trim().replace(/^"+|"+$/gu, "").trim();
+    if (!cleaned) return undefined;
+    const normalized = win32.normalize(cleaned);
+    const key = normalized.toLowerCase();
+    if (seen.has(key)) return undefined;
+    seen.add(key);
+    if (isWslBashPath(normalized, env)) return undefined;
+    return isFile(normalized) ? normalized : undefined;
+  };
+
+  const explicit = tryCandidate(readWindowsEnv(env, "XTWORK_WINDOWS_BASH_PATH"));
+  if (explicit) return explicit;
+
+  const programFiles = readWindowsEnv(env, "ProgramFiles");
+  const programFilesX86 = readWindowsEnv(env, "ProgramFiles(x86)");
+  const localAppData = readWindowsEnv(env, "LocalAppData");
+  for (const standardCandidate of [
+    programFiles ? win32.join(programFiles, "Git", "bin", "bash.exe") : undefined,
+    programFilesX86 ? win32.join(programFilesX86, "Git", "bin", "bash.exe") : undefined,
+    localAppData ? win32.join(localAppData, "Programs", "Git", "bin", "bash.exe") : undefined,
+  ]) {
+    const found = tryCandidate(standardCandidate);
+    if (found) return found;
+  }
+
+  const pathDirs = collectWindowsPathDirs(env);
+  for (const dir of pathDirs) {
+    const gitExe = win32.join(dir, "git.exe");
+    if (!isFile(gitExe)) continue;
+    for (const derived of deriveGitBashCandidatesFromGitDir(dir)) {
+      const found = tryCandidate(derived);
+      if (found) return found;
+    }
+  }
+
+  for (const dir of pathDirs) {
+    const normalizedDir = win32.normalize(dir).replace(/[\\/]+$/u, "");
+    const leaf = win32.basename(normalizedDir).toLowerCase();
+    const parent = win32.dirname(normalizedDir);
+    if (leaf === "bin" && win32.basename(parent).toLowerCase() === "usr") {
+      const preferredLauncher = tryCandidate(win32.join(win32.dirname(parent), "bin", "bash.exe"));
+      if (preferredLauncher) return preferredLauncher;
+    }
+    const found = tryCandidate(win32.join(dir, "bash.exe"));
+    if (found) return found;
+  }
+
+  if (options.readRegistryInstallPath) {
+    const installPath = options.readRegistryInstallPath()?.trim();
+    if (installPath) {
+      const found = tryCandidate(win32.join(installPath, "bin", "bash.exe"));
+      if (found) return found;
+    }
+  }
+
+  return undefined;
+}
 
 export function resolveBundledPiShellConfig(
   piDir: string,
   platform: NodeJS.Platform = process.platform,
+  options: ResolveBundledPiShellConfigOptions = {},
 ): { shellPath: string; defaultTools: string[] } | { defaultTools: string[] } {
   if (platform === "win32") {
-    return { defaultTools: [...WINDOWS_DEFAULT_TOOLS] };
+    const env = options.env ?? process.env;
+    if (resolveWindowsShellMode(env) !== "powershell") {
+      const gitBashPath = resolveWindowsGitBashPath({
+        platform,
+        env,
+        ...(options.isFile ? { isFile: options.isFile } : {}),
+        ...(options.readRegistryInstallPath
+          ? { readRegistryInstallPath: options.readRegistryInstallPath }
+          : {}),
+      });
+      if (gitBashPath) {
+        return {
+          shellPath: gitBashPath,
+          defaultTools: [...WINDOWS_BASH_DEFAULT_TOOLS],
+        };
+      }
+    }
+    return { defaultTools: [...WINDOWS_POWERSHELL_DEFAULT_TOOLS] };
   }
   return {
-    shellPath: join(piDir, "pi-shell"),
+    shellPath: posix.join(piDir, "pi-shell"),
     defaultTools: [...POSIX_DEFAULT_TOOL_MODIFIERS],
   };
 }
@@ -2049,7 +2244,13 @@ export async function startBundledPi(
   options: StartBundledPiOptions = {},
 ) {
   const launcher = resolve(binaryPath);
-  const shellConfig = resolveBundledPiShellConfig(dirname(launcher), options.platform ?? process.platform);
+  const shellConfig = resolveBundledPiShellConfig(dirname(launcher), options.platform ?? process.platform, {
+    env,
+    ...(options.isFile ? { isFile: options.isFile } : {}),
+    ...(options.readRegistryInstallPath
+      ? { readRegistryInstallPath: options.readRegistryInstallPath }
+      : {}),
+  });
   if (!options.skipBinaryAccessCheck) {
     const executableChecks = [access(launcher, constants.X_OK)];
     if ("shellPath" in shellConfig) {
