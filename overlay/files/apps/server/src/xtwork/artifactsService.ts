@@ -161,6 +161,7 @@ export interface ArtifactsService {
   }) => Effect.Effect<void, ArtifactsServiceError>;
   readonly isSessionAttached: (threadId: string) => boolean;
   readonly getAttachedWorkspace: (threadId: string) => string | undefined;
+  readonly getAttachedProjectId: (threadId: string) => string | null | undefined;
   readonly buildTurnInstructions: (input: {
     readonly threadId: string;
     readonly workspace: string;
@@ -200,6 +201,12 @@ export interface ArtifactsService {
     readonly threadId?: string | null;
   }) => Effect.Effect<{ readonly opened: boolean; readonly viewUrl: string | null }, ArtifactsServiceError>;
   readonly recordArtifact: (record: ArtifactRecord) => Effect.Effect<void, ArtifactsServiceError>;
+  readonly reassignThreadProject: (input: {
+    readonly threadId: string;
+    readonly fromProjectId?: string | null | undefined;
+    readonly toProjectId: string | null;
+    readonly toWorkspaceRoot?: string | null | undefined;
+  }) => Effect.Effect<{ readonly updatedCount: number }, ArtifactsServiceError>;
   readonly listToolDefinitions: () => Effect.Effect<ReadonlyArray<ToolDefinition>>;
   readonly getSettingsStatus: (options?: {
     readonly projectId?: string | null;
@@ -613,7 +620,15 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     return records;
   });
 
-  const sessions = new Map<string, { readonly workspace: string; readonly readOnly: boolean }>();
+  const sessions = new Map<
+    string,
+    {
+      readonly workspace: string;
+      readonly readOnly: boolean;
+      readonly projectId: string | null;
+      readonly title?: string | undefined;
+    }
+  >();
 
   const resolveRootSync = (input: {
     readonly projectId?: string | null | undefined;
@@ -880,6 +895,7 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
           }
           if (!isOpenArtifactType(harnessArtifact.type)) return;
           const existing = yield* lookupArtifact(artifactId);
+          const trackedSession = report.session ? sessions.get(report.session) : undefined;
           const nowMs = Date.now();
           const record: ArtifactRecord = {
             artifactId,
@@ -887,8 +903,8 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
             artifactType: harnessArtifact.type as OpenArtifactType,
             title: harnessArtifact.title || existing?.title || artifactId,
             rootPath: existing?.rootPath ?? "",
-            workspaceRoot: report.workspace ?? existing?.workspaceRoot ?? "",
-            projectId: existing?.projectId ?? null,
+            workspaceRoot: report.workspace ?? trackedSession?.workspace ?? existing?.workspaceRoot ?? "",
+            projectId: existing?.projectId ?? trackedSession?.projectId ?? null,
             threadId: report.session ?? existing?.threadId ?? "",
             runId: existing?.runId ?? null,
             messageId: existing?.messageId ?? null,
@@ -942,7 +958,12 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
           code: "ARTIFACTS_ATTACH_FAILED",
         }),
     });
-    sessions.set(threadId, { workspace: input.workspace, readOnly });
+    sessions.set(threadId, {
+      workspace: input.workspace,
+      readOnly,
+      projectId: input.projectId ?? null,
+      title: input.title,
+    });
   });
 
   const markSessionIdle = Effect.fnUntraced(function* (input: {
@@ -993,6 +1014,9 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
 
   const getAttachedWorkspace = (threadId: string): string | undefined =>
     sessions.get(threadId)?.workspace;
+
+  const getAttachedProjectId = (threadId: string): string | null | undefined =>
+    sessions.get(threadId)?.projectId;
 
   const buildTurnInstructions = Effect.fnUntraced(function* (input: {
     readonly threadId: string;
@@ -1374,6 +1398,148 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     emitEvent({ type: "artifact_upserted", artifact: record });
   });
 
+  const reassignThreadProject = Effect.fnUntraced(function* (input: {
+    readonly threadId: string;
+    readonly fromProjectId?: string | null | undefined;
+    readonly toProjectId: string | null;
+    readonly toWorkspaceRoot?: string | null | undefined;
+  }) {
+    const threadId = normalizeNonEmpty(input.threadId);
+    if (threadId === undefined) {
+      return { updatedCount: 0 };
+    }
+    const filterFromProject = input.fromProjectId !== undefined;
+    const expectedFromProjectId = input.fromProjectId ?? null;
+    const matchesPreviousProject = (projectId: string | null): boolean =>
+      !filterFromProject || projectId === expectedFromProjectId;
+    const nextWorkspaceRoot = normalizeNonEmpty(input.toWorkspaceRoot);
+    const updatedById = new Map<string, ArtifactRecord>();
+
+    if (sqlAvailable && sql !== undefined) {
+      const existingRows = yield* sql<ArtifactRow>`
+        SELECT * FROM xtwork_artifacts
+        WHERE thread_id = ${threadId} AND deleted_at IS NULL
+      `.pipe(
+        Effect.mapError(
+          () =>
+            new ArtifactsServiceError({
+              status: 500,
+              message: "读取会话产物记录失败。",
+              code: "ARTIFACTS_INDEX_READ_FAILED",
+            }),
+        ),
+      );
+      if (filterFromProject) {
+        if (expectedFromProjectId === null) {
+          yield* sql`
+            UPDATE xtwork_artifacts
+            SET project_id = ${input.toProjectId}
+            WHERE thread_id = ${threadId}
+              AND project_id IS NULL
+              AND deleted_at IS NULL
+          `.pipe(
+            Effect.mapError(
+              () =>
+                new ArtifactsServiceError({
+                  status: 500,
+                  message: "更新产物项目归属失败。",
+                  code: "ARTIFACTS_INDEX_WRITE_FAILED",
+                }),
+            ),
+          );
+        } else {
+          yield* sql`
+            UPDATE xtwork_artifacts
+            SET project_id = ${input.toProjectId}
+            WHERE thread_id = ${threadId}
+              AND project_id = ${expectedFromProjectId}
+              AND deleted_at IS NULL
+          `.pipe(
+            Effect.mapError(
+              () =>
+                new ArtifactsServiceError({
+                  status: 500,
+                  message: "更新产物项目归属失败。",
+                  code: "ARTIFACTS_INDEX_WRITE_FAILED",
+                }),
+            ),
+          );
+        }
+      } else {
+        yield* sql`
+          UPDATE xtwork_artifacts
+          SET project_id = ${input.toProjectId}
+          WHERE thread_id = ${threadId}
+            AND deleted_at IS NULL
+        `.pipe(
+          Effect.mapError(
+            () =>
+              new ArtifactsServiceError({
+                status: 500,
+                message: "更新产物项目归属失败。",
+                code: "ARTIFACTS_INDEX_WRITE_FAILED",
+              }),
+          ),
+        );
+      }
+
+      for (const row of existingRows) {
+        const record = rowToRecord(row);
+        if (record === undefined || !matchesPreviousProject(record.projectId ?? null)) continue;
+        const nextRecord: ArtifactRecord = {
+          ...record,
+          projectId: input.toProjectId,
+        };
+        memoryStore.set(nextRecord.artifactId, nextRecord);
+        updatedById.set(nextRecord.artifactId, nextRecord);
+      }
+    }
+
+    for (const record of memoryStore.values()) {
+      if (record.threadId !== threadId || !matchesPreviousProject(record.projectId ?? null)) continue;
+      const nextRecord: ArtifactRecord = {
+        ...record,
+        projectId: input.toProjectId,
+      };
+      memoryStore.set(nextRecord.artifactId, nextRecord);
+      updatedById.set(nextRecord.artifactId, nextRecord);
+    }
+
+    const tracked = sessions.get(threadId);
+    if (tracked !== undefined) {
+      const targetWorkspace = nextWorkspaceRoot ?? tracked.workspace;
+      if (targetWorkspace !== tracked.workspace) {
+        yield* Effect.tryPromise({
+          try: () => harness.detach({ session: threadId, workspace: tracked.workspace }),
+          catch: () => undefined,
+        }).pipe(Effect.ignore);
+        yield* Effect.tryPromise({
+          try: () =>
+            harness.attach({
+              session: threadId,
+              workspace: targetWorkspace,
+              ...(tracked.title !== undefined ? { title: tracked.title } : {}),
+              status: "idle",
+              role: "agent",
+              ...(tracked.readOnly ? { may: { create: false, modify: false, remove: false } } : {}),
+            }),
+          catch: () => undefined,
+        }).pipe(Effect.ignore);
+      }
+      sessions.set(threadId, {
+        workspace: targetWorkspace,
+        readOnly: tracked.readOnly,
+        projectId: input.toProjectId,
+        title: tracked.title,
+      });
+    }
+
+    for (const updated of updatedById.values()) {
+      emitEvent({ type: "artifact_upserted", artifact: updated });
+    }
+    return { updatedCount: updatedById.size };
+  });
+
   const listToolDefinitions = Effect.fnUntraced(function* () {
     return yield* Effect.promise(() => harness.tools().catch(() => [] as ToolDefinition[]));
   });
@@ -1647,6 +1813,7 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     detachSession,
     isSessionAttached,
     getAttachedWorkspace,
+    getAttachedProjectId,
     buildTurnInstructions,
     callTool,
     reportWrites,
@@ -1657,6 +1824,7 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     exportArtifact,
     openArtifact,
     recordArtifact,
+    reassignThreadProject,
     listToolDefinitions,
     getSettingsStatus,
     updateSettings,

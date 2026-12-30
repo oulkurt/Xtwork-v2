@@ -88,7 +88,7 @@ index 117ce12..b978b6a 100644
      XtworkTeamRoutes.route,
      XtworkMcpRoutes.route,
      XtworkSkillsRoutes.route,
-@@ -966,6 +980,7 @@ const layerMakeRoutes = Layer.mergeAll(
+@@ -966,8 +980,14 @@ const layerMakeRoutes = Layer.mergeAll(
    Layer.provide(ServerHttp.layerHttpCompression),
  ).pipe(
    Layer.provide(XtworkFeedbackService.layer),
@@ -96,6 +96,14 @@ index 117ce12..b978b6a 100644
 +  Layer.provide(layerXtworkArtifacts),
    Layer.provide(XtworkMcpRoutes.layer),
    Layer.provide(XtworkSkillsRoutes.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
+-  Layer.provide(XtworkLegacyImportRoutes.layer.pipe(Layer.provide(layerServerSettings))),
++  Layer.provide(
++    XtworkLegacyImportRoutes.layer.pipe(
++      Layer.provide(layerServerSettings),
++      Layer.provide(layerXtworkArtifacts),
++    ),
++  ),
+   Layer.provide(XtworkModelChannels.layer),
 diff --git a/packages/shared/package.json b/packages/shared/package.json
 index f3678cc..691d990 100644
 --- a/packages/shared/package.json

@@ -110,6 +110,37 @@ const WORKSPACE_MODE_META: Readonly<
   keep_scratch: { label: "无项目工作区", variant: "outline" },
 };
 
+function normalizeTargetProjectPathKey(rawPath: string): string {
+  const trimmed = rawPath.trim().replaceAll("\\", "/").replace(/\/+$/, "");
+  if (/^[A-Za-z]:\//.test(trimmed) || /^\/\//.test(trimmed)) {
+    return trimmed.toLowerCase();
+  }
+  return trimmed || "/";
+}
+
+function countDistinctSyncedProjects(
+  groups: ReadonlyArray<LegacyWorkspacePreviewGroup>,
+): number {
+  const keys = new Set<string>();
+  for (const group of groups) {
+    if (
+      group.effectiveMode !== "reuse_existing" &&
+      group.effectiveMode !== "create_bound" &&
+      group.effectiveMode !== "managed_group"
+    ) {
+      continue;
+    }
+    if (group.matchedExistingProject?.projectId) {
+      keys.add(`id:${group.matchedExistingProject.projectId}`);
+    } else if (group.effectiveTargetPath) {
+      keys.add(`path:${normalizeTargetProjectPathKey(group.effectiveTargetPath)}`);
+    } else {
+      keys.add(`ws:${group.workspaceId}`);
+    }
+  }
+  return keys.size;
+}
+
 function distinctSessionWarnings(
   error: string | undefined,
   warnings: ReadonlyArray<string>,
@@ -642,12 +673,7 @@ export function XtworkLegacyImportSection({
   }, [importResult]);
 
   const workspaceGroups = preview?.workspaces ?? [];
-  const syncedWorkspaceCount = workspaceGroups.filter(
-    (group) =>
-      group.effectiveMode === "reuse_existing" ||
-      group.effectiveMode === "create_bound" ||
-      group.effectiveMode === "managed_group",
-  ).length;
+  const syncedProjectCount = countDistinctSyncedProjects(workspaceGroups);
   const totalAssignProjectPreview = preview
     ? (preview.counts.chat.assignableProject ?? 0) + (preview.counts.agent.assignableProject ?? 0)
     : 0;
@@ -683,13 +709,13 @@ export function XtworkLegacyImportSection({
     preview &&
       ((options.includeChat && preview.counts.chat.total > 0) ||
         preview.sessions.some((session) => session.targetProjectTitle === "无项目工作区") ||
-        syncedWorkspaceCount === 0),
+        syncedProjectCount === 0),
   );
   const dialogTargetSummary =
-    syncedWorkspaceCount > 0 && hasScratchTargetPreview
-      ? `→ ${syncedWorkspaceCount} 个项目 + 无项目工作区`
-      : syncedWorkspaceCount > 0
-        ? `→ ${syncedWorkspaceCount} 个项目`
+    syncedProjectCount > 0 && hasScratchTargetPreview
+      ? `→ ${syncedProjectCount} 个项目 + 无项目工作区`
+      : syncedProjectCount > 0
+        ? `→ ${syncedProjectCount} 个项目`
         : "→ 无项目工作区";
   const confirmButtonLabel =
     totalAssignProjectPreview > 0 && totalWritePreview === 0
@@ -1365,8 +1391,11 @@ export function XtworkLegacyImportSection({
                       >
                         <div className="flex items-center justify-between px-3 py-1.5 text-xs">
                           <span className="font-medium text-foreground">项目同步</span>
-                          <span className="xtwork-tabular text-muted-foreground">
-                            {workspaceGroups.length} 个项目
+                          <span
+                            className="xtwork-tabular text-muted-foreground"
+                            data-testid="legacy-workspace-sync-count"
+                          >
+                            {syncedProjectCount} 个项目
                           </span>
                         </div>
                         {workspaceGroups.map((group) => {

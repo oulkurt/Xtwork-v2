@@ -5,12 +5,14 @@ import {
   createReadStream,
   existsSync,
   lstatSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  rmdirSync,
   statSync,
 } from "node:fs";
-import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, extname, isAbsolute, join, parse as parsePath, relative, resolve, sep } from "node:path";
 import {
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
@@ -184,15 +186,36 @@ export function isSafeLegacyId(id: string): boolean {
   );
 }
 
+export function isWindowsDriveRelativePath(rawPath: string): boolean {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) return false;
+  return /^(?:\\\\\?\\|\/\/\?\/)?[A-Za-z]:(?![\\/])/.test(trimmed);
+}
+
 export function isWindowsDevicePath(rawPath: string): boolean {
   const trimmed = rawPath.trim();
   if (trimmed.length === 0) return false;
-  if (/^\\\\\.\\/i.test(trimmed) || /^\/\/\.\//.test(trimmed)) {
+  if (
+    /^\\\\\.(?:[\\/]|$)/i.test(trimmed) ||
+    /^\/\/\.(?:[\\/]|$)/i.test(trimmed) ||
+    /^\\\?\?(?:[\\/]|$)/i.test(trimmed) ||
+    /^\/\?\?(?:[\\/]|$)/i.test(trimmed)
+  ) {
+    return true;
+  }
+  if (/^(?:\\\\\?\\|\/\/\?\/)/.test(trimmed)) {
+    const afterPrefix = trimmed.slice(4);
+    const isExtendedUnc = /^UNC[\\/][^\\/]+[\\/][^\\/]+/i.test(afterPrefix);
+    const isExtendedDrive = /^[A-Za-z]:[\\/]/.test(afterPrefix);
+    if (!isExtendedUnc && !isExtendedDrive) {
+      return true;
+    }
+  } else if (/^(?:\\\\\?|\/\/\?)$/.test(trimmed)) {
     return true;
   }
   const stripped = trimmed
-    .replace(/^\\\\\?\\UNC\\/i, "//")
-    .replace(/^\\\\\?\\/, "")
+    .replace(/^(?:\\\\\?\\|\/\/\?\/)UNC[\\/]/i, "//")
+    .replace(/^(?:\\\\\?\\|\/\/\?\/)/, "")
     .replaceAll("\\", "/");
   const withoutDrive = stripped.replace(/^[A-Za-z]:/, "");
   const segments = withoutDrive.split("/").filter((segment) => segment.length > 0);
@@ -214,29 +237,33 @@ function collapseDotSegments(segments: ReadonlyArray<string>): ReadonlyArray<str
 
 export function normalizeLegacyProjectPath(rawPath: string): string {
   const trimmed = rawPath.trim();
-  if (trimmed.length === 0 || trimmed.includes("\0")) {
-    return "";
-  }
-  if (/^\\\\\.\\/i.test(trimmed) || /^\/\/\.\//.test(trimmed)) {
+  if (
+    trimmed.length === 0 ||
+    trimmed.includes("\0") ||
+    isWindowsDevicePath(trimmed) ||
+    isWindowsDriveRelativePath(trimmed)
+  ) {
     return "";
   }
   let working = trimmed;
   let isUnc = false;
-  if (/^\\\\\?\\UNC\\/i.test(working)) {
+  if (/^(?:\\\\\?\\|\/\/\?\/)UNC[\\/]/i.test(working)) {
     isUnc = true;
     working = working.slice(8);
-  } else if (/^\\\\\?\\/.test(working)) {
+  } else if (/^(?:\\\\\?\\|\/\/\?\/)/.test(working)) {
     working = working.slice(4);
-  } else if (/^\\\\[^\\]/.test(working) || /^\/\/[^/]/.test(working)) {
+  } else if (/^\\\\[^?.\\]/.test(working) || /^\/\/[^?./]/.test(working)) {
     isUnc = true;
     working = working.slice(2);
+  } else if (/^\\\\/.test(working) || /^\/\//.test(working)) {
+    return "";
   }
 
   const slashed = working.replaceAll("\\", "/");
   if (isUnc) {
     const rawParts = slashed.split("/").filter((segment) => segment.length > 0);
     if (rawParts.length < 2) {
-      return rawParts.length === 1 ? `//${rawParts[0]!.toLowerCase()}` : "";
+      return "";
     }
     const server = rawParts[0]!.toLowerCase();
     const share = rawParts[1]!.toLowerCase();
@@ -244,7 +271,7 @@ export function normalizeLegacyProjectPath(rawPath: string): string {
     return rest.length > 0 ? `//${server}/${share}/${rest.join("/")}` : `//${server}/${share}`;
   }
 
-  const driveMatch = /^([A-Za-z]):(?:\/(.*))?$/.exec(slashed);
+  const driveMatch = /^([A-Za-z]):\/(.*)$/.exec(slashed);
   if (driveMatch) {
     const drive = driveMatch[1]!.toLowerCase();
     const restParts = collapseDotSegments((driveMatch[2] ?? "").split("/")).map((part) =>
@@ -262,6 +289,102 @@ export function normalizeLegacyProjectPath(rawPath: string): string {
   return relParts.join("/");
 }
 
+export function isPathInsideOrEqualRoot(candidateKey: string, rootKey: string): boolean {
+  if (!candidateKey || !rootKey) return false;
+  const compareCandidate =
+    process.platform === "darwin" || process.platform === "win32"
+      ? candidateKey.toLowerCase()
+      : candidateKey;
+  const compareRoot =
+    process.platform === "darwin" || process.platform === "win32"
+      ? rootKey.toLowerCase()
+      : rootKey;
+  if (compareCandidate === compareRoot) return true;
+  const prefix = compareRoot.endsWith("/") ? compareRoot : `${compareRoot}/`;
+  return compareCandidate.startsWith(prefix);
+}
+
+function isDarwinSystemRootAlias(prefix: string): boolean {
+  if (process.platform !== "darwin") return false;
+  if (prefix !== "/var" && prefix !== "/tmp" && prefix !== "/etc") return false;
+  try {
+    return realpathSync(prefix) === `/private${prefix}`;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeDarwinSystemRootAlias(resolvedPath: string): string {
+  if (process.platform !== "darwin") return resolvedPath;
+  for (const alias of ["/var", "/tmp", "/etc"] as const) {
+    if (resolvedPath === alias || resolvedPath.startsWith(`${alias}/`)) {
+      if (isDarwinSystemRootAlias(alias)) {
+        return `/private${resolvedPath}`;
+      }
+    }
+  }
+  return resolvedPath;
+}
+
+function normalizedPathsMatch(left: string, right: string): boolean {
+  const normLeft = normalizeLegacyProjectPath(left);
+  const normRight = normalizeLegacyProjectPath(right);
+  if (!normLeft || !normRight) return false;
+  if (process.platform === "darwin" || process.platform === "win32") {
+    return normLeft.toLowerCase() === normRight.toLowerCase();
+  }
+  return normLeft === normRight;
+}
+
+function inspectPathHierarchy(
+  resolved: string,
+):
+  | { readonly ok: true }
+  | { readonly ok: false; readonly status: "missing" | "not_directory" | "symlink_blocked" | "unavailable" } {
+  const parsed = parsePath(resolved);
+  const root = parsed.root;
+  const remainder = resolved.slice(root.length);
+  const segments = remainder.split(/[\\/]+/).filter((segment) => segment.length > 0);
+  if (segments.length === 0) {
+    try {
+      const lst = lstatSync(resolved);
+      if (lst.isSymbolicLink()) return { ok: false, status: "symlink_blocked" };
+      if (!lst.isDirectory()) return { ok: false, status: "not_directory" };
+      return { ok: true };
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") return { ok: false, status: "missing" };
+      return { ok: false, status: "unavailable" };
+    }
+  }
+
+  let current = root;
+  for (let index = 0; index < segments.length; index += 1) {
+    current = join(current, segments[index]!);
+    let lst: ReturnType<typeof lstatSync>;
+    try {
+      lst = lstatSync(current);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return { ok: false, status: "missing" };
+      }
+      return { ok: false, status: "unavailable" };
+    }
+    const isLast = index === segments.length - 1;
+    if (lst.isSymbolicLink()) {
+      if (!isLast && isDarwinSystemRootAlias(current)) {
+        continue;
+      }
+      return { ok: false, status: "symlink_blocked" };
+    }
+    if (!lst.isDirectory()) {
+      return { ok: false, status: isLast ? "not_directory" : "missing" };
+    }
+  }
+  return { ok: true };
+}
+
 export function probeLegacyProjectDirectory(
   rawPath: string | undefined,
 ): LegacyProjectRootProbe {
@@ -270,11 +393,14 @@ export function probeLegacyProjectDirectory(
   }
   const trimmed = rawPath.trim();
   const isUncPath =
-    /^\\\\\?\\UNC\\/i.test(trimmed) || /^\\\\[^?\\]/.test(trimmed) || /^\/\/[^/]/.test(trimmed);
-  const isWindowsDrive = /^(?:\\\\\?\\)?[A-Za-z]:(?:[\\/]|$)/.test(trimmed);
-  const isWindowsPath = isUncPath || isWindowsDrive;
+    /^(?:\\\\\?\\|\/\/\?\/)UNC[\\/]/i.test(trimmed) ||
+    /^\\\\[^?.\\]/.test(trimmed) ||
+    /^\/\/[^?./]/.test(trimmed);
+  const isWindowsDriveAbsolute = /^(?:\\\\\?\\|\/\/\?\/)?[A-Za-z]:[\\/]/.test(trimmed);
+  const isWindowsDriveRelative = isWindowsDriveRelativePath(trimmed);
+  const isWindowsPath = isUncPath || isWindowsDriveAbsolute || isWindowsDriveRelative;
 
-  if (trimmed.includes("\0") || isWindowsDevicePath(trimmed)) {
+  if (trimmed.includes("\0") || isWindowsDevicePath(trimmed) || isWindowsDriveRelative) {
     return {
       status: "unavailable",
       rawPath: trimmed,
@@ -324,42 +450,10 @@ export function probeLegacyProjectDirectory(
   }
 
   const resolved = resolve(trimmed);
-  let lst: ReturnType<typeof lstatSync>;
-  try {
-    lst = lstatSync(resolved);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    if (code === "ENOENT" || code === "ENOTDIR") {
-      return {
-        status: "missing",
-        rawPath: trimmed,
-        canonicalPathKey: normalizeLegacyProjectPath(resolved),
-        isWindowsPath,
-        isUncPath,
-      };
-    }
+  const hierarchy = inspectPathHierarchy(resolved);
+  if (!hierarchy.ok) {
     return {
-      status: "unavailable",
-      rawPath: trimmed,
-      canonicalPathKey: normalizeLegacyProjectPath(resolved),
-      isWindowsPath,
-      isUncPath,
-    };
-  }
-
-  if (lst.isSymbolicLink()) {
-    return {
-      status: "symlink_blocked",
-      rawPath: trimmed,
-      canonicalPathKey: normalizeLegacyProjectPath(resolved),
-      isWindowsPath,
-      isUncPath,
-    };
-  }
-
-  if (!lst.isDirectory()) {
-    return {
-      status: "not_directory",
+      status: hierarchy.status,
       rawPath: trimmed,
       canonicalPathKey: normalizeLegacyProjectPath(resolved),
       isWindowsPath,
@@ -369,6 +463,15 @@ export function probeLegacyProjectDirectory(
 
   try {
     const realPath = realpathSync(resolved);
+    if (!normalizedPathsMatch(realPath, normalizeDarwinSystemRootAlias(resolved))) {
+      return {
+        status: "symlink_blocked",
+        rawPath: trimmed,
+        canonicalPathKey: normalizeLegacyProjectPath(resolved),
+        isWindowsPath,
+        isUncPath,
+      };
+    }
     if (!statSync(realPath).isDirectory()) {
       return {
         status: "not_directory",
@@ -395,6 +498,392 @@ export function probeLegacyProjectDirectory(
       isWindowsPath,
       isUncPath,
     };
+  }
+}
+
+export type SyncTargetDirectoryValidationResult =
+  | {
+      readonly ok: true;
+      readonly realPath: string;
+      readonly canonicalPathKey: string;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: LegacyProjectRootStatus | "scratch_conflict" | "legacy_source_conflict";
+      readonly error: string;
+    };
+
+export function validateSyncTargetProjectDirectory(input: {
+  readonly rawPath: string | undefined;
+  readonly scratchRootKeys: ReadonlyArray<string>;
+  readonly legacySourceDirKey?: string | undefined;
+}): SyncTargetDirectoryValidationResult {
+  const probed = probeLegacyProjectDirectory(input.rawPath);
+  if (probed.status === "symlink_blocked") {
+    return {
+      ok: false,
+      reason: "symlink_blocked",
+      error: "出于安全限制，不支持绑定或复用符号链接目录，请选择真实文件夹。",
+    };
+  }
+  if (probed.status === "missing") {
+    return {
+      ok: false,
+      reason: "missing",
+      error: "目标项目目录不存在，请重新选择有效文件夹。",
+    };
+  }
+  if (probed.status === "not_directory") {
+    return {
+      ok: false,
+      reason: "not_directory",
+      error: "所选路径不是文件夹，请选择有效的项目目录。",
+    };
+  }
+  if (probed.status !== "available" || !probed.realPath || !probed.canonicalPathKey) {
+    return {
+      ok: false,
+      reason: probed.status,
+      error: "无法访问目标项目目录，请检查路径与读取权限。",
+    };
+  }
+  const resolvedKey =
+    typeof input.rawPath === "string" && input.rawPath.trim().length > 0
+      ? normalizeLegacyProjectPath(resolve(input.rawPath.trim()))
+      : "";
+  if (
+    input.scratchRootKeys.some(
+      (key) =>
+        isPathInsideOrEqualRoot(probed.canonicalPathKey!, key) ||
+        (resolvedKey.length > 0 && isPathInsideOrEqualRoot(resolvedKey, key)),
+    )
+  ) {
+    return {
+      ok: false,
+      reason: "scratch_conflict",
+      error: "目标目录位于无项目工作区内，不能绑定或复用为项目。",
+    };
+  }
+  if (
+    input.legacySourceDirKey &&
+    (isPathInsideOrEqualRoot(probed.canonicalPathKey, input.legacySourceDirKey) ||
+      (resolvedKey.length > 0 && isPathInsideOrEqualRoot(resolvedKey, input.legacySourceDirKey)))
+  ) {
+    return {
+      ok: false,
+      reason: "legacy_source_conflict",
+      error: "目标目录位于旧版数据目录内，不能绑定或复用为项目。",
+    };
+  }
+  return {
+    ok: true,
+    realPath: probed.realPath,
+    canonicalPathKey: probed.canonicalPathKey,
+  };
+}
+
+function isSafeSingleFolderSegment(folderName: string): boolean {
+  return (
+    folderName.length > 0 &&
+    folderName !== "." &&
+    folderName !== ".." &&
+    !folderName.includes("/") &&
+    !folderName.includes("\\") &&
+    !folderName.includes("\0") &&
+    !isWindowsDevicePath(folderName)
+  );
+}
+
+export type ManagedProjectLocationValidationResult =
+  | {
+      readonly ok: true;
+      readonly realBaseDir: string;
+      readonly importedRootPath: string;
+      readonly managedPath: string;
+      readonly canonicalPathKey: string;
+      readonly importedRootExists: boolean;
+      readonly managedDirExists: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "symlink_blocked" | "scratch_conflict" | "legacy_source_conflict" | "invalid";
+      readonly error: string;
+    };
+
+export function validateManagedImportedProjectLocation(input: {
+  readonly baseDir: string;
+  readonly folderName: string;
+  readonly scratchRootKeys: ReadonlyArray<string>;
+  readonly legacySourceDirKey?: string | undefined;
+}): ManagedProjectLocationValidationResult {
+  if (!isSafeSingleFolderSegment(input.folderName)) {
+    return {
+      ok: false,
+      reason: "invalid",
+      error: "托管分组目录名称无效。",
+    };
+  }
+  const baseProbe = probeLegacyProjectDirectory(input.baseDir);
+  if (baseProbe.status === "symlink_blocked") {
+    return {
+      ok: false,
+      reason: "symlink_blocked",
+      error: "应用存储目录包含符号链接，已拒绝创建托管分组目录。",
+    };
+  }
+  if (baseProbe.status !== "available" || !baseProbe.realPath) {
+    return {
+      ok: false,
+      reason: "invalid",
+      error: "无法访问应用存储目录，请检查存储目录权限。",
+    };
+  }
+  const realBaseDir = baseProbe.realPath;
+  const importedRootPath = join(realBaseDir, "imported-projects");
+  let importedRootExists = false;
+  try {
+    const lst = lstatSync(importedRootPath);
+    if (lst.isSymbolicLink()) {
+      return {
+        ok: false,
+        reason: "symlink_blocked",
+        error: "托管分组父目录为符号链接，已拒绝创建托管分组目录。",
+      };
+    }
+    if (!lst.isDirectory()) {
+      return {
+        ok: false,
+        reason: "invalid",
+        error: "托管分组父路径不是文件夹，无法创建托管分组目录。",
+      };
+    }
+    const realImportedRoot = realpathSync(importedRootPath);
+    if (
+      !isRealPathStrictlyInside(realBaseDir, realImportedRoot) ||
+      !normalizedPathsMatch(realImportedRoot, importedRootPath)
+    ) {
+      return {
+        ok: false,
+        reason: "symlink_blocked",
+        error: "托管分组父目录真实路径超出受信任范围，已拒绝创建。",
+      };
+    }
+    importedRootExists = true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT") {
+      return {
+        ok: false,
+        reason: "invalid",
+        error: "无法校验托管分组父目录，请检查磁盘权限。",
+      };
+    }
+  }
+
+  const importedRootKey = normalizeLegacyProjectPath(importedRootPath);
+  if (input.scratchRootKeys.some((key) => isPathInsideOrEqualRoot(importedRootKey, key))) {
+    return {
+      ok: false,
+      reason: "scratch_conflict",
+      error: "托管分组目录与无项目工作区冲突，请改为重绑本机目录或归入无项目工作区。",
+    };
+  }
+  if (
+    input.legacySourceDirKey &&
+    (isPathInsideOrEqualRoot(importedRootKey, input.legacySourceDirKey) ||
+      isPathInsideOrEqualRoot(input.legacySourceDirKey, importedRootKey))
+  ) {
+    return {
+      ok: false,
+      reason: "legacy_source_conflict",
+      error: "托管分组目录与旧版数据目录冲突，已拒绝创建。",
+    };
+  }
+
+  const managedPath = join(importedRootPath, input.folderName);
+  let managedDirExists = false;
+  try {
+    const lst = lstatSync(managedPath);
+    if (lst.isSymbolicLink()) {
+      return {
+        ok: false,
+        reason: "symlink_blocked",
+        error: "托管分组目标路径为符号链接，已拒绝创建。",
+      };
+    }
+    if (!lst.isDirectory()) {
+      return {
+        ok: false,
+        reason: "invalid",
+        error: "托管分组目标路径不是文件夹，无法使用。",
+      };
+    }
+    const realManaged = realpathSync(managedPath);
+    if (
+      !isRealPathStrictlyInside(realBaseDir, realManaged) ||
+      !isRealPathStrictlyInside(importedRootPath, realManaged) ||
+      !normalizedPathsMatch(realManaged, managedPath)
+    ) {
+      return {
+        ok: false,
+        reason: "symlink_blocked",
+        error: "托管分组真实路径超出受信任范围，已拒绝使用。",
+      };
+    }
+    managedDirExists = true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT") {
+      return {
+        ok: false,
+        reason: "invalid",
+        error: "无法校验托管分组目标目录，请检查磁盘权限。",
+      };
+    }
+  }
+
+  const canonicalPathKey = normalizeLegacyProjectPath(managedPath);
+  if (input.scratchRootKeys.some((key) => isPathInsideOrEqualRoot(canonicalPathKey, key))) {
+    return {
+      ok: false,
+      reason: "scratch_conflict",
+      error: "托管分组目录与无项目工作区冲突，请改为重绑本机目录或归入无项目工作区。",
+    };
+  }
+  if (
+    input.legacySourceDirKey &&
+    (isPathInsideOrEqualRoot(canonicalPathKey, input.legacySourceDirKey) ||
+      isPathInsideOrEqualRoot(input.legacySourceDirKey, canonicalPathKey))
+  ) {
+    return {
+      ok: false,
+      reason: "legacy_source_conflict",
+      error: "托管分组目录与旧版数据目录冲突，已拒绝创建。",
+    };
+  }
+
+  return {
+    ok: true,
+    realBaseDir,
+    importedRootPath,
+    managedPath,
+    canonicalPathKey,
+    importedRootExists,
+    managedDirExists,
+  };
+}
+
+export function ensureManagedImportedProjectDirectory(input: {
+  readonly baseDir: string;
+  readonly folderName: string;
+  readonly scratchRootKeys: ReadonlyArray<string>;
+  readonly legacySourceDirKey?: string | undefined;
+}):
+  | {
+      readonly ok: true;
+      readonly realPath: string;
+      readonly canonicalPathKey: string;
+      readonly cleanup: () => void;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+    } {
+  const preCheck = validateManagedImportedProjectLocation(input);
+  if (!preCheck.ok) {
+    return { ok: false, error: preCheck.error };
+  }
+
+  let createdImportedRoot = false;
+  let createdManagedDir = false;
+  const cleanup = () => {
+    if (createdManagedDir) {
+      try {
+        rmdirSync(preCheck.managedPath);
+      } catch {}
+    }
+    if (createdImportedRoot) {
+      try {
+        rmdirSync(preCheck.importedRootPath);
+      } catch {}
+    }
+  };
+
+  try {
+    if (!preCheck.importedRootExists) {
+      try {
+        mkdirSync(preCheck.importedRootPath);
+        createdImportedRoot = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") {
+          throw error;
+        }
+      }
+    }
+
+    const importedRootStat = lstatSync(preCheck.importedRootPath);
+    if (importedRootStat.isSymbolicLink() || !importedRootStat.isDirectory()) {
+      cleanup();
+      return { ok: false, error: "托管分组父目录在创建期间发生异常变化，已拒绝创建。" };
+    }
+    const realImportedRoot = realpathSync(preCheck.importedRootPath);
+    const realImportedRootKey = normalizeLegacyProjectPath(realImportedRoot);
+    if (
+      !isRealPathStrictlyInside(preCheck.realBaseDir, realImportedRoot) ||
+      !normalizedPathsMatch(realImportedRoot, preCheck.importedRootPath) ||
+      input.scratchRootKeys.some((key) => isPathInsideOrEqualRoot(realImportedRootKey, key)) ||
+      (input.legacySourceDirKey !== undefined &&
+        (isPathInsideOrEqualRoot(realImportedRootKey, input.legacySourceDirKey) ||
+          isPathInsideOrEqualRoot(input.legacySourceDirKey, realImportedRootKey)))
+    ) {
+      cleanup();
+      return { ok: false, error: "托管分组父目录在校验后偏离受信任路径，已拒绝创建。" };
+    }
+
+    if (!preCheck.managedDirExists) {
+      try {
+        mkdirSync(preCheck.managedPath);
+        createdManagedDir = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") {
+          throw error;
+        }
+      }
+    }
+
+    const managedStat = lstatSync(preCheck.managedPath);
+    if (managedStat.isSymbolicLink() || !managedStat.isDirectory()) {
+      cleanup();
+      return { ok: false, error: "托管分组目标路径在创建后校验失败，已拒绝绑定。" };
+    }
+    const realManaged = realpathSync(preCheck.managedPath);
+    const realManagedKey = normalizeLegacyProjectPath(realManaged);
+    const postParentStat = lstatSync(preCheck.importedRootPath);
+    const postParentReal = realpathSync(preCheck.importedRootPath);
+    if (
+      postParentStat.isSymbolicLink() ||
+      !normalizedPathsMatch(postParentReal, realImportedRoot) ||
+      !isRealPathStrictlyInside(preCheck.realBaseDir, realManaged) ||
+      !isRealPathStrictlyInside(realImportedRoot, realManaged) ||
+      !normalizedPathsMatch(realManaged, preCheck.managedPath) ||
+      input.scratchRootKeys.some((key) => isPathInsideOrEqualRoot(realManagedKey, key)) ||
+      (input.legacySourceDirKey !== undefined &&
+        (isPathInsideOrEqualRoot(realManagedKey, input.legacySourceDirKey) ||
+          isPathInsideOrEqualRoot(input.legacySourceDirKey, realManagedKey)))
+    ) {
+      cleanup();
+      return { ok: false, error: "托管分组目录真实路径校验失败，已拒绝绑定并清理残留。" };
+    }
+
+    return {
+      ok: true,
+      realPath: realManaged,
+      canonicalPathKey: realManagedKey,
+      cleanup,
+    };
+  } catch {
+    cleanup();
+    return { ok: false, error: "无法创建托管分组目录，请检查磁盘权限。" };
   }
 }
 

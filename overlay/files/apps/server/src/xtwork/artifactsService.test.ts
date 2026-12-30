@@ -5,7 +5,9 @@ import { OPEN_ARTIFACTS_BUILTIN_TYPES } from "@t3tools/shared/xtworkArtifacts";
 import type { ArtifactEvent, ArtifactRecord } from "@t3tools/shared/xtworkArtifacts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as SqlClient from "effect/sql/SqlClient";
 
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { startFakeDaemon } from "../vendor/open-artifacts/testing.mjs";
 import {
   makeService,
@@ -866,5 +868,89 @@ it.layer(NodeServices.layer)("artifactsService", (it) => {
       const spoofed = yield* service.getArtifact("art_spoof");
       expect(spoofed).toBeUndefined();
     }).pipe(Effect.scoped),
+  );
+
+  it.effect("reassignThreadProject syncs SQLite, memory cache, active session, and subsequent artifact events", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const sql = yield* SqlClient.SqlClient;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-reassign-" });
+      const oldWorkspace = `${dir}/scratch-ws`;
+      const newWorkspace = `${dir}/project-ws`;
+      const collector = new EventCollector();
+      const { fake, service } = yield* bootFakeAndService(dir, {
+        serviceOptions: { sql },
+      });
+      const unsubscribe = service.subscribeEvents(collector.listener);
+
+      yield* service.attachSession({
+        threadId: "thread-reassign-1",
+        workspace: oldWorkspace,
+        projectId: "proj-scratch",
+        title: "待迁移会话",
+      });
+
+      const initial = makeArtifactRecord({
+        artifactId: "art_reassign_1",
+        artifactUrl: "open-artifacts://artifact/art_reassign_1",
+        title: "迁移前标题",
+        workspaceRoot: oldWorkspace,
+        projectId: "proj-scratch",
+        threadId: "thread-reassign-1",
+      });
+      yield* service.recordArtifact(initial);
+      fake.setArtifact({
+        id: "art_reassign_1",
+        title: "迁移后更新标题",
+        type: "docs",
+        viewUrl: "http://127.0.0.1/a/art_reassign_1",
+      });
+
+      const reassigned = yield* service.reassignThreadProject({
+        threadId: "thread-reassign-1",
+        fromProjectId: "proj-scratch",
+        toProjectId: "proj-target-1",
+        toWorkspaceRoot: newWorkspace,
+      });
+      expect(reassigned.updatedCount).toBe(1);
+      expect(service.getAttachedProjectId("thread-reassign-1")).toBe("proj-target-1");
+      expect(service.getAttachedWorkspace("thread-reassign-1")).toBe(newWorkspace);
+
+      const detailAfterReassign = yield* service.getArtifact("art_reassign_1");
+      expect(detailAfterReassign?.projectId).toBe("proj-target-1");
+      const listedNew = yield* service.listArtifacts({ projectId: "proj-target-1" });
+      expect(listedNew.map((entry) => entry.artifactId)).toEqual(["art_reassign_1"]);
+      const listedOld = yield* service.listArtifacts({ projectId: "proj-scratch" });
+      expect(listedOld).toHaveLength(0);
+
+      const nextEventWait = collector.waitFor(
+        (event) =>
+          event.type === "artifact_upserted" &&
+          event.artifact.artifactId === "art_reassign_1" &&
+          event.artifact.title === "迁移后更新标题",
+      );
+      fake.emit({
+        type: "artifacts/changed",
+        id: "art_reassign_1",
+        session: "thread-reassign-1",
+        workspace: newWorkspace,
+      });
+      const nextEvent = yield* Effect.promise(() => nextEventWait);
+      if (nextEvent.type === "artifact_upserted") {
+        expect(nextEvent.artifact.projectId).toBe("proj-target-1");
+      }
+
+      const detailAfterEvent = yield* service.getArtifact("art_reassign_1");
+      expect(detailAfterEvent?.projectId).toBe("proj-target-1");
+      expect(detailAfterEvent?.title).toBe("迁移后更新标题");
+      const dbRows = yield* sql<{ readonly project_id: string | null }>`
+        SELECT project_id FROM xtwork_artifacts WHERE artifact_id = ${"art_reassign_1"}
+      `;
+      expect(dbRows[0]?.project_id).toBe("proj-target-1");
+      const listedAfterEvent = yield* service.listArtifacts({ projectId: "proj-target-1" });
+      expect(listedAfterEvent.map((entry) => entry.artifactId)).toEqual(["art_reassign_1"]);
+
+      unsubscribe();
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory), Effect.scoped),
   );
 });

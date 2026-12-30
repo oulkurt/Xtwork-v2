@@ -19,12 +19,14 @@ import {
   EnvironmentId,
   EventId,
   MessageId,
+  NodeId,
   PositiveInt,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
   RunId,
+  RuntimeRequestId,
   ScheduledTaskId,
   TextGenerationError,
   ThreadId,
@@ -32,11 +34,14 @@ import {
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { OPEN_ARTIFACTS_BUILTIN_TYPES } from "@t3tools/shared/xtworkArtifacts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -96,8 +101,11 @@ import {
 } from "./legacyConversationParser.ts";
 import { createDeterministicAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import { resolveAttachmentRelativePath } from "../attachmentPaths.ts";
+import { startFakeDaemon } from "../vendor/open-artifacts/testing.mjs";
+import { XtworkArtifacts, makeService as makeArtifactsService } from "./artifactsService.ts";
 import {
   isWindowsDevicePath,
+  isWindowsDriveRelativePath,
   normalizeLegacyProjectPath,
   probeLegacyProjectDirectory,
   sha256BufferHex,
@@ -3631,6 +3639,40 @@ describe("legacy Xiaotong Work conversation parser and importer", () => {
     assert.equal(isWindowsDevicePath("C:\\work\\CON"), true);
     assert.equal(isWindowsDevicePath("C:\\work\\nul.txt"), true);
     assert.equal(isWindowsDevicePath("C:\\work\\normal"), false);
+    assert.equal(
+      isWindowsDevicePath("\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\work"),
+      true,
+    );
+    assert.equal(isWindowsDevicePath("\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1"), true);
+    assert.equal(isWindowsDevicePath("\\\\?\\PIPE\\named"), true);
+    assert.equal(isWindowsDevicePath("\\??\\C:\\work"), true);
+    assert.equal(isWindowsDevicePath("\\\\.\\pipe\\test"), true);
+    assert.equal(isWindowsDevicePath("//./C:/work"), true);
+    assert.equal(isWindowsDevicePath("\\\\?\\"), true);
+    assert.equal(isWindowsDriveRelativePath("C:foo"), true);
+    assert.equal(isWindowsDriveRelativePath("C:foo\\bar"), true);
+    assert.equal(isWindowsDriveRelativePath("C:"), true);
+    assert.equal(isWindowsDriveRelativePath("\\\\?\\C:foo"), true);
+    assert.equal(isWindowsDriveRelativePath("C:\\foo"), false);
+    assert.equal(isWindowsDriveRelativePath("C:/foo"), false);
+    assert.equal(normalizeLegacyProjectPath("C:foo"), "");
+    assert.equal(normalizeLegacyProjectPath("C:"), "");
+    assert.equal(normalizeLegacyProjectPath("\\\\?\\C:foo"), "");
+    assert.equal(
+      normalizeLegacyProjectPath("\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\work"),
+      "",
+    );
+    assert.equal(normalizeLegacyProjectPath("\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1"), "");
+    assert.equal(normalizeLegacyProjectPath("\\??\\C:\\work"), "");
+    assert.equal(probeLegacyProjectDirectory("C:foo").status, "unavailable");
+    assert.equal(probeLegacyProjectDirectory("C:").status, "unavailable");
+    assert.equal(
+      probeLegacyProjectDirectory("\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\work")
+        .status,
+      "unavailable",
+    );
+    assert.equal(probeLegacyProjectDirectory("\\\\.\\PhysicalDrive0").status, "unavailable");
+    assert.equal(probeLegacyProjectDirectory("\\??\\C:\\work").status, "unavailable");
 
     const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-ws-probe-"));
     try {
@@ -3650,7 +3692,11 @@ describe("legacy Xiaotong Work conversation parser and importer", () => {
       assert.equal(probeLegacyProjectDirectory(missingDir).status, "missing");
       assert.equal(existsSync(missingDir), false);
       assert.equal(probeLegacyProjectDirectory(regularFile).status, "not_directory");
+      const nestedUnderReal = join(realDir, "nested-proj");
+      mkdirSync(nestedUnderReal, { recursive: true });
+      const nestedViaSymlinkParent = join(symlinkDir, "nested-proj");
       assert.equal(probeLegacyProjectDirectory(symlinkDir).status, "symlink_blocked");
+      assert.equal(probeLegacyProjectDirectory(nestedViaSymlinkParent).status, "symlink_blocked");
       assert.equal(probeLegacyProjectDirectory(undefined).status, "unset");
       assert.equal(probeLegacyProjectDirectory("C:\\bad\\CON").status, "unavailable");
 
@@ -4108,6 +4154,965 @@ describe("legacy Xiaotong Work conversation parser and importer", () => {
               thirdPreview.sessions.find((s) => s.sessionKey === "agent:a-backfill")?.action,
               "skip_existing",
             );
+          }).pipe(Effect.provide(harness));
+        } finally {
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "blocks managed_group creation before mkdir when imported-projects is symlinked to legacy source or scratch without leaving residue",
+    () =>
+      Effect.gen(function* () {
+        const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-p1-1-managed-"));
+        try {
+          const baseDir = join(tempRoot, "state");
+          const sourceDir = join(tempRoot, ".xiaotong-work");
+          mkdirSync(baseDir, { recursive: true });
+          mkdirSync(join(sourceDir, "agent-sessions"), { recursive: true });
+          writeJson(join(sourceDir, "agent-workspaces.json"), {
+            version: 2,
+            workspaces: [{ id: "ws-m", name: "托管分组", slug: "managed-one" }],
+          });
+          writeJson(join(sourceDir, "agent-sessions.json"), {
+            version: 1,
+            sessions: [{ id: "s1", title: "托管会话", workspaceId: "ws-m", createdAt: 1700050000000 }],
+          });
+          writeJsonl(join(sourceDir, "agent-sessions", "s1.jsonl"), [
+            { type: "user", _createdAt: 1700050001000, message: { content: "测试托管安全" } },
+          ]);
+
+          const harness = makeServerHarness(baseDir);
+          yield* Effect.gen(function* () {
+            const importer = yield* XtworkLegacyConversationImporter;
+            const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
+            const scratchRootOpt = yield* managedFolders.scratchRoot;
+            if (!Option.isSome(scratchRootOpt)) {
+              assert.fail("expected scratch root");
+            }
+            const scratchRoot = scratchRootOpt.value;
+            mkdirSync(scratchRoot, { recursive: true });
+
+            const importedRootPath = join(baseDir, "imported-projects");
+            const sourceEntriesBefore = new Set(readdirSync(sourceDir));
+
+            symlinkSync(sourceDir, importedRootPath);
+            const previewWithSymlink = yield* importer.previewSource({ sourceDir });
+            assert.equal(previewWithSymlink.workspaces?.[0]?.suggestedMode, "needs_rebind");
+            assert.equal(previewWithSymlink.workspaces?.[0]?.effectiveMode, "needs_rebind");
+            const overrideErr = yield* importer
+              .previewSource({
+                sourceDir,
+                projectOverrides: [{ workspaceId: "ws-m", mode: "managed_group" }],
+              })
+              .pipe(Effect.flip);
+            assert.isTrue(Schema.is(LegacyImportProjectTargetError)(overrideErr));
+            assert.deepEqual(new Set(readdirSync(sourceDir)), sourceEntriesBefore);
+
+            rmSync(importedRootPath, { force: true });
+            const cleanPreview = yield* importer.previewSource({ sourceDir });
+            assert.equal(cleanPreview.workspaces?.[0]?.effectiveMode, "managed_group");
+
+            symlinkSync(sourceDir, importedRootPath);
+            const execSymlinkSource = yield* importer
+              .executeImport({
+                sourceDir,
+                expectedPreviewFingerprint: cleanPreview.previewFingerprint,
+              })
+              .pipe(Effect.flip);
+            assert.isTrue(Schema.is(LegacyImportPreviewDriftedError)(execSymlinkSource));
+            assert.deepEqual(new Set(readdirSync(sourceDir)), sourceEntriesBefore);
+
+            rmSync(importedRootPath, { force: true });
+            const scratchEntriesBefore = new Set(readdirSync(scratchRoot));
+            symlinkSync(scratchRoot, importedRootPath);
+            const execSymlinkScratch = yield* importer
+              .executeImport({
+                sourceDir,
+                expectedPreviewFingerprint: cleanPreview.previewFingerprint,
+              })
+              .pipe(Effect.flip);
+            assert.isTrue(Schema.is(LegacyImportPreviewDriftedError)(execSymlinkScratch));
+            assert.deepEqual(new Set(readdirSync(scratchRoot)), scratchEntriesBefore);
+          }).pipe(Effect.provide(harness));
+        } finally {
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "blocks reusing existing projects or custom paths targeting scratch subdirs, deleted dirs, symlink ancestors, or legacySourceDir",
+    () =>
+      Effect.gen(function* () {
+        const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-p1-2-security-"));
+        try {
+          const baseDir = join(tempRoot, "state");
+          const sourceDir = join(tempRoot, ".xiaotong-work");
+          const realExternal = join(tempRoot, "real-external");
+          const realNested = join(realExternal, "nested");
+          const symlinkParent = join(tempRoot, "symlink-parent");
+          const vanishedDir = join(tempRoot, "vanished-proj");
+          const insideLegacyDir = join(sourceDir, "inside-proj");
+          mkdirSync(baseDir, { recursive: true });
+          mkdirSync(realNested, { recursive: true });
+          mkdirSync(vanishedDir, { recursive: true });
+          mkdirSync(insideLegacyDir, { recursive: true });
+          symlinkSync(realExternal, symlinkParent);
+          const symlinkAncestorPath = join(symlinkParent, "nested");
+
+          const harness = makeServerHarness(baseDir);
+          yield* Effect.gen(function* () {
+            const importer = yield* XtworkLegacyConversationImporter;
+            const projects = yield* ProjectService.ProjectService;
+            const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
+            const scratchRootOpt = yield* managedFolders.scratchRoot;
+            if (!Option.isSome(scratchRootOpt)) {
+              assert.fail("expected scratch root");
+            }
+            const scratchSubDir = join(scratchRootOpt.value, "sub-project");
+            mkdirSync(scratchSubDir, { recursive: true });
+
+            const pScratchSub = yield* projects.create({
+              commandId: CommandId.make("cmd-p-scratch-sub"),
+              projectId: ProjectId.make("proj-bad-scratch-sub"),
+              title: "Scratch 子项目",
+              workspaceRoot: scratchSubDir,
+            });
+            const pVanished = yield* projects.create({
+              commandId: CommandId.make("cmd-p-vanished"),
+              projectId: ProjectId.make("proj-bad-vanished"),
+              title: "已消失项目",
+              workspaceRoot: vanishedDir,
+            });
+            const pSymlinkAncestor = yield* projects.create({
+              commandId: CommandId.make("cmd-p-sym-anc"),
+              projectId: ProjectId.make("proj-bad-sym-anc"),
+              title: "符号链接祖先项目",
+              workspaceRoot: symlinkAncestorPath,
+            });
+            const pInsideLegacy = yield* projects.create({
+              commandId: CommandId.make("cmd-p-inside-legacy"),
+              projectId: ProjectId.make("proj-bad-inside-legacy"),
+              title: "旧目录内部项目",
+              workspaceRoot: insideLegacyDir,
+            });
+            rmSync(vanishedDir, { recursive: true, force: true });
+
+            mkdirSync(join(sourceDir, "agent-sessions"), { recursive: true });
+            writeJson(join(sourceDir, "agent-workspaces.json"), {
+              version: 2,
+              workspaces: [
+                { id: "ws-scratch-sub", name: "Scratch子目录", projectRootPath: scratchSubDir },
+                { id: "ws-vanished", name: "消失目录", projectRootPath: vanishedDir },
+                { id: "ws-sym-anc", name: "符号链接祖先", projectRootPath: symlinkAncestorPath },
+                { id: "ws-inside-legacy", name: "旧目录内", projectRootPath: insideLegacyDir },
+              ],
+            });
+            writeJson(join(sourceDir, "agent-sessions.json"), {
+              version: 1,
+              sessions: [
+                { id: "s1", title: "会话 s1", workspaceId: "ws-scratch-sub", createdAt: 1700051000000 },
+                { id: "s2", title: "会话 s2", workspaceId: "ws-vanished", createdAt: 1700051001000 },
+                { id: "s3", title: "会话 s3", workspaceId: "ws-sym-anc", createdAt: 1700051002000 },
+                { id: "s4", title: "会话 s4", workspaceId: "ws-inside-legacy", createdAt: 1700051003000 },
+              ],
+            });
+            for (const sId of ["s1", "s2", "s3", "s4"] as const) {
+              writeJsonl(join(sourceDir, "agent-sessions", `${sId}.jsonl`), [
+                { type: "user", _createdAt: 1700051010000, message: { content: `内容 ${sId}` } },
+              ]);
+            }
+
+            const preview = yield* importer.previewSource({ sourceDir });
+            assert.equal(preview.workspaces?.length, 4);
+            for (const ws of preview.workspaces ?? []) {
+              assert.equal(ws.suggestedMode, "needs_rebind");
+              assert.equal(ws.effectiveMode, "needs_rebind");
+            }
+
+            for (const badId of [pScratchSub.id, pVanished.id, pSymlinkAncestor.id, pInsideLegacy.id]) {
+              const err = yield* importer
+                .previewSource({
+                  sourceDir,
+                  projectOverrides: [
+                    { workspaceId: "ws-vanished", mode: "bind_path", targetProjectId: badId },
+                  ],
+                })
+                .pipe(Effect.flip);
+              assert.isTrue(Schema.is(LegacyImportProjectTargetError)(err));
+            }
+
+            for (const badPath of [scratchSubDir, vanishedDir, symlinkAncestorPath, insideLegacyDir]) {
+              const err = yield* importer
+                .previewSource({
+                  sourceDir,
+                  projectOverrides: [
+                    { workspaceId: "ws-vanished", mode: "bind_path", customPath: badPath },
+                  ],
+                })
+                .pipe(Effect.flip);
+              assert.isTrue(Schema.is(LegacyImportProjectTargetError)(err));
+            }
+          }).pipe(Effect.provide(harness));
+        } finally {
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "blocks assign_project for preparing, starting, waiting runs and pending runtime requests in both preview and commit",
+    () =>
+      Effect.gen(function* () {
+        const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-p1-3-active-"));
+        try {
+          const sourceDir = join(tempRoot, ".xiaotong-work");
+          const targetProjDir = join(tempRoot, "proj-active");
+          mkdirSync(join(sourceDir, "agent-sessions"), { recursive: true });
+          writeJson(join(sourceDir, "agent-workspaces.json"), {
+            version: 2,
+            workspaces: [{ id: "ws-act", name: "活跃校验项目", projectRootPath: targetProjDir }],
+          });
+          writeJson(join(sourceDir, "agent-sessions.json"), {
+            version: 1,
+            sessions: [{ id: "s1", title: "活跃会话", workspaceId: "ws-act", createdAt: 1700052000000 }],
+          });
+          writeJsonl(join(sourceDir, "agent-sessions", "s1.jsonl"), [
+            { type: "user", _createdAt: 1700052001000, message: { content: "测试活跃运行守卫" } },
+          ]);
+
+          const cases = [
+            { label: "preparing", kind: "run" as const, status: "preparing" as const },
+            { label: "starting", kind: "run" as const, status: "starting" as const },
+            { label: "waiting", kind: "run" as const, status: "waiting" as const },
+            { label: "pending-request", kind: "request" as const, status: "pending" as const },
+          ];
+
+          for (const testCase of cases) {
+            const caseBaseDir = join(tempRoot, `state-${testCase.label}`);
+            mkdirSync(caseBaseDir, { recursive: true });
+            rmSync(targetProjDir, { recursive: true, force: true });
+
+            yield* Effect.gen(function* () {
+              const importer = yield* XtworkLegacyConversationImporter;
+              const eventSink = yield* EventSink.EventSinkV2;
+              const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+              const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
+              const scratch = yield* managedFolders.ensureScratchProject;
+
+              const p1 = yield* importer.previewSource({ sourceDir });
+              const r1 = yield* importer.executeImport({
+                sourceDir,
+                expectedPreviewFingerprint: p1.previewFingerprint,
+              });
+              const tid = ThreadId.make(r1.items[0]!.threadId!);
+
+              mkdirSync(targetProjDir, { recursive: true });
+              const pReady = yield* importer.previewSource({ sourceDir });
+              assert.equal(pReady.sessions[0]?.action, "assign_project");
+
+              const now = DateTime.makeUnsafe(1700052100000);
+              const nodeId = NodeId.make(`node:${testCase.label}`);
+              const runId = RunId.make(`run:${testCase.label}`);
+              if (testCase.kind === "run") {
+                yield* eventSink.write({
+                  events: [
+                    {
+                      id: EventId.make(`ev:run:${testCase.label}`),
+                      type: "run.created",
+                      threadId: tid,
+                      runId,
+                      nodeId,
+                      driver: ProviderDriverKind.make("pi"),
+                      providerInstanceId: ProviderInstanceId.make("pi"),
+                      occurredAt: now,
+                      payload: {
+                        id: runId,
+                        threadId: tid,
+                        ordinal: 1,
+                        providerInstanceId: ProviderInstanceId.make("pi"),
+                        modelSelection: { instanceId: ProviderInstanceId.make("pi"), model: "inherit" },
+                        providerThreadId: null,
+                        userMessageId: MessageId.make(`msg:${testCase.label}`),
+                        rootNodeId: nodeId,
+                        activeAttemptId: null,
+                        status: testCase.status,
+                        requestedAt: now,
+                        startedAt: now,
+                        completedAt: null,
+                        checkpointId: null,
+                        contextHandoffId: null,
+                      },
+                    },
+                  ],
+                });
+              } else {
+                yield* eventSink.write({
+                  events: [
+                    {
+                      id: EventId.make(`ev:req:${testCase.label}`),
+                      type: "runtime-request.updated",
+                      threadId: tid,
+                      nodeId,
+                      occurredAt: now,
+                      payload: {
+                        id: RuntimeRequestId.make(`req:${testCase.label}`),
+                        nodeId,
+                        providerTurnId: null,
+                        nativeRequestRef: null,
+                        kind: "user_input",
+                        status: "pending",
+                        responseCapability: { type: "message" },
+                        createdAt: now,
+                        resolvedAt: null,
+                      },
+                    },
+                  ],
+                });
+              }
+
+              const driftErr = yield* importer
+                .executeImport({
+                  sourceDir,
+                  expectedPreviewFingerprint: pReady.previewFingerprint,
+                })
+                .pipe(Effect.flip);
+              assert.isTrue(Schema.is(LegacyImportPreviewDriftedError)(driftErr));
+
+              const afterThread = yield* projectionStore.getThreadProjection(tid);
+              assert.equal(afterThread.thread.projectId, scratch.projectId);
+
+              const pBlocked = yield* importer.previewSource({ sourceDir });
+              assert.equal(pBlocked.sessions[0]?.action, "skip_existing");
+            }).pipe(Effect.provide(makeServerHarness(caseBaseDir)));
+          }
+        } finally {
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "rejects assign_project when runtimeMode or worktreePath changed after preview and preserves user settings",
+    () =>
+      Effect.gen(function* () {
+        const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-p1-4-mode-"));
+        try {
+          const sourceDir = join(tempRoot, ".xiaotong-work");
+          const projDir = join(tempRoot, "proj-mode");
+          mkdirSync(join(sourceDir, "agent-sessions"), { recursive: true });
+          writeJson(join(sourceDir, "agent-workspaces.json"), {
+            version: 2,
+            workspaces: [{ id: "ws-mode", name: "权限项目", projectRootPath: projDir }],
+          });
+          writeJson(join(sourceDir, "agent-sessions.json"), {
+            version: 1,
+            sessions: [{ id: "s1", title: "权限会话", workspaceId: "ws-mode", createdAt: 1700053000000 }],
+          });
+          writeJsonl(join(sourceDir, "agent-sessions", "s1.jsonl"), [
+            { type: "user", _createdAt: 1700053001000, message: { content: "测试权限与工作树漂移" } },
+          ]);
+
+          for (const mutation of ["full-access", "worktree"] as const) {
+            const caseBaseDir = join(tempRoot, `state-${mutation}`);
+            mkdirSync(caseBaseDir, { recursive: true });
+            rmSync(projDir, { recursive: true, force: true });
+
+            yield* Effect.gen(function* () {
+              const importer = yield* XtworkLegacyConversationImporter;
+              const eventSink = yield* EventSink.EventSinkV2;
+              const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+              const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
+              const scratch = yield* managedFolders.ensureScratchProject;
+
+              const p1 = yield* importer.previewSource({ sourceDir });
+              const r1 = yield* importer.executeImport({
+                sourceDir,
+                expectedPreviewFingerprint: p1.previewFingerprint,
+              });
+              const tid = ThreadId.make(r1.items[0]!.threadId!);
+
+              mkdirSync(projDir, { recursive: true });
+              const p2 = yield* importer.previewSource({ sourceDir });
+              assert.equal(p2.sessions[0]?.action, "assign_project");
+
+              const live = yield* projectionStore.getThreadProjection(tid);
+              const customWorktree = join(tempRoot, "custom-wt");
+              yield* eventSink.write({
+                events: [
+                  {
+                    id: EventId.make(`ev:mutate:${mutation}`),
+                    type: "thread.metadata-updated",
+                    threadId: tid,
+                    providerInstanceId: live.thread.providerInstanceId,
+                    occurredAt: DateTime.makeUnsafe(1700053050000),
+                    payload:
+                      mutation === "full-access"
+                        ? { ...live.thread, runtimeMode: "full-access" }
+                        : { ...live.thread, worktreePath: customWorktree },
+                  },
+                ],
+              });
+
+              const err = yield* importer
+                .executeImport({
+                  sourceDir,
+                  expectedPreviewFingerprint: p2.previewFingerprint,
+                })
+                .pipe(Effect.flip);
+              assert.isTrue(Schema.is(LegacyImportPreviewDriftedError)(err));
+
+              const after = yield* projectionStore.getThreadProjection(tid);
+              assert.equal(after.thread.projectId, scratch.projectId);
+              if (mutation === "full-access") {
+                assert.equal(after.thread.runtimeMode, "full-access");
+              } else {
+                assert.equal(after.thread.worktreePath, customWorktree);
+              }
+
+              const p3 = yield* importer.previewSource({ sourceDir });
+              assert.equal(p3.sessions[0]?.action, "skip_existing");
+            }).pipe(Effect.provide(makeServerHarness(caseBaseDir)));
+          }
+        } finally {
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "serializes assign_project with concurrent thread rename via ThreadCommandExecutor without losing updates or splitting ledger",
+    () =>
+      Effect.gen(function* () {
+        const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-p1-5-lock-"));
+        try {
+          const baseDir = join(tempRoot, "state");
+          const sourceDir = join(tempRoot, ".xiaotong-work");
+          const projDir = join(tempRoot, "proj-lock");
+          mkdirSync(baseDir, { recursive: true });
+          mkdirSync(join(sourceDir, "agent-sessions"), { recursive: true });
+          writeJson(join(sourceDir, "agent-workspaces.json"), {
+            version: 2,
+            workspaces: [{ id: "ws-lock", name: "并发锁项目", projectRootPath: projDir }],
+          });
+          writeJson(join(sourceDir, "agent-sessions.json"), {
+            version: 1,
+            sessions: [{ id: "s1", title: "原始标题", workspaceId: "ws-lock", createdAt: 1700054000000 }],
+          });
+          writeJsonl(join(sourceDir, "agent-sessions", "s1.jsonl"), [
+            { type: "user", _createdAt: 1700054001000, message: { content: "测试并发重命名锁" } },
+          ]);
+
+          let interceptThreadId: ThreadId | undefined;
+          let interceptedRenameRead = false;
+          const renameReadStarted = yield* Deferred.make<void>();
+          const allowRenameToFinish = yield* Deferred.make<void>();
+
+          const fullLayer = makeOrchestratorImportHarness({
+            baseDir,
+            name: "legacy-assign-rename-lock",
+            adapters: [makeTestCodexAdapter()],
+            wrapProjectionStore: (store) => ({
+              ...store,
+              getThread: (threadId) =>
+                Effect.gen(function* () {
+                  const res = yield* store.getThread(threadId);
+                  if (
+                    interceptThreadId !== undefined &&
+                    threadId === interceptThreadId &&
+                    !interceptedRenameRead
+                  ) {
+                    interceptedRenameRead = true;
+                    yield* Deferred.succeed(renameReadStarted, undefined);
+                    yield* Deferred.await(allowRenameToFinish);
+                  }
+                  return res;
+                }),
+            }),
+          });
+
+          yield* Effect.gen(function* () {
+            const importer = yield* XtworkLegacyConversationImporter;
+            const threads = yield* ThreadManagementService.ThreadManagementService;
+            const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+            const sql = yield* SqlClient.SqlClient;
+
+            const p1 = yield* importer.previewSource({ sourceDir });
+            const r1 = yield* importer.executeImport({
+              sourceDir,
+              expectedPreviewFingerprint: p1.previewFingerprint,
+            });
+            const tid = ThreadId.make(r1.items[0]!.threadId!);
+            const scratchProjectId = (yield* projectionStore.getThreadProjection(tid)).thread.projectId;
+
+            mkdirSync(projDir, { recursive: true });
+            const p2 = yield* importer.previewSource({ sourceDir });
+            assert.equal(p2.sessions[0]?.action, "assign_project");
+
+            interceptThreadId = tid;
+            const renameFiber = yield* Effect.forkChild(
+              threads.dispatch({
+                type: "thread.metadata.update",
+                commandId: CommandId.make("cmd-concurrent-rename-1"),
+                threadId: tid,
+                title: "并发重命名后标题",
+              }),
+            );
+            yield* Deferred.await(renameReadStarted);
+
+            const assignFiber = yield* Effect.forkChild(
+              importer.executeImport({
+                sourceDir,
+                expectedPreviewFingerprint: p2.previewFingerprint,
+              }),
+            );
+            for (let i = 0; i < 15; i += 1) {
+              yield* Effect.yieldNow;
+            }
+            const midProjection = yield* projectionStore.getThreadProjection(tid);
+            assert.equal(midProjection.thread.projectId, scratchProjectId);
+
+            yield* Deferred.succeed(allowRenameToFinish, undefined);
+            yield* Fiber.join(renameFiber);
+            const assignResult = yield* Fiber.join(assignFiber);
+            assert.equal(assignResult.summary.failed, 0);
+            assert.equal(assignResult.summary.projectAssigned, 1);
+
+            const finalProjection = yield* projectionStore.getThreadProjection(tid);
+            assert.equal(finalProjection.thread.title, "并发重命名后标题");
+            assert.notEqual(finalProjection.thread.projectId, scratchProjectId);
+
+            const ledgerRows = yield* sql<{ readonly target_project_id: string | null }>`
+              SELECT target_project_id
+              FROM xtwork_legacy_import_threads
+              WHERE thread_id = ${tid}
+            `;
+            assert.equal(ledgerRows[0]?.target_project_id, finalProjection.thread.projectId);
+          }).pipe(Effect.provide(fullLayer));
+        } finally {
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "reassigns artifacts through XtworkArtifactsService during assign_project so list, detail, session, and future events stay consistent",
+    () =>
+      Effect.gen(function* () {
+        const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-p1-6-artifacts-"));
+        try {
+          const baseDir = join(tempRoot, "state");
+          const sourceDir = join(tempRoot, ".xiaotong-work");
+          const projDir = join(tempRoot, "proj-artifacts");
+          const oaHome = join(tempRoot, "oa-home");
+          mkdirSync(baseDir, { recursive: true });
+          mkdirSync(oaHome, { recursive: true });
+          mkdirSync(join(sourceDir, "agent-sessions"), { recursive: true });
+          writeJson(join(sourceDir, "agent-workspaces.json"), {
+            version: 2,
+            workspaces: [{ id: "ws-art", name: "产物项目", projectRootPath: projDir }],
+          });
+          writeJson(join(sourceDir, "agent-sessions.json"), {
+            version: 1,
+            sessions: [{ id: "s1", title: "产物会话", workspaceId: "ws-art", createdAt: 1700055000000 }],
+          });
+          writeJsonl(join(sourceDir, "agent-sessions", "s1.jsonl"), [
+            { type: "user", _createdAt: 1700055001000, message: { content: "测试产物迁移一致性" } },
+          ]);
+
+          const fake = yield* Effect.acquireRelease(
+            Effect.promise(() =>
+              startFakeDaemon({
+                home: oaHome,
+                host: {
+                  harness: "xtwork",
+                  title: "小瞳 Work",
+                  types: {
+                    builtins: [...OPEN_ARTIFACTS_BUILTIN_TYPES],
+                    thirdParty: "scriptless",
+                    local: false,
+                  },
+                  marketplaces: { default: [], userAdded: false },
+                },
+              } as Parameters<typeof startFakeDaemon>[0]),
+            ),
+            (daemon) => Effect.promise(() => daemon.close()),
+          );
+
+          const sqliteLayer = SqlitePersistence.layerMemory;
+          const layerArtifacts = Layer.effect(
+            XtworkArtifacts,
+            Effect.acquireRelease(
+              Effect.gen(function* () {
+                const sql = yield* SqlClient.SqlClient;
+                return yield* makeArtifactsService({
+                  stateDir: baseDir,
+                  homeDir: oaHome,
+                  serverOrigin: "http://127.0.0.1:3999",
+                  sql,
+                });
+              }),
+              (svc) => svc.dispose(),
+            ),
+          );
+          const infraLayer = Layer.mergeAll(
+            RuntimeLayer.layerEventSink,
+            ProjectionStore.layer,
+            ThreadSearch.layer,
+            RuntimeLayer.layerProjectService,
+            ManagedProjectFolders.layer.pipe(Layer.provide(RuntimeLayer.layerProjectService)),
+          );
+          const harnessWithArtifacts = importerLayer.pipe(
+            Layer.provideMerge(layerArtifacts),
+            Layer.provideMerge(infraLayer),
+            Layer.provideMerge(layerEnrichment),
+            Layer.provideMerge(WorkspacePaths.layer),
+            Layer.provideMerge(layerGitWorkflow),
+            Layer.provideMerge(layerRealGit),
+            Layer.provideMerge(sqliteLayer),
+            Layer.provideMerge(ServerSettings.layerTest()),
+            Layer.provideMerge(ServerConfig.layerTest(baseDir, baseDir)),
+            Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          );
+
+          yield* Effect.gen(function* () {
+            const importer = yield* XtworkLegacyConversationImporter;
+            const artifacts = yield* XtworkArtifacts;
+            const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
+            const sql = yield* SqlClient.SqlClient;
+            const scratch = yield* managedFolders.ensureScratchProject;
+            const scratchRootOpt = yield* managedFolders.scratchRoot;
+            const scratchWorkspace = scratchRootOpt._tag === "Some" ? scratchRootOpt.value : baseDir;
+
+            const p1 = yield* importer.previewSource({ sourceDir });
+            const r1 = yield* importer.executeImport({
+              sourceDir,
+              expectedPreviewFingerprint: p1.previewFingerprint,
+            });
+            const tid = ThreadId.make(r1.items[0]!.threadId!);
+
+            yield* artifacts.attachSession({
+              threadId: tid,
+              workspace: scratchWorkspace,
+              projectId: scratch.projectId,
+              title: "产物会话",
+            });
+            yield* artifacts.recordArtifact({
+              artifactId: "art_legacy_sync_1",
+              artifactUrl: "open-artifacts://artifact/art_legacy_sync_1",
+              artifactType: "docs",
+              title: "迁移前产物",
+              rootPath: join(tempRoot, "art-root"),
+              workspaceRoot: scratchWorkspace,
+              projectId: scratch.projectId,
+              threadId: tid,
+              runId: null,
+              messageId: null,
+              teamChannelId: null,
+              teamMessageId: null,
+              leaderTaskId: null,
+              discussionGroupId: null,
+              sourceMode: "native_tool",
+              validationStatus: "pending",
+              validationSummary: null,
+              viewUrl: null,
+              thumbnailUrl: null,
+              createdAt: 1000,
+              updatedAt: 1000,
+            });
+            fake.setArtifact({
+              id: "art_legacy_sync_1",
+              title: "迁移后产物事件标题",
+              type: "docs",
+              viewUrl: "http://127.0.0.1/a/art_legacy_sync_1",
+            });
+
+            mkdirSync(projDir, { recursive: true });
+            const p2 = yield* importer.previewSource({ sourceDir });
+            assert.equal(p2.sessions[0]?.action, "assign_project");
+            const r2 = yield* importer.executeImport({
+              sourceDir,
+              expectedPreviewFingerprint: p2.previewFingerprint,
+            });
+            assert.equal(r2.summary.projectAssigned, 1);
+            const newProjectId = r2.items[0]!.projectId!;
+            assert.notEqual(newProjectId, scratch.projectId);
+
+            assert.equal(artifacts.getAttachedProjectId(tid), newProjectId);
+            assert.equal(
+              (yield* artifacts.getArtifact("art_legacy_sync_1"))?.projectId,
+              newProjectId,
+            );
+            assert.deepEqual(
+              (yield* artifacts.listArtifacts({ projectId: newProjectId })).map((a) => a.artifactId),
+              ["art_legacy_sync_1"],
+            );
+
+            let resolveEvent!: () => void;
+            const eventDone = new Promise<void>((resolve) => {
+              resolveEvent = resolve;
+            });
+            const unsub = artifacts.subscribeEvents((ev) => {
+              if (
+                ev.type === "artifact_upserted" &&
+                ev.artifact.artifactId === "art_legacy_sync_1" &&
+                ev.artifact.title === "迁移后产物事件标题"
+              ) {
+                resolveEvent();
+              }
+            });
+            fake.emit({
+              type: "artifacts/changed",
+              id: "art_legacy_sync_1",
+              session: tid,
+              workspace: artifacts.getAttachedWorkspace(tid),
+            });
+            yield* Effect.promise(() => eventDone);
+            unsub();
+
+            assert.equal(
+              (yield* artifacts.getArtifact("art_legacy_sync_1"))?.projectId,
+              newProjectId,
+            );
+            const dbRows = yield* sql<{ readonly project_id: string | null }>`
+              SELECT project_id FROM xtwork_artifacts WHERE artifact_id = ${"art_legacy_sync_1"}
+            `;
+            assert.equal(dbRows[0]?.project_id, newProjectId);
+          }).pipe(Effect.provide(harnessWithArtifacts));
+        } finally {
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "returns preview_drifted on pure update after thread move and on concurrent project creation at same path",
+    () =>
+      Effect.gen(function* () {
+        const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-p1-7-drift-"));
+        try {
+          const baseDir = join(tempRoot, "state");
+          const sourceDir = join(tempRoot, ".xiaotong-work");
+          const projDirA = join(tempRoot, "proj-a");
+          const projDirB = join(tempRoot, "proj-b");
+          const concurrentProjDir = join(tempRoot, "proj-concurrent");
+          mkdirSync(baseDir, { recursive: true });
+          mkdirSync(projDirA, { recursive: true });
+          mkdirSync(projDirB, { recursive: true });
+          mkdirSync(concurrentProjDir, { recursive: true });
+          mkdirSync(join(sourceDir, "agent-sessions"), { recursive: true });
+          writeJson(join(sourceDir, "agent-workspaces.json"), {
+            version: 2,
+            workspaces: [{ id: "ws-upd", name: "追加项目", projectRootPath: projDirA }],
+          });
+          writeJson(join(sourceDir, "agent-sessions.json"), {
+            version: 1,
+            sessions: [{ id: "s-upd", title: "纯追加会话", workspaceId: "ws-upd", createdAt: 1700056000000 }],
+          });
+          const sessionPath = join(sourceDir, "agent-sessions", "s-upd.jsonl");
+          writeJsonl(sessionPath, [
+            { type: "user", _createdAt: 1700056001000, message: { content: "第一条" } },
+          ]);
+
+          const harness = makeServerHarness(baseDir);
+          yield* Effect.gen(function* () {
+            const importer = yield* XtworkLegacyConversationImporter;
+            const projects = yield* ProjectService.ProjectService;
+            const eventSink = yield* EventSink.EventSinkV2;
+            const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+
+            const p1 = yield* importer.previewSource({ sourceDir });
+            const r1 = yield* importer.executeImport({
+              sourceDir,
+              expectedPreviewFingerprint: p1.previewFingerprint,
+            });
+            const tid = ThreadId.make(r1.items[0]!.threadId!);
+
+            writeJsonl(sessionPath, [
+              { type: "user", _createdAt: 1700056001000, message: { content: "第一条" } },
+              { type: "assistant", _createdAt: 1700056002000, message: { content: "第二条追加" } },
+            ]);
+            const pUpdate = yield* importer.previewSource({ sourceDir });
+            assert.equal(pUpdate.sessions[0]?.action, "update");
+
+            const otherProj = yield* projects.create({
+              commandId: CommandId.make("cmd-other-proj-b"),
+              projectId: ProjectId.make("proj-moved-b"),
+              title: "目标项目 B",
+              workspaceRoot: projDirB,
+            });
+            const liveThread = yield* projectionStore.getThreadProjection(tid);
+            yield* eventSink.write({
+              events: [
+                {
+                  id: EventId.make("ev:move-update-thread"),
+                  type: "thread.metadata-updated",
+                  threadId: tid,
+                  providerInstanceId: liveThread.thread.providerInstanceId,
+                  occurredAt: DateTime.makeUnsafe(1700056050000),
+                  payload: {
+                    ...liveThread.thread,
+                    projectId: otherProj.id,
+                  },
+                },
+              ],
+            });
+
+            const updateDriftErr = yield* importer
+              .executeImport({
+                sourceDir,
+                expectedPreviewFingerprint: pUpdate.previewFingerprint,
+              })
+              .pipe(Effect.flip);
+            assert.isTrue(Schema.is(LegacyImportPreviewDriftedError)(updateDriftErr));
+            const afterMoved = yield* projectionStore.getThreadProjection(tid);
+            assert.equal(afterMoved.messages.length, 1);
+          }).pipe(Effect.provide(harness));
+
+          const baseDirRace = join(tempRoot, "state-race");
+          const sourceDirRace = join(tempRoot, "legacy-src-race");
+          mkdirSync(baseDirRace, { recursive: true });
+          mkdirSync(join(sourceDirRace, "agent-sessions"), { recursive: true });
+          writeJson(join(sourceDirRace, "agent-workspaces.json"), {
+            version: 2,
+            workspaces: [{ id: "ws-race", name: "并发建项", projectRootPath: concurrentProjDir }],
+          });
+          writeJson(join(sourceDirRace, "agent-sessions.json"), {
+            version: 1,
+            sessions: [{ id: "s-race", title: "并发建项会话", workspaceId: "ws-race", createdAt: 1700057000000 }],
+          });
+          writeJsonl(join(sourceDirRace, "agent-sessions", "s-race.jsonl"), [
+            { type: "user", _createdAt: 1700057001000, message: { content: "测试并发建项漂移" } },
+          ]);
+
+          let injectConcurrentCreate = false;
+          const sqliteLayer = SqlitePersistence.layerMemory;
+          const baseProjectLayer = RuntimeLayer.layerProjectService;
+          const wrappedProjectLayer = Layer.effect(
+            ProjectService.ProjectService,
+            Effect.gen(function* () {
+              const inner = yield* ProjectService.ProjectService;
+              return ProjectService.ProjectService.of({
+                ...inner,
+                create: (createInput) =>
+                  Effect.gen(function* () {
+                    if (injectConcurrentCreate) {
+                      injectConcurrentCreate = false;
+                      yield* inner.create({
+                        commandId: CommandId.make("cmd-concurrent-racer"),
+                        projectId: ProjectId.make("proj-racer-1"),
+                        title: "并发抢先项目",
+                        workspaceRoot: createInput.workspaceRoot,
+                      });
+                    }
+                    return yield* inner.create(createInput);
+                  }),
+              });
+            }),
+          ).pipe(Layer.provide(baseProjectLayer));
+          const raceHarness = importerLayer.pipe(
+            Layer.provideMerge(
+              Layer.mergeAll(
+                RuntimeLayer.layerEventSink,
+                ProjectionStore.layer,
+                wrappedProjectLayer,
+                ManagedProjectFolders.layer.pipe(Layer.provide(wrappedProjectLayer)),
+              ),
+            ),
+            Layer.provideMerge(layerEnrichment),
+            Layer.provideMerge(WorkspacePaths.layer),
+            Layer.provideMerge(layerGitWorkflow),
+            Layer.provideMerge(layerRealGit),
+            Layer.provideMerge(sqliteLayer),
+            Layer.provideMerge(ServerSettings.layerTest()),
+            Layer.provideMerge(ServerConfig.layerTest(baseDirRace, baseDirRace)),
+            Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          );
+
+          yield* Effect.gen(function* () {
+            const importer = yield* XtworkLegacyConversationImporter;
+            const pRace = yield* importer.previewSource({ sourceDir: sourceDirRace });
+            assert.equal(pRace.workspaces?.[0]?.effectiveMode, "create_bound");
+
+            injectConcurrentCreate = true;
+            const raceDriftErr = yield* importer
+              .executeImport({
+                sourceDir: sourceDirRace,
+                expectedPreviewFingerprint: pRace.previewFingerprint,
+              })
+              .pipe(Effect.flip);
+            assert.isTrue(Schema.is(LegacyImportPreviewDriftedError)(raceDriftErr));
+          }).pipe(Effect.provide(raceHarness));
+        } finally {
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "persists project_sync_mode = user_kept_scratch when user explicitly chooses keep_scratch so future default previews stay skip_existing",
+    () =>
+      Effect.gen(function* () {
+        const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-p2-1-keep-scratch-"));
+        try {
+          const baseDir = join(tempRoot, "state");
+          const sourceDir = join(tempRoot, ".xiaotong-work");
+          const projDir = join(tempRoot, "proj-keep");
+          mkdirSync(baseDir, { recursive: true });
+          mkdirSync(join(sourceDir, "agent-sessions"), { recursive: true });
+          writeJson(join(sourceDir, "agent-workspaces.json"), {
+            version: 2,
+            workspaces: [{ id: "ws-keep", name: "保留无项目", projectRootPath: projDir }],
+          });
+          writeJson(join(sourceDir, "agent-sessions.json"), {
+            version: 1,
+            sessions: [{ id: "s1", title: "保留无项目会话", workspaceId: "ws-keep", createdAt: 1700058000000 }],
+          });
+          writeJsonl(join(sourceDir, "agent-sessions", "s1.jsonl"), [
+            { type: "user", _createdAt: 1700058001000, message: { content: "测试 keep_scratch 持久化" } },
+          ]);
+
+          const harness = makeServerHarness(baseDir);
+          yield* Effect.gen(function* () {
+            const importer = yield* XtworkLegacyConversationImporter;
+            const sql = yield* SqlClient.SqlClient;
+
+            const p1 = yield* importer.previewSource({ sourceDir });
+            const r1 = yield* importer.executeImport({
+              sourceDir,
+              expectedPreviewFingerprint: p1.previewFingerprint,
+            });
+            const tid = ThreadId.make(r1.items[0]!.threadId!);
+
+            mkdirSync(projDir, { recursive: true });
+            const pSuggestAssign = yield* importer.previewSource({ sourceDir });
+            assert.equal(pSuggestAssign.sessions[0]?.action, "assign_project");
+
+            const pKeepScratch = yield* importer.previewSource({
+              sourceDir,
+              projectOverrides: [{ workspaceId: "ws-keep", mode: "keep_scratch" }],
+            });
+            assert.equal(pKeepScratch.sessions[0]?.action, "skip_existing");
+
+            const rKeep = yield* importer.executeImport({
+              sourceDir,
+              expectedPreviewFingerprint: pKeepScratch.previewFingerprint,
+              projectOverrides: [{ workspaceId: "ws-keep", mode: "keep_scratch" }],
+            });
+            assert.equal(rKeep.summary.failed, 0);
+
+            const ledgerRows = yield* sql<{ readonly project_sync_mode: string | null }>`
+              SELECT project_sync_mode
+              FROM xtwork_legacy_import_threads
+              WHERE thread_id = ${tid}
+            `;
+            assert.equal(ledgerRows[0]?.project_sync_mode, "user_kept_scratch");
+
+            const pNextDefault = yield* importer.previewSource({ sourceDir });
+            assert.equal(pNextDefault.counts.agent.assignableProject, 0);
+            assert.equal(pNextDefault.sessions[0]?.action, "skip_existing");
           }).pipe(Effect.provide(harness));
         } finally {
           rmSync(tempRoot, { recursive: true, force: true });

@@ -1023,3 +1023,210 @@ it("renders project sync groups, re-previews on missing-dir rebind/managed/scrat
     { workspaceId: "ws-missing", mode: "bind_path", customPath: "/Users/test/ReboundProject" },
   ]);
 });
+
+it("deduplicates merged target project count across dialog subtitle and workspace sync header", async () => {
+  vi.stubGlobal("desktopBridge", {
+    xtwork: true,
+    pickFolder: vi.fn(async () => null),
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/api/xtwork/legacy-import/sources")) {
+        return Response.json({
+          sources: [
+            {
+              sourceDir: "/Users/test/.xiaotong-work",
+              label: "小瞳 Work（正式版）",
+              sourceKind: "xiaotong-work",
+              hasConversations: false,
+              hasAgentSessions: true,
+              chatConversationCount: 0,
+              agentSessionCount: 2,
+              indexDiagnostics: [],
+              calendarEventCount: 0,
+              calendarGroupCount: 0,
+              tagCount: 0,
+              calendarReminderCount: 0,
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/api/xtwork/legacy-import/preview")) {
+        return Response.json({
+          sourceDir: "/Users/test/.xiaotong-work",
+          label: "小瞳 Work（正式版）",
+          previewFingerprint: "fp-merged-dedup-1",
+          targetWorkspace: {
+            projectId: "proj-scratch",
+            title: "无项目工作区",
+            isScratch: true,
+            available: true,
+          },
+          needsScratchWorkspace: false,
+          workspaces: [
+            {
+              workspaceId: "ws-merge-a",
+              name: "主仓旧工作区 A",
+              rootKind: "local",
+              originalRootPath: "/Users/test/Projects/shared-repo",
+              rootStatus: "available",
+              matchedExistingProject: {
+                projectId: "proj-shared-1",
+                title: "共享目标项目",
+                workspaceRoot: "/Users/test/Projects/shared-repo",
+              },
+              suggestedMode: "reuse_existing",
+              effectiveMode: "reuse_existing",
+              effectiveTitle: "共享目标项目",
+              effectiveTargetPath: "/Users/test/Projects/shared-repo",
+              sessionCount: 1,
+              importCount: 1,
+              updateCount: 0,
+              assignProjectCount: 0,
+              skipExistingCount: 0,
+              archivedCount: 0,
+            },
+            {
+              workspaceId: "ws-merge-b",
+              name: "主仓旧工作区 B",
+              rootKind: "local",
+              originalRootPath: "/Users/test/Projects/shared-repo",
+              rootStatus: "available",
+              matchedExistingProject: {
+                projectId: "proj-shared-1",
+                title: "共享目标项目",
+                workspaceRoot: "/Users/test/Projects/shared-repo",
+              },
+              suggestedMode: "reuse_existing",
+              effectiveMode: "reuse_existing",
+              effectiveTitle: "共享目标项目",
+              effectiveTargetPath: "/Users/test/Projects/shared-repo",
+              sessionCount: 1,
+              importCount: 1,
+              updateCount: 0,
+              assignProjectCount: 0,
+              skipExistingCount: 0,
+              archivedCount: 0,
+            },
+          ],
+          modelStatus: { hasConfiguredModel: true },
+          indexDiagnostics: [],
+          counts: {
+            chat: {
+              total: 0,
+              importable: 0,
+              updatable: 0,
+              importAsCopy: 0,
+              assignableProject: 0,
+              alreadyImported: 0,
+              empty: 0,
+              corrupted: 0,
+              rawLines: 0,
+              messages: 0,
+              archived: 0,
+              pinned: 0,
+              withRelationships: 0,
+            },
+            agent: {
+              total: 2,
+              importable: 2,
+              updatable: 0,
+              importAsCopy: 0,
+              assignableProject: 0,
+              alreadyImported: 0,
+              empty: 0,
+              corrupted: 0,
+              rawLines: 4,
+              messages: 4,
+              archived: 0,
+              pinned: 0,
+              withRelationships: 0,
+            },
+            attachments: {
+              totalReferenced: 0,
+              importableImages: 0,
+              importableFiles: 0,
+              missing: 0,
+              blockedExternal: 0,
+              oversized: 0,
+            },
+          },
+          sessions: [
+            {
+              sessionKey: "agent:m1",
+              kind: "agent",
+              sourceSessionId: "m1",
+              title: "合并会话 A",
+              action: "import",
+              workspaceId: "ws-merge-a",
+              workspaceName: "主仓旧工作区 A",
+              targetProjectTitle: "共享目标项目",
+              orphaned: false,
+              missingRecordFile: false,
+              rawLineCount: 2,
+              corruptedLineCount: 0,
+              messageCount: 2,
+              newMessageCount: 2,
+              archived: false,
+              pinned: false,
+              starred: false,
+              hasContextDivider: false,
+              attachmentStats: {
+                totalReferenced: 0,
+                importableImages: 0,
+                importableFiles: 0,
+                missing: 0,
+                blockedExternal: 0,
+                oversized: 0,
+              },
+              warnings: [],
+            },
+            {
+              sessionKey: "agent:m2",
+              kind: "agent",
+              sourceSessionId: "m2",
+              title: "合并会话 B",
+              action: "import",
+              workspaceId: "ws-merge-b",
+              workspaceName: "主仓旧工作区 B",
+              targetProjectTitle: "共享目标项目",
+              orphaned: false,
+              missingRecordFile: false,
+              rawLineCount: 2,
+              corruptedLineCount: 0,
+              messageCount: 2,
+              newMessageCount: 2,
+              archived: false,
+              pinned: false,
+              starred: false,
+              hasContextDivider: false,
+              attachmentStats: {
+                totalReferenced: 0,
+                importableImages: 0,
+                importableFiles: 0,
+                missing: 0,
+                blockedExternal: 0,
+                oversized: 0,
+              },
+              warnings: [],
+            },
+          ],
+          notMigratedNotes: [],
+        });
+      }
+      return Response.json({});
+    }),
+  );
+
+  await using screen = await render(
+    <XtworkLegacyImportSection sectionId="legacy-import-dedup" showCalendarAndVaultActions={false} />,
+  );
+
+  await screen.getByRole("button", { name: "检测本机旧版目录" }).click();
+  await screen.getByRole("button", { name: "预览并导入对话：小瞳 Work（正式版）" }).click();
+
+  await expect.element(screen.getByText("→ 1 个项目")).toBeVisible();
+  await expect.element(screen.getByTestId("legacy-workspace-sync-count")).toHaveTextContent("1 个项目");
+});
