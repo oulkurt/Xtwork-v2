@@ -310,7 +310,13 @@ function extractBearerToken(req: IncomingMessage): string | null {
 }
 
 interface CollabStoreLike {
-  authenticateMemberToken(token: string): TeamMember | null;
+  inspectMemberTokenStatus(
+    token: string,
+    onlineIds?: ReadonlySet<string>,
+  ):
+    | { readonly status: "active"; readonly member: TeamMember }
+    | { readonly status: "revoked"; readonly memberId: string }
+    | { readonly status: "unknown" };
   findMessageArtifact(artifactId: string): {
     readonly channelId: string;
     readonly artifact: { readonly artifactType: OpenArtifactType; readonly title: string; readonly artifactUrl: string };
@@ -346,10 +352,14 @@ export class TeamArtifactCollabHost {
     if (!token) {
       return { ok: false, status: 401, error: "Unauthorized", code: "MISSING_TOKEN" };
     }
-    const member = store.authenticateMemberToken(token);
-    if (!member) {
-      return { ok: false, status: 403, error: "Not a team member or membership revoked", code: "NOT_A_MEMBER" };
+    const tokenStatus = store.inspectMemberTokenStatus(token);
+    if (tokenStatus.status === "revoked") {
+      return { ok: false, status: 403, error: "Member access revoked", code: "MEMBER_REVOKED" };
     }
+    if (tokenStatus.status === "unknown") {
+      return { ok: false, status: 403, error: "Not a team member", code: "NOT_A_MEMBER" };
+    }
+    const member = tokenStatus.member;
     const resolved =
       this.resolveChannel?.(artifactId) ??
       (() => {

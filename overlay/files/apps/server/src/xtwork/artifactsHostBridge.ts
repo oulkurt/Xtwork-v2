@@ -901,22 +901,60 @@ export function createArtifactsSampleBridge(
       };
 
       let emittedAnyDelta = false;
+      let streamedBytes = 0;
+      let streamExceeded = false;
+      let abortOnOverflow: (() => void) | null = null;
       const safeOnText = (delta: string): void => {
-        if (context.signal.aborted || typeof delta !== "string" || delta.length === 0) return;
+        if (context.signal.aborted || streamExceeded || typeof delta !== "string" || delta.length === 0) return;
+        const nextBytes = streamedBytes + Buffer.byteLength(delta, "utf8");
+        if (nextBytes > maxResponseBytes) {
+          streamExceeded = true;
+          abortOnOverflow?.();
+          throw new ArtifactsBridgeError("unavailable", "模型响应文本超出安全上限。");
+        }
+        streamedBytes = nextBytes;
         emittedAnyDelta = true;
         context.onText(delta);
       };
 
       if (options?.sampleRunner !== undefined) {
         const runner = options.sampleRunner;
+        const runnerAbortController = new AbortController();
+        let rejectOverflow: ((reason: Error) => void) | null = null;
+        const overflowPromise = new Promise<never>((_, reject) => {
+          rejectOverflow = reject;
+        });
+        abortOnOverflow = () => {
+          if (!runnerAbortController.signal.aborted) {
+            runnerAbortController.abort();
+          }
+          rejectOverflow?.(new ArtifactsBridgeError("unavailable", "模型响应文本超出安全上限。"));
+        };
         try {
           const result = await runWithLinkedTimeout(
             context.signal,
             timeoutMs,
             "模型采样超时，请稍后重试。",
-            (signal) => runner(clampedRound, { onText: safeOnText, signal }),
+            (signal) => {
+              const onSignalAbort = () => {
+                if (!runnerAbortController.signal.aborted) {
+                  runnerAbortController.abort();
+                }
+              };
+              if (signal.aborted) {
+                onSignalAbort();
+              } else {
+                signal.addEventListener("abort", onSignalAbort, { once: true });
+              }
+              const runnerPromise = Promise.resolve()
+                .then(() => runner(clampedRound, { onText: safeOnText, signal: runnerAbortController.signal }))
+                .finally(() => {
+                  signal.removeEventListener("abort", onSignalAbort);
+                });
+              return Promise.race([runnerPromise, overflowPromise]);
+            },
           );
-          if (Buffer.byteLength(result.text ?? "", "utf8") > maxResponseBytes) {
+          if (streamExceeded || Buffer.byteLength(result.text ?? "", "utf8") > maxResponseBytes) {
             throw new ArtifactsBridgeError("unavailable", "模型响应文本超出安全上限。");
           }
           if (!emittedAnyDelta && typeof result.text === "string" && result.text.length > 0) {
@@ -924,7 +962,13 @@ export function createArtifactsSampleBridge(
           }
           return result;
         } catch (error) {
-          if (context.signal.aborted || isAbortError(error)) {
+          if (context.signal.aborted) {
+            throw error;
+          }
+          if (streamExceeded) {
+            throw new ArtifactsBridgeError("unavailable", "模型响应文本超出安全上限。");
+          }
+          if (isAbortError(error)) {
             throw error;
           }
           if (error instanceof ArtifactsBridgeError) {

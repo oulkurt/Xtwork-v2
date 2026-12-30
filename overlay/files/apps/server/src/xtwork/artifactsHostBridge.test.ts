@@ -341,6 +341,69 @@ it.layer(NodeServices.layer)("artifactsHostBridge & doctor", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("rejects injected sampleRunner when cumulative streamed deltas exceed maxResponseBytes", () =>
+    Effect.gen(function* () {
+      const fsService = yield* FileSystem.FileSystem;
+      const dir = yield* fsService.makeTempDirectoryScoped({ prefix: "xtwork-art-sample-stream-cap-" });
+      const maxResponseBytes = 64;
+      let runnerSignalAborted = false;
+      let swallowThrow = false;
+
+      const { fake } = yield* bootFakeAndService(dir, {
+        serviceOptions: {
+          sampleBridgeOptions: { maxResponseBytes },
+          sampleRunner: async (_round, context) => {
+            runnerSignalAborted = false;
+            const emit = (chunk: string) => {
+              if (swallowThrow) {
+                try {
+                  context.onText(chunk);
+                } catch {}
+                return;
+              }
+              context.onText(chunk);
+            };
+            emit("a".repeat(40));
+            emit("b".repeat(40));
+            emit("c".repeat(40));
+            runnerSignalAborted = context.signal.aborted;
+            return {
+              text: "ok",
+              stop: "end",
+              model: "test-model",
+            };
+          },
+        },
+      });
+
+      const uncaughtDeltas: string[] = [];
+      const uncaughtRound = fake.sample({}, { onDelta: (delta) => uncaughtDeltas.push(delta) });
+      const uncaughtErr = yield* Effect.promise(() =>
+        uncaughtRound.result.then(
+          () => null,
+          (error: unknown) => error as { code?: string; message?: string },
+        ),
+      );
+      expect(uncaughtErr?.code).toBe("unavailable");
+      expect(uncaughtDeltas).toEqual(["a".repeat(40)]);
+      expect(Buffer.byteLength(uncaughtDeltas.join(""), "utf8")).toBeLessThanOrEqual(maxResponseBytes);
+
+      swallowThrow = true;
+      const swallowedDeltas: string[] = [];
+      const swallowedRound = fake.sample({}, { onDelta: (delta) => swallowedDeltas.push(delta) });
+      const swallowedErr = yield* Effect.promise(() =>
+        swallowedRound.result.then(
+          () => null,
+          (error: unknown) => error as { code?: string; message?: string },
+        ),
+      );
+      expect(swallowedErr?.code).toBe("unavailable");
+      expect(swallowedDeltas).toEqual(["a".repeat(40)]);
+      expect(Buffer.byteLength(swallowedDeltas.join(""), "utf8")).toBeLessThanOrEqual(maxResponseBytes);
+      expect(runnerSignalAborted).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("handles media unavailable fallback, valid outDir writes, path escape rejection, and cancellation", () =>
     Effect.gen(function* () {
       const fsService = yield* FileSystem.FileSystem;

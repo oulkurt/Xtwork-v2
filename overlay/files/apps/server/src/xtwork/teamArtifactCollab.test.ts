@@ -201,21 +201,24 @@ function captureCollabHostHttp(
   },
 ): Promise<{ readonly status: number; readonly body: string }> {
   const store = {
-    authenticateMemberToken: (token: string) =>
+    inspectMemberTokenStatus: (token: string) =>
       token === "xtm_valid_cap_token"
         ? {
-            id: "member-cap",
-            name: "CapTester",
-            avatar: null,
-            role: "member" as const,
             status: "active" as const,
-            online: true,
-            invitedAt: "2026-01-01T00:00:00.000Z",
-            joinedAt: "2026-01-01T00:00:00.000Z",
-            revokedAt: null,
-            lastSeenAt: null,
+            member: {
+              id: "member-cap",
+              name: "CapTester",
+              avatar: null,
+              role: "member" as const,
+              status: "active" as const,
+              online: true,
+              invitedAt: "2026-01-01T00:00:00.000Z",
+              joinedAt: "2026-01-01T00:00:00.000Z",
+              revokedAt: null,
+              lastSeenAt: null,
+            },
           }
-        : null,
+        : { status: "unknown" as const },
     findMessageArtifact: (artifactId: string) =>
       artifactId === input.artifactId
         ? {
@@ -395,6 +398,15 @@ describe("team artifact collaboration security and protocol invariants", () => {
         assert.equal(invalidAuth.status, 403);
         const invalidPayload = (yield* Effect.promise(() => invalidAuth.json())) as { code?: string };
         assert.equal(invalidPayload.code, "NOT_A_MEMBER");
+
+        const invalidSession = yield* Effect.promise(() =>
+          rawFetch(`${base}/art_docs1/collab-session`, {
+            headers: { Authorization: "Bearer xtm_invalid_token_000000000000" },
+          }),
+        );
+        assert.equal(invalidSession.status, 403);
+        const invalidSessionPayload = (yield* Effect.promise(() => invalidSession.json())) as { code?: string };
+        assert.equal(invalidSessionPayload.code, "NOT_A_MEMBER");
 
         const unlinkedArtifact = yield* Effect.promise(() =>
           rawFetch(`${base}/art_not_in_channel/collab/_api/state`, {
@@ -674,6 +686,8 @@ describe("team artifact collaboration security and protocol invariants", () => {
           }),
         );
         assert.equal(httpAfterRevoke.status, 403);
+        const httpAfterRevokePayload = (yield* Effect.promise(() => httpAfterRevoke.json())) as { code?: string };
+        assert.equal(httpAfterRevokePayload.code, "MEMBER_REVOKED");
 
         const sessionAfterRevoke = yield* Effect.promise(() =>
           rawFetch(`http://127.0.0.1:${fixture.port}/api/team/artifacts/art_docs1/collab-session`, {
@@ -681,6 +695,8 @@ describe("team artifact collaboration security and protocol invariants", () => {
           }),
         );
         assert.equal(sessionAfterRevoke.status, 403);
+        const sessionAfterRevokePayload = (yield* Effect.promise(() => sessionAfterRevoke.json())) as { code?: string };
+        assert.equal(sessionAfterRevokePayload.code, "MEMBER_REVOKED");
 
         const wsAfterRevokeFailed = yield* Effect.promise(
           () =>
