@@ -538,12 +538,15 @@ describe("skillImportCore security negative guardrails", () => {
         [makeExistingSkill("hijacked", "hijacked", "personal")],
         { personalDir },
       );
+      expect(hijackPreview.candidates[0]?.status).toBe("invalid");
+      expect(hijackPreview.candidates[0]?.defaultSelected).toBe(false);
       const hijackExec = await executeSkillImport(
         {
           sourceKind: "directory",
           directoryPath: hijackedSrc,
           conflictPolicy: "overwrite",
           expectedPreviewFingerprint: hijackPreview.previewFingerprint,
+          selectedCandidateIds: [hijackPreview.candidates[0]!.candidateId],
         },
         { personalDir, existingSkills: [makeExistingSkill("hijacked", "hijacked", "personal")] },
       );
@@ -1081,6 +1084,234 @@ describe("skillImportCore security negative guardrails", () => {
       );
       expect(hardlinkPreview.candidates[0]?.status).toBe("invalid");
       expect(hardlinkPreview.candidates[0]?.error).toContain("硬链接");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses overwriting personal directories occupied by plain files or invalid SKILL.md while allowing safe rename copies", async () => {
+    const root = mkdtempSync(join(tmpdir(), "xtwork-p1-1-occupied-"));
+    try {
+      const personalDir = join(root, "personal");
+      const occupiedNotesDir = join(personalDir, "weekly");
+      mkdirSync(occupiedNotesDir, { recursive: true });
+      const notesPath = join(occupiedNotesDir, "notes.txt");
+      writeFileSync(notesPath, "keep my personal notes\n", "utf8");
+
+      const occupiedInvalidDir = join(personalDir, "broken-weekly");
+      mkdirSync(occupiedInvalidDir, { recursive: true });
+      const invalidManifestPath = join(occupiedInvalidDir, "SKILL.md");
+      const invalidManifestContent = "---\nname: broken-weekly\n";
+      writeFileSync(invalidManifestPath, invalidManifestContent, "utf8");
+
+      const sourceRoot = join(root, "src");
+      mkdirSync(join(sourceRoot, "weekly"), { recursive: true });
+      writeFileSync(
+        join(sourceRoot, "weekly", "SKILL.md"),
+        "---\nname: weekly\ndescription: Weekly report skill\n---\n\nWeekly body.\n",
+        "utf8",
+      );
+      mkdirSync(join(sourceRoot, "broken-weekly"), { recursive: true });
+      writeFileSync(
+        join(sourceRoot, "broken-weekly", "SKILL.md"),
+        "---\nname: broken-weekly\ndescription: Broken weekly replacement\n---\n\nBroken body.\n",
+        "utf8",
+      );
+
+      const overwritePreview = await previewSkillImport(
+        {
+          sourceKind: "directory",
+          directoryPath: sourceRoot,
+          conflictPolicy: "overwrite",
+        },
+        [],
+        { personalDir },
+      );
+      expect(overwritePreview.summary.conflicts).toBe(2);
+      expect(overwritePreview.summary.ready).toBe(0);
+      expect(overwritePreview.summary.invalid).toBe(2);
+      expect(overwritePreview.summary.selectedDefault).toBe(0);
+
+      for (const candidate of overwritePreview.candidates) {
+        expect(candidate.status).toBe("invalid");
+        expect(candidate.plannedAction).toBe("invalid");
+        expect(candidate.defaultSelected).toBe(false);
+        expect(candidate.conflictWith).toBeDefined();
+        expect(candidate.error).toContain("非技能文件");
+        expect(candidate.error).toContain("另存副本");
+      }
+
+      const forcedOverwriteReport = await executeSkillImport(
+        {
+          sourceKind: "directory",
+          directoryPath: sourceRoot,
+          conflictPolicy: "overwrite",
+          expectedPreviewFingerprint: overwritePreview.previewFingerprint,
+          selectedCandidateIds: overwritePreview.candidates.map((c) => c.candidateId),
+        },
+        { personalDir, existingSkills: [] },
+      );
+      expect(forcedOverwriteReport.report.summary.failed).toBe(2);
+      expect(forcedOverwriteReport.report.summary.overwritten).toBe(0);
+      expect(forcedOverwriteReport.report.summary.imported).toBe(0);
+      expect(readFileSync(notesPath, "utf8")).toBe("keep my personal notes\n");
+      expect(existsSync(join(occupiedNotesDir, "SKILL.md"))).toBe(false);
+      expect(readFileSync(invalidManifestPath, "utf8")).toBe(invalidManifestContent);
+
+      const skipPreview = await previewSkillImport(
+        {
+          sourceKind: "directory",
+          directoryPath: sourceRoot,
+          conflictPolicy: "skip",
+        },
+        [],
+        { personalDir },
+      );
+      expect(skipPreview.summary.conflicts).toBe(2);
+      for (const candidate of skipPreview.candidates) {
+        expect(candidate.conflictWith).toBeDefined();
+        expect(candidate.plannedAction).toBe("skip");
+        expect(candidate.defaultSelected).toBe(false);
+      }
+
+      const renamePreview = await previewSkillImport(
+        {
+          sourceKind: "directory",
+          directoryPath: sourceRoot,
+          conflictPolicy: "rename",
+        },
+        [],
+        { personalDir },
+      );
+      expect(renamePreview.summary.conflicts).toBe(2);
+      const weeklyRename = renamePreview.candidates.find((c) => c.name === "weekly");
+      const brokenRename = renamePreview.candidates.find((c) => c.name === "broken-weekly");
+      expect(weeklyRename?.conflictWith).toBeDefined();
+      expect(weeklyRename?.plannedAction).toBe("rename");
+      expect(weeklyRename?.plannedSlug).toBe("weekly-2");
+      expect(brokenRename?.conflictWith).toBeDefined();
+      expect(brokenRename?.plannedAction).toBe("rename");
+      expect(brokenRename?.plannedSlug).toBe("broken-weekly-2");
+
+      const renameResult = await executeSkillImport(
+        {
+          sourceKind: "directory",
+          directoryPath: sourceRoot,
+          conflictPolicy: "rename",
+          expectedPreviewFingerprint: renamePreview.previewFingerprint,
+        },
+        { personalDir, existingSkills: [] },
+      );
+      expect(renameResult.report.summary.renamed).toBe(2);
+      expect(renameResult.report.summary.failed).toBe(0);
+      expect(existsSync(join(personalDir, "weekly-2", "SKILL.md"))).toBe(true);
+      expect(existsSync(join(personalDir, "broken-weekly-2", "SKILL.md"))).toBe(true);
+      expect(readFileSync(notesPath, "utf8")).toBe("keep my personal notes\n");
+      expect(readFileSync(invalidManifestPath, "utf8")).toBe(invalidManifestContent);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks archive overwrites when any original local .zip/.skill path (including unchecked siblings) resides inside the target directory", async () => {
+    const root = mkdtempSync(join(tmpdir(), "xtwork-p1-4-archive-overlap-"));
+    try {
+      const personalDir = join(root, "personal");
+      const weeklyDir = join(personalDir, "weekly");
+      mkdirSync(weeklyDir, { recursive: true });
+      const originalSkillContent =
+        "---\nname: weekly\ndescription: Existing personal weekly\n---\n\nOriginal weekly body.\n";
+      writeFileSync(join(weeklyDir, "SKILL.md"), originalSkillContent, "utf8");
+
+      const updatedWeeklyZipBytes = buildTestZip([
+        {
+          name: "weekly/SKILL.md",
+          content:
+            "---\nname: weekly\ndescription: Updated weekly from zip\n---\n\nUpdated weekly body.\n",
+        },
+      ]);
+      const unrelatedZipBytes = buildTestZip([
+        {
+          name: "unrelated/SKILL.md",
+          content:
+            "---\nname: unrelated\ndescription: Unrelated skill in zip\n---\n\nUnrelated body.\n",
+        },
+      ]);
+
+      const inTargetWeeklyZipPath = join(weeklyDir, "weekly.zip");
+      writeFileSync(inTargetWeeklyZipPath, updatedWeeklyZipBytes);
+
+      const selfArchivePreview = await previewSkillImport(
+        {
+          sourceKind: "archive",
+          archivePaths: [inTargetWeeklyZipPath],
+          conflictPolicy: "overwrite",
+        },
+        [],
+        { personalDir },
+      );
+      expect(selfArchivePreview.candidates).toHaveLength(1);
+      expect(selfArchivePreview.candidates[0]?.status).toBe("invalid");
+      expect(selfArchivePreview.candidates[0]?.plannedAction).toBe("invalid");
+      expect(selfArchivePreview.candidates[0]?.defaultSelected).toBe(false);
+      expect(selfArchivePreview.candidates[0]?.error).toContain("路径重叠");
+
+      const selfArchiveExec = await executeSkillImport(
+        {
+          sourceKind: "archive",
+          archivePaths: [inTargetWeeklyZipPath],
+          conflictPolicy: "overwrite",
+          expectedPreviewFingerprint: selfArchivePreview.previewFingerprint,
+          selectedCandidateIds: [selfArchivePreview.candidates[0]!.candidateId],
+        },
+        { personalDir, existingSkills: [] },
+      );
+      expect(selfArchiveExec.report.summary.failed).toBe(1);
+      expect(selfArchiveExec.report.summary.overwritten).toBe(0);
+      expect(readFileSync(inTargetWeeklyZipPath).equals(updatedWeeklyZipBytes)).toBe(true);
+      expect(readFileSync(join(weeklyDir, "SKILL.md"), "utf8")).toBe(originalSkillContent);
+
+      const externalDir = join(root, "external");
+      mkdirSync(externalDir, { recursive: true });
+      const externalWeeklyZipPath = join(externalDir, "weekly.zip");
+      writeFileSync(externalWeeklyZipPath, updatedWeeklyZipBytes);
+
+      const inTargetUnrelatedZipPath = join(weeklyDir, "unrelated.zip");
+      writeFileSync(inTargetUnrelatedZipPath, unrelatedZipBytes);
+
+      const mixedArchivePreview = await previewSkillImport(
+        {
+          sourceKind: "archive",
+          archivePaths: [externalWeeklyZipPath, inTargetUnrelatedZipPath],
+          conflictPolicy: "overwrite",
+        },
+        [],
+        { personalDir },
+      );
+      const weeklyCandidate = mixedArchivePreview.candidates.find((c) => c.name === "weekly");
+      const unrelatedCandidate = mixedArchivePreview.candidates.find((c) => c.name === "unrelated");
+      expect(weeklyCandidate?.status).toBe("invalid");
+      expect(weeklyCandidate?.plannedAction).toBe("invalid");
+      expect(weeklyCandidate?.defaultSelected).toBe(false);
+      expect(weeklyCandidate?.error).toContain("路径重叠");
+      expect(unrelatedCandidate).toBeDefined();
+
+      const mixedArchiveExec = await executeSkillImport(
+        {
+          sourceKind: "archive",
+          archivePaths: [externalWeeklyZipPath, inTargetUnrelatedZipPath],
+          conflictPolicy: "overwrite",
+          expectedPreviewFingerprint: mixedArchivePreview.previewFingerprint,
+          selectedCandidateIds: [weeklyCandidate!.candidateId],
+        },
+        { personalDir, existingSkills: [] },
+      );
+      expect(mixedArchiveExec.report.summary.failed).toBe(1);
+      expect(mixedArchiveExec.report.summary.overwritten).toBe(0);
+      expect(readFileSync(inTargetWeeklyZipPath).equals(updatedWeeklyZipBytes)).toBe(true);
+      expect(readFileSync(inTargetUnrelatedZipPath).equals(unrelatedZipBytes)).toBe(true);
+      expect(readFileSync(externalWeeklyZipPath).equals(updatedWeeklyZipBytes)).toBe(true);
+      expect(readFileSync(join(weeklyDir, "SKILL.md"), "utf8")).toBe(originalSkillContent);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

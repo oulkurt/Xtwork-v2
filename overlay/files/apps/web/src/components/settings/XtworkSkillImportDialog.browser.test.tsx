@@ -175,7 +175,7 @@ it("previews picked directory, switches conflict policy, handles partial failure
     }),
   );
 
-  const screen = await render(
+  await using screen = await render(
     <XtworkSkillImportDialog open onOpenChange={() => {}} />,
   );
 
@@ -199,4 +199,100 @@ it("previews picked directory, switches conflict policy, handles partial failure
   expect(executeBodies[0]?.expectedPreviewFingerprint).toBe("fp-2");
   expect(executeBodies[1]?.expectedPreviewFingerprint).toBe("fp-3");
   expect(executeBodies[1]?.selectedCandidateIds).toEqual(["cand-conflict"]);
+});
+
+it("displays conflict status instead of ready for occupied non-skill directories and in-batch duplicates", async () => {
+  const pickFolder = vi.fn(async () => "/Users/test/Downloads/occupied-pack");
+  vi.stubGlobal("desktopBridge", {
+    xtwork: true,
+    pickFolder,
+    pickFolders: vi.fn(async () => []),
+    pickFiles: vi.fn(async () => []),
+  });
+
+  const occupiedPreview: SkillImportPreviewResult = {
+    sourceKind: "directory",
+    previewFingerprint: "fp-occupied-1",
+    conflictPolicy: "overwrite",
+    preserveLegacyDisabledState: true,
+    warnings: [],
+    candidates: [
+      {
+        candidateId: "cand-occupied",
+        name: "weekly",
+        description: "Weekly skill",
+        targetSlug: "weekly",
+        sourcePath: "/Users/test/Downloads/occupied-pack/weekly",
+        sourceDisplayPath: "weekly",
+        sourceFileName: "SKILL.md",
+        originKind: "folder",
+        companionFileCount: 0,
+        encoding: "utf-8",
+        status: "invalid",
+        defaultSelected: false,
+        conflictWith: {
+          skillId: "personal:weekly",
+          name: "weekly",
+          source: "personal",
+          slug: "weekly",
+        },
+        plannedAction: "invalid",
+        plannedSlug: "weekly",
+        repairs: [],
+        warnings: [],
+        error: "目标目录「weekly」已被非技能文件或无效 SKILL.md 占用，已拒绝覆盖以避免误删现有文件。请跳过或改用「另存副本」。",
+        contentFingerprint: "cfp-occ",
+      },
+      {
+        candidateId: "cand-batch-dup",
+        name: "batch-dup",
+        description: "Batch duplicate skill",
+        targetSlug: "batch-dup",
+        sourcePath: "/Users/test/Downloads/occupied-pack/dup-2",
+        sourceDisplayPath: "dup-2",
+        sourceFileName: "SKILL.md",
+        originKind: "folder",
+        companionFileCount: 0,
+        encoding: "utf-8",
+        status: "ready",
+        defaultSelected: false,
+        plannedAction: "skip",
+        plannedSlug: "batch-dup",
+        repairs: [],
+        warnings: ["本次待导入列表中存在同名或同目录项，按策略跳过重复项"],
+        contentFingerprint: "cfp-dup",
+      },
+    ],
+    summary: {
+      total: 2,
+      ready: 1,
+      needsRepair: 0,
+      invalid: 1,
+      conflicts: 1,
+      selectedDefault: 0,
+    },
+  };
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/xtwork/skills/import/preview")) {
+        return Response.json(occupiedPreview);
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    }),
+  );
+
+  await using screen = await render(
+    <XtworkSkillImportDialog open onOpenChange={() => {}} />,
+  );
+
+  await userEvent.click(screen.getByTestId("skill-import-pick-directory"));
+  await expect.element(screen.getByTestId("skill-import-preview")).toBeVisible();
+  await expect.element(screen.getByText("目录冲突")).toBeVisible();
+  await expect.element(screen.getByText("同名跳过")).toBeVisible();
+  await expect.element(screen.getByRole("checkbox", { name: "选择技能 weekly" })).toBeDisabled();
+  expect(document.body.textContent).not.toContain("就绪");
+  await expect.element(screen.getByRole("alert")).toBeVisible();
 });

@@ -135,6 +135,7 @@ interface InternalPreviewOutcome {
   readonly preview: SkillImportPreviewResult;
   readonly internalCandidates: readonly InternalSkillCandidate[];
   readonly cleanupDirs: readonly string[];
+  readonly protectedInputPaths: readonly string[];
 }
 
 interface DecodedMarkdownResult {
@@ -1454,11 +1455,17 @@ interface PersonalSkillOnDisk {
   readonly diskDigest: string;
 }
 
+interface OccupiedTopEntry {
+  readonly name: string;
+  readonly kind: "directory" | "file" | "symlink";
+}
+
 interface InspectedPersonalDirState {
   readonly status: "ready" | "missing" | "symlink_blocked";
   readonly realPersonalDir?: string | undefined;
   readonly personalSkills: readonly PersonalSkillOnDisk[];
   readonly existingTopEntriesLower: ReadonlySet<string>;
+  readonly existingTopEntriesByLower: ReadonlyMap<string, OccupiedTopEntry>;
   readonly personalStateDigest: string;
 }
 
@@ -1554,6 +1561,7 @@ async function inspectPersonalDirOnDisk(personalDir: string): Promise<InspectedP
           status: "missing",
           personalSkills: [],
           existingTopEntriesLower: new Set(),
+          existingTopEntriesByLower: new Map(),
           personalStateDigest: "missing",
         };
       }
@@ -1561,6 +1569,7 @@ async function inspectPersonalDirOnDisk(personalDir: string): Promise<InspectedP
         status: "symlink_blocked",
         personalSkills: [],
         existingTopEntriesLower: new Set(),
+        existingTopEntriesByLower: new Map(),
         personalStateDigest: "unreadable",
       };
     }
@@ -1573,6 +1582,7 @@ async function inspectPersonalDirOnDisk(personalDir: string): Promise<InspectedP
         status: "symlink_blocked",
         personalSkills: [],
         existingTopEntriesLower: new Set(),
+        existingTopEntriesByLower: new Map(),
         personalStateDigest: "symlink_blocked",
       };
     }
@@ -1581,6 +1591,7 @@ async function inspectPersonalDirOnDisk(personalDir: string): Promise<InspectedP
         status: "symlink_blocked",
         personalSkills: [],
         existingTopEntriesLower: new Set(),
+        existingTopEntriesByLower: new Map(),
         personalStateDigest: "non_directory",
       };
     }
@@ -1607,6 +1618,7 @@ async function inspectPersonalDirOnDisk(personalDir: string): Promise<InspectedP
   }
 
   const existingTopEntriesLower = new Set<string>();
+  const existingTopEntriesByLower = new Map<string, OccupiedTopEntry>();
   const topEntryDigests: string[] = [];
   const topEntries = await readdir(realPersonalDir, { withFileTypes: true }).catch(() => []);
   topEntries.sort((a, b) => a.name.localeCompare(b.name));
@@ -1623,7 +1635,14 @@ async function inspectPersonalDirOnDisk(personalDir: string): Promise<InspectedP
     const entryPath = join(realPersonalDir, entry.name);
     const entryStat = await lstat(entryPath).catch(() => null);
     if (entryStat === null) continue;
-    existingTopEntriesLower.add(entry.name.toLowerCase());
+    const lowerName = entry.name.toLowerCase();
+    existingTopEntriesLower.add(lowerName);
+    const entryKind: OccupiedTopEntry["kind"] = entryStat.isSymbolicLink()
+      ? "symlink"
+      : entryStat.isDirectory()
+        ? "directory"
+        : "file";
+    existingTopEntriesByLower.set(lowerName, { name: entry.name, kind: entryKind });
     if (entryStat.isSymbolicLink()) {
       topEntryDigests.push(`link:${entry.name}`);
     } else if (entryStat.isDirectory()) {
@@ -1654,6 +1673,7 @@ async function inspectPersonalDirOnDisk(personalDir: string): Promise<InspectedP
     realPersonalDir,
     personalSkills,
     existingTopEntriesLower,
+    existingTopEntriesByLower,
     personalStateDigest,
   };
 }
@@ -1747,6 +1767,7 @@ async function buildInternalImportPreview(
   const conflictPolicy: SkillImportConflictPolicy = request.conflictPolicy ?? "skip";
   const preserveLegacyDisabledState = request.preserveLegacyDisabledState !== false;
   const cleanupDirs: string[] = [];
+  const protectedInputPaths: string[] = [];
   const discovered: DiscoveredImportDir[] = [];
   const failedArchiveEntries: Array<{
     readonly displayPath: string;
@@ -1761,6 +1782,7 @@ async function buildInternalImportPreview(
         throw new SkillImportError("INVALID_REQUEST", "请选择要扫描的技能目录。", 400);
       }
       const safeDir = await assertSafeLocalSourcePath(request.directoryPath, "directory");
+      protectedInputPaths.push(safeDir);
       discovered.push(...(await scanImportDirectory(safeDir, { originKind: "folder" })));
     } else if (request.sourceKind === "directories") {
       const dirs = request.directoryPaths ?? [];
@@ -1770,6 +1792,7 @@ async function buildInternalImportPreview(
       const seenRealDirs = new Set<string>();
       for (const rawDir of dirs) {
         const safeDir = await assertSafeLocalSourcePath(rawDir, "directory");
+        protectedInputPaths.push(safeDir);
         const key = normalizePathForCompare(safeDir);
         if (seenRealDirs.has(key)) continue;
         seenRealDirs.add(key);
@@ -1784,8 +1807,11 @@ async function buildInternalImportPreview(
       }
       for (const archivePath of archivePaths) {
         const displayName = basename(archivePath.replaceAll("\\", "/")) || archivePath;
+        let recordedSafeArchive = false;
         try {
           const safeFile = await assertSafeLocalSourcePath(archivePath, "file");
+          protectedInputPaths.push(safeFile);
+          recordedSafeArchive = true;
           const info = await stat(safeFile);
           if (info.size > MAX_ARCHIVE_COMPRESSED_BYTES) {
             throw new SkillImportError(
@@ -1805,6 +1831,12 @@ async function buildInternalImportPreview(
             })),
           );
         } catch (error) {
+          if (!recordedSafeArchive && !isUncOrDevicePath(archivePath)) {
+            const fallbackReal = await realpath(archivePath).catch(() => null);
+            if (fallbackReal !== null) {
+              protectedInputPaths.push(fallbackReal);
+            }
+          }
           if (totalArchives === 1) {
             throw error;
           }
@@ -1884,6 +1916,7 @@ async function buildInternalImportPreview(
       }
     }
 
+    const batchRelativeDirsLower = new Set<string>();
     const batchRelativeDirByLowerName = new Map<string, string>();
     const seenCandidateIds = new Set<string>();
     const internalCandidates: InternalSkillCandidate[] = [];
@@ -2223,11 +2256,15 @@ async function buildInternalImportPreview(
         }
       }
 
+      let effectiveConflict: SkillImportConflictInfo | undefined = personalConflict;
       let plannedAction: SkillImportCandidateAction = "import";
       let plannedSlug = targetSlug;
       let targetError: string | undefined;
       let resolvedTarget: ResolvedImportTarget;
       const lowerName = parsed.name.trim().toLowerCase();
+      const occupiedDiskEntry = inspectedPersonal?.existingTopEntriesByLower.get(
+        targetSlug.toLowerCase(),
+      );
       const targetDirForRelative = (relDir: string): string | undefined =>
         effectivePersonalBaseDir !== undefined
           ? resolve(effectivePersonalBaseDir, relDir)
@@ -2262,6 +2299,7 @@ async function buildInternalImportPreview(
           plannedAction = "rename";
           plannedSlug = allocatePreviewRenameSlug(targetSlug, usedRelativeDirsLower);
           usedRelativeDirsLower.add(plannedSlug.toLowerCase());
+          batchRelativeDirsLower.add(plannedSlug.toLowerCase());
           resolvedTarget = {
             action: "rename",
             relativeDir: plannedSlug,
@@ -2315,6 +2353,7 @@ async function buildInternalImportPreview(
           plannedAction = "rename";
           plannedSlug = allocatePreviewRenameSlug(targetSlug, usedRelativeDirsLower);
           usedRelativeDirsLower.add(plannedSlug.toLowerCase());
+          batchRelativeDirsLower.add(plannedSlug.toLowerCase());
           resolvedTarget = {
             action: "rename",
             relativeDir: plannedSlug,
@@ -2327,6 +2366,7 @@ async function buildInternalImportPreview(
           plannedAction = "rename";
           plannedSlug = allocatePreviewRenameSlug(targetSlug, usedRelativeDirsLower);
           usedRelativeDirsLower.add(plannedSlug.toLowerCase());
+          batchRelativeDirsLower.add(plannedSlug.toLowerCase());
           resolvedTarget = {
             action: "rename",
             relativeDir: plannedSlug,
@@ -2346,8 +2386,59 @@ async function buildInternalImportPreview(
             error: targetError,
           };
         }
+      } else if (occupiedDiskEntry !== undefined) {
+        effectiveConflict = {
+          skillId: `personal:${occupiedDiskEntry.name}`,
+          name: occupiedDiskEntry.name,
+          source: "personal",
+          slug: occupiedDiskEntry.name,
+        };
+        if (conflictPolicy === "skip") {
+          plannedAction = "skip";
+          plannedSlug = occupiedDiskEntry.name;
+          defaultSelected = false;
+          warnings.push(
+            `目标目录「${occupiedDiskEntry.name}」已被非技能文件或无效 SKILL.md 占用，已按策略跳过。`,
+          );
+          resolvedTarget = {
+            action: "skip",
+            relativeDir: occupiedDiskEntry.name,
+            targetDir: targetDirForRelative(occupiedDiskEntry.name),
+            allowOverwrite: false,
+          };
+        } else if (conflictPolicy === "overwrite") {
+          targetError =
+            occupiedDiskEntry.kind === "symlink"
+              ? `目标路径「${occupiedDiskEntry.name}」为符号链接，已禁止覆盖以避免写入外部路径。请跳过或改用「另存副本」。`
+              : `目标目录「${occupiedDiskEntry.name}」已被非技能文件或无效 SKILL.md 占用，已拒绝覆盖以避免误删现有文件。请跳过或改用「另存副本」。`;
+          plannedAction = "invalid";
+          plannedSlug = occupiedDiskEntry.name;
+          defaultSelected = false;
+          resolvedTarget = {
+            action: "invalid",
+            relativeDir: occupiedDiskEntry.name,
+            targetDir: targetDirForRelative(occupiedDiskEntry.name),
+            allowOverwrite: false,
+            error: targetError,
+          };
+        } else {
+          plannedAction = "rename";
+          plannedSlug = allocatePreviewRenameSlug(targetSlug, usedRelativeDirsLower);
+          usedRelativeDirsLower.add(plannedSlug.toLowerCase());
+          batchRelativeDirsLower.add(plannedSlug.toLowerCase());
+          batchRelativeDirByLowerName.set(lowerName, plannedSlug);
+          warnings.push(
+            `目标目录「${occupiedDiskEntry.name}」已被非技能文件或无效 SKILL.md 占用，将另存为副本「${plannedSlug}」。`,
+          );
+          resolvedTarget = {
+            action: "rename",
+            relativeDir: plannedSlug,
+            targetDir: targetDirForRelative(plannedSlug),
+            allowOverwrite: false,
+          };
+        }
       } else if (
-        usedRelativeDirsLower.has(targetSlug.toLowerCase()) ||
+        batchRelativeDirsLower.has(targetSlug.toLowerCase()) ||
         batchRelativeDirByLowerName.has(lowerName)
       ) {
         const batchTargetRelDir = batchRelativeDirByLowerName.get(lowerName) ?? targetSlug;
@@ -2375,6 +2466,7 @@ async function buildInternalImportPreview(
           plannedAction = "rename";
           plannedSlug = allocatePreviewRenameSlug(targetSlug, usedRelativeDirsLower);
           usedRelativeDirsLower.add(plannedSlug.toLowerCase());
+          batchRelativeDirsLower.add(plannedSlug.toLowerCase());
           resolvedTarget = {
             action: "rename",
             relativeDir: plannedSlug,
@@ -2384,6 +2476,7 @@ async function buildInternalImportPreview(
         }
       } else {
         usedRelativeDirsLower.add(targetSlug.toLowerCase());
+        batchRelativeDirsLower.add(targetSlug.toLowerCase());
         batchRelativeDirByLowerName.set(lowerName, targetSlug);
         resolvedTarget = {
           action: "import",
@@ -2431,7 +2524,7 @@ async function buildInternalImportPreview(
           encoding: decoded.encoding,
           status,
           defaultSelected,
-          ...(personalConflict !== undefined ? { conflictWith: personalConflict } : {}),
+          ...(effectiveConflict !== undefined ? { conflictWith: effectiveConflict } : {}),
           plannedAction,
           plannedSlug,
           repairs: parsed.repairs,
@@ -2460,6 +2553,11 @@ async function buildInternalImportPreview(
         if (entryA.sourceDir.length > 0 && arePathsOverlapping(entryA.sourceDir, targetDirA)) {
           overlapIndices.add(i);
         }
+        for (const protectedPath of protectedInputPaths) {
+          if (arePathsOverlapping(targetDirA, protectedPath)) {
+            overlapIndices.add(i);
+          }
+        }
         for (let j = 0; j < internalCandidates.length; j += 1) {
           if (i === j) continue;
           const entryB = internalCandidates[j]!;
@@ -2471,7 +2569,7 @@ async function buildInternalImportPreview(
         }
       }
 
-      const overlapMessage = "导入来源目录与目标目录存在路径重叠，已禁止写入以保护源目录。";
+      const overlapMessage = "导入来源路径与目标目录存在路径重叠，已禁止写入以保护源文件。";
       for (const idx of overlapIndices) {
         const prev = internalCandidates[idx]!;
         internalCandidates[idx] = {
@@ -2545,6 +2643,7 @@ async function buildInternalImportPreview(
       },
       internalCandidates,
       cleanupDirs,
+      protectedInputPaths,
     };
   } catch (error) {
     for (const dir of cleanupDirs) {
@@ -2704,6 +2803,31 @@ async function hasNestedSkillManifestOnDisk(
   return false;
 }
 
+async function hasValidSkillManifestOnDisk(dirPath: string): Promise<boolean> {
+  const manifestName = await findSkillManifestFilename(dirPath);
+  if (manifestName === null) {
+    return false;
+  }
+  const manifestPath = join(dirPath, manifestName);
+  const manifestLstat = await lstat(manifestPath).catch(() => null);
+  if (manifestLstat === null || manifestLstat.isSymbolicLink() || !manifestLstat.isFile()) {
+    return false;
+  }
+  let rawBytes: Buffer;
+  try {
+    rawBytes = await readFile(manifestPath);
+  } catch {
+    return false;
+  }
+  let raw: string;
+  try {
+    raw = new TextDecoder("utf-8", { fatal: true }).decode(rawBytes);
+  } catch {
+    return false;
+  }
+  return parseSkillFrontmatter(raw).ok;
+}
+
 function parseSafeTargetRelativeSegments(
   relativeDir: string,
   allowNested: boolean,
@@ -2741,6 +2865,8 @@ async function writeImportedSkillAtomic(input: {
   readonly sourceManifestFilename: string;
   readonly allowOverwrite: boolean;
   readonly expectedTargetRealDir?: string | undefined;
+  readonly protectedSourcePaths?: readonly string[] | undefined;
+  readonly renameDir?: ((oldPath: string, newPath: string) => Promise<void>) | undefined;
 }): Promise<{ readonly id: string; readonly slug: string; readonly dirPath: string }> {
   const segments = parseSafeTargetRelativeSegments(input.relativeDir, input.allowOverwrite);
   const verifiedParsed = parseSkillFrontmatter(input.content);
@@ -2780,9 +2906,18 @@ async function writeImportedSkillAtomic(input: {
   if (arePathsOverlapping(realSourceDir, targetDir)) {
     throw new SkillImportError(
       "SECURITY_BLOCKED",
-      "导入来源目录与目标目录存在路径重叠，已禁止写入以保护源目录。",
+      "导入来源路径与目标目录存在路径重叠，已禁止写入以保护源文件。",
       400,
     );
+  }
+  for (const protectedPath of input.protectedSourcePaths ?? []) {
+    if (arePathsOverlapping(targetDir, protectedPath)) {
+      throw new SkillImportError(
+        "SECURITY_BLOCKED",
+        "导入来源路径与目标目录存在路径重叠，已禁止写入以保护源文件。",
+        400,
+      );
+    }
   }
 
   const existingStat = await lstat(targetDir).catch((err: NodeJS.ErrnoException) => {
@@ -2817,6 +2952,13 @@ async function writeImportedSkillAtomic(input: {
     if (!input.allowOverwrite) {
       throw new SkillImportError("IO_ERROR", `目标目录「${segments.join("/")}」已存在。`, 409);
     }
+    if (!(await hasValidSkillManifestOnDisk(targetDir))) {
+      throw new SkillImportError(
+        "SECURITY_BLOCKED",
+        `目标目录「${segments.join("/")}」已被非技能文件或无效 SKILL.md 占用，已禁止覆盖以避免误删现有文件。`,
+        409,
+      );
+    }
   }
 
   const parentDir = dirname(targetDir);
@@ -2829,9 +2971,21 @@ async function writeImportedSkillAtomic(input: {
   ) {
     throw new SkillImportError(
       "SECURITY_BLOCKED",
-      "导入来源目录与暂存目录存在路径重叠，已禁止写入以保护源目录。",
+      "导入来源路径与暂存目录存在路径重叠，已禁止写入以保护源文件。",
       400,
     );
+  }
+  for (const protectedPath of input.protectedSourcePaths ?? []) {
+    if (
+      arePathsOverlapping(stagingDir, protectedPath) ||
+      arePathsOverlapping(backupDir, protectedPath)
+    ) {
+      throw new SkillImportError(
+        "SECURITY_BLOCKED",
+        "导入来源路径与暂存目录存在路径重叠，已禁止写入以保护源文件。",
+        400,
+      );
+    }
   }
 
   await mkdir(stagingDir, { mode: 0o700 });
@@ -2851,12 +3005,13 @@ async function writeImportedSkillAtomic(input: {
       throw new SkillImportError("IO_ERROR", `写入校验失败：${readBackParsed.error}`, 500);
     }
 
+    const renameFn = input.renameDir ?? rename;
     if (existingStat !== null) {
-      await rename(targetDir, backupDir);
+      await renameFn(targetDir, backupDir);
       movedExistingToBackup = true;
     }
 
-    await rename(stagingDir, targetDir);
+    await renameFn(stagingDir, targetDir);
     if (movedExistingToBackup) {
       await rm(backupDir, { recursive: true, force: true }).catch(() => undefined);
     }
@@ -2894,8 +3049,9 @@ function allocateRenamedSkillName(
 export interface ExecuteSkillImportOptions {
   readonly personalDir: string;
   readonly existingSkills: readonly SkillSummary[];
-  readonly beforeWriteDisabledSkill?: (skillId: string) => Promise<void>;
+  readonly beforeWriteDisabledSkill?: (skillId: string) => Promise<boolean | void>;
   readonly rollbackDisabledSkill?: (skillId: string) => Promise<void>;
+  readonly renameDir?: ((oldPath: string, newPath: string) => Promise<void>) | undefined;
 }
 
 export async function executeSkillImport(
@@ -2937,6 +3093,7 @@ export async function executeSkillImport(
       livePersonal.personalSkills.map((skill) => skill.name.trim().toLowerCase()),
     );
     const usedBatchRelativeDirsLower = new Set<string>(livePersonal.existingTopEntriesLower);
+    const batchWrittenRelativeDirsLower = new Set<string>();
     for (const skill of livePersonal.personalSkills) {
       usedBatchRelativeDirsLower.add(skill.relativeDir.toLowerCase());
     }
@@ -2955,9 +3112,13 @@ export async function executeSkillImport(
       if (entryA.sourceDir.length > 0 && arePathsOverlapping(entryA.sourceDir, targetDirA)) {
         preCommitOverlapIds.add(entryA.publicCandidate.candidateId);
       }
-      for (let j = 0; j < selectedEntries.length; j += 1) {
-        if (i === j) continue;
-        const entryB = selectedEntries[j]!;
+      for (const protectedPath of outcome.protectedInputPaths) {
+        if (arePathsOverlapping(targetDirA, protectedPath)) {
+          preCommitOverlapIds.add(entryA.publicCandidate.candidateId);
+        }
+      }
+      for (const entryB of outcome.internalCandidates) {
+        if (entryB.publicCandidate.candidateId === entryA.publicCandidate.candidateId) continue;
         if (entryB.sourceDir.length === 0) continue;
         if (arePathsOverlapping(targetDirA, entryB.sourceDir)) {
           preCommitOverlapIds.add(entryA.publicCandidate.candidateId);
@@ -2984,7 +3145,7 @@ export async function executeSkillImport(
           name: candidate.name,
           sourcePath: candidate.sourceDisplayPath,
           status: "failed",
-          reason: "导入来源目录与目标目录存在路径重叠，已禁止写入以保护源目录。",
+          reason: "导入来源路径与目标目录存在路径重叠，已禁止写入以保护源文件。",
           warnings: candidate.warnings,
           ...(candidate.sourceMeta !== undefined ? { sourceMeta: candidate.sourceMeta } : {}),
         });
@@ -3057,6 +3218,17 @@ export async function executeSkillImport(
             .catch(() => false);
           if (!existsOnDisk && entry.resolvedTarget.targetSkillId === undefined) {
             outcomeStatus = "imported";
+            allowOverwrite = false;
+          } else if (
+            existsOnDisk &&
+            entry.resolvedTarget.targetSkillId === undefined &&
+            !batchWrittenRelativeDirsLower.has(finalRelativeDir.toLowerCase())
+          ) {
+            throw new SkillImportError(
+              "SECURITY_BLOCKED",
+              `目标目录「${finalRelativeDir}」已被非技能文件或无效 SKILL.md 占用，已拒绝覆盖以避免误删现有文件。`,
+              409,
+            );
           }
         }
 
@@ -3065,10 +3237,10 @@ export async function executeSkillImport(
         const shouldPreserveDisabled =
           preserveLegacyDisabledState && candidate.originalEnabled === false;
 
-        let disabledHookCommitted = false;
+        let disabledNewlyAdded = false;
         if (shouldPreserveDisabled && options.beforeWriteDisabledSkill !== undefined) {
-          await options.beforeWriteDisabledSkill(plannedSkillId);
-          disabledHookCommitted = true;
+          const added = await options.beforeWriteDisabledSkill(plannedSkillId);
+          disabledNewlyAdded = added !== false;
         }
 
         let written: { readonly id: string; readonly slug: string; readonly dirPath: string };
@@ -3081,15 +3253,18 @@ export async function executeSkillImport(
             sourceManifestFilename: candidate.sourceFileName,
             allowOverwrite,
             expectedTargetRealDir: entry.resolvedTarget.targetRealDir,
+            protectedSourcePaths: outcome.protectedInputPaths,
+            renameDir: options.renameDir,
           });
         } catch (writeError) {
-          if (disabledHookCommitted && options.rollbackDisabledSkill !== undefined) {
+          if (disabledNewlyAdded && options.rollbackDisabledSkill !== undefined) {
             await options.rollbackDisabledSkill(plannedSkillId).catch(() => undefined);
           }
           throw writeError;
         }
 
         usedBatchRelativeDirsLower.add(written.slug.toLowerCase());
+        batchWrittenRelativeDirsLower.add(written.slug.toLowerCase());
         occupiedLowerNames.add(finalName.trim().toLowerCase());
 
         let preservedDisabled = false;

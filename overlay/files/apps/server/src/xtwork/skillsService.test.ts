@@ -12,8 +12,9 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { rename } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import type { LaunchEditorInput } from "@t3tools/contracts";
@@ -1010,6 +1011,78 @@ it.layer(NodeServices.layer)("XtworkSkills service", (it) => {
         expect(readFileSync(join(liveSkillDir, "SKILL.md"), "utf8")).toContain(
           "Unsaved editor V2 body.",
         );
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it.effect("keeps previously persisted disabledSkillIds intact when a second duplicate overwrite fails with EIO during staging rename", () =>
+    Effect.gen(function* () {
+      const root = mkdtempSync(join(tmpdir(), "xtwork-skills-p1-3-dup-eio-"));
+      try {
+        const baseDir = join(root, "base");
+        const homeDir = join(root, "home");
+        const legacyDir = join(root, "legacy");
+        mkdirSync(baseDir, { recursive: true });
+        mkdirSync(homeDir, { recursive: true });
+
+        const ws1Paused = join(legacyDir, "agent-workspaces", "ws-1", "skills-inactive", "paused");
+        const ws2Paused = join(legacyDir, "agent-workspaces", "ws-2", "skills-inactive", "paused");
+        writeSkill(ws1Paused, "paused", "Paused in ws-1", "Paused from workspace 1.\n");
+        writeSkill(ws2Paused, "paused", "Paused in ws-2", "Paused from workspace 2.\n");
+
+        let stagingRenameAttempts = 0;
+        const service = yield* makeSkillsService({
+          baseDir,
+          homeDir,
+          importRenameDir: async (oldPath, newPath) => {
+            if (basename(oldPath).startsWith(".import-staging-")) {
+              stagingRenameAttempts += 1;
+              if (stagingRenameAttempts === 2) {
+                throw Object.assign(new Error("EIO: i/o error, rename"), { code: "EIO" });
+              }
+            }
+            await rename(oldPath, newPath);
+          },
+        }).pipe(Effect.provide(NodeServices.layer));
+
+        const preview = yield* service.previewImport({
+          sourceKind: "legacy",
+          legacySourceDir: legacyDir,
+          conflictPolicy: "overwrite",
+          preserveLegacyDisabledState: true,
+        });
+        expect(preview.candidates).toHaveLength(2);
+        expect(preview.candidates.every((c) => c.originalEnabled === false)).toBe(true);
+
+        const report = yield* service.executeImport({
+          sourceKind: "legacy",
+          legacySourceDir: legacyDir,
+          conflictPolicy: "overwrite",
+          preserveLegacyDisabledState: true,
+          expectedPreviewFingerprint: preview.previewFingerprint,
+        });
+        expect(stagingRenameAttempts).toBe(2);
+        expect(report.summary.imported).toBe(1);
+        expect(report.summary.failed).toBe(1);
+        expect(report.summary.overwritten).toBe(0);
+        expect(readFileSync(join(baseDir, "skills", "paused", "SKILL.md"), "utf8")).toContain(
+          "Paused from workspace 1.",
+        );
+
+        const reloadedService = yield* makeSkillsService({ baseDir, homeDir }).pipe(
+          Effect.provide(NodeServices.layer),
+        );
+        const reloadedSnap = yield* reloadedService.getSnapshot();
+        const reloadedPaused = reloadedSnap.skills.find((s) => s.id === "personal:paused");
+        expect(reloadedPaused).toBeDefined();
+        expect(reloadedPaused?.enabled).toBe(false);
+        expect(reloadedSnap.config.disabledSkillIds).toContain("personal:paused");
+        const activeEntries = existsSync(reloadedService.activeSkillsDir)
+          ? readdirSync(reloadedService.activeSkillsDir)
+          : [];
+        expect(activeEntries.some((entry) => entry.includes("paused"))).toBe(false);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

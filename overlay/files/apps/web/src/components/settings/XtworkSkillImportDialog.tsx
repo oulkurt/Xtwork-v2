@@ -69,9 +69,18 @@ const ITEM_STATUS_META: Readonly<
   failed: { label: "失败", variant: "error" },
 };
 
+function isConflictCandidate(candidate: SkillImportCandidate): boolean {
+  return (
+    candidate.conflictWith !== undefined ||
+    candidate.plannedAction === "skip" ||
+    candidate.plannedAction === "overwrite" ||
+    candidate.plannedAction === "rename"
+  );
+}
+
 function candidatePriority(candidate: SkillImportCandidate): number {
   if (candidate.status === "invalid") return 0;
-  if (candidate.conflictWith !== undefined) return 1;
+  if (isConflictCandidate(candidate)) return 1;
   if (candidate.status === "needs_repair") return 2;
   return 3;
 }
@@ -818,9 +827,9 @@ export function XtworkSkillImportDialog({
                               <div className="flex shrink-0 flex-wrap items-center gap-1">
                                 {candidate.status === "invalid" ? (
                                   <Badge variant="error" size="sm">
-                                    无效
+                                    {candidate.conflictWith ? "目录冲突" : "无效"}
                                   </Badge>
-                                ) : candidate.conflictWith ? (
+                                ) : isConflictCandidate(candidate) ? (
                                   <Badge
                                     variant={
                                       candidate.plannedAction === "skip" ? "outline" : "warning"

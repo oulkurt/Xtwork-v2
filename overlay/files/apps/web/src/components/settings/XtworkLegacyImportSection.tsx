@@ -1790,9 +1790,12 @@ export function XtworkLegacyImportSection({
                                   ) : null}
                                   {candidate.status === "invalid" ? (
                                     <Badge variant="error" size="sm">
-                                      无效
+                                      {candidate.conflictWith ? "目录冲突" : "无效"}
                                     </Badge>
-                                  ) : candidate.conflictWith ? (
+                                  ) : candidate.conflictWith ||
+                                    candidate.plannedAction === "skip" ||
+                                    candidate.plannedAction === "overwrite" ||
+                                    candidate.plannedAction === "rename" ? (
                                     <Badge
                                       variant={
                                         candidate.plannedAction === "skip" ? "outline" : "warning"

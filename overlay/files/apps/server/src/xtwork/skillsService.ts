@@ -206,6 +206,7 @@ export interface MakeSkillsServiceOptions {
   readonly externalLauncher?: ExternalLauncher["Service"];
   readonly reconcileActiveSkills?: typeof reconcileActiveSkillsDir;
   readonly writeSkillsConfig?: typeof writeSkillsConfig;
+  readonly importRenameDir?: (oldPath: string, newPath: string) => Promise<void>;
 }
 
 function normalizeNonEmpty(value: unknown): string | undefined {
@@ -330,6 +331,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
   const externalLauncher = options?.externalLauncher ?? Option.getOrUndefined(launcherOpt);
   const reconcileActiveSkillsFn = options?.reconcileActiveSkills ?? reconcileActiveSkillsDir;
   const writeSkillsConfigFn = options?.writeSkillsConfig ?? writeSkillsConfig;
+  const importRenameDirFn = options?.importRenameDir;
   const configPath = join(personalDir, SKILLS_CONFIG_FILENAME);
   const suggestionsPath = join(personalDir, SKILLS_SUGGESTIONS_FILENAME);
 
@@ -492,10 +494,12 @@ export const makeSkillsService = Effect.fnUntraced(function* (
     const outcome = yield* catalogLock.withPermits(1)(
       Effect.gen(function* () {
         yield* loadInitialCatalogUnsafe();
-        const preExistingDisabled = new Set(currentConfig.disabledSkillIds);
-        const beforeWriteDisabledSkill = async (skillId: string): Promise<void> => {
-          if (currentConfig.disabledSkillIds.includes(skillId)) {
-            return;
+        let pendingNewDisabledSkillId: string | null = null;
+        const beforeWriteDisabledSkill = async (skillId: string): Promise<boolean> => {
+          const wasAlreadyDisabled = currentConfig.disabledSkillIds.includes(skillId);
+          if (wasAlreadyDisabled) {
+            pendingNewDisabledSkillId = null;
+            return false;
           }
           try {
             const nextConfig = await writeSkillsConfigFn(configPath, {
@@ -503,6 +507,8 @@ export const makeSkillsService = Effect.fnUntraced(function* (
               disabledSkillIds: [...currentConfig.disabledSkillIds, skillId],
             });
             currentConfig = nextConfig;
+            pendingNewDisabledSkillId = skillId;
+            return true;
           } catch (error) {
             const detail = error instanceof Error && error.message.length > 0 ? `：${error.message}` : "";
             throw new SkillImportError(
@@ -513,7 +519,10 @@ export const makeSkillsService = Effect.fnUntraced(function* (
           }
         };
         const rollbackDisabledSkill = async (skillId: string): Promise<void> => {
-          if (preExistingDisabled.has(skillId) || !currentConfig.disabledSkillIds.includes(skillId)) {
+          if (
+            pendingNewDisabledSkillId !== skillId ||
+            !currentConfig.disabledSkillIds.includes(skillId)
+          ) {
             return;
           }
           const nextConfig = await writeSkillsConfigFn(configPath, {
@@ -521,6 +530,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
             disabledSkillIds: currentConfig.disabledSkillIds.filter((id) => id !== skillId),
           });
           currentConfig = nextConfig;
+          pendingNewDisabledSkillId = null;
         };
 
         const execution = yield* Effect.tryPromise({
@@ -530,6 +540,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
               existingSkills: catalogState.snapshot.skills,
               beforeWriteDisabledSkill,
               rollbackDisabledSkill,
+              ...(importRenameDirFn !== undefined ? { renameDir: importRenameDirFn } : {}),
             }),
           catch: (error) => mapCatalogError(error, "执行技能导入失败。"),
         });
