@@ -20,6 +20,7 @@ import {
   listSafeConversationAttachmentRoots,
   listSafeJsonlIds,
   parseSafeTimestamp,
+  probeLegacyProjectDirectory,
   readContainedJsonFile,
   resolveContainedRegularFile,
   resolveFileAttachmentAcrossRoots,
@@ -28,6 +29,7 @@ import {
   streamJsonlRecords,
   validateLegacySourceDir,
   type LegacyAttachmentIssue,
+  type LegacyProjectRootStatus,
   type LegacyResolvedAttachment,
 } from "./legacySourceSecurity.ts";
 
@@ -131,6 +133,8 @@ export interface LegacySessionMetadata {
   readonly workspaceId?: string | undefined;
   readonly workspaceName?: string | undefined;
   readonly workspaceSlug?: string | undefined;
+  readonly workspaceProjectRootPath?: string | undefined;
+  readonly workspaceProjectFilesRootPath?: string | undefined;
   readonly parentSessionId?: string | undefined;
   readonly rootSessionId?: string | undefined;
   readonly sourceDelegationId?: string | undefined;
@@ -180,11 +184,29 @@ export interface LegacySourceCandidate {
   readonly indexDiagnostics: ReadonlyArray<LegacyIndexDiagnostic>;
 }
 
+export type LegacyWorkspaceRootKind = "local" | "managed" | "unset";
+
+export interface ParsedLegacyWorkspace {
+  readonly workspaceId: string;
+  readonly name?: string | undefined;
+  readonly slug?: string | undefined;
+  readonly projectRootPath?: string | undefined;
+  readonly projectFilesRootPath?: string | undefined;
+  readonly rootKind: LegacyWorkspaceRootKind;
+  readonly originalRootPath?: string | undefined;
+  readonly rootStatus: LegacyProjectRootStatus;
+  readonly resolvedRealPath?: string | undefined;
+  readonly canonicalPathKey?: string | undefined;
+  readonly createdAtMs?: number | undefined;
+  readonly updatedAtMs?: number | undefined;
+}
+
 export interface InspectedLegacyConversationSource {
   readonly sourceDir: string;
   readonly label: string;
   readonly sourceFingerprint: string;
   readonly indexDiagnostics: ReadonlyArray<LegacyIndexDiagnostic>;
+  readonly workspaces: ReadonlyArray<ParsedLegacyWorkspace>;
   readonly conversations: ReadonlyArray<ParsedLegacyConversation>;
 }
 
@@ -1947,8 +1969,13 @@ function dedupTurnAssistantSnapshotsByMessageId(
 }
 
 interface WorkspaceMetaLookup {
+  readonly id: string;
   readonly name?: string | undefined;
   readonly slug?: string | undefined;
+  readonly projectRootPath?: string | undefined;
+  readonly projectFilesRootPath?: string | undefined;
+  readonly createdAtMs?: number | undefined;
+  readonly updatedAtMs?: number | undefined;
 }
 
 async function parseAgentSession(input: {
@@ -2419,6 +2446,8 @@ async function parseAgentSession(input: {
     workspaceId,
     workspaceName: wsMeta?.name,
     workspaceSlug: wsMeta?.slug,
+    workspaceProjectRootPath: wsMeta?.projectRootPath,
+    workspaceProjectFilesRootPath: wsMeta?.projectFilesRootPath,
     parentSessionId: asNonEmptyString(input.indexMeta?.parentSessionId),
     rootSessionId: asNonEmptyString(input.indexMeta?.rootSessionId),
     sourceDelegationId: asNonEmptyString(input.indexMeta?.sourceDelegationId),
@@ -2551,12 +2580,55 @@ function readWorkspacesLookup(
     if (!isRecord(ws)) continue;
     const id = asNonEmptyString(ws.id);
     if (!id) continue;
+    const createdParsed = parseSafeTimestamp(ws.createdAt);
+    const updatedParsed = parseSafeTimestamp(ws.updatedAt);
     map.set(id, {
+      id,
       name: asNonEmptyString(ws.name),
       slug: asNonEmptyString(ws.slug),
+      projectRootPath: asNonEmptyString(ws.projectRootPath),
+      projectFilesRootPath: asNonEmptyString(ws.projectFilesRootPath),
+      createdAtMs: createdParsed.status === "ok" ? createdParsed.ms : undefined,
+      updatedAtMs: updatedParsed.status === "ok" ? updatedParsed.ms : undefined,
     });
   }
   return map;
+}
+
+function buildParsedLegacyWorkspaces(
+  workspacesById: ReadonlyMap<string, WorkspaceMetaLookup>,
+): ReadonlyArray<ParsedLegacyWorkspace> {
+  const results: ParsedLegacyWorkspace[] = [];
+  for (const ws of workspacesById.values()) {
+    const rootKind: LegacyWorkspaceRootKind = ws.projectRootPath
+      ? "local"
+      : ws.projectFilesRootPath
+        ? "managed"
+        : "unset";
+    const originalRootPath =
+      rootKind === "local"
+        ? ws.projectRootPath
+        : rootKind === "managed"
+          ? ws.projectFilesRootPath
+          : undefined;
+    const probe = probeLegacyProjectDirectory(originalRootPath);
+    results.push({
+      workspaceId: ws.id,
+      name: ws.name,
+      slug: ws.slug,
+      projectRootPath: ws.projectRootPath,
+      projectFilesRootPath: ws.projectFilesRootPath,
+      rootKind,
+      originalRootPath,
+      rootStatus: probe.status,
+      resolvedRealPath: probe.realPath,
+      canonicalPathKey: probe.canonicalPathKey,
+      createdAtMs: ws.createdAtMs,
+      updatedAtMs: ws.updatedAtMs,
+    });
+  }
+  results.sort((left, right) => left.workspaceId.localeCompare(right.workspaceId));
+  return results;
 }
 
 export function quickInspectLegacyConversationSource(
@@ -2705,6 +2777,7 @@ export async function inspectLegacyConversationSource(options: {
   const includeAgent = options.includeAgent !== false;
   const indexDiagnostics: LegacyIndexDiagnostic[] = [];
   const conversations: ParsedLegacyConversation[] = [];
+  let workspaces: ReadonlyArray<ParsedLegacyWorkspace> = [];
 
   if (includeChat) {
     const chatIndexById = new Map<string, Record<string, unknown>>();
@@ -2773,6 +2846,7 @@ export async function inspectLegacyConversationSource(options: {
 
   if (includeAgent) {
     const workspacesById = readWorkspacesLookup(realDir, indexDiagnostics);
+    workspaces = buildParsedLegacyWorkspaces(workspacesById);
     const agentIndexById = new Map<string, Record<string, unknown>>();
     const agentIndexRead = readContainedJsonFile(realDir, "agent-sessions.json");
     const agentFiles = listSafeJsonlIds(realDir, "agent-sessions");
@@ -2849,6 +2923,15 @@ export async function inspectLegacyConversationSource(options: {
     JSON.stringify({
       sourceDir: realDir,
       diagnostics: indexDiagnostics,
+      workspaces: workspaces.map((ws) => [
+        ws.workspaceId,
+        ws.name ?? "",
+        ws.slug ?? "",
+        ws.rootKind,
+        ws.originalRootPath ?? "",
+        ws.rootStatus,
+        ws.canonicalPathKey ?? "",
+      ]),
       sessions: conversations.map((conv) => [
         conv.sessionKey,
         conv.originFingerprint,
@@ -2865,6 +2948,7 @@ export async function inspectLegacyConversationSource(options: {
     label: options.label ?? realDir,
     sourceFingerprint,
     indexDiagnostics,
+    workspaces,
     conversations,
   };
 }

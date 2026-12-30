@@ -5,7 +5,9 @@ import { OPEN_ARTIFACTS_BUILTIN_TYPES } from "@t3tools/shared/xtworkArtifacts";
 import type { ArtifactEvent, ArtifactRecord } from "@t3tools/shared/xtworkArtifacts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as SqlClient from "effect/sql/SqlClient";
 
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { startFakeDaemon } from "../vendor/open-artifacts/testing.mjs";
 import {
   makeService,
@@ -866,5 +868,399 @@ it.layer(NodeServices.layer)("artifactsService", (it) => {
       const spoofed = yield* service.getArtifact("art_spoof");
       expect(spoofed).toBeUndefined();
     }).pipe(Effect.scoped),
+  );
+
+  it.effect("reassignThreadProject syncs SQLite, memory cache, active session, and subsequent artifact events", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const sql = yield* SqlClient.SqlClient;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-reassign-" });
+      const oldWorkspace = `${dir}/scratch-ws`;
+      const newWorkspace = `${dir}/project-ws`;
+      const collector = new EventCollector();
+      const { fake, service } = yield* bootFakeAndService(dir, {
+        serviceOptions: { sql },
+      });
+      const unsubscribe = service.subscribeEvents(collector.listener);
+
+      yield* service.attachSession({
+        threadId: "thread-reassign-1",
+        workspace: oldWorkspace,
+        projectId: "proj-scratch",
+        title: "待迁移会话",
+      });
+
+      const initial = makeArtifactRecord({
+        artifactId: "art_reassign_1",
+        artifactUrl: "open-artifacts://artifact/art_reassign_1",
+        title: "迁移前标题",
+        workspaceRoot: oldWorkspace,
+        projectId: "proj-scratch",
+        threadId: "thread-reassign-1",
+      });
+      yield* service.recordArtifact(initial);
+      fake.setArtifact({
+        id: "art_reassign_1",
+        title: "迁移后更新标题",
+        type: "docs",
+        viewUrl: "http://127.0.0.1/a/art_reassign_1",
+      });
+
+      const reassigned = yield* service.reassignThreadProject({
+        threadId: "thread-reassign-1",
+        fromProjectId: "proj-scratch",
+        toProjectId: "proj-target-1",
+        toWorkspaceRoot: newWorkspace,
+      });
+      expect(reassigned.updatedCount).toBe(1);
+      expect(service.getAttachedProjectId("thread-reassign-1")).toBe("proj-target-1");
+      expect(service.getAttachedWorkspace("thread-reassign-1")).toBe(newWorkspace);
+
+      const detailAfterReassign = yield* service.getArtifact("art_reassign_1");
+      expect(detailAfterReassign?.projectId).toBe("proj-target-1");
+      const listedNew = yield* service.listArtifacts({ projectId: "proj-target-1" });
+      expect(listedNew.map((entry) => entry.artifactId)).toEqual(["art_reassign_1"]);
+      const listedOld = yield* service.listArtifacts({ projectId: "proj-scratch" });
+      expect(listedOld).toHaveLength(0);
+
+      const nextEventWait = collector.waitFor(
+        (event) =>
+          event.type === "artifact_upserted" &&
+          event.artifact.artifactId === "art_reassign_1" &&
+          event.artifact.title === "迁移后更新标题",
+      );
+      fake.emit({
+        type: "artifacts/changed",
+        id: "art_reassign_1",
+        session: "thread-reassign-1",
+        workspace: newWorkspace,
+      });
+      const nextEvent = yield* Effect.promise(() => nextEventWait);
+      if (nextEvent.type === "artifact_upserted") {
+        expect(nextEvent.artifact.projectId).toBe("proj-target-1");
+      }
+
+      const detailAfterEvent = yield* service.getArtifact("art_reassign_1");
+      expect(detailAfterEvent?.projectId).toBe("proj-target-1");
+      expect(detailAfterEvent?.title).toBe("迁移后更新标题");
+      const dbRows = yield* sql<{ readonly project_id: string | null }>`
+        SELECT project_id FROM xtwork_artifacts WHERE artifact_id = ${"art_reassign_1"}
+      `;
+      expect(dbRows[0]?.project_id).toBe("proj-target-1");
+      const listedAfterEvent = yield* service.listArtifacts({ projectId: "proj-target-1" });
+      expect(listedAfterEvent.map((entry) => entry.artifactId)).toEqual(["art_reassign_1"]);
+
+      unsubscribe();
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory), Effect.scoped),
+  );
+
+  it.effect("reassignThreadProject migrates project_id IS NULL artifacts alongside oldProjectId without touching unrelated projects", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const sql = yield* SqlClient.SqlClient;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-reassign-null-" });
+      const oldWorkspace = `${dir}/scratch-ws`;
+      const newWorkspace = `${dir}/project-ws`;
+      const { service } = yield* bootFakeAndService(dir, {
+        serviceOptions: { sql },
+      });
+
+      yield* service.recordArtifact(
+        makeArtifactRecord({
+          artifactId: "art_from_scratch",
+          artifactUrl: "open-artifacts://artifact/art_from_scratch",
+          title: "Scratch 产物",
+          workspaceRoot: oldWorkspace,
+          projectId: "proj-scratch",
+          threadId: "thread-null-1",
+        }),
+      );
+      yield* service.recordArtifact(
+        makeArtifactRecord({
+          artifactId: "art_from_null",
+          artifactUrl: "open-artifacts://artifact/art_from_null",
+          title: "无项目归属产物",
+          workspaceRoot: oldWorkspace,
+          projectId: null,
+          threadId: "thread-null-1",
+        }),
+      );
+      yield* service.recordArtifact(
+        makeArtifactRecord({
+          artifactId: "art_from_other",
+          artifactUrl: "open-artifacts://artifact/art_from_other",
+          title: "其他项目产物",
+          workspaceRoot: `${dir}/other-ws`,
+          projectId: "proj-other",
+          threadId: "thread-null-1",
+        }),
+      );
+
+      const reassigned = yield* service.reassignThreadProject({
+        threadId: "thread-null-1",
+        fromProjectId: "proj-scratch",
+        toProjectId: "proj-target-null",
+        toWorkspaceRoot: newWorkspace,
+      });
+      expect(reassigned.updatedCount).toBe(2);
+
+      const listedNew = yield* service.listArtifacts({ projectId: "proj-target-null" });
+      expect(listedNew.map((entry) => entry.artifactId).sort()).toEqual([
+        "art_from_null",
+        "art_from_scratch",
+      ]);
+      const nullDetail = yield* service.getArtifact("art_from_null");
+      expect(nullDetail?.projectId).toBe("proj-target-null");
+
+      const dbRows = yield* sql<{ readonly artifact_id: string; readonly project_id: string | null }>`
+        SELECT artifact_id, project_id
+        FROM xtwork_artifacts
+        WHERE thread_id = ${"thread-null-1"}
+        ORDER BY artifact_id ASC
+      `;
+      expect(dbRows).toEqual([
+        { artifact_id: "art_from_null", project_id: "proj-target-null" },
+        { artifact_id: "art_from_other", project_id: "proj-other" },
+        { artifact_id: "art_from_scratch", project_id: "proj-target-null" },
+      ]);
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory), Effect.scoped),
+  );
+
+  it.effect("reassignThreadProject clears in-memory session when daemon rejects re-attach so memory and daemon stay consistent", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const sql = yield* SqlClient.SqlClient;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-reassign-reject-" });
+      const oldWorkspace = `${dir}/scratch-ws`;
+      const newWorkspace = `${dir}/project-ws`;
+      let rejectTargetAttach = true;
+      const realCreateHarness = (
+        yield* Effect.promise(() => import("../vendor/open-artifacts/harness-kit.mjs"))
+      ).createHarness;
+
+      const { fake, service } = yield* bootFakeAndService(dir, {
+        serviceOptions: {
+          sql,
+          harnessFactory: async (harnessOptions: Record<string, unknown>) => {
+            const inner = await realCreateHarness(
+              harnessOptions as unknown as Parameters<typeof realCreateHarness>[0],
+            );
+            return {
+              ...inner,
+              attach: async (attachArgs: Parameters<typeof inner.attach>[0]) => {
+                if (rejectTargetAttach && attachArgs.workspace === newWorkspace) {
+                  throw new Error("daemon rejected attachSession");
+                }
+                return inner.attach(attachArgs);
+              },
+            };
+          },
+        },
+      });
+
+      yield* service.attachSession({
+        threadId: "thread-reject-1",
+        workspace: oldWorkspace,
+        projectId: "proj-scratch",
+        title: "重挂拒绝会话",
+      });
+      expect(service.isSessionAttached("thread-reject-1")).toBe(true);
+      expect(fake.sessions.size).toBe(1);
+
+      yield* service.reassignThreadProject({
+        threadId: "thread-reject-1",
+        fromProjectId: "proj-scratch",
+        toProjectId: "proj-target-reject",
+        toWorkspaceRoot: newWorkspace,
+      });
+
+      expect(fake.sessions.size).toBe(0);
+      expect(service.isSessionAttached("thread-reject-1")).toBe(false);
+      expect(service.getAttachedWorkspace("thread-reject-1")).toBeUndefined();
+      expect(service.getAttachedProjectId("thread-reject-1")).toBeUndefined();
+
+      rejectTargetAttach = false;
+      yield* service.attachSession({
+        threadId: "thread-reject-1",
+        workspace: newWorkspace,
+        projectId: "proj-target-reject",
+        title: "重挂恢复会话",
+      });
+      expect(fake.sessions.size).toBe(1);
+      expect(service.isSessionAttached("thread-reject-1")).toBe(true);
+      expect(service.getAttachedWorkspace("thread-reject-1")).toBe(newWorkspace);
+      expect(service.getAttachedProjectId("thread-reject-1")).toBe("proj-target-reject");
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory), Effect.scoped),
+  );
+
+  it.effect("reassignThreadProject purges harness-kit attached map on daemon attach rejection so reconnect never resurrects session", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const sql = yield* SqlClient.SqlClient;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-reassign-reconnect-" });
+      const oldWorkspace = `${dir}/scratch-ws`;
+      const newWorkspace = `${dir}/project-ws`;
+      let rejectedTargetOnce = false;
+      const collector = new EventCollector();
+
+      const { fake, service } = yield* bootFakeAndService(dir, {
+        fakeOptions: {
+          handle: (method, params) => {
+            if (
+              method === "session.attach" &&
+              !rejectedTargetOnce &&
+              (params as { readonly workspace?: string }).workspace === newWorkspace
+            ) {
+              rejectedTargetOnce = true;
+              throw new Error("daemon rejected session.attach");
+            }
+            return undefined;
+          },
+        },
+        serviceOptions: { sql },
+      });
+      const unsubscribe = service.subscribeEvents(collector.listener);
+
+      yield* Effect.promise(() => fake.waitFor("hello"));
+      yield* Effect.promise(() => fake.waitFor("subscribe"));
+
+      yield* service.attachSession({
+        threadId: "thread-reconnect-1",
+        workspace: oldWorkspace,
+        projectId: "proj-scratch",
+        title: "断线重连防复活会话",
+      });
+      expect(service.isSessionAttached("thread-reconnect-1")).toBe(true);
+      expect(fake.sessions.size).toBe(1);
+
+      yield* service.reassignThreadProject({
+        threadId: "thread-reconnect-1",
+        fromProjectId: "proj-scratch",
+        toProjectId: "proj-new",
+        toWorkspaceRoot: newWorkspace,
+      });
+      expect(rejectedTargetOnce).toBe(true);
+      expect(service.isSessionAttached("thread-reconnect-1")).toBe(false);
+      expect(fake.sessions.size).toBe(0);
+
+      fake.drop();
+      yield* Effect.promise(() => fake.waitFor("hello", 6000));
+      yield* Effect.promise(() => fake.waitFor("subscribe", 6000));
+      yield* service.listToolDefinitions();
+
+      expect(fake.hellos.length).toBeGreaterThanOrEqual(2);
+      expect(service.isSessionAttached("thread-reconnect-1")).toBe(false);
+      expect(fake.sessions.size).toBe(0);
+
+      yield* service.attachSession({
+        threadId: "thread-reconnect-1",
+        workspace: newWorkspace,
+        projectId: "proj-new",
+        title: "断线重连恢复会话",
+      });
+      expect(service.isSessionAttached("thread-reconnect-1")).toBe(true);
+      expect(fake.sessions.size).toBe(1);
+
+      fake.setArtifact({
+        id: "art_reconnect_new",
+        title: "重连恢复后新产物",
+        type: "docs",
+        viewUrl: "http://127.0.0.1/a/art_reconnect_new",
+        owner: { harness: "xtwork", session: "thread-reconnect-1", workspace: newWorkspace },
+      });
+      const upsertWait = collector.waitFor(
+        (event) =>
+          event.type === "artifact_upserted" &&
+          event.artifact.artifactId === "art_reconnect_new",
+      );
+      fake.emit({
+        type: "artifacts/changed",
+        id: "art_reconnect_new",
+        session: "thread-reconnect-1",
+        workspace: newWorkspace,
+      });
+      yield* Effect.promise(() => upsertWait);
+
+      const created = yield* service.getArtifact("art_reconnect_new");
+      expect(created?.projectId).toBe("proj-new");
+      const dbRows = yield* sql<{ readonly project_id: string | null }>`
+        SELECT project_id FROM xtwork_artifacts WHERE artifact_id = ${"art_reconnect_new"}
+      `;
+      expect(dbRows[0]?.project_id).toBe("proj-new");
+      const listedNew = yield* service.listArtifacts({ projectId: "proj-new" });
+      expect(listedNew.map((entry) => entry.artifactId)).toEqual(["art_reconnect_new"]);
+
+      yield* service.detachSession({ threadId: "thread-reconnect-1" });
+      expect(service.isSessionAttached("thread-reconnect-1")).toBe(false);
+      expect(fake.sessions.size).toBe(0);
+      unsubscribe();
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory), Effect.scoped),
+    10_000,
+  );
+
+  it.effect("attachSession purges harness-kit attached map on daemon attach rejection so reconnect never resurrects session", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const sql = yield* SqlClient.SqlClient;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-attach-reconnect-" });
+      const targetWorkspace = `${dir}/target-ws`;
+      let rejectedOnce = false;
+
+      const { fake, service } = yield* bootFakeAndService(dir, {
+        fakeOptions: {
+          handle: (method, params) => {
+            if (
+              method === "session.attach" &&
+              !rejectedOnce &&
+              (params as { readonly workspace?: string }).workspace === targetWorkspace
+            ) {
+              rejectedOnce = true;
+              throw new Error("daemon rejected session.attach");
+            }
+            return undefined;
+          },
+        },
+        serviceOptions: { sql },
+      });
+
+      yield* Effect.promise(() => fake.waitFor("hello"));
+      yield* Effect.promise(() => fake.waitFor("subscribe"));
+
+      const failure = yield* service
+        .attachSession({
+          threadId: "thread-attach-reject-1",
+          workspace: targetWorkspace,
+          projectId: "proj-new",
+          title: "首次挂载失败会话",
+        })
+        .pipe(Effect.flip);
+      expect(failure.code).toBe("ARTIFACTS_ATTACH_FAILED");
+      expect(rejectedOnce).toBe(true);
+      expect(service.isSessionAttached("thread-attach-reject-1")).toBe(false);
+      expect(fake.sessions.size).toBe(0);
+
+      fake.drop();
+      yield* Effect.promise(() => fake.waitFor("hello", 6000));
+      yield* Effect.promise(() => fake.waitFor("subscribe", 6000));
+      yield* service.listToolDefinitions();
+
+      expect(fake.hellos.length).toBeGreaterThanOrEqual(2);
+      expect(service.isSessionAttached("thread-attach-reject-1")).toBe(false);
+      expect(fake.sessions.size).toBe(0);
+
+      yield* service.attachSession({
+        threadId: "thread-attach-reject-1",
+        workspace: targetWorkspace,
+        projectId: "proj-new",
+        title: "重试挂载成功会话",
+      });
+      expect(service.isSessionAttached("thread-attach-reject-1")).toBe(true);
+      expect(fake.sessions.size).toBe(1);
+
+      yield* service.detachSession({ threadId: "thread-attach-reject-1" });
+      expect(service.isSessionAttached("thread-attach-reject-1")).toBe(false);
+      expect(fake.sessions.size).toBe(0);
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory), Effect.scoped),
+    10_000,
   );
 });
