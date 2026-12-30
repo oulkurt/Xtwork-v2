@@ -1,10 +1,16 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { ArtifactRecord } from "@t3tools/shared/xtworkArtifacts";
+import {
+  OPEN_ARTIFACTS_BUILTIN_TYPES,
+  type ArtifactDoctorReport,
+  type ArtifactRecord,
+} from "@t3tools/shared/xtworkArtifacts";
+import { validateLibraryTransferDirectory } from "./ArtifactLibraryPanel";
 import {
   detectChromiumMajorVersion,
   isLegacyWebView2Chromium,
 } from "./ArtifactPanel";
 import {
+  filterLibraryArtifacts,
   selectArtifactsForRun,
   selectArtifactsForThread,
   useArtifactsStore,
@@ -36,6 +42,7 @@ function resetArtifactsStore(): void {
     artifactIdsByThread: {},
     liveArrivedIds: {},
     settingsStatus: null,
+    doctorReport: null,
     placeByArtifactId: {},
     unsavedByArtifactId: {},
     openRequestsByThread: {},
@@ -153,5 +160,134 @@ describe("useArtifactsStore live reveal semantics", () => {
     ).toEqual(["art-run"]);
     expect(selectArtifactsForRun(state, "thread-1", null)).toEqual([]);
     expect(selectArtifactsForThread(state, "missing-thread")).toEqual([]);
+  });
+
+  it("hydrates library artifacts without marking liveArrivedIds and updates doctorReport", () => {
+    resetArtifactsStore();
+    const docsArt = makeArtifact({
+      artifactId: "art-lib-docs",
+      artifactType: "docs",
+      threadId: "thread-a",
+      updatedAt: 1000,
+    });
+    const motionArt = makeArtifact({
+      artifactId: "art-lib-motion",
+      artifactType: "motion",
+      threadId: "thread-b",
+      updatedAt: 3000,
+    });
+    useArtifactsStore.getState().hydrateLibraryArtifacts([docsArt, motionArt]);
+    const state = useArtifactsStore.getState();
+    expect(state.artifactsById["art-lib-docs"]?.artifactType).toBe("docs");
+    expect(state.artifactsById["art-lib-motion"]?.artifactType).toBe("motion");
+    expect(state.liveArrivedIds["art-lib-docs"]).toBeUndefined();
+    expect(state.liveArrivedIds["art-lib-motion"]).toBeUndefined();
+
+    const report: ArtifactDoctorReport = {
+      ok: true,
+      checkedAt: 123456,
+      harness: "xtwork",
+      daemonConnected: true,
+      daemonVersion: "1.2.3",
+      runtimeDir: "/opt/oa",
+      bundledTypes: [...OPEN_ARTIFACTS_BUILTIN_TYPES],
+      missingTypes: [],
+      storageRoot: "/Users/test/XtworkArtifacts",
+      platform: "darwin",
+      nonCDriveUsed: false,
+      activeSessionsCount: 2,
+      checks: [
+        {
+          id: "daemon",
+          label: "守护进程",
+          status: "pass",
+          detail: "运行正常",
+        },
+      ],
+    };
+    useArtifactsStore.getState().setDoctorReport(report);
+    expect(useArtifactsStore.getState().doctorReport?.daemonVersion).toBe("1.2.3");
+    expect(useArtifactsStore.getState().doctorReport?.activeSessionsCount).toBe(2);
+    useArtifactsStore.getState().setDoctorReport(null);
+    expect(useArtifactsStore.getState().doctorReport).toBeNull();
+  });
+});
+
+describe("filterLibraryArtifacts", () => {
+  const allNineArtifacts = OPEN_ARTIFACTS_BUILTIN_TYPES.map((type, index) =>
+    makeArtifact({
+      artifactId: `art-${type}-${index}`,
+      artifactType: type,
+      title: `作品 ${type.toUpperCase()} 报告`,
+      updatedAt: 1000 + index * 100,
+    }),
+  );
+
+  it("returns all 9 artifact types sorted by updatedAt desc when unfiltered", () => {
+    const result = filterLibraryArtifacts(allNineArtifacts, { artifactType: "all", q: "" });
+    expect(result).toHaveLength(9);
+    expect(result[0]?.artifactType).toBe("motion");
+    expect(result[result.length - 1]?.artifactType).toBe("docs");
+  });
+
+  it("filters by each of the 9 builtin artifact types", () => {
+    for (const type of OPEN_ARTIFACTS_BUILTIN_TYPES) {
+      const result = filterLibraryArtifacts(allNineArtifacts, { artifactType: type });
+      expect(result).toHaveLength(1);
+      expect(result[0]?.artifactType).toBe(type);
+    }
+  });
+
+  it("searches case-insensitively across title, artifactType, and artifactId", () => {
+    expect(filterLibraryArtifacts(allNineArtifacts, { q: "DESIGN-SYSTEM" })).toHaveLength(1);
+    expect(filterLibraryArtifacts(allNineArtifacts, { q: "art-whiteboard-4" })).toHaveLength(1);
+    expect(filterLibraryArtifacts(allNineArtifacts, { q: "SLIDES 报告" })).toHaveLength(1);
+    expect(
+      filterLibraryArtifacts(allNineArtifacts, { artifactType: "sheets", q: "slides" }),
+    ).toHaveLength(0);
+  });
+});
+
+describe("validateLibraryTransferDirectory", () => {
+  it("accepts valid POSIX and Windows non-C absolute paths", () => {
+    expect(validateLibraryTransferDirectory("/Users/tester/Exports")).toEqual({
+      ok: true,
+      path: "/Users/tester/Exports",
+    });
+    expect(validateLibraryTransferDirectory("D:\\XtworkArtifacts\\Export")).toEqual({
+      ok: true,
+      path: "D:\\XtworkArtifacts\\Export",
+    });
+    expect(validateLibraryTransferDirectory("E:/TeamArtifacts")).toEqual({
+      ok: true,
+      path: "E:/TeamArtifacts",
+    });
+  });
+
+  it("rejects empty, relative, traversal, UNC, null-byte, root, and system paths", () => {
+    const rejected = [
+      "",
+      "   ",
+      "relative/dir",
+      "./local",
+      "/tmp/../etc/passwd",
+      "D:\\Artifacts\\..\\Windows",
+      "\\\\server\\share\\artifacts",
+      "//server/share/artifacts",
+      "\\\\?\\C:\\Artifacts",
+      "/tmp/bad\u0000path",
+      "/",
+      "C:\\",
+      "D:\\",
+      "/etc/artifacts",
+      "/usr/local/artifacts",
+      "/System/Library",
+      "C:\\Windows\\Temp",
+      "C:\\Program Files\\Artifacts",
+    ];
+    for (const candidate of rejected) {
+      const result = validateLibraryTransferDirectory(candidate);
+      expect(result.ok, `expected "${candidate}" to be rejected`).toBe(false);
+    }
   });
 });

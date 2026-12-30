@@ -4,9 +4,11 @@ import fs from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import {
+  DEFAULT_ARTIFACT_COLLAB_MODE,
   DEFAULT_TEAM_HOST_PORT,
   DEFAULT_TEAM_POLICY,
   DEFAULT_TEAM_RELAY_URL,
+  isArtifactCollabMode,
   isLegacyRelayCode,
   isValidAvatarHash,
   matchesTeamMention,
@@ -33,6 +35,7 @@ import {
   type TeamMessage,
   type TeamPolicy,
   type TeamSubmitResult,
+  type ArtifactCollabMode,
 } from "../../../../packages/shared/src/xtworkTeam.ts";
 import {
   isOpenArtifactType,
@@ -163,6 +166,7 @@ type ChannelRow = {
   linked_thread_id: string | null;
   created_at: string;
   archived_at: string | null;
+  artifact_collab_mode?: string | null;
   message_count: number;
   last_message_seq: number;
   last_message_at: string | null;
@@ -407,6 +411,9 @@ function mapInviteRow(row: InviteRow): TeamInviteRecord {
 
 function mapChannelRow(row: ChannelRow, generatingIds?: ReadonlySet<string>): TeamChannel {
   const kind: TeamChannelKind = row.kind === "thread" ? "thread" : "channel";
+  const artifactCollabMode: ArtifactCollabMode = isArtifactCollabMode(row.artifact_collab_mode)
+    ? row.artifact_collab_mode
+    : DEFAULT_ARTIFACT_COLLAB_MODE;
   return {
     id: row.id,
     name: row.name,
@@ -418,6 +425,7 @@ function mapChannelRow(row: ChannelRow, generatingIds?: ReadonlySet<string>): Te
     generating: Boolean(generatingIds?.has(row.id)),
     createdAt: row.created_at,
     archivedAt: row.archived_at,
+    artifactCollabMode,
   };
 }
 
@@ -520,7 +528,8 @@ export class TeamStore {
         kind TEXT NOT NULL DEFAULT 'channel',
         linked_thread_id TEXT,
         created_at TEXT NOT NULL,
-        archived_at TEXT
+        archived_at TEXT,
+        artifact_collab_mode TEXT NOT NULL DEFAULT 'commenter'
       );
 
       CREATE TABLE IF NOT EXISTS team_messages (
@@ -598,7 +607,8 @@ export class TeamStore {
         last_message_seq INTEGER NOT NULL DEFAULT 0,
         last_message_at TEXT,
         created_at TEXT NOT NULL,
-        archived_at TEXT
+        archived_at TEXT,
+        artifact_collab_mode TEXT NOT NULL DEFAULT 'commenter'
       );
 
       CREATE TABLE IF NOT EXISTS team_cached_messages (
@@ -629,6 +639,8 @@ export class TeamStore {
       ["team_cached_messages", "artifacts_json", "TEXT NOT NULL DEFAULT '[]'"],
       ["team_membership", "revoked_at", "TEXT"],
       ["team_cached_channels", "synced_seq", "INTEGER NOT NULL DEFAULT 0"],
+      ["team_channels", "artifact_collab_mode", "TEXT NOT NULL DEFAULT 'commenter'"],
+      ["team_cached_channels", "artifact_collab_mode", "TEXT NOT NULL DEFAULT 'commenter'"],
     ] as const) {
       const columns = this.db.prepare(`PRAGMA table_info(${table})`).all();
       if (!columns.some((row) => row.name === column)) {
@@ -1005,6 +1017,7 @@ export class TeamStore {
       generating: false,
       createdAt,
       archivedAt: null,
+      artifactCollabMode: DEFAULT_ARTIFACT_COLLAB_MODE,
     };
   }
 
@@ -1047,6 +1060,14 @@ export class TeamStore {
     const result = this.db.prepare("UPDATE team_channels SET name = ? WHERE id = ?").run(trimmed, channelId);
     if (!result.changes) return null;
     this.recordAudit(TEAM_ORGANIZER_ID, "channel_renamed", { channelId, name: trimmed });
+    return this.getChannel(channelId);
+  }
+
+  setChannelArtifactCollabMode(channelId: string, mode: ArtifactCollabMode): TeamChannel | null {
+    if (!isArtifactCollabMode(mode)) throw new RangeError("Invalid artifact collaboration mode");
+    const result = this.db.prepare("UPDATE team_channels SET artifact_collab_mode = ? WHERE id = ?").run(mode, channelId);
+    if (!result.changes) return null;
+    this.recordAudit(TEAM_ORGANIZER_ID, "channel_collab_mode_updated", { channelId, mode });
     return this.getChannel(channelId);
   }
 
@@ -1498,8 +1519,8 @@ export class TeamStore {
     const stmt = this.db.prepare(
       `INSERT INTO team_cached_channels (
         id, name, kind, linked_thread_id, message_count,
-        last_message_seq, last_message_at, created_at, archived_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        last_message_seq, last_message_at, created_at, archived_at, artifact_collab_mode
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
         kind = excluded.kind,
@@ -1507,7 +1528,8 @@ export class TeamStore {
         message_count = excluded.message_count,
         last_message_seq = MAX(team_cached_channels.last_message_seq, excluded.last_message_seq),
         last_message_at = COALESCE(excluded.last_message_at, team_cached_channels.last_message_at),
-        archived_at = excluded.archived_at`,
+        archived_at = excluded.archived_at,
+        artifact_collab_mode = excluded.artifact_collab_mode`,
     );
     this.transaction(() => {
       const removed = this.db.prepare(
@@ -1528,6 +1550,7 @@ export class TeamStore {
           ch.lastMessageAt,
           ch.createdAt,
           ch.archivedAt,
+          ch.artifactCollabMode ?? DEFAULT_ARTIFACT_COLLAB_MODE,
         );
       }
     });
@@ -1537,6 +1560,7 @@ export class TeamStore {
     const rows = this.db
       .prepare(
         `SELECT c.id, c.name, c.kind, c.linked_thread_id, c.created_at, c.archived_at,
+                c.artifact_collab_mode,
                 MAX(c.message_count, COUNT(m.id)) AS message_count,
                 MAX(c.last_message_seq, COALESCE(MAX(m.seq), 0)) AS last_message_seq,
                 COALESCE(MAX(m.created_at), c.last_message_at) AS last_message_at

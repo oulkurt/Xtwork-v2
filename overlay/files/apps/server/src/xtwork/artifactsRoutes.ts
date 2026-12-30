@@ -7,30 +7,28 @@ import {
   MessageId,
   ThreadId,
 } from "@t3tools/contracts";
-// @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off runEffectInsideEffect:off
 import {
   isOpenArtifactType,
   isValidArtifactUrl,
   parseArtifactValidationReport,
+  type ArtifactDoctorReport,
+  type ArtifactRecord,
+  type ArtifactStartSessionRequest,
+  type ArtifactStartSessionResponse,
   type ArtifactStorageConfig,
   type SynthesizeArtifactItem,
 } from "@t3tools/shared/xtworkArtifacts";
 import * as ByteSize from "effect/ByteSize";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-// @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off runEffectInsideEffect:off
 import { Headers, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
-// @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off runEffectInsideEffect:off
 import { EnvironmentAuth, parseBearerToken } from "../auth/EnvironmentAuth.ts";
-// @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off runEffectInsideEffect:off
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
-// @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off runEffectInsideEffect:off
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
-// @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off runEffectInsideEffect:off
 import {
   ArtifactsServiceError,
   XtworkArtifacts,
@@ -39,7 +37,6 @@ import {
   type ArtifactsService,
   type MakeArtifactsServiceOptions,
 } from "./artifactsService.ts";
-// @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off runEffectInsideEffect:off
 import {
   finalizeTurnWithEnforcer,
   isValidWorkspaceRootPath,
@@ -47,6 +44,39 @@ import {
   synthesizeComparisonArtifact,
   triggerBoundedArtifactRepair,
 } from "./artifactsEnforcer.ts";
+import {
+  createArtifactFromTemplate,
+  exportArtifactsToDirectory,
+  importArtifactsFromDirectory,
+  listArtifactTemplates,
+  type ArtifactsLibraryServiceLike,
+} from "./artifactsLibrary.ts";
+
+type ArtifactsPhase3Service = ArtifactsLibraryServiceLike & {
+  readonly runDoctor?: () => Effect.Effect<ArtifactDoctorReport>;
+  readonly startSessionForArtifact?: (
+    input: ArtifactStartSessionRequest,
+  ) => Effect.Effect<ArtifactStartSessionResponse, ArtifactsServiceError>;
+};
+
+function filterArtifactRecords(
+  artifacts: ReadonlyArray<ArtifactRecord>,
+  filter: {
+    readonly artifactType?: string | undefined;
+    readonly q?: string | undefined;
+  },
+): ReadonlyArray<ArtifactRecord> {
+  const typeFilter = filter.artifactType !== undefined && isOpenArtifactType(filter.artifactType)
+    ? filter.artifactType
+    : undefined;
+  const query = filter.q !== undefined ? filter.q.trim().toLowerCase() : "";
+  return artifacts.filter((artifact) => {
+    if (typeFilter !== undefined && artifact.artifactType !== typeFilter) return false;
+    if (query === "") return true;
+    const haystack = `${artifact.title}\n${artifact.artifactType}\n${artifact.artifactId}`.toLowerCase();
+    return haystack.includes(query);
+  });
+}
 
 export {
   ArtifactsServiceError,
@@ -160,17 +190,69 @@ export const serveArtifacts = Effect.fnUntraced(function* (service: ArtifactsSer
     ? url.pathname.slice(ROUTE_PREFIX.length)
     : "";
 
+  const phase3Service = service as ArtifactsPhase3Service;
+
   if (method === "GET") {
     if (action === "list") {
       const threadId = asNonEmptyString(url.searchParams.get("threadId") ?? undefined);
       const runId = asNonEmptyString(url.searchParams.get("runId") ?? undefined);
       const projectId = asNonEmptyString(url.searchParams.get("projectId") ?? undefined);
-      const artifacts = yield* service.listArtifacts({
+      const artifactType = asNonEmptyString(url.searchParams.get("artifactType") ?? undefined);
+      const q = asNonEmptyString(url.searchParams.get("q") ?? undefined);
+      if (artifactType !== undefined && !isOpenArtifactType(artifactType)) {
+        return errorResponse("未知的产物类型。", 400, { code: "ARTIFACTS_INVALID_TYPE" });
+      }
+      const listed = yield* service.listArtifacts({
         ...(threadId !== undefined ? { threadId } : {}),
         ...(runId !== undefined ? { runId } : {}),
         ...(projectId !== undefined ? { projectId } : {}),
       });
+      const artifacts = filterArtifactRecords(listed, { artifactType, q });
       return jsonResponse({ artifacts });
+    }
+
+    if (action === "doctor") {
+      if (typeof phase3Service.runDoctor === "function") {
+        const report = yield* phase3Service.runDoctor();
+        return jsonResponse(report);
+      }
+      const status = yield* service.getSettingsStatus();
+      const fallbackReport: ArtifactDoctorReport = {
+        ok: status.daemonConnected,
+        checkedAt: Date.now(),
+        harness: "xtwork",
+        daemonConnected: status.daemonConnected,
+        daemonVersion: null,
+        runtimeDir: null,
+        bundledTypes: status.builtinTypes,
+        missingTypes: [],
+        storageRoot: status.effectiveRoot,
+        platform: status.platform,
+        nonCDriveUsed: status.nonCDriveUsed,
+        activeSessionsCount: 0,
+        checks: [
+          {
+            id: "daemon",
+            label: "产物服务连接",
+            status: status.daemonConnected ? "pass" : "fail",
+            detail: status.daemonConnected ? "守护进程已连接" : "守护进程未连接",
+          },
+        ],
+      };
+      return jsonResponse(fallbackReport);
+    }
+
+    if (action === "templates") {
+      const artifactType = asNonEmptyString(url.searchParams.get("artifactType") ?? undefined);
+      const q = asNonEmptyString(url.searchParams.get("q") ?? undefined);
+      if (artifactType !== undefined && !isOpenArtifactType(artifactType)) {
+        return errorResponse("未知的产物类型。", 400, { code: "ARTIFACTS_INVALID_TYPE" });
+      }
+      const templates = yield* listArtifactTemplates(phase3Service, {
+        ...(artifactType !== undefined ? { artifactType } : {}),
+        ...(q !== undefined ? { q } : {}),
+      });
+      return jsonResponse({ templates });
     }
 
     if (action === "settings") {
@@ -487,6 +569,135 @@ export const serveArtifacts = Effect.fnUntraced(function* (service: ArtifactsSer
         repairTriggered: repairResult.repairTriggered,
         reason: repairResult.reason,
       });
+    }
+
+    if (action === "create-from-template") {
+      const templateId = asNonEmptyString(body.templateId);
+      if (templateId === undefined) {
+        return errorResponse("缺少模板 ID。", 400, { code: "ARTIFACTS_TEMPLATE_INVALID" });
+      }
+      const rawType = asNonEmptyString(body.artifactType);
+      if (rawType !== undefined && !isOpenArtifactType(rawType)) {
+        return errorResponse("未知的产物类型。", 400, { code: "ARTIFACTS_INVALID_TYPE" });
+      }
+      const title = asNonEmptyString(body.title);
+      const threadId = asNonEmptyString(body.threadId);
+      const workspace = asNonEmptyString(body.workspace);
+      const projectId = asNonEmptyString(body.projectId);
+      const prompt = asNonEmptyString(body.prompt);
+      return yield* createArtifactFromTemplate(phase3Service, {
+        templateId,
+        ...(rawType !== undefined ? { artifactType: rawType } : {}),
+        ...(title !== undefined ? { title } : {}),
+        ...(threadId !== undefined ? { threadId } : {}),
+        ...(workspace !== undefined ? { workspace } : {}),
+        ...(projectId !== undefined ? { projectId } : {}),
+        ...(prompt !== undefined ? { prompt } : {}),
+      }).pipe(
+        Effect.match({
+          onSuccess: (result) =>
+            jsonResponse({
+              artifact: result.artifact,
+              viewUrl: result.viewUrl,
+              prompt: result.prompt,
+            }),
+          onFailure: serviceErrorResponse,
+        }),
+      );
+    }
+
+    if (action === "export-dir") {
+      const targetDir = asNonEmptyString(body.targetDir);
+      if (targetDir === undefined) {
+        return errorResponse("缺少导出目录。", 400, { code: "ARTIFACTS_INVALID_PATH" });
+      }
+      const artifactIds = Array.isArray(body.artifactIds)
+        ? body.artifactIds.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
+        : undefined;
+      return yield* exportArtifactsToDirectory(phase3Service, {
+        targetDir,
+        ...(artifactIds !== undefined ? { artifactIds } : {}),
+      }).pipe(
+        Effect.match({
+          onSuccess: (result) => jsonResponse(result),
+          onFailure: serviceErrorResponse,
+        }),
+      );
+    }
+
+    if (action === "import-dir") {
+      const sourceDir = asNonEmptyString(body.sourceDir);
+      if (sourceDir === undefined) {
+        return errorResponse("缺少导入目录。", 400, { code: "ARTIFACTS_INVALID_PATH" });
+      }
+      const threadId = asNonEmptyString(body.threadId);
+      const workspace = asNonEmptyString(body.workspace);
+      const projectId = asNonEmptyString(body.projectId);
+      return yield* importArtifactsFromDirectory(phase3Service, {
+        sourceDir,
+        ...(threadId !== undefined ? { threadId } : {}),
+        ...(workspace !== undefined ? { workspace } : {}),
+        ...(projectId !== undefined ? { projectId } : {}),
+      }).pipe(
+        Effect.match({
+          onSuccess: (result) => jsonResponse(result),
+          onFailure: serviceErrorResponse,
+        }),
+      );
+    }
+
+    if (action === "start-session") {
+      const artifactId = asNonEmptyString(body.artifactId);
+      const artifactUrl = asNonEmptyString(body.artifactUrl);
+      const prompt = asNonEmptyString(body.prompt);
+      const workspace = asNonEmptyString(body.workspace);
+      const projectId = asNonEmptyString(body.projectId);
+      const model = asNonEmptyString(body.model);
+      const effort = asNonEmptyString(body.effort);
+      if (artifactId === undefined && artifactUrl === undefined) {
+        return errorResponse("缺少产物标识。", 400, { code: "ARTIFACTS_INVALID_URL" });
+      }
+      if (body.artifactUrl !== undefined && !isValidArtifactUrl(body.artifactUrl)) {
+        return errorResponse("无效的产物链接：仅支持 open-artifacts://artifact/<id>。", 400, {
+          code: "ARTIFACTS_INVALID_URL",
+        });
+      }
+      if (workspace !== undefined && !isValidWorkspaceRootPath(workspace)) {
+        return errorResponse("无效的 workspace 路径。", 400, {
+          code: "ARTIFACTS_INVALID_WORKSPACE",
+        });
+      }
+      const startReq: ArtifactStartSessionRequest = {
+        ...(artifactId !== undefined ? { artifactId } : {}),
+        ...(artifactUrl !== undefined ? { artifactUrl } : {}),
+        ...(prompt !== undefined ? { prompt } : {}),
+        ...(workspace !== undefined ? { workspace } : {}),
+        ...(projectId !== undefined ? { projectId } : {}),
+        ...(model !== undefined ? { model } : {}),
+        ...(effort !== undefined ? { effort } : {}),
+      };
+      if (typeof phase3Service.startSessionForArtifact === "function") {
+        return yield* phase3Service.startSessionForArtifact(startReq).pipe(
+          Effect.match({
+            onSuccess: (result) => jsonResponse(result),
+            onFailure: serviceErrorResponse,
+          }),
+        );
+      }
+      const resolvedId =
+        artifactId ??
+        (artifactUrl !== undefined ? artifactUrl.slice("open-artifacts://artifact/".length) : "");
+      const existing = yield* service.getArtifact(resolvedId);
+      if (existing === undefined) {
+        return errorResponse("找不到指定的产物。", 404, { code: "ARTIFACTS_NOT_FOUND" });
+      }
+      return jsonResponse({
+        started: true,
+        threadId: existing.threadId || null,
+        workspace: workspace ?? (existing.workspaceRoot || null),
+        artifactId: existing.artifactId,
+        artifactUrl: existing.artifactUrl,
+      } satisfies ArtifactStartSessionResponse);
     }
 
     if (action.startsWith("item/") && action.endsWith("/export")) {

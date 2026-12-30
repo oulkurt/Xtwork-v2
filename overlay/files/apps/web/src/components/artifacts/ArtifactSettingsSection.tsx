@@ -1,21 +1,33 @@
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   ARTIFACT_TYPE_META,
   DEFAULT_ARTIFACT_STORAGE_CONFIG,
   OPEN_ARTIFACTS_BUILTIN_TYPES,
+  type ArtifactDoctorCheckStatus,
+  type ArtifactDoctorReport,
   type ArtifactStorageStatus,
   validateClientArtifactStoragePath,
 } from "@t3tools/shared/xtworkArtifacts";
+import { useNavigate } from "@tanstack/react-router";
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   FolderOpenIcon,
   HardDrive,
+  LayoutGrid,
   Loader2,
+  RefreshCw,
   Trash2,
+  TriangleAlert,
   XCircle,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { cn } from "~/lib/utils";
+import { useRightPanelStore } from "../../rightPanelStore";
+import { useThreadShells } from "../../state/entities";
+import { buildThreadRouteParams } from "../../threadRoutes";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -26,22 +38,61 @@ import { formatMiddleTruncatePath } from "../xtwork/formatMiddleTruncatePath";
 import { SettingResetButton, SettingsRow, SettingsSection } from "../settings/settingsLayout";
 import { useSearchableSetting } from "../settings/settingsSearch";
 import {
+  getArtifactDoctor,
   getArtifactErrorMessage,
   getArtifactSettings,
   updateArtifactSettings,
 } from "./artifactsClient";
+import { useArtifactsStore } from "./artifactsStore";
 import { ARTIFACT_TYPE_ICONS } from "./XtworkArtifactCard";
+
+function resolveDoctorOverallStatus(
+  report: ArtifactDoctorReport,
+): { readonly label: string; readonly variant: "success" | "warning" | "error"; readonly status: ArtifactDoctorCheckStatus } {
+  if (!report.ok || report.checks.some((check) => check.status === "fail")) {
+    return { label: "存在异常", variant: "error", status: "fail" };
+  }
+  if (report.missingTypes.length > 0 || report.checks.some((check) => check.status === "warn")) {
+    return { label: "存在警告", variant: "warning", status: "warn" };
+  }
+  return { label: "健康", variant: "success", status: "pass" };
+}
 
 export function ArtifactSettingsSection() {
   const setting = useSearchableSetting();
+  const navigate = useNavigate();
+  const threadShells = useThreadShells();
   const [status, setStatus] = useState<ArtifactStorageStatus | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [doctorReport, setDoctorReport] = useState<ArtifactDoctorReport | null>(
+    () => useArtifactsStore.getState().doctorReport,
+  );
+  const [doctorLoading, setDoctorLoading] = useState(false);
+  const [doctorError, setDoctorError] = useState<string | null>(null);
+  const [doctorChecksExpanded, setDoctorChecksExpanded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [picking, setPicking] = useState(false);
   const [overrideProjectId, setOverrideProjectId] = useState("");
   const [overridePath, setOverridePath] = useState("");
   const rootDraft = useRef("");
   const rootEdited = useRef(false);
+
+  const runDoctorCheck = useCallback(async () => {
+    setDoctorLoading(true);
+    try {
+      const report = await getArtifactDoctor();
+      setDoctorReport(report);
+      setDoctorError(null);
+      useArtifactsStore.getState().setDoctorReport(report);
+      if (!report.ok || report.checks.some((check) => check.status !== "pass")) {
+        setDoctorChecksExpanded(true);
+      }
+    } catch (error) {
+      setDoctorError(getArtifactErrorMessage(error, "无法获取产物诊断信息，请确认本机服务已启动。"));
+    } finally {
+      setDoctorLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -55,10 +106,30 @@ export function ArtifactSettingsSection() {
         if (cancelled) return;
         setLoadError(getArtifactErrorMessage(error, "无法读取产物存储设置，请确认本机服务已启动。"));
       });
+    void runDoctorCheck();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [runDoctorCheck]);
+
+  const handleOpenArtifactLibrary = () => {
+    const activeThread = threadShells.find((thread) => thread.archivedAt === null) ?? threadShells[0] ?? null;
+    if (activeThread === null) {
+      toastManager.add({
+        type: "info",
+        title: "请先打开或新建一个对话",
+        description: "进入任意对话后即可在右侧面板打开作品库。",
+      });
+      void navigate({ to: "/" });
+      return;
+    }
+    const ref = scopeThreadRef(activeThread.environmentId, activeThread.id);
+    useRightPanelStore.getState().open(ref, "artifact-library");
+    void navigate({
+      to: "/$environmentId/$threadId",
+      params: buildThreadRouteParams(ref),
+    });
+  };
 
   const canPickFolder = typeof window.desktopBridge?.pickFolder === "function";
   const config = status?.config ?? DEFAULT_ARTIFACT_STORAGE_CONFIG;
@@ -160,6 +231,7 @@ export function ArtifactSettingsSection() {
     customRoot.trim() !== "" ? customRoot : (status?.effectiveRoot ?? status?.resolvedDefaultRoot ?? "");
   const windowsNonCActive = status?.platform === "win32" && status.nonCDriveUsed;
   const busy = saving;
+  const doctorOverall = doctorReport !== null ? resolveDoctorOverallStatus(doctorReport) : null;
 
   return (
     <SettingsSection id="artifact-storage" title="Artifact 产物存储">
@@ -405,6 +477,143 @@ export function ArtifactSettingsSection() {
                 );
               })}
             </div>
+            <div>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={handleOpenArtifactLibrary}
+              >
+                <LayoutGrid className="size-3" />
+                打开作品库
+              </Button>
+            </div>
+          </div>
+        }
+      />
+      <SettingsRow
+        {...setting("artifact-doctor")}
+        description="检查本机产物守护进程、内置类型完整性、存储路径与活跃会话健康状态。"
+        control={
+          <div className="flex w-full max-w-md flex-col gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                {doctorReport === null ? (
+                  doctorError ? (
+                    <Badge size="sm" variant="error" className="gap-1">
+                      <XCircle className="size-3" />
+                      诊断不可用
+                    </Badge>
+                  ) : (
+                    <Badge size="sm" variant="outline" className="gap-1">
+                      <Loader2 className="size-3 motion-safe:animate-spin" />
+                      诊断中…
+                    </Badge>
+                  )
+                ) : doctorOverall ? (
+                  <Badge size="sm" variant={doctorOverall.variant} className="gap-1">
+                    {doctorOverall.status === "pass" ? (
+                      <CheckCircle2 className="size-3" />
+                    ) : doctorOverall.status === "warn" ? (
+                      <TriangleAlert className="size-3" />
+                    ) : (
+                      <XCircle className="size-3" />
+                    )}
+                    {doctorOverall.label}
+                  </Badge>
+                ) : null}
+              </div>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                aria-busy={doctorLoading}
+                disabled={doctorLoading}
+                onClick={() => void runDoctorCheck()}
+              >
+                <RefreshCw className={cn("size-3", doctorLoading && "motion-safe:animate-spin")} />
+                重新诊断
+              </Button>
+            </div>
+            {doctorError ? (
+              <div role="alert" className="text-xs text-destructive">
+                {doctorError}
+              </div>
+            ) : null}
+            {doctorReport !== null ? (
+              <div className="flex flex-col gap-2 rounded-lg border border-border/60 bg-muted/15 p-2.5 text-xs">
+                <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-2xs">
+                  <div className="text-muted-foreground">
+                    守护进程版本：
+                    <span className="font-mono text-foreground">
+                      {doctorReport.daemonVersion ?? "未知"}
+                    </span>
+                  </div>
+                  <div className="text-muted-foreground">
+                    活跃会话：
+                    <span className="xtwork-tabular font-medium text-foreground">
+                      {doctorReport.activeSessionsCount}
+                    </span>
+                  </div>
+                  <div className="text-muted-foreground">
+                    内置类型：
+                    <span className="xtwork-tabular font-medium text-foreground">
+                      {doctorReport.bundledTypes.length}/{OPEN_ARTIFACTS_BUILTIN_TYPES.length}
+                    </span>
+                  </div>
+                  <div className="truncate text-muted-foreground" title={doctorReport.storageRoot}>
+                    存储目录：
+                    <span className="font-mono text-foreground">
+                      {formatMiddleTruncatePath(doctorReport.storageRoot, 20)}
+                    </span>
+                  </div>
+                </div>
+                {doctorReport.checks.length > 0 ? (
+                  <div className="flex flex-col gap-1.5 border-t border-border/50 pt-1.5">
+                    <button
+                      type="button"
+                      aria-expanded={doctorChecksExpanded}
+                      onClick={() => setDoctorChecksExpanded((prev) => !prev)}
+                      className="inline-flex items-center gap-1 self-start rounded text-2xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      {doctorChecksExpanded ? (
+                        <ChevronDown className="size-3" />
+                      ) : (
+                        <ChevronRight className="size-3" />
+                      )}
+                      <span>检查明细（{doctorReport.checks.length} 项）</span>
+                    </button>
+                    {doctorChecksExpanded ? (
+                      <ul className="flex flex-col gap-1.5">
+                        {doctorReport.checks.map((check) => (
+                          <li
+                            key={check.id}
+                            className="flex items-start gap-1.5 text-2xs leading-relaxed"
+                          >
+                            {check.status === "pass" ? (
+                              <CheckCircle2 className="mt-0.5 size-3 shrink-0 text-success" />
+                            ) : check.status === "warn" ? (
+                              <TriangleAlert className="mt-0.5 size-3 shrink-0 text-warning" />
+                            ) : (
+                              <XCircle className="mt-0.5 size-3 shrink-0 text-destructive" />
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <span className="font-medium text-foreground">{check.label}：</span>
+                              <span className="text-muted-foreground">{check.detail}</span>
+                              {check.fixHint ? (
+                                <div className="mt-0.5 text-muted-foreground">
+                                  建议：{check.fixHint}
+                                </div>
+                              ) : null}
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         }
       />

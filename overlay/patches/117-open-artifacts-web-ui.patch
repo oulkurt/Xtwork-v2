@@ -2,7 +2,7 @@ diff --git a/apps/web/src/closedViewStore.ts b/apps/web/src/closedViewStore.ts
 index 2578922..2879799 100644
 --- a/apps/web/src/closedViewStore.ts
 +++ b/apps/web/src/closedViewStore.ts
-@@ -85,6 +85,15 @@ const isClosedViewEntry = (entry: unknown): entry is ClosedViewEntry => {
+@@ -85,6 +85,17 @@ const isClosedViewEntry = (entry: unknown): entry is ClosedViewEntry => {
        );
      case "side-chat":
        return typeof surface.threadId === "string" && surface.id === `side-chat:${surface.threadId}`;
@@ -15,6 +15,8 @@ index 2578922..2879799 100644
 +        surface.id === `artifact:${surface.artifactId}` &&
 +        (surface.viewUrl === undefined || typeof surface.viewUrl === "string")
 +      );
++    case "artifact-library":
++      return surface.id === "artifact-library";
      case "pull-request":
        return (
          typeof surface.projectId === "string" &&
@@ -22,7 +24,15 @@ diff --git a/apps/web/src/components/RightPanelTabs.tsx b/apps/web/src/component
 index adac6b2..384e033 100644
 --- a/apps/web/src/components/RightPanelTabs.tsx
 +++ b/apps/web/src/components/RightPanelTabs.tsx
-@@ -117,6 +117,7 @@ import { resolvePullRequestState } from "./pullRequest/pullRequestPresentation";
+@@ -49,6 +49,7 @@ import {
+   FileDiff,
+   Files,
+   Globe2,
++  LayoutGrid,
+   MessagesSquare,
+   Plus,
+   TerminalSquare,
+@@ -117,6 +118,7 @@ import { resolvePullRequestState } from "./pullRequest/pullRequestPresentation";
  import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
  import { observeResize } from "~/lib/observeResize";
  import { surfaceShortcutKey } from "~/lib/surfaceShortcutKey";
@@ -30,21 +40,25 @@ index adac6b2..384e033 100644
 
  export interface RightPanelTabsProps {
    mode: PreviewPanelMode;
-@@ -668,6 +669,8 @@ function surfaceTitle(
+@@ -668,6 +670,10 @@ function surfaceTitle(
        return surface.title ?? surface.target?.name ?? resolve(msg("Device"));
      case "side-chat":
        return resolve(msg("Side chat"));
 +    case "artifact":
 +      return surface.title;
++    case "artifact-library":
++      return "作品库";
      case "preview": {
        const snapshot = surface.resourceId ? sessions[surface.resourceId] : null;
        if (!snapshot || snapshot.navStatus._tag === "Idle") return resolve(msg("Browser"));
-@@ -760,6 +763,8 @@ function SurfaceIcon({
+@@ -760,6 +766,10 @@ function SurfaceIcon({
        return <IssueSurfaceIcon surface={surface} environmentId={environmentId} />;
      case "side-chat":
        return <SideChatTabIcon environmentId={environmentId} threadId={surface.threadId} />;
 +    case "artifact":
 +      return <ArtifactTypeIcon artifactType={surface.artifactType} className="size-3 shrink-0" />;
++    case "artifact-library":
++      return <LayoutGrid className="size-3 shrink-0" />;
      case "device":
        return surface.target?.platform === "ios" ? (
          <AppleIcon className="size-3 shrink-0" />
@@ -52,17 +66,22 @@ diff --git a/apps/web/src/components/chat/RightPanelSurfaceContent.tsx b/apps/we
 index a31e59d..658e0d5 100644
 --- a/apps/web/src/components/chat/RightPanelSurfaceContent.tsx
 +++ b/apps/web/src/components/chat/RightPanelSurfaceContent.tsx
-@@ -47,6 +47,9 @@ const DevicePanel = lazy(() =>
+@@ -47,6 +47,14 @@ const DevicePanel = lazy(() =>
    import("../device/DevicePanel").then((module) => ({ default: module.DevicePanel })),
  );
  const FilePreviewPanel = lazy(() => import("../files/FilePreviewPanel"));
 +const ArtifactPanel = lazy(() =>
 +  import("../artifacts/ArtifactPanel").then((module) => ({ default: module.ArtifactPanel })),
 +);
++const ArtifactLibraryPanel = lazy(() =>
++  import("../artifacts/ArtifactLibraryPanel").then((module) => ({
++    default: module.ArtifactLibraryPanel,
++  })),
++);
 
  type RightPanelTerminalProps = Omit<
    PersistentThreadTerminalPanelProps,
-@@ -258,6 +261,19 @@ export function RightPanelSurfaceContent(props: {
+@@ -258,6 +266,33 @@ export function RightPanelSurfaceContent(props: {
            />
          </Suspense>
        );
@@ -75,6 +94,20 @@ index a31e59d..658e0d5 100644
 +            threadRef={threadRef}
 +            environmentId={props.environmentId}
 +            visible={visible}
++            onClose={() => onCloseSurface(surface)}
++          />
++        </Suspense>
++      );
++    case "artifact-library":
++      return (
++        <Suspense fallback={null}>
++          <ArtifactLibraryPanel
++            key={surface.id}
++            threadRef={threadRef}
++            environmentId={props.environmentId}
++            visible={visible}
++            workspaceRoot={props.files.workspaceRoot}
++            projectId={props.files.projectId ?? null}
 +            onClose={() => onCloseSurface(surface)}
 +          />
 +        </Suspense>
@@ -130,7 +163,7 @@ diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/c
 index 2c8bfdf..2e85854 100644
 --- a/apps/web/src/components/settings/settingsSearch.ts
 +++ b/apps/web/src/components/settings/settingsSearch.ts
-@@ -309,6 +309,38 @@ export const SETTINGS_SEARCH_ITEMS = [
+@@ -309,6 +309,46 @@ export const SETTINGS_SEARCH_ITEMS = [
        msg("no project scratch default workspace folder directory path drive disk outputs work tmp 无项目 默认目录 文件夹 盘符 产物"),
      ],
    },
@@ -166,6 +199,14 @@ index 2c8bfdf..2e85854 100644
 +      msg("artifact types docs slides sheets data whiteboard design system page motion daemon status 产物 类型 文档 演示 表格 白板 设计 服务 状态"),
 +    ],
 +  },
++  {
++    id: "artifact-doctor",
++    title: msg("Artifact 健康诊断"),
++    to: "/settings/general",
++    searchTerms: [
++      msg("artifact doctor health check diagnostic daemon version sessions 产物 诊断 健康 检查 守护进程 版本 会话 作品库"),
++    ],
++  },
    {
      id: "legacy-import",
      title: msg("从旧版小瞳 Work 导入"),
@@ -193,15 +234,16 @@ diff --git a/apps/web/src/rightPanelStore.ts b/apps/web/src/rightPanelStore.ts
 index da7ca64..d823450 100644
 --- a/apps/web/src/rightPanelStore.ts
 +++ b/apps/web/src/rightPanelStore.ts
-@@ -25,6 +25,7 @@ const RIGHT_PANEL_KINDS = [
+@@ -25,6 +25,8 @@ const RIGHT_PANEL_KINDS = [
    "pull-requests",
    "issue",
    "side-chat",
 +  "artifact",
++  "artifact-library",
  ] as const;
  export type RightPanelKind = (typeof RIGHT_PANEL_KINDS)[number];
 
-@@ -96,7 +97,16 @@ export type RightPanelSurface =
+@@ -96,7 +98,17 @@ export type RightPanelSurface =
        key: string;
        url?: string;
      }
@@ -215,11 +257,12 @@ index da7ca64..d823450 100644
 +      title: string;
 +      artifactType: string;
 +      viewUrl?: string;
-+    };
++    }
++  | { id: "artifact-library"; kind: "artifact-library" };
 
  const RIGHT_PANEL_STORAGE_KEY = "t3code:right-panel-state:v2";
  const RIGHT_PANEL_STORAGE_VERSION = 15;
-@@ -154,9 +164,13 @@ interface RightPanelStoreState {
+@@ -154,9 +166,13 @@ interface RightPanelStoreState {
    ) => boolean;
    open: (
      ref: ScopedThreadRef,
@@ -234,7 +277,7 @@ index da7ca64..d823450 100644
    openDevice: (ref: ScopedThreadRef, target: DeviceTabTarget, automatic?: boolean) => void;
    renameDevice: (ref: ScopedThreadRef, surfaceId: string, title: string) => void;
    openBrowser: (ref: ScopedThreadRef, tabId: string | null) => void;
-@@ -221,7 +235,10 @@ interface RightPanelStoreState {
+@@ -221,7 +237,10 @@ interface RightPanelStoreState {
    toggleVisibility: (ref: ScopedThreadRef) => void;
    toggle: (
      ref: ScopedThreadRef,
@@ -246,7 +289,7 @@ index da7ca64..d823450 100644
    ) => void;
    setThreadPanelOpen: (
      ref: ScopedThreadRef,
-@@ -246,7 +263,7 @@ const DEFAULT_THREAD_PANEL_VISIBILITY: ThreadPanelVisibility = {
+@@ -246,17 +265,19 @@ const DEFAULT_THREAD_PANEL_VISIBILITY: ThreadPanelVisibility = {
  const singletonSurface = (
    kind: Exclude<
      RightPanelKind,
@@ -255,7 +298,19 @@ index da7ca64..d823450 100644
    >,
  ): RightPanelSurface => {
    switch (kind) {
-@@ -297,6 +314,28 @@ const terminalSurface = (terminalId: string): RightPanelSurface => ({
+     case "diff":
+       return { id: "diff", kind };
+     case "files":
+       return { id: "files", kind };
+     case "pull-requests":
+       return { id: "pull-requests", kind };
+     case "device":
+       return { id: "device", kind };
++    case "artifact-library":
++      return { id: "artifact-library", kind };
+   }
+ };
+@@ -297,6 +318,28 @@ const terminalSurface = (terminalId: string): RightPanelSurface => ({
 
  export type PullRequestSurface = Extract<RightPanelSurface, { kind: "pull-request" }>;
 
@@ -284,7 +339,7 @@ index da7ca64..d823450 100644
  export function pullRequestSurfaceId(target: {
    environmentId?: string;
    projectId: string;
-@@ -822,6 +861,14 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
+@@ -822,6 +865,14 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
              upsertSurface(current, { id: `side-chat:${threadId}`, kind: "side-chat", threadId }),
            ),
          ),

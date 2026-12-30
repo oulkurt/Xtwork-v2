@@ -13,6 +13,7 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import {
+  isArtifactCollabMode,
   TEAM_HEARTBEAT_INTERVAL_MS,
   type TeamChannelKind,
 } from "../../../../packages/shared/src/xtworkTeam.ts";
@@ -541,6 +542,32 @@ export const serveTeam = Effect.fnUntraced(function* (service: TeamService) {
       return yield* runPromiseRoute(
         () => service.submitMessage(channelId, parseSubmitBody(body)),
         (result) => jsonResponse(result),
+      );
+    }
+
+    const collabModeMatch = /^channels\/([^/]+)\/collab-mode$/u.exec(action);
+    if (collabModeMatch) {
+      const channelId = decodeURIComponent(collabModeMatch[1] ?? "");
+      const collabMode = body.mode;
+      if (!isArtifactCollabMode(collabMode)) {
+        return errorResponse("无效的协同编辑权限。", 400, "INVALID_COLLAB_MODE");
+      }
+      return yield* runSyncRoute(
+        () => service.setChannelArtifactCollabMode(channelId, collabMode),
+        (channel) => jsonResponse({ channel }),
+      );
+    }
+
+    const collabSessionMatch = /^artifacts\/([^/]+)\/collab-session$/u.exec(action);
+    if (collabSessionMatch) {
+      const artifactId = decodeURIComponent(collabSessionMatch[1] ?? "");
+      const channelId = asNonEmptyString(body.channelId) ?? url.searchParams.get("channelId")?.trim() ?? undefined;
+      return yield* runPromiseRoute(
+        () =>
+          service.openArtifactCollabSession(artifactId, {
+            ...(channelId !== undefined ? { channelId } : {}),
+          }),
+        (info) => jsonResponse(info),
       );
     }
 

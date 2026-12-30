@@ -7,6 +7,8 @@ import { networkInterfaces } from "node:os";
 import { basename, extname, join } from "node:path";
 import type { Duplex } from "node:stream";
 import {
+  DEFAULT_ARTIFACT_COLLAB_MODE,
+  isArtifactCollabMode,
   parseInlineImageDataUrl,
   isValidAvatarHash,
   TEAM_HEARTBEAT_INTERVAL_MS,
@@ -16,6 +18,7 @@ import {
   TEAM_MAX_QUOTE_LENGTH,
   TEAM_ORGANIZER_ID,
   TEAM_PROTOCOL_VERSION,
+  type ArtifactCollabMode,
   type TeamArtifactSummary,
   type TeamAttachment,
   type TeamAuthor,
@@ -29,6 +32,7 @@ import {
   type TeamSubmitResult,
   type TeamWireEvent,
 } from "../../../../packages/shared/src/xtworkTeam.ts";
+import type { TeamArtifactCollabHost } from "./teamArtifactCollabBridge.ts";
 import { evaluateTeamAiPolicy, type TeamStore } from "./teamStore.ts";
 import { acceptTeamWsUpgrade, rejectWsUpgrade, type TeamWsConnection } from "./teamWs.ts";
 
@@ -96,6 +100,7 @@ export interface TeamHostOptions {
     readonly format: string;
   }) => Promise<TeamHostArtifactExportResult | null>) | undefined;
   readonly isMemberAllowedInChannel?: ((member: TeamMember, channelId: string) => boolean) | undefined;
+  readonly collabHost?: TeamArtifactCollabHost | undefined;
 }
 
 export class TeamHostHttpError {
@@ -353,6 +358,7 @@ export class TeamHost {
       }) => Promise<TeamHostArtifactExportResult | null>)
     | undefined;
   private readonly isMemberAllowedInChannel: ((member: TeamMember, channelId: string) => boolean) | undefined;
+  private readonly collabHost: TeamArtifactCollabHost | undefined;
 
   private server: Server | null = null;
   private starting: Promise<{ readonly port: number; readonly lanUrls: ReadonlyArray<string> }> | null = null;
@@ -375,6 +381,7 @@ export class TeamHost {
     this.onReadArtifactSnapshot = options.onReadArtifactSnapshot;
     this.onExportArtifact = options.onExportArtifact;
     this.isMemberAllowedInChannel = options.isMemberAllowedInChannel;
+    this.collabHost = options.collabHost;
   }
 
   isRunning(): boolean {
@@ -556,6 +563,7 @@ export class TeamHost {
             for (const ws of [...sockets]) ws.close(1001, "Host shutting down");
           }
           this.socketsByMember.clear();
+          this.collabHost?.disconnectAll(1001, "Host shutting down");
           if (activeServer) {
             const closed = new Promise<void>((resolve) => {
               try {
@@ -622,7 +630,20 @@ export class TeamHost {
         ws.close(code, reason);
       }
     }
+    this.collabHost?.disconnectMember(memberId, code, reason);
     this.notifyMembersChanged();
+  }
+
+  setChannelArtifactCollabMode(channelId: string, mode: ArtifactCollabMode): TeamChannel {
+    if (!isArtifactCollabMode(mode)) {
+      throw new TeamHostHttpError(400, "Invalid artifact collaboration mode", "INVALID_COLLAB_MODE");
+    }
+    const channel = this.store.setChannelArtifactCollabMode(channelId, mode);
+    if (!channel) {
+      throw new TeamHostHttpError(404, "Channel not found", "CHANNEL_NOT_FOUND");
+    }
+    this.notifyChannelsChanged();
+    return channel;
   }
 
   readStoredFile(rawName: string): { readonly bytes: Buffer; readonly mimeType: string } | null {
@@ -656,6 +677,21 @@ export class TeamHost {
       return;
     }
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    const collabWsMatch = /^\/api\/team\/artifacts\/([^/]+)\/collab(?:\/|$)/u.exec(url.pathname);
+    if (collabWsMatch) {
+      if (!this.collabHost) {
+        rejectWsUpgrade(socket, 503, "Artifact collaboration is unavailable");
+        return;
+      }
+      this.collabHost.handleWsUpgrade(
+        this.store,
+        req,
+        socket,
+        head,
+        decodeURIComponent(collabWsMatch[1] ?? ""),
+      );
+      return;
+    }
     if (url.pathname !== "/ws/team") {
       rejectWsUpgrade(socket, 404, "WebSocket endpoint not found");
       return;
@@ -942,6 +978,73 @@ export class TeamHost {
         }
         res.writeHead(200, headers);
         res.end(exportBuffer);
+        return;
+      }
+
+      const collabSessionMatch = /^\/api\/team\/artifacts\/([^/]+)\/collab-session$/u.exec(pathname);
+      if (method === "GET" && collabSessionMatch) {
+        const artifactId = decodeURIComponent(collabSessionMatch[1] ?? "");
+        const collabHost = this.collabHost;
+        if (!collabHost) {
+          sendJson(res, 503, { error: "Artifact collaboration is unavailable", code: "COLLAB_UNAVAILABLE" });
+          return;
+        }
+        const artifactAuth = this.authenticateArtifactRequest(req);
+        if (!artifactAuth.ok) {
+          sendJson(res, artifactAuth.status, { error: artifactAuth.error, code: artifactAuth.code });
+          return;
+        }
+        const found = this.store.findMessageArtifact(artifactId);
+        if (!found) {
+          sendJson(res, 403, { error: "Artifact is not accessible in this team", code: "ARTIFACT_CHANNEL_FORBIDDEN" });
+          return;
+        }
+        const requestedChannelId = url.searchParams.get("channelId")?.trim() || "";
+        if (requestedChannelId && requestedChannelId !== found.channelId) {
+          sendJson(res, 403, { error: "Artifact does not belong to channel", code: "ARTIFACT_CHANNEL_FORBIDDEN" });
+          return;
+        }
+        if (this.isMemberAllowedInChannel && !this.isMemberAllowedInChannel(artifactAuth.member, found.channelId)) {
+          sendJson(res, 403, { error: "Channel membership required", code: "CHANNEL_FORBIDDEN" });
+          return;
+        }
+        const channel = this.store.getChannel(found.channelId, this.getGeneratingChannelIds());
+        if (!channel) {
+          sendJson(res, 404, { error: "Channel not found", code: "CHANNEL_NOT_FOUND" });
+          return;
+        }
+        this.store.touchMemberSeen(artifactAuth.member.id);
+        const remoteAddress = req.socket.remoteAddress ?? "";
+        const loopbackRemote =
+          remoteAddress === "127.0.0.1" || remoteAddress === "::1" || remoteAddress === "::ffff:127.0.0.1";
+        const bindIsLoopbackOnly = this.bindHost === "127.0.0.1" || this.bindHost === "localhost";
+        const transport: "lan" | "relay" = loopbackRemote && !bindIsLoopbackOnly ? "relay" : "lan";
+        const info = collabHost.buildSessionInfo({
+          artifactId,
+          artifactUrl: found.artifact.artifactUrl,
+          artifactType: found.artifact.artifactType,
+          title: found.artifact.title,
+          channelId: found.channelId,
+          mode: channel.artifactCollabMode ?? DEFAULT_ARTIFACT_COLLAB_MODE,
+          transport,
+        });
+        sendJson(res, 200, info);
+        return;
+      }
+
+      const collabProxyMatch = /^\/api\/team\/artifacts\/([^/]+)\/collab(?:\/|$)/u.exec(pathname);
+      if (collabProxyMatch) {
+        const collabHost = this.collabHost;
+        if (!collabHost) {
+          sendJson(res, 503, { error: "Artifact collaboration is unavailable", code: "COLLAB_UNAVAILABLE" });
+          return;
+        }
+        await collabHost.handleHttp(
+          this.store,
+          req,
+          res,
+          decodeURIComponent(collabProxyMatch[1] ?? ""),
+        );
         return;
       }
 

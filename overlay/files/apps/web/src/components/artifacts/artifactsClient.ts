@@ -1,8 +1,14 @@
 import type {
+  ArtifactDoctorReport,
   ArtifactEvent,
   ArtifactRecord,
+  ArtifactStartSessionRequest,
+  ArtifactStartSessionResponse,
   ArtifactStorageConfig,
   ArtifactStorageStatus,
+  ArtifactTemplateSummary,
+  ArtifactTransferResult,
+  OpenArtifactType,
   SynthesizeArtifactsRequest,
 } from "@t3tools/shared/xtworkArtifacts";
 import {
@@ -118,19 +124,157 @@ async function artifactsRequest<T>(
   return rawPayload as T;
 }
 
+export interface ArtifactListQuery {
+  readonly threadId?: string | undefined;
+  readonly runId?: string | undefined;
+  readonly projectId?: string | undefined;
+  readonly artifactType?: OpenArtifactType | undefined;
+  readonly q?: string | undefined;
+}
+
 export async function listArtifacts(
-  query: { readonly threadId: string; readonly runId?: string },
+  query: ArtifactListQuery = {},
   signal?: AbortSignal,
 ): Promise<ReadonlyArray<ArtifactRecord>> {
-  const params = new URLSearchParams({ threadId: query.threadId });
+  const params = new URLSearchParams();
+  if (query.threadId !== undefined && query.threadId.trim().length > 0) {
+    params.set("threadId", query.threadId);
+  }
   if (query.runId !== undefined && query.runId.trim().length > 0) {
     params.set("runId", query.runId);
   }
+  if (query.projectId !== undefined && query.projectId.trim().length > 0) {
+    params.set("projectId", query.projectId);
+  }
+  if (query.artifactType !== undefined && query.artifactType.trim().length > 0) {
+    params.set("artifactType", query.artifactType);
+  }
+  if (query.q !== undefined && query.q.trim().length > 0) {
+    params.set("q", query.q.trim());
+  }
+  const queryString = params.toString();
+  const suffix = queryString.length > 0 ? `?${queryString}` : "";
   const payload = await artifactsRequest<{ readonly artifacts?: unknown }>(
-    `list?${params.toString()}`,
+    `list${suffix}`,
     signal ? { signal } : {},
   );
   return Array.isArray(payload.artifacts) ? (payload.artifacts as ArtifactRecord[]) : [];
+}
+
+export async function listLibraryArtifacts(
+  query?: {
+    readonly threadId?: string | undefined;
+    readonly projectId?: string | undefined;
+    readonly artifactType?: OpenArtifactType | undefined;
+    readonly q?: string | undefined;
+  },
+  signal?: AbortSignal,
+): Promise<ReadonlyArray<ArtifactRecord>> {
+  return listArtifacts(query ?? {}, signal);
+}
+
+export async function getArtifactDoctor(signal?: AbortSignal): Promise<ArtifactDoctorReport> {
+  return artifactsRequest<ArtifactDoctorReport>("doctor", signal ? { signal } : {});
+}
+
+export async function listArtifactTemplates(
+  filter?: {
+    readonly artifactType?: OpenArtifactType | undefined;
+    readonly q?: string | undefined;
+  },
+  signal?: AbortSignal,
+): Promise<ReadonlyArray<ArtifactTemplateSummary>> {
+  const params = new URLSearchParams();
+  if (filter?.artifactType !== undefined && filter.artifactType.trim().length > 0) {
+    params.set("artifactType", filter.artifactType);
+  }
+  if (filter?.q !== undefined && filter.q.trim().length > 0) {
+    params.set("q", filter.q.trim());
+  }
+  const queryString = params.toString();
+  const suffix = queryString.length > 0 ? `?${queryString}` : "";
+  const payload = await artifactsRequest<{ readonly templates?: unknown }>(
+    `templates${suffix}`,
+    signal ? { signal } : {},
+  );
+  return Array.isArray(payload.templates) ? (payload.templates as ArtifactTemplateSummary[]) : [];
+}
+
+export async function createArtifactFromTemplate(
+  input: {
+    readonly templateId: string;
+    readonly artifactType?: OpenArtifactType | undefined;
+    readonly title?: string | undefined;
+    readonly threadId?: string | undefined;
+    readonly workspace?: string | undefined;
+    readonly projectId?: string | null | undefined;
+    readonly prompt?: string | undefined;
+  },
+  signal?: AbortSignal,
+): Promise<{
+  readonly artifact: ArtifactRecord;
+  readonly viewUrl: string | null;
+  readonly prompt: string;
+}> {
+  const payload = await artifactsRequest<{
+    readonly artifact?: unknown;
+    readonly viewUrl?: unknown;
+    readonly prompt?: unknown;
+  }>("create-from-template", {
+    method: "POST",
+    body: input,
+    ...(signal ? { signal } : {}),
+  });
+  const artifact = payload.artifact as ArtifactRecord | undefined;
+  if (!artifact || typeof artifact !== "object") {
+    throw createArtifactApiError("模板创建结果格式异常，请稍后重试。", 502, "INVALID_ARTIFACT");
+  }
+  return {
+    artifact,
+    viewUrl: typeof payload.viewUrl === "string" && payload.viewUrl.length > 0 ? payload.viewUrl : null,
+    prompt: typeof payload.prompt === "string" ? payload.prompt : "",
+  };
+}
+
+export async function exportArtifactsToDirectory(
+  input: {
+    readonly targetDir: string;
+    readonly artifactIds?: readonly string[] | undefined;
+  },
+  signal?: AbortSignal,
+): Promise<ArtifactTransferResult> {
+  return artifactsRequest<ArtifactTransferResult>("export-dir", {
+    method: "POST",
+    body: input,
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export async function importArtifactsFromDirectory(
+  input: {
+    readonly sourceDir: string;
+    readonly threadId?: string | undefined;
+    readonly workspace?: string | undefined;
+    readonly projectId?: string | null | undefined;
+  },
+  signal?: AbortSignal,
+): Promise<ArtifactTransferResult> {
+  return artifactsRequest<ArtifactTransferResult>("import-dir", {
+    method: "POST",
+    body: input,
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export async function startArtifactSession(
+  input: ArtifactStartSessionRequest,
+  signal?: AbortSignal,
+): Promise<ArtifactStartSessionResponse> {
+  return artifactsRequest<ArtifactStartSessionResponse>("start-session", {
+    method: "POST",
+    body: input,
+    ...(signal ? { signal } : {}),
+  });
 }
 
 export async function getArtifactDetail(
@@ -159,7 +303,8 @@ export async function getArtifactSettings(
   if (options?.projectId !== undefined && options.projectId.trim().length > 0) {
     params.set("projectId", options.projectId);
   }
-  const suffix = params.size > 0 ? `?${params.toString()}` : "";
+  const queryString = params.toString();
+  const suffix = queryString.length > 0 ? `?${queryString}` : "";
   return artifactsRequest<ArtifactStorageStatus>(`settings${suffix}`, signal ? { signal } : {});
 }
 

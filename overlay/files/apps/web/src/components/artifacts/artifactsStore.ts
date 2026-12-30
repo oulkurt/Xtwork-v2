@@ -1,4 +1,5 @@
 import type {
+  ArtifactDoctorReport,
   ArtifactEvent,
   ArtifactRecord,
   ArtifactStorageStatus,
@@ -20,15 +21,18 @@ interface ArtifactsStoreState {
   readonly artifactIdsByThread: Record<string, readonly string[]>;
   readonly liveArrivedIds: Record<string, true>;
   readonly settingsStatus: ArtifactStorageStatus | null;
+  readonly doctorReport: ArtifactDoctorReport | null;
   readonly placeByArtifactId: Record<string, string>;
   readonly unsavedByArtifactId: Record<string, boolean>;
   readonly openRequestsByThread: Record<string, readonly ArtifactOpenRequest[]>;
   readonly hydrateThreadArtifacts: (threadId: string, list: ReadonlyArray<ArtifactRecord>) => void;
+  readonly hydrateLibraryArtifacts: (list: ReadonlyArray<ArtifactRecord>) => void;
   readonly upsertArtifact: (artifact: ArtifactRecord) => void;
   readonly applyEvent: (event: ArtifactEvent) => void;
   readonly setPlace: (artifactId: string, hash: string) => void;
   readonly setUnsaved: (artifactId: string, unsaved: boolean) => void;
   readonly setSettingsStatus: (status: ArtifactStorageStatus) => void;
+  readonly setDoctorReport: (report: ArtifactDoctorReport | null) => void;
   readonly consumeLiveReveal: (artifactId: string) => void;
   readonly consumeOpenRequest: (threadId: string) => ArtifactOpenRequest | null;
 }
@@ -71,6 +75,7 @@ export const useArtifactsStore = create<ArtifactsStoreState>()((set, get) => ({
   artifactIdsByThread: {},
   liveArrivedIds: {},
   settingsStatus: null,
+  doctorReport: null,
   placeByArtifactId: {},
   unsavedByArtifactId: {},
   openRequestsByThread: {},
@@ -92,6 +97,23 @@ export const useArtifactsStore = create<ArtifactsStoreState>()((set, get) => ({
         artifactsById,
         artifactIdsByThread: { ...state.artifactIdsByThread, [threadId]: [...mergedIds] },
       };
+    }),
+
+  hydrateLibraryArtifacts: (list) =>
+    set((state) => {
+      const artifactsById = { ...state.artifactsById };
+      const artifactIdsByThread = { ...state.artifactIdsByThread };
+      for (const artifact of list) {
+        if (typeof artifact?.artifactId !== "string" || artifact.artifactId.length === 0) continue;
+        artifactsById[artifact.artifactId] = artifact;
+        if (typeof artifact.threadId === "string" && artifact.threadId.length > 0) {
+          const existing = artifactIdsByThread[artifact.threadId] ?? [];
+          if (!existing.includes(artifact.artifactId)) {
+            artifactIdsByThread[artifact.threadId] = [...existing, artifact.artifactId];
+          }
+        }
+      }
+      return { artifactsById, artifactIdsByThread };
     }),
 
   upsertArtifact: (artifact) =>
@@ -189,6 +211,8 @@ export const useArtifactsStore = create<ArtifactsStoreState>()((set, get) => ({
 
   setSettingsStatus: (status) => set({ settingsStatus: status }),
 
+  setDoctorReport: (report) => set({ doctorReport: report }),
+
   consumeLiveReveal: (artifactId) =>
     set((state) => {
       if (!(artifactId in state.liveArrivedIds)) return {};
@@ -220,7 +244,7 @@ export function selectArtifactsForThread(
     const record = state.artifactsById[id];
     if (record) records.push(record);
   }
-  return records.toSorted((left, right) => left.createdAt - right.createdAt);
+  return [...records].sort((left, right) => left.createdAt - right.createdAt);
 }
 
 export function selectArtifactsForRun(
@@ -231,4 +255,25 @@ export function selectArtifactsForRun(
   return selectArtifactsForThread(state, threadId).filter(
     (artifact) => artifact.runId != null && artifact.runId === runId,
   );
+}
+
+export interface ArtifactLibraryFilter {
+  readonly artifactType?: OpenArtifactType | "all" | null | undefined;
+  readonly q?: string | undefined;
+}
+
+export function filterLibraryArtifacts(
+  artifacts: ReadonlyArray<ArtifactRecord>,
+  filter: ArtifactLibraryFilter = {},
+): ReadonlyArray<ArtifactRecord> {
+  const activeType =
+    filter.artifactType && filter.artifactType !== "all" ? filter.artifactType : null;
+  const query = typeof filter.q === "string" ? filter.q.trim().toLowerCase() : "";
+  const matched = artifacts.filter((artifact) => {
+    if (activeType !== null && artifact.artifactType !== activeType) return false;
+    if (query.length === 0) return true;
+    const haystack = `${artifact.title}\n${artifact.artifactType}\n${artifact.artifactId}`.toLowerCase();
+    return haystack.includes(query);
+  });
+  return [...matched].sort((left, right) => right.updatedAt - left.updatedAt);
 }

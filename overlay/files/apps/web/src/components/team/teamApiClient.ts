@@ -3,6 +3,8 @@ import {
   TEAM_RECONNECT_INITIAL_MS,
   TEAM_RECONNECT_MAX_MS,
   decodeBase64DataUrlBytes,
+  type ArtifactCollabMode,
+  type ArtifactCollabSessionInfo,
   type TeamAuditEntry,
   type TeamChannel,
   type TeamMessageQuery,
@@ -332,6 +334,33 @@ export function stopTeamChannelGeneration(channelId: string) {
   return teamRequest<{ stopped: boolean }>(`channels/${encodeURIComponent(channelId)}/stop`, {
     method: "POST",
   });
+}
+
+export function updateTeamChannelCollabMode(
+  channelId: string,
+  mode: ArtifactCollabMode,
+): Promise<{ readonly channel: TeamChannel }> {
+  return teamRequest<{ readonly channel: TeamChannel }>(
+    `channels/${encodeURIComponent(channelId)}/collab-mode`,
+    {
+      method: "POST",
+      body: { mode },
+    },
+  );
+}
+
+export function openTeamArtifactCollabSession(
+  artifactId: string,
+  options?: { readonly channelId?: string; readonly signal?: AbortSignal },
+): Promise<ArtifactCollabSessionInfo> {
+  return teamRequest<ArtifactCollabSessionInfo>(
+    `artifacts/${encodeURIComponent(artifactId)}/collab-session`,
+    {
+      method: "POST",
+      body: options?.channelId ? { channelId: options.channelId } : {},
+      ...(options?.signal ? { signal: options.signal } : {}),
+    },
+  );
 }
 
 export function fetchTeamAuditEntries(limit?: number, signal?: AbortSignal) {

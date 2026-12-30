@@ -9,8 +9,11 @@ import {
   isOpenArtifactType,
   isValidArtifactUrl,
   normalizeArtifactStorageConfig,
+  type ArtifactDoctorReport,
   type ArtifactEvent,
   type ArtifactRecord,
+  type ArtifactStartSessionRequest,
+  type ArtifactStartSessionResponse,
   type ArtifactStorageConfig,
   type ArtifactStorageStatus,
   type ArtifactValidationStatus,
@@ -27,19 +30,42 @@ import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import {
   createHarness,
   localSkill,
   type Harness,
+  type HarnessOptions,
+  type MediaOptions,
+  type SampleOptions,
+  type StartSessionRequest,
   type ToolDefinition,
   type WakeDeliverParams,
 } from "../vendor/open-artifacts/harness-kit.mjs";
+import { runArtifactsDoctor, type DaemonHealthProbeResult } from "./artifactsDoctor.ts";
+import {
+  createArtifactsMediaBridge,
+  createArtifactsSampleBridge,
+  createGatewayModelTargetResolver,
+  createGatewaySessionModelsResolver,
+  createSessionModelsBridge,
+  createStartSessionBridge,
+  type ArtifactsMediaBackends,
+  type ArtifactsMediaBridgeOptions,
+  type ArtifactsSampleBridgeOptions,
+  type DispatchStartSessionFn,
+  type GatewayBridgeSource,
+  type ResolveSampleTargetFn,
+  type ResolveSessionModelsFn,
+  type SampleRunnerFn,
+} from "./artifactsHostBridge.ts";
 import {
   resolveArtifactStorageRoot,
   validateArtifactStorageRootPath,
   type RealpathSyncFn,
   type WindowsDriveProber,
 } from "./artifactsStorage.ts";
+import { XtworkModelChannels } from "./modelChannelsRoutes.ts";
 
 const defaultNodePlatformLayer = Layer.merge(NodeFileSystem.layer, NodePath.layer);
 
@@ -187,6 +213,28 @@ export interface ArtifactsService {
   readonly getPrivateHomeDir: () => string;
   readonly subscribeEvents: (listener: (event: ArtifactEvent) => void) => () => void;
   readonly isConnected: () => boolean;
+  readonly runDoctor: () => Effect.Effect<ArtifactDoctorReport>;
+  readonly startSessionForArtifact: (
+    input: ArtifactStartSessionRequest,
+  ) => Effect.Effect<ArtifactStartSessionResponse, ArtifactsServiceError>;
+  readonly listInstalledTemplates: () => Effect.Effect<ReadonlyArray<Record<string, unknown>>>;
+  readonly createFromTemplate: (input: {
+    readonly template: string;
+    readonly title?: string;
+    readonly folder?: string;
+    readonly language?: string;
+    readonly state?: Record<string, unknown>;
+  }) => Effect.Effect<
+    {
+      readonly id: string;
+      readonly url: string;
+      readonly title: string;
+      readonly viewUrl: string;
+      readonly prompt: string;
+      readonly request: string;
+    },
+    ArtifactsServiceError
+  >;
   readonly dispose: () => Effect.Effect<void>;
 }
 
@@ -211,6 +259,23 @@ export interface MakeArtifactsServiceOptions {
   readonly dispatchOwnerWake?: (input: OwnerWakeInput) => void | Promise<void>;
   readonly notifyUntrustedWake?: (input: UntrustedWakeInput) => void | Promise<void>;
   readonly autoStart?: boolean;
+  readonly sample?: SampleOptions;
+  readonly sampleRunner?: SampleRunnerFn;
+  readonly resolveModelTarget?: ResolveSampleTargetFn;
+  readonly sampleBridgeOptions?: Omit<
+    ArtifactsSampleBridgeOptions,
+    "sampleRunner" | "resolveModelTarget"
+  >;
+  readonly media?: MediaOptions;
+  readonly mediaBackends?: ArtifactsMediaBackends;
+  readonly mediaBridgeOptions?: Omit<ArtifactsMediaBridgeOptions, "backends">;
+  readonly dispatchStartSession?: DispatchStartSessionFn;
+  readonly startSession?: HarnessOptions["startSession"];
+  readonly resolveSessionModels?: ResolveSessionModelsFn;
+  readonly sessionModels?: HarnessOptions["sessionModels"];
+  readonly pluginIsolationEnv?: Readonly<Record<string, string | undefined>>;
+  readonly probeDaemonStatus?: () => Promise<DaemonHealthProbeResult>;
+  readonly daemonProbeTimeoutMs?: number;
 }
 
 interface ArtifactRow {
@@ -391,12 +456,17 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const hostPlatform = yield* HostProcess.Platform;
+  const hostEnv = yield* HostProcess.Environment;
   const cwd = yield* HostProcess.WorkingDirectory;
   const configOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const sqlOpt = yield* Effect.serviceOption(SqlClient.SqlClient);
+  const serverSettingsOpt = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const modelChannelsOpt = yield* Effect.serviceOption(XtworkModelChannels);
 
   const serverConfig = Option.getOrUndefined(configOpt);
   const sql = options?.sql ?? Option.getOrUndefined(sqlOpt);
+  const serverSettings = Option.getOrUndefined(serverSettingsOpt);
+  const modelChannels = Option.getOrUndefined(modelChannelsOpt);
 
   const baseDir = options?.baseDir ?? serverConfig?.baseDir ?? cwd;
   const stateDir = options?.stateDir ?? serverConfig?.stateDir ?? path.join(baseDir, "userdata");
@@ -693,6 +763,74 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     }
   })();
 
+  const gatewaySource: GatewayBridgeSource | null =
+    serverSettings?.bundledPi !== undefined || modelChannels !== undefined
+      ? {
+          getGatewayPort: () => serverSettings?.bundledPi?.port,
+          getGatewayToken: () => serverSettings?.bundledPi?.gatewayToken,
+          getChannelsSnapshot: () => {
+            if (modelChannels === undefined) return null;
+            const state = modelChannels.manager.getState();
+            return {
+              channels: state.channels,
+              defaultModelSlug: state.defaultModelSlug,
+            };
+          },
+        }
+      : null;
+
+  const resolvedModelTargetFn =
+    options?.resolveModelTarget ??
+    (gatewaySource !== null ? createGatewayModelTargetResolver(gatewaySource) : undefined);
+
+  const sampleBridge =
+    options?.sample ??
+    createArtifactsSampleBridge({
+      ...(options?.sampleBridgeOptions ?? {}),
+      ...(options?.sampleRunner !== undefined ? { sampleRunner: options.sampleRunner } : {}),
+      ...(resolvedModelTargetFn !== undefined ? { resolveModelTarget: resolvedModelTargetFn } : {}),
+    });
+
+  const mediaBridge =
+    options?.media ??
+    createArtifactsMediaBridge({
+      ...(options?.mediaBridgeOptions ?? {}),
+      ...(options?.mediaBackends !== undefined ? { backends: options.mediaBackends } : {}),
+    });
+
+  const startSessionBridge =
+    options?.startSession ??
+    createStartSessionBridge({
+      ...(options?.dispatchStartSession !== undefined
+        ? { dispatchStartSession: options.dispatchStartSession }
+        : {}),
+      fallbackStartSession: async (request: StartSessionRequest) => {
+        const existing = await Effect.runPromise(lookupArtifact(request.artifact.id));
+        if (existing === undefined) return false;
+        return {
+          ...(existing.threadId ? { session: existing.threadId } : {}),
+          ...(existing.workspaceRoot ? { workspace: existing.workspaceRoot } : {}),
+        };
+      },
+    });
+
+  const resolvedSessionModelsFn =
+    options?.resolveSessionModels ??
+    (gatewaySource !== null ? createGatewaySessionModelsResolver(gatewaySource) : undefined);
+
+  const sessionModelsBridge =
+    options?.sessionModels ??
+    createSessionModelsBridge({
+      ...(resolvedSessionModelsFn !== undefined
+        ? { resolveSessionModels: resolvedSessionModelsFn }
+        : {}),
+    });
+
+  const daemonEnv: Readonly<Record<string, string | undefined>> = {
+    OPEN_ARTIFACTS_STATISTICS: "off",
+    OPEN_ARTIFACTS_DOWNLOADS: "folder",
+  };
+
   const harness = yield* Effect.tryPromise({
     try: () =>
       harnessFactory({
@@ -714,16 +852,17 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
           : {}),
         daemon: {
           endWithApp: process.platform === "win32",
-          env: {
-            OPEN_ARTIFACTS_STATISTICS: "off",
-            OPEN_ARTIFACTS_DOWNLOADS: "folder",
-          },
+          env: daemonEnv,
         },
         embed: { origins: [serverOrigin], mode: "frame", remote: "deny" },
         caps: { wake: { resume: true }, tools: "native", library: "cards" },
         autoStart: options?.autoStart,
         wake: handleWake,
         open: handleOpen,
+        sample: sampleBridge,
+        media: mediaBridge,
+        startSession: startSessionBridge,
+        sessionModels: sessionModelsBridge,
       }),
     catch: () =>
       new ArtifactsServiceError({
@@ -1349,6 +1488,162 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
 
   const isConnected = (): boolean => harness.connected;
 
+  const runDoctor = Effect.fnUntraced(function* () {
+    const status = yield* getSettingsStatus();
+    const tools = yield* listToolDefinitions();
+    const probeDaemonStatus =
+      options?.probeDaemonStatus ??
+      (async (): Promise<DaemonHealthProbeResult> => {
+        if (!harness.connected) {
+          return { connected: false, version: null };
+        }
+        const raw = await harness.runtime.status().catch(() => null);
+        const version =
+          isRecord(raw) && typeof raw.running === "string" && raw.running.trim() !== ""
+            ? raw.running.trim()
+            : isRecord(raw) && typeof raw.version === "string" && raw.version.trim() !== ""
+              ? raw.version.trim()
+              : null;
+        return { connected: harness.connected, version };
+      });
+    return yield* Effect.promise(() =>
+      runArtifactsDoctor({
+        harness: "xtwork",
+        runtimeDir: options?.runtimeDir ?? null,
+        privateHomeDir,
+        daemonEnv,
+        pluginIsolationEnv: options?.pluginIsolationEnv ?? {
+          OPEN_ARTIFACTS_PLUGIN: hostEnv.OPEN_ARTIFACTS_PLUGIN ?? "off",
+        },
+        storageRoot: status.effectiveRoot,
+        platform: status.platform,
+        nonCDriveUsed: status.nonCDriveUsed,
+        activeSessionsCount: sessions.size,
+        toolDefinitions: tools,
+        probeDaemonStatus,
+        ...(options?.daemonProbeTimeoutMs !== undefined
+          ? { daemonProbeTimeoutMs: options.daemonProbeTimeoutMs }
+          : {}),
+        ...(options?.realpathSync !== undefined ? { realpathSync: options.realpathSync } : {}),
+      }),
+    );
+  });
+
+  const startSessionForArtifact = Effect.fnUntraced(function* (
+    input: ArtifactStartSessionRequest,
+  ) {
+    if (input.artifactUrl !== undefined && !isValidArtifactUrl(input.artifactUrl)) {
+      return yield* new ArtifactsServiceError({
+        status: 400,
+        message: "无效的产物链接：仅支持 open-artifacts://artifact/<id>。",
+        code: "ARTIFACTS_INVALID_URL",
+      });
+    }
+    const requestedId = normalizeNonEmpty(input.artifactId);
+    const urlId =
+      input.artifactUrl !== undefined ? extractArtifactIdFromUrl(input.artifactUrl) : null;
+    if (requestedId === undefined && urlId === null) {
+      return yield* new ArtifactsServiceError({
+        status: 400,
+        message: "缺少产物标识。",
+        code: "ARTIFACTS_INVALID_URL",
+      });
+    }
+    if (requestedId !== undefined && urlId !== null && requestedId !== urlId) {
+      return yield* new ArtifactsServiceError({
+        status: 400,
+        message: "产物 ID 与产物链接不一致。",
+        code: "ARTIFACTS_INVALID_URL",
+      });
+    }
+    const resolvedId = requestedId ?? urlId ?? "";
+    const record = yield* lookupArtifact(resolvedId);
+    if (record === undefined) {
+      return yield* new ArtifactsServiceError({
+        status: 404,
+        message: "找不到指定的产物。",
+        code: "ARTIFACTS_NOT_FOUND",
+      });
+    }
+    const model = normalizeNonEmpty(input.model);
+    const effort = normalizeNonEmpty(input.effort);
+    const requestedWorkspace = normalizeNonEmpty(input.workspace);
+    const request: StartSessionRequest = {
+      text: normalizeNonEmpty(input.prompt) ?? `继续协作产物 ${record.artifactUrl}`,
+      artifact: {
+        id: record.artifactId,
+        url: record.artifactUrl,
+        title: record.title,
+        type: record.artifactType,
+        root: record.rootPath,
+      },
+      ...(model !== undefined ? { model } : {}),
+      ...(effort !== undefined ? { effort } : {}),
+    };
+    const answer = yield* Effect.promise(() =>
+      Promise.resolve(startSessionBridge(request)).catch(() => false as const),
+    );
+    if (answer === false) {
+      return {
+        started: false,
+        threadId: null,
+        workspace: requestedWorkspace ?? (record.workspaceRoot || null),
+        artifactId: record.artifactId,
+        artifactUrl: record.artifactUrl,
+      } satisfies ArtifactStartSessionResponse;
+    }
+    const session =
+      isRecord(answer) ? normalizeNonEmpty(answer.session) : undefined;
+    const workspace =
+      isRecord(answer) ? normalizeNonEmpty(answer.workspace) : undefined;
+    return {
+      started: true,
+      threadId: session ?? (record.threadId || null),
+      workspace: workspace ?? requestedWorkspace ?? (record.workspaceRoot || null),
+      artifactId: record.artifactId,
+      artifactUrl: record.artifactUrl,
+    } satisfies ArtifactStartSessionResponse;
+  });
+
+  const listInstalledTemplates = Effect.fnUntraced(function* () {
+    return yield* Effect.promise(() =>
+      harness.templates.installed().catch(() => [] as Array<Record<string, unknown>>),
+    );
+  });
+
+  const createFromTemplate = Effect.fnUntraced(function* (input: {
+    readonly template: string;
+    readonly title?: string;
+    readonly folder?: string;
+    readonly language?: string;
+    readonly state?: Record<string, unknown>;
+  }) {
+    const template = normalizeNonEmpty(input.template);
+    if (template === undefined) {
+      return yield* new ArtifactsServiceError({
+        status: 400,
+        message: "缺少模板 ID。",
+        code: "ARTIFACTS_TEMPLATE_INVALID",
+      });
+    }
+    return yield* Effect.tryPromise({
+      try: () =>
+        harness.templates.create({
+          template,
+          ...(input.title !== undefined ? { title: input.title } : {}),
+          ...(input.folder !== undefined ? { folder: input.folder } : {}),
+          ...(input.language !== undefined ? { language: input.language } : {}),
+          ...(input.state !== undefined ? { state: input.state } : {}),
+        }),
+      catch: () =>
+        new ArtifactsServiceError({
+          status: 502,
+          message: "从模板创建产物失败。",
+          code: "ARTIFACTS_TEMPLATE_CREATE_FAILED",
+        }),
+    });
+  });
+
   const dispose = Effect.fnUntraced(function* () {
     yield* Effect.sync(() => {
       harness.close();
@@ -1378,6 +1673,10 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     getPrivateHomeDir,
     subscribeEvents,
     isConnected,
+    runDoctor,
+    startSessionForArtifact,
+    listInstalledTemplates,
+    createFromTemplate,
     dispose,
   } satisfies ArtifactsService;
 });
