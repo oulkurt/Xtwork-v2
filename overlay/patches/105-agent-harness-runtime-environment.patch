@@ -1369,7 +1369,7 @@ diff --git a/packages/provider-pi/src/server/mcpExtensionSource.test.ts b/packag
 index b535fc4d..e9ca51e9 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.test.ts
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.test.ts
-@@ -1597,4 +1597,880 @@ describe("Pi Windows shell tool credential isolation and fallback", () => {
+@@ -1597,4 +1597,992 @@ describe("Pi Windows shell tool credential isolation and fallback", () => {
      await bothShells.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
      assert.deepEqual(bothShells.getActiveTools(), ["read", "bash", "powershell", "edit", "write"]);
    });
@@ -2145,6 +2145,118 @@ index b535fc4d..e9ca51e9 100644
 +    ]);
 +    assert.include(noApproveMcpSections.runtime_environment ?? "", "当前激活 Shell 工具：`bash`");
 +    assert.notInclude(noApproveMcpSections.runtime_environment ?? "", projectPwsh);
++  });
++
++  it("propagates session_start ctx.isProjectTrusted() === false in no-MCP mode before before_agent_start", async () => {
++    const globalPwsh = "D:\\Global\\PowerShell\\pwsh.exe";
++    const projectPwsh = "D:\\Project\\PowerShell\\pwsh.exe";
++    const repoCwd = "C:\\Work\\repo";
++    const agentDir = "C:\\Users\\dev\\.pi\\agent";
++    const ext = await loadWindowsExtension({
++      platform: "win32",
++      cwd: repoCwd,
++      activeTools: ["read", "powershell"],
++      env: {
++        ProgramFiles: "C:\\Program Files",
++        SystemRoot: "C:\\Windows",
++        PI_CODING_AGENT_DIR: agentDir,
++      },
++      files: [
++        globalPwsh,
++        projectPwsh,
++        "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
++        "C:\\Program Files\\Git\\bin\\bash.exe",
++        "C:\\Program Files\\Git\\cmd\\git.exe",
++      ],
++      jsonFiles: {
++        [agentDir + "\\trust.json"]: JSON.stringify({
++          [repoCwd]: true,
++        }),
++        [agentDir + "\\settings.json"]: JSON.stringify({
++          defaultTools: ["read", "powershell"],
++          shellPath: globalPwsh,
++        }),
++        [repoCwd + "\\.pi\\settings.json"]: JSON.stringify({
++          defaultTools: ["read", "powershell"],
++          shellPath: projectPwsh,
++        }),
++      },
++    });
++    await ext.handlers.get("session_start")!(
++      {},
++      { cwd: repoCwd, isProjectTrusted: () => false, ui: { notify: () => {} } },
++    );
++    await ext.registeredTools
++      .find((tool) => tool.name === "powershell")!
++      .operations!.exec("Write-Output ok", repoCwd, {});
++    assert.equal(ext.spawnCalls.length, 1);
++    assert.equal(ext.spawnCalls[0]!.command, globalPwsh);
++    assert.notEqual(ext.spawnCalls[0]!.command, projectPwsh);
++  });
++
++  it("propagates session_start ctx.isProjectTrusted() === true in no-MCP mode to keep project PowerShell across first exec and <runtime_environment>", async () => {
++    const projectPwsh = "D:\\Project\\PowerShell\\pwsh.exe";
++    const repoCwd = "C:\\Work\\repo";
++    const agentDir = "C:\\Users\\dev\\.pi\\agent";
++    const ext = await loadWindowsExtension({
++      platform: "win32",
++      cwd: repoCwd,
++      activeTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
++      env: {
++        ProgramFiles: "C:\\Program Files",
++        SystemRoot: "C:\\Windows",
++        PI_CODING_AGENT_DIR: agentDir,
++      },
++      files: [
++        projectPwsh,
++        "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
++        "C:\\Program Files\\Git\\bin\\bash.exe",
++        "C:\\Program Files\\Git\\cmd\\git.exe",
++      ],
++      jsonFiles: {
++        [agentDir + "\\settings.json"]: JSON.stringify({
++          defaultTools: ["read", "bash", "edit", "write", "ls", "find", "grep"],
++        }),
++        [repoCwd + "\\.pi\\settings.json"]: JSON.stringify({
++          defaultTools: ["-bash", "+powershell"],
++          shellPath: projectPwsh,
++        }),
++      },
++    });
++    await ext.handlers.get("session_start")!(
++      {},
++      { cwd: repoCwd, isProjectTrusted: () => true, ui: { notify: () => {} } },
++    );
++    assert.deepEqual(ext.getActiveTools(), [
++      "read",
++      "powershell",
++      "edit",
++      "write",
++      "ls",
++      "find",
++      "grep",
++    ]);
++    await ext.registeredTools
++      .find((tool) => tool.name === "powershell")!
++      .operations!.exec("Write-Output ok", repoCwd, {});
++    assert.equal(ext.spawnCalls.length, 1);
++    assert.equal(ext.spawnCalls[0]!.command, projectPwsh);
++    const sections: Record<string, string> = {};
++    await ext.handlers.get("before_agent_start")!(
++      { systemPrompt: "base", systemPromptOptions: { sections } },
++      { cwd: repoCwd, isProjectTrusted: () => true, ui: { notify: () => {} } },
++    );
++    assert.deepEqual(ext.getActiveTools(), [
++      "read",
++      "powershell",
++      "edit",
++      "write",
++      "ls",
++      "find",
++      "grep",
++    ]);
++    assert.include(sections.runtime_environment ?? "", "当前激活 Shell 工具：`powershell`");
++    assert.include(sections.runtime_environment ?? "", projectPwsh);
 +  });
 +
 +  it("caches resolved Windows PowerShell executable per PATH value across turns", async () => {

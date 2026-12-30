@@ -2280,7 +2280,7 @@ index 77f9905d..ca91be00 100644
 
    if (endpoint === undefined || token === undefined || client === undefined) {
      pi.on("session_start", async (_event, ctx) => {
-+      reconcileWindowsShellTool();
++      reconcileWindowsShellTool(ctx?.cwd, readContextProjectTrusted(ctx));
        ctx.ui.notify(
          "Workspace tools unavailable: T3_MCP_URL or T3_MCP_BEARER_TOKEN is missing.",
          "warning",

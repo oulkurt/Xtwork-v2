@@ -108,7 +108,7 @@ index 7428fe5..f38bf18 100644
 +
    if (endpoint === undefined || token === undefined || client === undefined) {
      pi.on("session_start", async (_event, ctx) => {
-       reconcileWindowsShellTool();
+       reconcileWindowsShellTool(ctx?.cwd, readContextProjectTrusted(ctx));
 @@ -889,6 +982,9 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
      "delegate_task",
      "task_status",
