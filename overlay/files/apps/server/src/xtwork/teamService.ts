@@ -25,6 +25,7 @@ import {
   buildTeamInviteLink,
   DEFAULT_TEAM_RELAY_URL,
   normalizeRelayServerUrl,
+  isArtifactCollabMode,
   isLegacyRelayCode,
   isTeamPolicyMode,
   isTeamThreadId,
@@ -32,6 +33,8 @@ import {
   TEAM_ORGANIZER_ID,
   TEAM_PROTOCOL_VERSION,
   teamThreadIdForChannel,
+  type ArtifactCollabMode,
+  type ArtifactCollabSessionInfo,
   type TeamAuditEntry,
   type TeamMessageQuery,
   type TeamMessagesResponse,
@@ -55,6 +58,13 @@ import {
   type TeamWireEvent,
 } from "../../../../packages/shared/src/xtworkTeam.ts";
 import { enforceTeamTurnOutput } from "./artifactsEnforcer.ts";
+import {
+  MemberArtifactCollabBridge,
+  resolveBundledEditorAssetsDir,
+  TeamArtifactCollabHost,
+  type CollabBridgeForwarder,
+  type TeamArtifactCollabHostOptions,
+} from "./teamArtifactCollabBridge.ts";
 import {
   XtworkArtifacts,
   type ArtifactsService,
@@ -163,6 +173,8 @@ export interface MakeTeamServiceOptions {
   readonly relayWebSocketCtor?: TeamWebSocketConstructor | undefined;
   readonly clientFetchFn?: typeof fetch | undefined;
   readonly clientWebSocketCtor?: TeamWebSocketConstructor | undefined;
+  readonly artifactCollabUpstream?: TeamArtifactCollabHostOptions | undefined;
+  readonly artifactCollabStaticAssetsDir?: string | undefined;
 }
 
 export interface TeamService {
@@ -227,6 +239,11 @@ export interface TeamService {
     format: string,
     options?: { readonly channelId?: string | undefined },
   ) => Promise<{ readonly contentType: string; readonly bytes: Buffer; readonly filename: string | null }>;
+  readonly setChannelArtifactCollabMode: (channelId: string, mode: ArtifactCollabMode) => TeamChannel;
+  readonly openArtifactCollabSession: (
+    artifactId: string,
+    options?: { readonly channelId?: string | undefined },
+  ) => Promise<ArtifactCollabSessionInfo>;
   readonly setDraft: (input: SetTeamDraftInput) => TeamDraft;
   readonly clearDraft: (channelId?: string) => void;
   readonly getDraft: (channelId?: string) => TeamDraft | null;
@@ -742,6 +759,8 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
         })
       : undefined);
 
+  const collabHost = new TeamArtifactCollabHost(options.artifactCollabUpstream ?? {});
+
   const host = new TeamHost({
     store,
     filesDir,
@@ -759,6 +778,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
       ? async ({ artifactId, format }) =>
           exportViaArtifactsService(options.artifacts as ArtifactsService, artifactId, format)
       : undefined,
+    collabHost,
   });
 
   const client = new TeamClient({
@@ -954,6 +974,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     modeEpoch++;
     client.cancelPendingJoin();
     stopRelayClient();
+    await closeMemberBridges();
     await host.stop();
     store.updateHostConfig({ enabled: false });
     hostError = null;
@@ -1157,6 +1178,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
   const leaveTeam = async (): Promise<TeamStatusResponse> => {
     modeEpoch++;
     client.leave();
+    await closeMemberBridges();
     emitStatusEvent();
     return getStatus();
   };
@@ -1652,6 +1674,175 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     });
   };
 
+  const memberBridges = new Map<string, MemberArtifactCollabBridge>();
+
+  const closeMemberBridges = async (): Promise<void> => {
+    const bridges = [...memberBridges.values()];
+    memberBridges.clear();
+    await Promise.all(bridges.map((bridge) => bridge.close().catch(() => undefined)));
+  };
+
+  const resolveStaticAssetsDir = (): string | undefined => {
+    const explicit = options.artifactCollabStaticAssetsDir;
+    if (typeof explicit === "string" && explicit.trim().length > 0) return explicit;
+    const fromEnv = process.env.XTWORK_OPEN_ARTIFACTS_EDITORS_DIR?.trim();
+    if (fromEnv) return fromEnv;
+    const runtimeDir = process.env.XTWORK_OPEN_ARTIFACTS_RUNTIME_DIR?.trim();
+    return resolveBundledEditorAssetsDir(runtimeDir);
+  };
+
+  const ensureMemberBridge = async (artifactId: string): Promise<MemberArtifactCollabBridge> => {
+    const existing = memberBridges.get(artifactId);
+    if (existing && existing.getPort() > 0) return existing;
+    const forwarder: CollabBridgeForwarder = {
+      transport: () => client.getActiveTransport(),
+      forwardHttp: (input) =>
+        client.forwardArtifactCollabHttp({
+          artifactId,
+          method: input.method,
+          path: input.path,
+          headers: input.headers,
+          body: input.body,
+        }),
+      openWebSocket: (wsInput) => client.openArtifactCollabWebSocket({ artifactId, path: wsInput.path }),
+    };
+    const bridge = new MemberArtifactCollabBridge({
+      forwarder,
+      staticAssetsDir: resolveStaticAssetsDir(),
+    });
+    memberBridges.set(artifactId, bridge);
+    try {
+      await bridge.start();
+    } catch (error) {
+      memberBridges.delete(artifactId);
+      throw error;
+    }
+    return bridge;
+  };
+
+  const setChannelArtifactCollabMode = (channelId: string, mode: ArtifactCollabMode): TeamChannel => {
+    requireHost();
+    if (!isArtifactCollabMode(mode)) {
+      throw new TeamServiceError({
+        status: 400,
+        message: "Invalid artifact collaboration mode",
+        code: "INVALID_COLLAB_MODE",
+      });
+    }
+    const channel = host.setChannelArtifactCollabMode(channelId, mode);
+    emitStatusEvent();
+    return channel;
+  };
+
+  const openArtifactCollabSession = async (
+    artifactId: string,
+    sessionOptions?: { readonly channelId?: string | undefined },
+  ): Promise<ArtifactCollabSessionInfo> => {
+    const mode = resolveMode();
+    if (mode === "host") {
+      const found = store.findMessageArtifact(artifactId);
+      if (!found) {
+        throw new TeamServiceError({
+          status: 403,
+          message: "Artifact is not accessible in this team",
+          code: "ARTIFACT_CHANNEL_FORBIDDEN",
+        });
+      }
+      if (
+        sessionOptions?.channelId !== undefined &&
+        sessionOptions.channelId.trim().length > 0 &&
+        sessionOptions.channelId.trim() !== found.channelId
+      ) {
+        throw new TeamServiceError({
+          status: 403,
+          message: "Artifact does not belong to channel",
+          code: "ARTIFACT_CHANNEL_FORBIDDEN",
+        });
+      }
+      const channel = store.getChannel(found.channelId, host.getGeneratingChannelIds());
+      const collabMode: ArtifactCollabMode = channel?.artifactCollabMode ?? "commenter";
+      let viewUrl: string | null = null;
+      const artifacts = options.artifacts;
+      if (artifacts && found.artifact.artifactType !== "page") {
+        viewUrl = await Effect.runPromise(
+          artifacts.getViewUrl(artifactId).pipe(Effect.orElseSucceed(() => null)),
+        );
+      }
+      const snapshotPath = `/api/xtwork/team/artifacts/${encodeURIComponent(artifactId)}/snapshot`;
+      if (found.artifact.artifactType === "page") {
+        return {
+          artifactId,
+          artifactUrl: found.artifact.artifactUrl,
+          artifactType: found.artifact.artifactType,
+          title: found.artifact.title,
+          channelId: found.channelId,
+          mode: collabMode,
+          role: "viewer",
+          collaborative: false,
+          transport: "local",
+          bridgeUrl: null,
+          snapshotUrl: snapshotPath,
+          maxUploadBytes: 20 * 1024 * 1024,
+          pageReadOnlySandbox: true,
+          reason: "page_readonly_sandbox",
+        };
+      }
+      return {
+        artifactId,
+        artifactUrl: found.artifact.artifactUrl,
+        artifactType: found.artifact.artifactType,
+        title: found.artifact.title,
+        channelId: found.channelId,
+        mode: collabMode,
+        role: "owner",
+        collaborative: true,
+        transport: "local",
+        bridgeUrl: viewUrl,
+        snapshotUrl: snapshotPath,
+        maxUploadBytes: 20 * 1024 * 1024,
+        pageReadOnlySandbox: false,
+      };
+    }
+    if (mode === "member") {
+      const isCurrent = captureMemberSession();
+      try {
+        const info = await client.getArtifactCollabSession(artifactId, {
+          ...(sessionOptions?.channelId !== undefined && sessionOptions.channelId.trim().length > 0
+            ? { channelId: sessionOptions.channelId.trim() }
+            : {}),
+        });
+        if (!isCurrent()) throw teamSessionChangedError();
+        if (!info.collaborative || info.artifactType === "page") {
+          return { ...info, bridgeUrl: null, pageReadOnlySandbox: info.artifactType === "page" };
+        }
+        const bridge = await ensureMemberBridge(artifactId);
+        if (!isCurrent()) throw teamSessionChangedError();
+        const baseUrl = bridge.baseUrl();
+        if (!baseUrl) {
+          throw new TeamServiceError({
+            status: 503,
+            message: "Artifact collaboration bridge failed to start",
+            code: "COLLAB_BRIDGE_UNAVAILABLE",
+          });
+        }
+        const bridgeUrl = `${baseUrl}/${encodeURIComponent(info.artifactType)}/${encodeURIComponent(artifactId)}/`;
+        return {
+          ...info,
+          snapshotUrl: `/api/xtwork/team/artifacts/${encodeURIComponent(artifactId)}/snapshot`,
+          bridgeUrl,
+        };
+      } catch (error) {
+        if (isCurrent(error)) throw wrapServiceError(error, 503);
+        throw teamSessionChangedError();
+      }
+    }
+    throw new TeamServiceError({
+      status: 409,
+      message: "Team mode is not active",
+      code: "TEAM_INACTIVE",
+    });
+  };
+
   const setDraft = (input: SetTeamDraftInput): TeamDraft => {
     const channelId = input.channelId.trim();
     const mode = resolveMode();
@@ -1721,6 +1912,7 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     if (getActiveTeamService() === service) setActiveTeamService(null);
     stopRelayClient();
     client.close();
+    await closeMemberBridges();
     await host.stop();
     listeners.clear();
     store.close();
@@ -1756,6 +1948,8 @@ export function makeTeamService(options: MakeTeamServiceOptions): TeamService {
     readFile,
     readArtifactSnapshot,
     exportArtifact: exportArtifactForTeam,
+    setChannelArtifactCollabMode,
+    openArtifactCollabSession,
     setDraft,
     clearDraft,
     getDraft,

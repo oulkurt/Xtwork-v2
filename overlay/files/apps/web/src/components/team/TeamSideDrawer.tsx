@@ -1,13 +1,25 @@
-import type {
-  TeamArtifactSummary,
-  TeamAuditEntry,
-  TeamChannel,
-  TeamMembersView,
-  TeamPolicy,
-  TeamStatusResponse,
+import {
+  DEFAULT_ARTIFACT_COLLAB_MODE,
+  isArtifactCollabSupportedType,
+  type ArtifactCollabMode,
+  type TeamArtifactSummary,
+  type TeamAuditEntry,
+  type TeamChannel,
+  type TeamMembersView,
+  type TeamPolicy,
+  type TeamStatusResponse,
 } from "@t3tools/shared/xtworkTeam";
-import { DownloadIcon, Loader2Icon, LockKeyholeIcon, RefreshCwIcon, XIcon } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  DownloadIcon,
+  EyeIcon,
+  Loader2Icon,
+  LockKeyholeIcon,
+  MessageSquareIcon,
+  PencilIcon,
+  RefreshCwIcon,
+  XIcon,
+} from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentType } from "react";
 import { cn } from "~/lib/utils";
 import { ArtifactTypeIcon } from "../artifacts/XtworkArtifactCard";
 import { Button } from "../ui/button";
@@ -20,7 +32,9 @@ import {
   fetchTeamArtifactSnapshot,
   fetchTeamAuditEntries,
   getTeamErrorMessage,
+  updateTeamChannelCollabMode,
 } from "./teamApiClient";
+import { TeamCollabModeBadge } from "./TeamMessageRow";
 import { TeamMembers } from "./TeamMembers";
 import { TeamSettings } from "./TeamSettings";
 import { TeamThreadPicker, type TeamThreads } from "./TeamThreadPicker";
@@ -31,6 +45,150 @@ import {
   type TeamNicknames,
 } from "./teamViewHelpers";
 
+const COLLAB_PERMISSION_OPTIONS: ReadonlyArray<{
+  readonly mode: ArtifactCollabMode;
+  readonly label: string;
+  readonly description: string;
+  readonly Icon: ComponentType<{ className?: string }>;
+}> = [
+  {
+    mode: "readonly",
+    label: "只读预览",
+    description: "成员仅可查看产物快照、只读页面与导出文件。",
+    Icon: EyeIcon,
+  },
+  {
+    mode: "commenter",
+    label: "允许评论",
+    description: "成员可实时打开协作会话并发表评论，但不能修改作品内容。",
+    Icon: MessageSquareIcon,
+  },
+  {
+    mode: "editor",
+    label: "实时协同编辑",
+    description: "成员可与托管者共同实时编辑文档、幻灯片、表格等作品（交互页面保持只读沙箱）。",
+    Icon: PencilIcon,
+  },
+];
+
+function ChannelCollabModeSection({
+  channel,
+  host,
+  onChannelUpdated,
+}: {
+  readonly channel: TeamChannel;
+  readonly host: boolean;
+  readonly onChannelUpdated?: ((channel: TeamChannel) => void) | undefined;
+}) {
+  const currentMode: ArtifactCollabMode =
+    channel.artifactCollabMode ?? DEFAULT_ARTIFACT_COLLAB_MODE;
+  const [updatingMode, setUpdatingMode] = useState<ArtifactCollabMode | null>(null);
+  const busyRef = useRef(false);
+
+  async function selectMode(nextMode: ArtifactCollabMode) {
+    if (!host || nextMode === currentMode || busyRef.current) return;
+    busyRef.current = true;
+    setUpdatingMode(nextMode);
+    try {
+      const response = await updateTeamChannelCollabMode(channel.id, nextMode);
+      onChannelUpdated?.(response.channel);
+      const matched = COLLAB_PERMISSION_OPTIONS.find((item) => item.mode === nextMode);
+      toastManager.add({
+        type: "success",
+        title: "频道协作权限已更新",
+        description: `#${channel.name} 已切换为「${matched ? matched.label : nextMode}」。`,
+      });
+    } catch (cause) {
+      toastManager.add({
+        type: "error",
+        title: "协作权限更新失败",
+        description: getTeamErrorMessage(cause, "无法更新频道协作权限，请重试。"),
+      });
+    } finally {
+      busyRef.current = false;
+      setUpdatingMode(null);
+    }
+  }
+
+  const activeOption =
+    COLLAB_PERMISSION_OPTIONS.find((item) => item.mode === currentMode) ??
+    COLLAB_PERMISSION_OPTIONS[1]!;
+
+  return (
+    <section
+      className="mb-6 space-y-2.5 border-b border-border/60 pb-5 text-xs leading-relaxed"
+      data-testid="team-channel-collab-permission"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <h3 className="text-sm font-semibold">作品协作权限</h3>
+          <p className="truncate text-muted-foreground">当前频道 #{channel.name}</p>
+        </div>
+        <TeamCollabModeBadge mode={currentMode} />
+      </div>
+      {host ? (
+        <div
+          role="radiogroup"
+          aria-label={`频道 ${channel.name} 的作品协作权限`}
+          className="space-y-1.5"
+        >
+          {COLLAB_PERMISSION_OPTIONS.map((option) => {
+            const selected = option.mode === currentMode;
+            const pendingThis = updatingMode === option.mode;
+            const Icon = option.Icon;
+            return (
+              <button
+                key={option.mode}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                aria-busy={pendingThis}
+                disabled={updatingMode !== null}
+                data-team-collab-mode-option={option.mode}
+                onClick={() => void selectMode(option.mode)}
+                className={cn(
+                  "flex w-full items-start gap-2.5 rounded-lg border px-2.5 py-2 text-left outline-none transition-colors focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-60",
+                  selected
+                    ? "border-primary/50 bg-primary/[0.06] text-foreground"
+                    : "border-border/70 bg-background text-foreground hover:bg-muted/50",
+                )}
+              >
+                <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center text-muted-foreground">
+                  {pendingThis ? (
+                    <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
+                  ) : (
+                    <Icon className={cn("size-3.5", selected && "text-primary")} />
+                  )}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center gap-1.5 font-medium">
+                    <span>{option.label}</span>
+                    {selected ? (
+                      <span className="rounded bg-primary/15 px-1 py-0.5 text-[10px] font-medium text-primary">
+                        当前
+                      </span>
+                    ) : null}
+                  </span>
+                  <span className="mt-0.5 block text-[11px] text-muted-foreground">
+                    {option.description}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="rounded-lg border border-border/70 bg-muted/35 p-2.5 text-[11px] text-muted-foreground">
+          <p className="font-medium text-foreground">
+            托管者已将此频道设为「{activeOption.label}」
+          </p>
+          <p className="mt-1">{activeOption.description}</p>
+        </div>
+      )}
+    </section>
+  );
+}
+
 const auditLabels: Record<string, string> = {
   invite_created: "创建了邀请链接",
   invite_deleted: "撤销了邀请链接",
@@ -39,6 +197,7 @@ const auditLabels: Record<string, string> = {
   channel_renamed: "重命名了频道",
   channel_archived: "归档了频道",
   channel_unarchived: "恢复了频道",
+  channel_collab_mode_updated: "更新了频道协作权限",
   thread_shared: "共享了对话",
   thread_unshared: "取消了对话共享",
   policy_updated: "更新了团队 AI 策略",
@@ -268,7 +427,9 @@ function ArtifactSnapshotPane({ target }: { readonly target: TeamArtifactTarget 
       </div>
       <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
         <LockKeyholeIcon className="size-3" />
-        只读快照 · 沙箱预览
+        {isArtifactCollabSupportedType(artifact.artifactType)
+          ? "只读快照 · 沙箱预览"
+          : "只读沙箱 · 交互页面仅支持安全快照预览"}
       </p>
       {error && (
         <p role="alert" className="text-xs text-destructive">
@@ -304,6 +465,7 @@ export function TeamSideDrawer({
   policy,
   roster,
   channels,
+  activeChannel,
   aliases,
   selfId,
   onStatus,
@@ -313,6 +475,7 @@ export function TeamSideDrawer({
   onRevoke,
   threads,
   onShare,
+  onChannelUpdated,
   onClose,
   artifactTarget,
 }: {
@@ -323,6 +486,7 @@ export function TeamSideDrawer({
   policy: TeamPolicy;
   roster: TeamMembersView | null;
   channels: readonly TeamChannel[];
+  activeChannel?: TeamChannel | undefined;
   aliases: TeamNicknames;
   selfId: string | null;
   onStatus: (status: TeamStatusResponse) => void;
@@ -332,6 +496,7 @@ export function TeamSideDrawer({
   onRevoke: (id: string) => void;
   threads: TeamThreads;
   onShare: (channel: TeamChannel) => void;
+  onChannelUpdated?: ((channel: TeamChannel) => void) | undefined;
   onClose: () => void;
   artifactTarget?: TeamArtifactTarget | null | undefined;
 }) {
@@ -457,6 +622,13 @@ export function TeamSideDrawer({
                   />
                 </div>
                 <div hidden={tab !== 1}>
+                  {activeChannel && (
+                    <ChannelCollabModeSection
+                      channel={activeChannel}
+                      host={host}
+                      onChannelUpdated={onChannelUpdated}
+                    />
+                  )}
                   <TeamSettings
                     status={status}
                     policy={policy}

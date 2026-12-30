@@ -20,7 +20,9 @@ import {
   type TeamRouteKind,
   type TeamSubmitResult,
   type TeamWireEvent,
+  type ArtifactCollabSessionInfo,
 } from "../../../../packages/shared/src/xtworkTeam.ts";
+import type { CollabUpstreamWs } from "./teamArtifactCollabBridge.ts";
 import type { TeamSubmitMessageInput } from "./teamHost.ts";
 import type { TeamWebSocketConstructor, TeamWebSocketLike } from "./teamRelayClient.ts";
 import { hashEmailForGravatar, type TeamStore } from "./teamStore.ts";
@@ -995,6 +997,148 @@ export class TeamClient {
     const disposition = response.headers.get("content-disposition") ?? "";
     const filenameMatch = /filename="([^"]+)"/u.exec(disposition);
     return { contentType, bytes: Buffer.from(ab), filename: filenameMatch?.[1] ?? null };
+  }
+
+  getActiveTransport(): "lan" | "relay" {
+    const baseUrl = this.activeUrl ?? this.store.getMembership()?.activeUrl ?? null;
+    if (baseUrl && isLanAddressUrl(baseUrl)) return "lan";
+    return this.route === "lan" ? "lan" : "relay";
+  }
+
+  async getArtifactCollabSession(
+    artifactId: string,
+    options?: { readonly channelId?: string | undefined },
+  ): Promise<ArtifactCollabSessionInfo> {
+    const params = new URLSearchParams();
+    if (options?.channelId) params.set("channelId", options.channelId);
+    const query = params.size > 0 ? `?${params.toString()}` : "";
+    const response = await this.authorizedRawFetch(
+      `/api/team/artifacts/${encodeURIComponent(artifactId)}/collab-session${query}`,
+      { method: "GET" },
+    );
+    const data: unknown = await response.json().catch(() => null);
+    if (!response.ok) {
+      const message = isRecord(data) && typeof data.error === "string" ? data.error : "Artifact collaboration session failed";
+      const code = isRecord(data) && typeof data.code === "string" ? data.code : undefined;
+      throw new TeamClientError(response.status, message, code);
+    }
+    return data as ArtifactCollabSessionInfo;
+  }
+
+  async forwardArtifactCollabHttp(input: {
+    readonly artifactId: string;
+    readonly method: string;
+    readonly path: string;
+    readonly headers: Record<string, string>;
+    readonly body: Buffer | null;
+  }): Promise<{
+    readonly status: number;
+    readonly headers: Record<string, string>;
+    readonly body: Buffer;
+  }> {
+    const token = this.memberToken();
+    const normalizedPath = input.path.startsWith("/") ? input.path : `/${input.path}`;
+    const upstream = `/api/team/artifacts/${encodeURIComponent(input.artifactId)}/collab${normalizedPath}`;
+    const headers: Record<string, string> = { ...input.headers };
+    delete headers["content-length"];
+    delete headers["host"];
+    delete headers["connection"];
+    delete headers["transfer-encoding"];
+    delete headers["authorization"];
+    const response = await this.authorizedRawFetch(upstream, {
+      method: input.method,
+      headers,
+      ...(input.body !== null && input.method !== "GET" && input.method !== "HEAD"
+        ? { body: new Uint8Array(input.body) }
+        : {}),
+    });
+    this.requireSession(token);
+    let bytes: ArrayBuffer;
+    try {
+      bytes = await response.arrayBuffer();
+    } catch (error) {
+      this.requireSession(token, error);
+      throw error;
+    }
+    const responseHeaders: Record<string, string> = {};
+    response.headers.forEach((value, key) => {
+      responseHeaders[key.toLowerCase()] = value;
+    });
+    return { status: response.status, headers: responseHeaders, body: Buffer.from(bytes) };
+  }
+
+  openArtifactCollabWebSocket(input: {
+    readonly artifactId: string;
+    readonly path: string;
+  }): CollabUpstreamWs {
+    const membership = this.store.getMembership();
+    if (!membership) {
+      throw new TeamClientError(400, "Not joined to any team", "NOT_JOINED");
+    }
+    const baseUrl = this.activeUrl ?? membership.activeUrl;
+    if (!baseUrl) {
+      throw new TeamClientError(503, "Host is currently offline", "HOST_OFFLINE");
+    }
+    const normalizedPath = input.path.startsWith("/") ? input.path : `/${input.path}`;
+    const wsBase = baseUrl.startsWith("https://")
+      ? `wss://${baseUrl.slice("https://".length)}`
+      : baseUrl.startsWith("http://")
+        ? `ws://${baseUrl.slice("http://".length)}`
+        : baseUrl;
+    const separator = normalizedPath.includes("?") ? "&" : "?";
+    const fullUrl =
+      `${wsBase}/api/team/artifacts/${encodeURIComponent(input.artifactId)}/collab${normalizedPath}` +
+      `${separator}token=${encodeURIComponent(membership.token)}`;
+    const socket = new this.WebSocketCtor(fullUrl);
+    const listeners: Array<{ kind: "message" | "close"; handler: (data: never, extra?: string) => void }> = [];
+    socket.addEventListener("message", (event) => {
+      for (const entry of listeners) {
+        if (entry.kind !== "message") continue;
+        try {
+          (entry.handler as (data: unknown) => void)(event.data);
+        } catch {}
+      }
+    });
+    socket.addEventListener("close", (event) => {
+      for (const entry of listeners) {
+        if (entry.kind !== "close") continue;
+        try {
+          (entry.handler as (code: number, reason: string) => void)(event.code, event.reason);
+        } catch {}
+      }
+    });
+    return {
+      send(data: string | Buffer): void {
+        if (socket.readyState !== 1) return;
+        try {
+          socket.send(typeof data === "string" ? data : new Uint8Array(data));
+        } catch {}
+      },
+      close(code?: number, reason?: string): void {
+        try {
+          socket.close(code, reason);
+        } catch {}
+      },
+      onMessage(handler: (data: string | Buffer, isBinary: boolean) => void): void {
+        listeners.push({
+          kind: "message",
+          handler: ((data: unknown) => {
+            if (typeof data === "string") {
+              handler(data, false);
+            } else if (Buffer.isBuffer(data)) {
+              handler(data, true);
+            } else if (data instanceof ArrayBuffer) {
+              handler(Buffer.from(data), true);
+            } else if (ArrayBuffer.isView(data)) {
+              handler(Buffer.from(data.buffer, data.byteOffset, data.byteLength), true);
+            }
+          }) as never,
+        });
+      },
+      onClose(handler: (code: number, reason: string) => void): void {
+        listeners.push({ kind: "close", handler: handler as never });
+      },
+    };
   }
 
   leave(): void {

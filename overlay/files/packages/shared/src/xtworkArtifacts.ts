@@ -371,6 +371,105 @@ function matchesSystemDir(candidateLower: string, systemDirLower: string): boole
     candidateLower.startsWith(`${systemDirLower}\\`);
 }
 
+export const ARTIFACT_COLLAB_MODES = ["readonly", "commenter", "editor"] as const;
+export type ArtifactCollabMode = (typeof ARTIFACT_COLLAB_MODES)[number];
+export const DEFAULT_ARTIFACT_COLLAB_MODE: ArtifactCollabMode = "commenter";
+export const ARTIFACT_COLLAB_MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+export const ARTIFACT_COLLAB_UNSUPPORTED_TYPES = ["page"] as const;
+
+export function isArtifactCollabMode(value: unknown): value is ArtifactCollabMode {
+  return value === "readonly" || value === "commenter" || value === "editor";
+}
+
+export function isArtifactCollabSupportedType(artifactType: OpenArtifactType): boolean {
+  return artifactType !== "page";
+}
+
+export interface ArtifactTemplateSummary {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly artifactType: OpenArtifactType;
+  readonly installed: boolean;
+  readonly builtin: boolean;
+  readonly source: "builtin" | "installed" | "marketplace";
+  readonly category?: string | null;
+  readonly previewUrl?: string | null;
+  readonly defaultTitle?: string | null;
+  readonly version?: string | null;
+}
+
+export type ArtifactDoctorCheckStatus = "pass" | "warn" | "fail";
+
+export interface ArtifactDoctorCheck {
+  readonly id: string;
+  readonly label: string;
+  readonly status: ArtifactDoctorCheckStatus;
+  readonly detail: string;
+  readonly fixHint?: string | null;
+}
+
+export interface ArtifactDoctorReport {
+  readonly ok: boolean;
+  readonly checkedAt: number;
+  readonly harness: string;
+  readonly daemonConnected: boolean;
+  readonly daemonVersion: string | null;
+  readonly runtimeDir: string | null;
+  readonly bundledTypes: readonly OpenArtifactType[];
+  readonly missingTypes: readonly OpenArtifactType[];
+  readonly storageRoot: string;
+  readonly platform: string;
+  readonly nonCDriveUsed: boolean;
+  readonly activeSessionsCount: number;
+  readonly checks: readonly ArtifactDoctorCheck[];
+}
+
+export interface ArtifactCollabSessionInfo {
+  readonly artifactId: string;
+  readonly artifactUrl: string;
+  readonly artifactType: OpenArtifactType;
+  readonly title: string;
+  readonly channelId: string;
+  readonly mode: ArtifactCollabMode;
+  readonly role: "owner" | "editor" | "commenter" | "viewer";
+  readonly collaborative: boolean;
+  readonly transport: "local" | "lan" | "relay";
+  readonly bridgeUrl: string | null;
+  readonly snapshotUrl: string;
+  readonly maxUploadBytes: number;
+  readonly pageReadOnlySandbox: boolean;
+  readonly reason?: string | null;
+}
+
+export interface ArtifactStartSessionRequest {
+  readonly artifactId?: string;
+  readonly artifactUrl?: string;
+  readonly prompt?: string;
+  readonly workspace?: string;
+  readonly projectId?: string | null;
+  readonly model?: string;
+  readonly effort?: string;
+}
+
+export interface ArtifactStartSessionResponse {
+  readonly started: boolean;
+  readonly threadId: string | null;
+  readonly workspace: string | null;
+  readonly artifactId: string;
+  readonly artifactUrl: string;
+}
+
+export interface ArtifactTransferResult {
+  readonly ok: boolean;
+  readonly direction: "export" | "import";
+  readonly targetDir: string;
+  readonly count: number;
+  readonly artifactIds: readonly string[];
+  readonly artifacts?: readonly ArtifactRecord[];
+  readonly skipped?: readonly string[];
+}
+
 export function validateClientArtifactStoragePath(raw: string): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();

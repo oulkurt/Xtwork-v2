@@ -1,6 +1,9 @@
 import {
+  DEFAULT_ARTIFACT_COLLAB_MODE,
   DEFAULT_TEAM_POLICY,
   TEAM_ORGANIZER_ID,
+  isArtifactCollabSupportedType,
+  type ArtifactCollabSessionInfo,
   type TeamArtifactSummary,
   type TeamMembersView,
   type TeamMessage,
@@ -8,41 +11,57 @@ import {
   type TeamStatusResponse,
   type TeamWireEvent,
 } from "@t3tools/shared/xtworkTeam";
+import { ARTIFACT_TYPE_META } from "@t3tools/shared/xtworkArtifacts";
 import {
   AlertCircleIcon,
+  CloudIcon,
+  ExternalLinkIcon,
+  EyeIcon,
   HashIcon,
   Loader2Icon,
   LockKeyholeIcon,
   MessageSquareIcon,
+  MonitorIcon,
   PanelRightCloseIcon,
   PanelRightOpenIcon,
+  PencilIcon,
   RefreshCwIcon,
+  ShieldCheckIcon,
   UsersIcon,
+  WifiIcon,
+  XIcon,
 } from "lucide-react";
 import {
   useCallback,
   useEffect,
   useEffectEvent,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
+  type ComponentType,
   type RefObject,
   type SetStateAction,
 } from "react";
 import { cn } from "~/lib/utils";
 import { isElectron } from "../../env";
+import { isLegacyWebView2Chromium } from "../artifacts/ArtifactPanel";
+import { ArtifactTypeIcon, openArtifactExternalUrl } from "../artifacts/XtworkArtifactCard";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import { useDelayedBusy } from "../xtwork/useDelayedBusy";
 import {
   disableTeamHost,
   dispatchTeamStatusChanged,
+  fetchTeamArtifactSnapshot,
   fetchTeamMembers,
   fetchTeamPolicy,
   fetchTeamStatus,
   getTeamErrorMessage,
   leaveTeam,
+  openTeamArtifactCollabSession,
   stopTeamChannelGeneration,
   subscribeTeamEvents,
   unarchiveTeamChannel,
@@ -50,7 +69,11 @@ import {
 import { TeamChannelRail } from "./TeamChannelRail";
 import { TeamComposer } from "./TeamComposer";
 import { ArmedButton, TeamStatusBadge, useTeamAction } from "./TeamControls";
-import type { TeamReply } from "./TeamMessageRow";
+import {
+  TeamArtifactCollabContext,
+  TeamCollabModeBadge,
+  type TeamReply,
+} from "./TeamMessageRow";
 import { TeamOnboardingView } from "./TeamOnboardingView";
 import { TeamSideDrawer, type TeamArtifactTarget, type TeamDrawerMode } from "./TeamSideDrawer";
 import { useTeamThreads } from "./TeamThreadPicker";
@@ -74,6 +97,299 @@ import "./teamStyles.css";
 export interface XtworkTeamViewProps {
   readonly initialChannelId?: string;
   readonly initialInviteLink?: string;
+}
+
+interface ActiveCollabSessionState {
+  readonly artifact: TeamArtifactSummary;
+  readonly channelId: string;
+  readonly loading: boolean;
+  readonly session: ArtifactCollabSessionInfo | null;
+  readonly error: string;
+}
+
+const COLLAB_ROLE_BADGE: Readonly<
+  Record<
+    ArtifactCollabSessionInfo["role"],
+    {
+      readonly label: string;
+      readonly variant: "secondary" | "success" | "info" | "outline";
+      readonly Icon: ComponentType<{ className?: string }>;
+    }
+  >
+> = {
+  owner: { label: "所有者", variant: "secondary", Icon: ShieldCheckIcon },
+  editor: { label: "协同编辑", variant: "success", Icon: PencilIcon },
+  commenter: { label: "评论者", variant: "info", Icon: MessageSquareIcon },
+  viewer: { label: "只读", variant: "outline", Icon: EyeIcon },
+};
+
+const COLLAB_TRANSPORT_BADGE: Readonly<
+  Record<
+    ArtifactCollabSessionInfo["transport"],
+    {
+      readonly label: string;
+      readonly Icon: ComponentType<{ className?: string }>;
+    }
+  >
+> = {
+  local: { label: "本机", Icon: MonitorIcon },
+  lan: { label: "局域网", Icon: WifiIcon },
+  relay: { label: "中继", Icon: CloudIcon },
+};
+
+function TeamArtifactCollabSnapshotFallback({
+  artifactId,
+  channelId,
+  title,
+}: {
+  readonly artifactId: string;
+  readonly channelId: string;
+  readonly title: string;
+}) {
+  const [html, setHtml] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError("");
+    setHtml(null);
+    void fetchTeamArtifactSnapshot(artifactId, "html", {
+      channelId,
+      signal: controller.signal,
+    })
+      .then((snapshot) => {
+        if (!controller.signal.aborted) setHtml(snapshot.body);
+      })
+      .catch((cause) => {
+        if (!controller.signal.aborted) {
+          setError(getTeamErrorMessage(cause, "无法读取产物只读快照。"));
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [artifactId, channelId]);
+
+  if (error) {
+    return (
+      <div className="flex flex-1 items-center justify-center p-4">
+        <p role="alert" className="text-xs text-destructive">
+          {error}
+        </p>
+      </div>
+    );
+  }
+  if (loading || html === null) {
+    return (
+      <div className="flex flex-1 items-center justify-center gap-2 p-4 text-xs text-muted-foreground">
+        <Loader2Icon className="size-4 motion-safe:animate-spin" />
+        <span>正在加载只读快照…</span>
+      </div>
+    );
+  }
+  return (
+    <iframe
+      title={`产物只读快照 ${title}`}
+      sandbox=""
+      srcDoc={html}
+      className="min-h-0 flex-1 border-0 bg-white"
+      data-team-collab-snapshot-iframe={artifactId}
+    />
+  );
+}
+
+function TeamArtifactCollabModal({
+  state,
+  onClose,
+  onRetry,
+  onOpenSnapshotDrawer,
+}: {
+  readonly state: ActiveCollabSessionState;
+  readonly onClose: () => void;
+  readonly onRetry: () => void;
+  readonly onOpenSnapshotDrawer: () => void;
+}) {
+  const modalRef = useRef<HTMLDivElement>(null);
+  const { artifact, channelId, loading, session, error } = state;
+  const legacyWebView =
+    typeof navigator !== "undefined" && isLegacyWebView2Chromium(navigator.userAgent);
+  const artifactType = session?.artifactType ?? artifact.artifactType;
+  const title = session?.title ?? artifact.title;
+  const typeMeta = ARTIFACT_TYPE_META[artifactType];
+  const roleMeta = session ? COLLAB_ROLE_BADGE[session.role] : null;
+  const transportMeta = session ? COLLAB_TRANSPORT_BADGE[session.transport] : null;
+  const bridgeUrl = session?.bridgeUrl ?? null;
+  const isReadOnlyFallback =
+    session !== null &&
+    (session.pageReadOnlySandbox ||
+      session.artifactType === "page" ||
+      !session.collaborative ||
+      !bridgeUrl);
+
+  useLayoutEffect(() => {
+    modalRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  useEffect(() => {
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.isComposing) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onClose();
+      }
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onClose]);
+
+  return (
+    <div
+      ref={modalRef}
+      tabIndex={-1}
+      role="dialog"
+      aria-modal="true"
+      aria-label={`作品协作：${title}`}
+      data-testid="team-artifact-collab-modal"
+      className="absolute inset-0 z-40 flex flex-col bg-background outline-none"
+    >
+      <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-2 border-b border-border/70 bg-background px-4 py-2">
+        <span className="flex size-6 shrink-0 items-center justify-center rounded-md border border-border/60 bg-muted/40 text-foreground/80">
+          <ArtifactTypeIcon artifactType={artifactType} className="size-3.5" />
+        </span>
+        <h2 className="min-w-0 flex-1 truncate text-sm font-semibold" title={title}>
+          {title}
+        </h2>
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          <Badge size="sm" variant="outline">
+            {typeMeta ? typeMeta.labelZh : artifactType}
+          </Badge>
+          {roleMeta ? (
+            <Badge
+              size="sm"
+              variant={roleMeta.variant}
+              className="gap-1"
+              data-team-collab-role={session?.role}
+            >
+              <roleMeta.Icon className="size-3" />
+              <span>{roleMeta.label}</span>
+            </Badge>
+          ) : null}
+          {transportMeta ? (
+            <Badge
+              size="sm"
+              variant="outline"
+              className="gap-1"
+              data-team-collab-transport={session?.transport}
+            >
+              <transportMeta.Icon className="size-3" />
+              <span>{transportMeta.label}</span>
+            </Badge>
+          ) : null}
+          {bridgeUrl && !isReadOnlyFallback ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={() => openArtifactExternalUrl(bridgeUrl)}
+            >
+              <ExternalLinkIcon className="size-3" />
+              <span>在浏览器打开</span>
+            </Button>
+          ) : null}
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            aria-label="关闭协作窗口"
+            onClick={onClose}
+          >
+            <XIcon />
+          </Button>
+        </div>
+      </header>
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        {loading ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-2.5 p-6 text-xs text-muted-foreground">
+            <Loader2Icon className="size-5 motion-safe:animate-spin" />
+            <span>正在建立实时协作会话…</span>
+          </div>
+        ) : error ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+            <AlertCircleIcon className="size-7 text-destructive" />
+            <p role="alert" className="max-w-md text-xs text-destructive">
+              {error}
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <Button type="button" size="sm" variant="default" onClick={onRetry}>
+                <RefreshCwIcon className="size-3.5" />
+                重试
+              </Button>
+              <Button type="button" size="sm" variant="outline" onClick={onOpenSnapshotDrawer}>
+                <EyeIcon className="size-3.5" />
+                查看只读快照
+              </Button>
+            </div>
+          </div>
+        ) : session && isReadOnlyFallback ? (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div
+              role="status"
+              className="flex shrink-0 items-center gap-2 border-b border-border/60 bg-muted/40 px-4 py-2 text-xs text-muted-foreground"
+            >
+              <LockKeyholeIcon className="size-3.5 shrink-0" />
+              <span>
+                {session.pageReadOnlySandbox || session.artifactType === "page"
+                  ? "交互页面在团队频道中以只读沙箱方式预览，不支持实时协同编辑。"
+                  : "实时协作地址暂不可用，已切换为只读沙箱快照预览。"}
+              </span>
+            </div>
+            <TeamArtifactCollabSnapshotFallback
+              artifactId={session.artifactId}
+              channelId={channelId}
+              title={title}
+            />
+          </div>
+        ) : session && bridgeUrl && legacyWebView ? (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border/60 bg-muted/30 px-4 py-3">
+              <div className="min-w-0 space-y-0.5">
+                <p className="text-xs font-medium text-foreground">
+                  当前 Windows WebView2 内核版本较低，内嵌协同编辑器已自动降级。
+                </p>
+                <p className="text-[11px] text-muted-foreground">
+                  点击右侧按钮可在系统浏览器中打开实时协作，下方为只读快照参考。
+                </p>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="default"
+                onClick={() => openArtifactExternalUrl(bridgeUrl)}
+              >
+                <ExternalLinkIcon className="size-3.5" />
+                <span>在系统浏览器中打开</span>
+              </Button>
+            </div>
+            <TeamArtifactCollabSnapshotFallback
+              artifactId={session.artifactId}
+              channelId={channelId}
+              title={title}
+            />
+          </div>
+        ) : session && bridgeUrl ? (
+          <iframe
+            src={bridgeUrl}
+            title={session.title}
+            className="size-full border-0 bg-background"
+            data-team-collab-iframe={session.artifactId}
+          />
+        ) : null}
+      </div>
+    </div>
+  );
 }
 
 function TeamLoadingHeader() {
@@ -236,6 +552,9 @@ function TeamWorkspace({
     showInvites && host ? "members" : null,
   );
   const [artifactTarget, setArtifactTarget] = useState<TeamArtifactTarget | null>(null);
+  const [collabModal, setCollabModal] = useState<ActiveCollabSessionState | null>(null);
+  const collabRequestEpochRef = useRef(0);
+  const collabAbortRef = useRef<AbortController | null>(null);
   const [rootWidth, setRootWidth] = useState(1200);
   const narrow = rootWidth < 960;
   const compactRail = rootWidth < 720;
@@ -441,6 +760,86 @@ function TeamWorkspace({
     setArtifactTarget({ artifact: summary, channelId });
     setDrawer("artifact");
   }
+
+  const closeCollabModal = useCallback(() => {
+    collabRequestEpochRef.current += 1;
+    collabAbortRef.current?.abort();
+    collabAbortRef.current = null;
+    setCollabModal(null);
+  }, []);
+
+  const openArtifactCollab = useCallback(
+    (artifact: TeamArtifactSummary, channelId: string) => {
+      if (!isArtifactCollabSupportedType(artifact.artifactType)) {
+        openArtifactSnapshot(artifact, channelId);
+        return;
+      }
+      setDrawer(null);
+      setArtifactTarget(null);
+      collabAbortRef.current?.abort();
+      const controller = new AbortController();
+      collabAbortRef.current = controller;
+      const epoch = ++collabRequestEpochRef.current;
+      setCollabModal({
+        artifact,
+        channelId,
+        loading: true,
+        session: null,
+        error: "",
+      });
+      void openTeamArtifactCollabSession(artifact.artifactId, {
+        channelId,
+        signal: controller.signal,
+      })
+        .then((session) => {
+          if (controller.signal.aborted || collabRequestEpochRef.current !== epoch) return;
+          setCollabModal({
+            artifact,
+            channelId,
+            loading: false,
+            session,
+            error: "",
+          });
+        })
+        .catch((cause) => {
+          if (controller.signal.aborted || collabRequestEpochRef.current !== epoch) return;
+          const message = getTeamErrorMessage(cause, "无法开启实时协作会话，请稍后重试。");
+          setCollabModal({
+            artifact,
+            channelId,
+            loading: false,
+            session: null,
+            error: message,
+          });
+        });
+    },
+    [],
+  );
+
+  useEffect(() => {
+    return () => {
+      collabAbortRef.current?.abort();
+      collabAbortRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (summary.revoked) {
+      closeCollabModal();
+    }
+  }, [summary.revoked, closeCollabModal]);
+
+  const activeCollabMode = active?.artifactCollabMode ?? DEFAULT_ARTIFACT_COLLAB_MODE;
+  const activeChannelId = active?.id ?? null;
+  const collabContextValue = useMemo(
+    () => ({
+      collabMode: activeCollabMode,
+      onOpenArtifactCollab: activeChannelId
+        ? (artifact: TeamArtifactSummary) => openArtifactCollab(artifact, activeChannelId)
+        : undefined,
+    }),
+    [activeCollabMode, activeChannelId, openArtifactCollab],
+  );
   const generation = {
     active: Boolean(active?.generating || deltas.length),
     pending: stopping.pending,
@@ -547,7 +946,7 @@ function TeamWorkspace({
             "flex min-h-0 min-w-0 flex-1 overflow-hidden",
             compactRail ? "flex-col" : "flex-row",
           )}
-          inert={overlay}
+          inert={overlay || collabModal !== null}
         >
           {!summary.revoked && (
             <TeamChannelRail
@@ -582,6 +981,20 @@ function TeamWorkspace({
                 <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
                   {active.messageCount} 条消息
                 </span>
+                {host ? (
+                  <button
+                    type="button"
+                    className="ml-auto inline-flex shrink-0 items-center rounded-md outline-none focus-visible:outline-2 focus-visible:outline-ring"
+                    title="点击调整频道作品协作权限"
+                    onClick={(event) => toggleDrawer("settings", event.currentTarget)}
+                  >
+                    <TeamCollabModeBadge mode={activeCollabMode} />
+                  </button>
+                ) : (
+                  <div className="ml-auto shrink-0">
+                    <TeamCollabModeBadge mode={activeCollabMode} />
+                  </div>
+                )}
               </div>
             )}
             {summary.revoked ? (
@@ -619,29 +1032,31 @@ function TeamWorkspace({
             )}
             {active && !summary.revoked ? (
               <>
-                <TeamTimeline
-                  key={active.id}
-                  teamKey={teamKey}
-                  channel={active}
-                  obscured={overlay}
-                  unread={computeChannelUnreadCount(active, data.marks[active.id])}
-                  history={history}
-                  deltas={deltas}
-                  outbox={outbox}
-                  name={name}
-                  aliases={aliases}
-                  readOnly={readOnly || Boolean(active.archivedAt)}
-                  generation={generation}
-                  onReply={onReply}
-                  onRead={() => data.read(active)}
-                  onPage={(page, beforeSeq) => data.page(active.id, page, beforeSeq)}
-                  onMissing={data.remove}
-                  refresh={refresh}
-                  jump={jump}
-                  onJumped={() => setJump(null)}
-                  teamMode={host ? "host" : "member"}
-                  onOpenArtifactSnapshot={(summary) => openArtifactSnapshot(summary, active.id)}
-                />
+                <TeamArtifactCollabContext.Provider value={collabContextValue}>
+                  <TeamTimeline
+                    key={active.id}
+                    teamKey={teamKey}
+                    channel={active}
+                    obscured={overlay || collabModal !== null}
+                    unread={computeChannelUnreadCount(active, data.marks[active.id])}
+                    history={history}
+                    deltas={deltas}
+                    outbox={outbox}
+                    name={name}
+                    aliases={aliases}
+                    readOnly={readOnly || Boolean(active.archivedAt)}
+                    generation={generation}
+                    onReply={onReply}
+                    onRead={() => data.read(active)}
+                    onPage={(page, beforeSeq) => data.page(active.id, page, beforeSeq)}
+                    onMissing={data.remove}
+                    refresh={refresh}
+                    jump={jump}
+                    onJumped={() => setJump(null)}
+                    teamMode={host ? "host" : "member"}
+                    onOpenArtifactSnapshot={(summary) => openArtifactSnapshot(summary, active.id)}
+                  />
+                </TeamArtifactCollabContext.Provider>
                 <TeamComposer
                   channel={active}
                   host={Boolean(host)}
@@ -685,12 +1100,14 @@ function TeamWorkspace({
             policy={policy}
             roster={members}
             channels={data.channels}
+            activeChannel={active}
             aliases={aliases}
             selfId={selfId}
             threads={threads}
             onExit={exitTeam}
             onStatus={syncStatus}
             onPolicy={updatePolicy}
+            onChannelUpdated={data.upsert}
             onAlias={(id, alias) => {
               const next = { ...aliases };
               if (alias) next[id] = alias;
@@ -719,6 +1136,18 @@ function TeamWorkspace({
               closeDrawer();
             }}
             onClose={closeDrawer}
+          />
+        )}
+        {collabModal && (
+          <TeamArtifactCollabModal
+            state={collabModal}
+            onClose={closeCollabModal}
+            onRetry={() => openArtifactCollab(collabModal.artifact, collabModal.channelId)}
+            onOpenSnapshotDrawer={() => {
+              const { artifact, channelId } = collabModal;
+              closeCollabModal();
+              openArtifactSnapshot(artifact, channelId);
+            }}
           />
         )}
       </div>

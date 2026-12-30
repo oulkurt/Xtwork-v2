@@ -1,24 +1,39 @@
 import {
+  DEFAULT_ARTIFACT_COLLAB_MODE,
   TEAM_MAX_QUOTE_LENGTH,
   TEAM_ORGANIZER_ID,
-  teamThreadIdForChannel,
+  isArtifactCollabSupportedType,
+  type ArtifactCollabMode,
   type TeamArtifactSummary,
   type TeamMessage,
 } from "@t3tools/shared/xtworkTeam";
-import type { ArtifactRecord } from "@t3tools/shared/xtworkArtifacts";
-import { ThreadId } from "@t3tools/contracts";
-import { CornerUpLeftIcon, XIcon } from "lucide-react";
-import { memo, useEffect, useMemo, useState, type RefObject } from "react";
+import { ARTIFACT_TYPE_META } from "@t3tools/shared/xtworkArtifacts";
+import {
+  CornerUpLeftIcon,
+  EyeIcon,
+  LockKeyholeIcon,
+  MessageSquareIcon,
+  PencilIcon,
+  XIcon,
+} from "lucide-react";
+import {
+  createContext,
+  memo,
+  useContext,
+  useEffect,
+  useState,
+  type ComponentType,
+  type RefObject,
+} from "react";
 import { createPortal } from "react-dom";
 import { cn } from "~/lib/utils";
-import { usePrimaryEnvironmentId } from "../../state/environments";
-import { XtworkArtifactCard } from "../artifacts/XtworkArtifactCard";
+import { ArtifactTypeIcon } from "../artifacts/XtworkArtifactCard";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { TeamAttachmentImage } from "./TeamAttachmentImage";
 import type { TeamOutbox } from "./useTeamOutbox";
 import { TeamAvatar, TeamCopyButton } from "./TeamControls";
 import { TeamMessageMarkdown } from "./TeamMessageMarkdown";
-import { exportTeamArtifact } from "./teamApiClient";
 import {
   formatTeamMessageTime,
   formatTeamMessageTimeTooltip,
@@ -28,83 +43,168 @@ import {
 
 export type TeamReply = (message: TeamMessage, quote?: string) => void;
 
-function teamArtifactRecordForMessage(
-  summary: TeamArtifactSummary,
-  message: TeamMessage,
-  threadId: string,
-): ArtifactRecord {
-  const createdAtMs = Number.isFinite(Date.parse(message.createdAt)) ? Date.parse(message.createdAt) : 0;
-  return {
-    artifactId: summary.artifactId,
-    artifactUrl: summary.artifactUrl,
-    artifactType: summary.artifactType,
-    title: summary.title,
-    rootPath: "",
-    workspaceRoot: "",
-    threadId: ThreadId.make(threadId),
-    runId: null,
-    messageId: null,
-    teamChannelId: message.channelId,
-    teamMessageId: message.id,
-    leaderTaskId: null,
-    discussionGroupId: null,
-    sourceMode: summary.sourceMode ?? "native_tool",
-    validationStatus: summary.validationStatus,
-    validationSummary: null,
-    viewUrl: null,
-    thumbnailUrl: null,
-    createdAt: createdAtMs,
-    updatedAt: createdAtMs,
-  };
+export interface TeamArtifactCollabContextValue {
+  readonly collabMode?: ArtifactCollabMode | undefined;
+  readonly onOpenArtifactCollab?: ((artifact: TeamArtifactSummary) => void) | undefined;
+}
+
+export const TeamArtifactCollabContext = createContext<TeamArtifactCollabContextValue>({});
+
+interface CollabModeMeta {
+  readonly label: string;
+  readonly actionLabel: string;
+  readonly description: string;
+  readonly variant: "outline" | "info" | "success";
+  readonly Icon: ComponentType<{ className?: string }>;
+}
+
+const COLLAB_MODE_META: Readonly<Record<ArtifactCollabMode, CollabModeMeta>> = {
+  readonly: {
+    label: "只读",
+    actionLabel: "打开协作",
+    description: "只读预览模式",
+    variant: "outline",
+    Icon: EyeIcon,
+  },
+  commenter: {
+    label: "评论",
+    actionLabel: "评论查看",
+    description: "允许评论模式",
+    variant: "info",
+    Icon: MessageSquareIcon,
+  },
+  editor: {
+    label: "协同编辑",
+    actionLabel: "协同编辑",
+    description: "实时协同编辑模式",
+    variant: "success",
+    Icon: PencilIcon,
+  },
+};
+
+export function TeamCollabModeBadge({
+  mode,
+  className,
+}: {
+  readonly mode: ArtifactCollabMode;
+  readonly className?: string;
+}) {
+  const meta = COLLAB_MODE_META[mode] ?? COLLAB_MODE_META.commenter;
+  const Icon = meta.Icon;
+  return (
+    <Badge
+      size="sm"
+      variant={meta.variant}
+      className={cn("shrink-0 gap-1", className)}
+      title={meta.description}
+      data-team-collab-mode={mode}
+    >
+      <Icon className="size-3" />
+      <span>{meta.label}</span>
+    </Badge>
+  );
 }
 
 function TeamArtifactCards({
   message,
   teamMode,
-  channelLinkedThreadId,
+  collabMode,
   onOpenArtifactSnapshot,
+  onOpenArtifactCollab,
 }: {
   message: TeamMessage;
   teamMode: "host" | "member" | undefined;
-  channelLinkedThreadId: string | null | undefined;
+  collabMode: ArtifactCollabMode;
   onOpenArtifactSnapshot: ((artifact: TeamArtifactSummary) => void) | undefined;
+  onOpenArtifactCollab: ((artifact: TeamArtifactSummary) => void) | undefined;
 }) {
-  const environmentId = usePrimaryEnvironmentId();
-  const threadId = channelLinkedThreadId ?? teamThreadIdForChannel(message.channelId);
-  const threadRef = useMemo(() => {
-    if (teamMode !== "host" || environmentId === null) return null;
-    return { environmentId, threadId: ThreadId.make(threadId) };
-  }, [teamMode, environmentId, threadId]);
   const artifacts = message.artifacts ?? [];
   if (artifacts.length === 0) return null;
+  const modeMeta = COLLAB_MODE_META[collabMode] ?? COLLAB_MODE_META.commenter;
+  const ModeActionIcon = modeMeta.Icon;
+
   return (
     <div className="flex flex-col gap-2 pt-1.5" data-team-message-artifacts={message.id}>
       {artifacts.map((summary) => {
-        const record = teamArtifactRecordForMessage(summary, message, threadId);
-        if (teamMode === "host") {
-          return (
-            <XtworkArtifactCard
-              key={summary.artifactId}
-              artifact={record}
-              compact
-              {...(threadRef !== null ? { threadRef } : {})}
-              {...(threadRef === null && onOpenArtifactSnapshot !== undefined
-                ? { onOpenOverride: () => onOpenArtifactSnapshot(summary) }
-                : {})}
-            />
-          );
-        }
+        const typeMeta = ARTIFACT_TYPE_META[summary.artifactType];
+        const collabSupported = isArtifactCollabSupportedType(summary.artifactType);
+        const actionLabel =
+          teamMode === "host" && collabMode === "readonly" ? "打开协作" : modeMeta.actionLabel;
         return (
-          <XtworkArtifactCard
+          <div
             key={summary.artifactId}
-            artifact={record}
-            compact
-            readOnlyRemote
-            onOpenOverride={() => onOpenArtifactSnapshot?.(summary)}
-            onExportOverride={async (format) => {
-              await exportTeamArtifact(summary.artifactId, format, { channelId: message.channelId });
-            }}
-          />
+            data-artifact-card={summary.artifactId}
+            className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-muted/20 px-2.5 py-2"
+          >
+            <span className="flex size-6 shrink-0 items-center justify-center rounded-md border border-border/60 bg-background/80 text-foreground/80">
+              <ArtifactTypeIcon artifactType={summary.artifactType} className="size-3" />
+            </span>
+            <span
+              className="min-w-0 flex-1 truncate text-xs font-medium text-foreground"
+              title={summary.title}
+            >
+              {summary.title}
+            </span>
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              <Badge size="sm" variant="outline">
+                {typeMeta ? typeMeta.labelZh : summary.artifactType}
+              </Badge>
+              {collabSupported ? (
+                <TeamCollabModeBadge mode={collabMode} />
+              ) : (
+                <Badge
+                  size="sm"
+                  variant="secondary"
+                  className="gap-1"
+                  data-team-artifact-sandbox={summary.artifactId}
+                >
+                  <LockKeyholeIcon className="size-3" />
+                  <span>只读沙箱</span>
+                </Badge>
+              )}
+              {collabSupported ? (
+                <>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="default"
+                    data-team-artifact-collab-open={summary.artifactId}
+                    onClick={() => {
+                      if (onOpenArtifactCollab) {
+                        onOpenArtifactCollab(summary);
+                      } else {
+                        onOpenArtifactSnapshot?.(summary);
+                      }
+                    }}
+                  >
+                    <ModeActionIcon className="size-3" />
+                    <span>{actionLabel}</span>
+                  </Button>
+                  {onOpenArtifactSnapshot !== undefined ? (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => onOpenArtifactSnapshot(summary)}
+                    >
+                      快照
+                    </Button>
+                  ) : null}
+                </>
+              ) : (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  data-team-artifact-snapshot-open={summary.artifactId}
+                  onClick={() => onOpenArtifactSnapshot?.(summary)}
+                >
+                  <EyeIcon className="size-3" />
+                  <span>查看快照</span>
+                </Button>
+              )}
+            </div>
+          </div>
         );
       })}
     </div>
@@ -120,6 +220,8 @@ export const TeamMessageRow = memo(function TeamMessageRow({
   teamMode,
   channelLinkedThreadId,
   onOpenArtifactSnapshot,
+  collabMode,
+  onOpenArtifactCollab,
 }: {
   message: TeamMessage;
   highlighted: boolean;
@@ -129,7 +231,15 @@ export const TeamMessageRow = memo(function TeamMessageRow({
   teamMode?: "host" | "member" | undefined;
   channelLinkedThreadId?: string | null | undefined;
   onOpenArtifactSnapshot?: ((artifact: TeamArtifactSummary) => void) | undefined;
+  collabMode?: ArtifactCollabMode | undefined;
+  onOpenArtifactCollab?: ((artifact: TeamArtifactSummary) => void) | undefined;
 }) {
+  void channelLinkedThreadId;
+  const collabContext = useContext(TeamArtifactCollabContext);
+  const effectiveCollabMode =
+    collabMode ?? collabContext.collabMode ?? DEFAULT_ARTIFACT_COLLAB_MODE;
+  const effectiveOnOpenArtifactCollab =
+    onOpenArtifactCollab ?? collabContext.onOpenArtifactCollab;
   const { author, text, quote, role, attachments, createdAt } = message;
   const assistant = role === "assistant";
   const name = assistant
@@ -187,8 +297,9 @@ export const TeamMessageRow = memo(function TeamMessageRow({
           <TeamArtifactCards
             message={message}
             teamMode={teamMode}
-            channelLinkedThreadId={channelLinkedThreadId}
+            collabMode={effectiveCollabMode}
             onOpenArtifactSnapshot={onOpenArtifactSnapshot}
+            onOpenArtifactCollab={effectiveOnOpenArtifactCollab}
           />
         )}
       </div>

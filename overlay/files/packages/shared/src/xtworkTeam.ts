@@ -1,7 +1,21 @@
 // @effect-diagnostics globalDate:off
-import type { TeamArtifactSummary } from "./xtworkArtifacts.ts";
+import {
+  ARTIFACT_COLLAB_MAX_UPLOAD_BYTES,
+  type ArtifactCollabMode,
+  type TeamArtifactSummary,
+} from "./xtworkArtifacts.ts";
 
-export type { TeamArtifactSummary } from "./xtworkArtifacts.ts";
+export type { OpenArtifactType, TeamArtifactSummary } from "./xtworkArtifacts.ts";
+export {
+  ARTIFACT_COLLAB_MAX_UPLOAD_BYTES,
+  ARTIFACT_COLLAB_MODES,
+  ARTIFACT_COLLAB_UNSUPPORTED_TYPES,
+  DEFAULT_ARTIFACT_COLLAB_MODE,
+  isArtifactCollabMode,
+  isArtifactCollabSupportedType,
+  type ArtifactCollabMode,
+  type ArtifactCollabSessionInfo,
+} from "./xtworkArtifacts.ts";
 
 export const TEAM_PROTOCOL_VERSION = 1;
 export const DEFAULT_TEAM_HOST_PORT = 23111;
@@ -18,6 +32,7 @@ export const TEAM_MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 export const TEAM_HEARTBEAT_INTERVAL_MS = 20_000;
 export const TEAM_RECONNECT_INITIAL_MS = 500;
 export const TEAM_RECONNECT_MAX_MS = 30_000;
+export const TEAM_MAX_COLLAB_UPLOAD_BYTES: number = ARTIFACT_COLLAB_MAX_UPLOAD_BYTES;
 
 export const TEAM_POLICY_MODES = ["silent", "on_mention", "topics"] as const;
 export type TeamPolicyMode = (typeof TEAM_POLICY_MODES)[number];
@@ -151,6 +166,7 @@ export interface TeamChannel {
   readonly generating: boolean;
   readonly createdAt: string;
   readonly archivedAt: string | null;
+  readonly artifactCollabMode?: ArtifactCollabMode | undefined;
 }
 
 export interface TeamInviteRecord {
