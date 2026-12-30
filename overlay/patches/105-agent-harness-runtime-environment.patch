@@ -1243,7 +1243,7 @@ index e0fafefa..90a18769 100644
  import * as NodePath from "node:path";
  import * as NodeVM from "node:vm";
  import { PI_T3_MCP_EXTENSION_SOURCE } from "./mcpExtensionSource.ts";
-@@ -52,12 +53,22 @@ export async function loadMcpBridge(
+@@ -52,12 +53,23 @@ export async function loadMcpBridge(
      readonly allowsTool?: (name: string) => boolean;
      readonly runtimeMode?: string;
      readonly inputSchema?: Record<string, unknown>;
@@ -1256,6 +1256,7 @@ index e0fafefa..90a18769 100644
 +    readonly activeTools?: ReadonlyArray<string>;
 +    readonly bashShell?: string | null;
 +    readonly files?: ReadonlyArray<string>;
++    readonly jsonFiles?: Record<string, string>;
 +    readonly builtinTools?: ReadonlyArray<string>;
    } = {},
  ) {
@@ -1267,7 +1268,7 @@ index e0fafefa..90a18769 100644
    let bridgeSourcePath = "/fixture/pi-t3-extension.ts";
    const transports: Array<{
      readonly url: string;
-@@ -95,17 +106,74 @@ export async function loadMcpBridge(
+@@ -95,17 +107,88 @@ export async function loadMcpBridge(
    );
    await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
      process: {
@@ -1289,6 +1290,12 @@ index e0fafefa..90a18769 100644
 +    NodeFS: (() => {
 +      const fileSet = new Set(
 +        (options.files ?? []).map((entry) => NodePath.win32.normalize(entry).toLowerCase()),
++      );
++      const jsonMap = new Map<string, string>(
++        Object.entries(options.jsonFiles ?? {}).map(([key, value]) => [
++          NodePath.win32.normalize(key).toLowerCase(),
++          value,
++        ]),
 +      );
 +      const validPe = new Uint8Array(136);
 +      validPe[0] = 0x4d;
@@ -1326,6 +1333,14 @@ index e0fafefa..90a18769 100644
 +        closeSync: (fd: number) => {
 +          openFds.delete(fd);
 +        },
++        readFileSync: (target: string) => {
++          const normalized = NodePath.win32.normalize(target).toLowerCase();
++          const content = jsonMap.get(normalized);
++          if (content === undefined) {
++            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
++          }
++          return content;
++        },
 +      };
 +    })(),
      NodeFSP,
@@ -1342,7 +1357,7 @@ index e0fafefa..90a18769 100644
      Type: { Unsafe: (schema: unknown) => schema },
      fetch: async (
        url: string,
-@@ -147,6 +215,7 @@ export async function loadMcpBridge(
+@@ -147,6 +230,7 @@ export async function loadMcpBridge(
          activeTools = names.filter((name) => options.allowsTool?.(name) ?? true);
        },
        getAllTools: () => [
@@ -1354,7 +1369,7 @@ diff --git a/packages/provider-pi/src/server/mcpExtensionSource.test.ts b/packag
 index b535fc4d..e9ca51e9 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.test.ts
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.test.ts
-@@ -1396,4 +1396,586 @@ describe("Pi Windows shell tool credential isolation and fallback", () => {
+@@ -1521,4 +1521,659 @@ describe("Pi Windows shell tool credential isolation and fallback", () => {
      await bothShells.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
      assert.deepEqual(bothShells.getActiveTools(), ["read", "bash", "powershell", "edit", "write"]);
    });
@@ -1838,6 +1853,79 @@ index b535fc4d..e9ca51e9 100644
 +    assert.include(turn3.runtime_environment ?? "", "D:\\Custom\\Git\\bin\\bash.exe");
 +  });
 +
++  it("spawns configured custom PE pwsh.exe from settings.json and reports the same path in <runtime_environment>", async () => {
++    const customPwsh = "D:\\Portable\\PowerShell\\pwsh.exe";
++    const ext = await loadWindowsExtension({
++      platform: "win32",
++      cwd: "C:\\Work\\repo",
++      activeTools: ["read", "powershell"],
++      env: {
++        ProgramFiles: "C:\\Program Files",
++        SystemRoot: "C:\\Windows",
++        PI_CODING_AGENT_DIR: "C:\\Users\\dev\\.pi\\agent",
++      },
++      files: [
++        customPwsh,
++        "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
++        "C:\\Program Files\\Git\\bin\\bash.exe",
++        "C:\\Program Files\\Git\\cmd\\git.exe",
++      ],
++      jsonFiles: {
++        "C:\\Users\\dev\\.pi\\agent\\settings.json": JSON.stringify({
++          defaultTools: ["read", "powershell"],
++          shellPath: customPwsh,
++        }),
++      },
++    });
++    await ext.handlers.get("session_start")!({}, { cwd: "C:\\Work\\repo", ui: { notify: () => {} } });
++    assert.deepEqual(ext.getActiveTools(), ["read", "powershell"]);
++    const psTool = ext.registeredTools.find((tool) => tool.name === "powershell")!;
++    await psTool.operations!.exec("Write-Output ok", "C:\\Work\\repo", {});
++    assert.equal(ext.spawnCalls.length, 1);
++    assert.equal(ext.spawnCalls[0]!.command, customPwsh);
++    const noMcpSections: Record<string, string> = {};
++    await ext.handlers.get("before_agent_start")!(
++      { systemPrompt: "base", systemPromptOptions: { sections: noMcpSections } },
++      { cwd: "C:\\Work\\repo", ui: { notify: () => {} } },
++    );
++    assert.include(noMcpSections.runtime_environment ?? "", "当前激活 Shell 工具：`powershell`");
++    assert.include(noMcpSections.runtime_environment ?? "", customPwsh);
++
++    const bridge = await loadMcpBridge({
++      modern: true,
++      platform: "win32",
++      arch: "x64",
++      nodeVersion: "v26.13.1",
++      cwd: "C:\\Work\\repo",
++      activeTools: ["read", "powershell"],
++      builtinTools: ["read", "bash", "powershell", "edit", "write"],
++      env: {
++        ProgramFiles: "C:\\Program Files",
++        SystemRoot: "C:\\Windows",
++        PI_CODING_AGENT_DIR: "C:\\Users\\dev\\.pi\\agent",
++      },
++      files: [
++        customPwsh,
++        "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
++        "C:\\Program Files\\Git\\bin\\bash.exe",
++        "C:\\Program Files\\Git\\cmd\\git.exe",
++      ],
++      jsonFiles: {
++        "C:\\Work\\repo\\.pi\\settings.json": JSON.stringify({
++          shellPath: customPwsh,
++        }),
++      },
++    });
++    const mcpSections: Record<string, string> = {};
++    await bridge.handlers.get("before_agent_start")!(
++      { systemPrompt: "base", systemPromptOptions: { sections: mcpSections } },
++      { cwd: "C:\\Work\\repo", ui: { notify: assert.fail } },
++    );
++    assert.deepEqual(bridge.getActiveTools(), ["read", "powershell"]);
++    assert.include(mcpSections.runtime_environment ?? "", "当前激活 Shell 工具：`powershell`");
++    assert.include(mcpSections.runtime_environment ?? "", customPwsh);
++  });
++
 +  it("caches resolved Windows PowerShell executable per PATH value across turns", async () => {
 +    let shellStatCalls = 0;
 +    const handlers = new Map<string, (...args: unknown[]) => unknown>();
@@ -1990,7 +2078,7 @@ index ca91be00..5243fd17 100644
  const GIT_FOR_WINDOWS_SUBDIRS = new Set(["ucrt64", "clangarm64", "mingw64", "mingw32", "usr"]);
  const WINDOWS_DEFAULT_CODING_TOOLS = ["read", "bash", "edit", "write"] as const;
  const POWERSHELL_ARGS = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"] as const;
-@@ -733,18 +755,25 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -767,18 +789,25 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
      if (endpoint !== undefined && token !== undefined && client !== undefined) {
        return undefined;
      }
@@ -2019,7 +2107,7 @@ index ca91be00..5243fd17 100644
    });
 
    // Keep skill chips in the request. Pi expands only one leading /skill:
-@@ -1036,6 +1065,105 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -1110,6 +1139,105 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
      }
    };
 
@@ -2077,7 +2165,7 @@ index ca91be00..5243fd17 100644
 +      if (platform === "win32") {
 +        if (activeTools.includes("powershell")) {
 +          shellKind = "powershell";
-+          shellExecutable = resolveDetectedWindowsPowerShell();
++          shellExecutable = resolveDetectedWindowsPowerShell(resolvedCwd);
 +        } else if (activeTools.includes("bash")) {
 +          const detectedBash = resolveDetectedWindowsGitBash();
 +          if (detectedBash && !isWslBashPath(detectedBash, process.env)) {
@@ -2125,7 +2213,7 @@ index ca91be00..5243fd17 100644
    if (process.platform === "win32") {
      const spawnHook = <T extends { readonly env: NodeJS.ProcessEnv }>(context: T): T => ({
        ...context,
-@@ -1383,19 +1511,22 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -1457,19 +1585,22 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
    pi.on("before_agent_start", async (event, ctx) => {
      reconcileWindowsShellTool(ctx?.cwd);
      reconcileDiscovery(ctx);

@@ -2,7 +2,7 @@ diff --git a/packages/provider-pi/src/server/mcpExtensionSource.test.ts b/packag
 index 3dc830ca..b535fc4d 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.test.ts
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.test.ts
-@@ -695,3 +695,1001 @@ describe("Pi no-project workspace system prompt injection", () => {
+@@ -695,3 +695,1126 @@ describe("Pi no-project workspace system prompt injection", () => {
      }
    });
  });
@@ -893,6 +893,131 @@ index 3dc830ca..b535fc4d 100644
 +      "grep",
 +    ]);
 +
++    const shellPathOnlyGlobalPwsh = await loadWindowsExtension({
++      platform: "win32",
++      activeTools: ["read", "powershell"],
++      env: {
++        ProgramFiles: "C:\\Program Files",
++        PI_CODING_AGENT_DIR: "C:\\Users\\dev\\.pi\\agent",
++      },
++      files: gitFiles,
++      jsonFiles: {
++        "C:\\Users\\dev\\.pi\\agent\\settings.json": JSON.stringify({
++          shellPath: "D:\\Portable\\PowerShell\\pwsh.exe",
++        }),
++      },
++    });
++    await shellPathOnlyGlobalPwsh.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
++    assert.deepEqual(shellPathOnlyGlobalPwsh.getActiveTools(), ["read", "powershell"]);
++
++    const shellPathOnlyProjectPwsh = await loadWindowsExtension({
++      platform: "win32",
++      cwd: "C:\\Users\\dev\\repo",
++      activeTools: ["read", "powershell"],
++      env: {
++        ProgramFiles: "C:\\Program Files",
++        PI_CODING_AGENT_DIR: "C:\\Users\\dev\\.pi\\agent",
++      },
++      files: gitFiles,
++      jsonFiles: {
++        "C:\\Users\\dev\\.pi\\agent\\settings.json": JSON.stringify({
++          defaultTools: ["read", "bash", "edit", "write", "ls", "find", "grep"],
++          shellPath: "C:\\Program Files\\Git\\bin\\bash.exe",
++        }),
++        "C:\\Users\\dev\\repo\\.pi\\settings.json": JSON.stringify({
++          shellPath: "D:\\Portable\\PowerShell\\pwsh.exe",
++        }),
++      },
++    });
++    await shellPathOnlyProjectPwsh.handlers.get("session_start")!(
++      {},
++      { cwd: "C:\\Users\\dev\\repo", ui: { notify: () => {} } },
++    );
++    assert.deepEqual(shellPathOnlyProjectPwsh.getActiveTools(), ["read", "powershell"]);
++
++    const customModifierGlobalSettings = await loadWindowsExtension({
++      platform: "win32",
++      activeTools: ["read", "powershell"],
++      env: {
++        ProgramFiles: "C:\\Program Files",
++        PI_CODING_AGENT_DIR: "C:\\Users\\dev\\.pi\\agent",
++      },
++      files: gitFiles,
++      jsonFiles: {
++        "C:\\Users\\dev\\.pi\\agent\\settings.json": JSON.stringify({
++          defaultTools: ["-edit", "-write", "+powershell"],
++        }),
++      },
++    });
++    await customModifierGlobalSettings.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
++    assert.deepEqual(customModifierGlobalSettings.getActiveTools(), ["read", "powershell"]);
++
++    const customPwshPath = "D:\\Portable\\PowerShell\\pwsh.exe";
++    const customPwshExec = await loadWindowsExtension({
++      platform: "win32",
++      activeTools: ["read", "powershell"],
++      env: {
++        ProgramFiles: "C:\\Program Files",
++        SystemRoot: "C:\\Windows",
++        PI_CODING_AGENT_DIR: "C:\\Users\\dev\\.pi\\agent",
++      },
++      files: [
++        ...gitFiles,
++        customPwshPath,
++        "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
++      ],
++      jsonFiles: {
++        "C:\\Users\\dev\\.pi\\agent\\settings.json": JSON.stringify({
++          defaultTools: ["read", "powershell"],
++          shellPath: customPwshPath,
++        }),
++      },
++    });
++    await customPwshExec.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
++    assert.deepEqual(customPwshExec.getActiveTools(), ["read", "powershell"]);
++    const customPsTool = customPwshExec.registeredTools.find((tool) => tool.name === "powershell")!;
++    await customPsTool.operations!.exec("Write-Output ok", "C:\\Users\\dev\\repo", {});
++    assert.equal(customPwshExec.spawnCalls.length, 1);
++    assert.equal(customPwshExec.spawnCalls[0]!.command, customPwshPath);
++
++    for (const invalidPwshPath of [
++      "\\\\server\\share\\pwsh.exe",
++      "\\\\.\\D:\\Portable\\PowerShell\\pwsh.exe",
++      "\\\\?\\UNC\\server\\share\\pwsh.exe",
++      ".\\pwsh.exe",
++      "D:\\Portable\\PowerShell\\pwsh.cmd",
++      "D:\\Portable\\PowerShell\\nonpe\\pwsh.exe",
++    ]) {
++      const fallbackPs = await loadWindowsExtension({
++        platform: "win32",
++        activeTools: ["read", "powershell"],
++        env: {
++          ProgramFiles: "C:\\Program Files",
++          SystemRoot: "C:\\Windows",
++          PI_CODING_AGENT_DIR: "C:\\Users\\dev\\.pi\\agent",
++        },
++        files: [
++          "\\\\server\\share\\pwsh.exe",
++          "D:\\Portable\\PowerShell\\pwsh.cmd",
++        ],
++        nonPeFiles: ["D:\\Portable\\PowerShell\\nonpe\\pwsh.exe"],
++        jsonFiles: {
++          "C:\\Users\\dev\\.pi\\agent\\settings.json": JSON.stringify({
++            defaultTools: ["read", "powershell"],
++            shellPath: invalidPwshPath,
++          }),
++        },
++      });
++      const psTool = fallbackPs.registeredTools.find((tool) => tool.name === "powershell")!;
++      await psTool.operations!.exec("Write-Output ok", "C:\\Users\\dev\\repo", {});
++      assert.equal(fallbackPs.spawnCalls.length, 1, invalidPwshPath);
++      assert.equal(
++        fallbackPs.spawnCalls[0]!.command,
++        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
++        invalidPwshPath,
++      );
++    }
++
 +    const explicitProjectSettingsPs = await loadWindowsExtension({
 +      platform: "win32",
 +      cwd: "C:\\Users\\dev\\repo",
@@ -1020,7 +1145,7 @@ index 77f9905d..ca91be00 100644
  import * as NodeFSP from "node:fs/promises";
  import * as NodePath from "node:path";
  import { Type } from "typebox";
-@@ -32,6 +34,408 @@ const RELOAD_SKILLS_COMMAND = ${JSON.stringify(PI_XTWORK_RELOAD_SKILLS_COMMAND)}
+@@ -32,6 +34,442 @@ const RELOAD_SKILLS_COMMAND = ${JSON.stringify(PI_XTWORK_RELOAD_SKILLS_COMMAND)}
  const PROTOCOL = "2025-06-18";
  const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
  const FILE_CHANGE_TOOLS = new Set(${JSON.stringify(PI_FILE_CHANGE_TOOLS)});
@@ -1037,6 +1162,7 @@ index 77f9905d..ca91be00 100644
 +const POWERSHELL_UTF8_PREFIX = "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\\n";
 +const POWERSHELL_EXIT_SUFFIX = "\\n;\\nif ($?) { exit 0 }\\nif (($LASTEXITCODE -eq 0) -and (\\"$($Error[0].FullyQualifiedErrorId)\\" -like \\"NativeCommandError*\\")) { exit 0 }\\nexit 1";
 +const WINDOWS_LEGACY_POWERSHELL_DEFAULT_TOOLS = ["read", "powershell", "edit", "write", "ls", "find", "grep"] as const;
++const WINDOWS_MANAGED_BASH_DEFAULT_TOOLS = ["read", "bash", "edit", "write", "ls", "find", "grep"] as const;
 +
 +function readEnvCaseInsensitive(source: NodeJS.ProcessEnv | undefined, name: string): string | undefined {
 +  if (!source) return undefined;
@@ -1426,10 +1552,43 @@ index 77f9905d..ca91be00 100644
 +  if (!tools || tools.length !== WINDOWS_LEGACY_POWERSHELL_DEFAULT_TOOLS.length) return false;
 +  return WINDOWS_LEGACY_POWERSHELL_DEFAULT_TOOLS.every((tool, index) => tools[index] === tool);
 +}
++
++function isManagedWindowsDefaultTools(tools: ReadonlyArray<string>): boolean {
++  const matches = (expected: ReadonlyArray<string>) =>
++    tools.length === expected.length && expected.every((tool, index) => tools[index] === tool);
++  return (
++    matches(WINDOWS_LEGACY_POWERSHELL_DEFAULT_TOOLS) ||
++    matches(WINDOWS_MANAGED_BASH_DEFAULT_TOOLS)
++  );
++}
++
++function isWindowsPowerShellShellPath(shellPath: string | undefined): boolean {
++  if (!shellPath) return false;
++  const cleaned = shellPath.trim().replace(/^"+|"+$/gu, "").trim();
++  if (!cleaned) return false;
++  const base = NodePath.win32.basename(cleaned).toLowerCase();
++  return (
++    base === "pwsh.exe" ||
++    base === "powershell.exe" ||
++    base === "pwsh" ||
++    base === "powershell"
++  );
++}
++
++function resolveConfiguredWindowsPowerShellPath(
++  rawShellPath: string | undefined,
++  isExecutableFile: (filePath: string) => boolean,
++): string | undefined {
++  const normalized = normalizeWindowsDriveAbsolutePath(rawShellPath);
++  if (!normalized) return undefined;
++  const base = NodePath.win32.basename(normalized).toLowerCase();
++  if (base !== "pwsh.exe" && base !== "powershell.exe") return undefined;
++  return isExecutableFile(normalized) ? normalized : undefined;
++}
 
  type RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
 
-@@ -336,6 +740,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -336,6 +774,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
          );
        }
      }
@@ -1437,7 +1596,7 @@ index 77f9905d..ca91be00 100644
      if (endpoint !== undefined && token !== undefined && client !== undefined) {
        return undefined;
      }
-@@ -499,6 +904,349 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -499,6 +938,389 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
    const readOnlyWorkThread = !imSession && !teamSession && process.env.XTWORK_READONLY_WORK_THREAD === "1";
    const READ_ONLY_WORK_THREAD_BRIDGE_TOOLS = new Set(["navigator__task_update", "navigator__task_status"]);
 
@@ -1511,7 +1670,13 @@ index 77f9905d..ca91be00 100644
 +    }
 +  };
 +
-+  const hasExplicitSettingsPowerShellConfig = (cwd: string | undefined): boolean => {
++  const readMergedWindowsSettingsShellConfig = (
++    cwd: string | undefined,
++  ): {
++    readonly globalSettings?: { readonly defaultTools?: ReadonlyArray<string>; readonly shellPath?: string };
++    readonly projectSettings?: { readonly defaultTools?: ReadonlyArray<string>; readonly shellPath?: string };
++    readonly effectiveShellPath?: string;
++  } => {
 +    const agentDir =
 +      readEnvCaseInsensitive(process.env, "PI_CODING_AGENT_DIR") ??
 +      (() => {
@@ -1527,6 +1692,29 @@ index 77f9905d..ca91be00 100644
 +      cwd && cwd.trim().length > 0
 +        ? readSettingsShellConfigSync(NodePath.win32.join(cwd, ".pi", "settings.json"))
 +        : undefined;
++    const effectiveShellPath = projectSettings?.shellPath ?? globalSettings?.shellPath;
++    return {
++      ...(globalSettings !== undefined ? { globalSettings } : {}),
++      ...(projectSettings !== undefined ? { projectSettings } : {}),
++      ...(effectiveShellPath !== undefined ? { effectiveShellPath } : {}),
++    };
++  };
++
++  const hasExplicitSettingsPowerShellConfig = (cwd: string | undefined): boolean => {
++    const { globalSettings, projectSettings, effectiveShellPath } =
++      readMergedWindowsSettingsShellConfig(cwd);
++    if (isWindowsPowerShellShellPath(effectiveShellPath)) {
++      return true;
++    }
++    const hasCustomGlobalDefaultTools =
++      globalSettings?.defaultTools !== undefined &&
++      !isManagedWindowsDefaultTools(globalSettings.defaultTools);
++    const hasCustomProjectDefaultTools =
++      projectSettings?.defaultTools !== undefined &&
++      !isManagedWindowsDefaultTools(projectSettings.defaultTools);
++    if (hasCustomGlobalDefaultTools || hasCustomProjectDefaultTools) {
++      return true;
++    }
 +    const isLegacyGlobal =
 +      globalSettings !== undefined && isLegacyWindowsPowerShellSettings(globalSettings);
 +    const globalEffective =
@@ -1568,13 +1756,22 @@ index 77f9905d..ca91be00 100644
 +
 +  let cachedWindowsPowerShell: { readonly cacheKey: string; readonly executable: string } | undefined;
 +
-+  const resolveDetectedWindowsPowerShell = (): string => {
++  const resolveDetectedWindowsPowerShell = (cwd?: string): string => {
++    const resolvedCwd =
++      cwd && cwd.trim().length > 0
++        ? cwd
++        : typeof process.cwd === "function"
++          ? process.cwd()
++          : undefined;
++    const configuredShellPath =
++      readMergedWindowsSettingsShellConfig(resolvedCwd).effectiveShellPath ?? "";
 +    const programFiles = readEnvCaseInsensitive(process.env, "ProgramFiles") ?? "";
 +    const programFilesX86 = readEnvCaseInsensitive(process.env, "ProgramFiles(x86)") ?? "";
 +    const systemRoot = readEnvCaseInsensitive(process.env, "SystemRoot") ?? "";
 +    const windir = readEnvCaseInsensitive(process.env, "windir") ?? "";
 +    const pathEntries = collectWindowsPathEntries(process.env).entries;
 +    const cacheKey = [
++      configuredShellPath,
 +      pathEntries.join(";"),
 +      programFiles,
 +      programFilesX86,
@@ -1584,7 +1781,9 @@ index 77f9905d..ca91be00 100644
 +    if (cachedWindowsPowerShell && cachedWindowsPowerShell.cacheKey === cacheKey) {
 +      return cachedWindowsPowerShell.executable;
 +    }
-+    const detected = resolveWindowsPowerShellPath(process.env, isWindowsPeFileSync);
++    const detected =
++      resolveConfiguredWindowsPowerShellPath(configuredShellPath, isWindowsPeFileSync) ??
++      resolveWindowsPowerShellPath(process.env, isWindowsPeFileSync);
 +    cachedWindowsPowerShell = { cacheKey, executable: detected };
 +    return detected;
 +  };
@@ -1742,7 +1941,7 @@ index 77f9905d..ca91be00 100644
 +              readonly env?: NodeJS.ProcessEnv;
 +            },
 +          ): Promise<{ readonly exitCode: number | null }> => {
-+            const psPath = resolveDetectedWindowsPowerShell();
++            const psPath = resolveDetectedWindowsPowerShell(execCwd);
 +            const suffix =
 +              NodePath.win32.basename(psPath).toLowerCase() === "powershell.exe" &&
 +              !command.endsWith(String.fromCharCode(96))
@@ -1787,7 +1986,7 @@ index 77f9905d..ca91be00 100644
    pi.on("tool_call", async (event, ctx) => {
      if (teamSession) {
        if (event.toolName === "tool_search" && hasBuiltinToolSearch()) return;
-@@ -565,6 +1313,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -565,6 +1387,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
 
    if (endpoint === undefined || token === undefined || client === undefined) {
      pi.on("session_start", async (_event, ctx) => {
@@ -1795,7 +1994,7 @@ index 77f9905d..ca91be00 100644
        ctx.ui.notify(
          "Workspace tools unavailable: T3_MCP_URL or T3_MCP_BEARER_TOKEN is missing.",
          "warning",
-@@ -682,9 +1431,13 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -682,9 +1505,13 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
    };
 
    // Tree navigation restores its saved loadout after session_start.
@@ -1810,7 +2009,7 @@ index 77f9905d..ca91be00 100644
      reconcileDiscovery(ctx);
      try {
        await ensureStarted();
-@@ -696,6 +1449,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -696,6 +1523,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
    });
 
    pi.on("before_agent_start", async (event, ctx) => {

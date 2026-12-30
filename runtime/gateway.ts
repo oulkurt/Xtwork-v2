@@ -2075,26 +2075,84 @@ function mergeSettingsDefaultTools(
   return applyToolModifiersList(base ?? WINDOWS_DEFAULT_CODING_TOOLS, override);
 }
 
-function isLegacyWindowsPowerShellSettings(settings: {
-  readonly defaultTools?: readonly string[];
-  readonly shellPath?: string;
-}): boolean {
-  if (settings.shellPath !== undefined) return false;
-  const tools = settings.defaultTools;
-  if (!tools || tools.length !== WINDOWS_POWERSHELL_DEFAULT_TOOLS.length) return false;
-  return WINDOWS_POWERSHELL_DEFAULT_TOOLS.every((tool, index) => tools[index] === tool);
+function matchesToolListExact(
+  tools: readonly string[],
+  expected: readonly string[],
+): boolean {
+  return tools.length === expected.length && expected.every((tool, index) => tools[index] === tool);
 }
 
-function isExplicitWindowsPowerShellOrNonBashGlobalSettings(settings: {
-  readonly defaultTools?: readonly string[];
-  readonly shellPath?: string;
-}): boolean {
-  const tools = settings.defaultTools;
-  if (!tools) return false;
-  if (isLegacyWindowsPowerShellSettings(settings)) return false;
-  const effective = mergeSettingsDefaultTools(undefined, tools);
-  if (!effective) return false;
-  return !effective.some((name) => name.toLowerCase() === "bash");
+function isManagedWindowsDefaultTools(tools: readonly string[]): boolean {
+  return (
+    matchesToolListExact(tools, WINDOWS_POWERSHELL_DEFAULT_TOOLS) ||
+    matchesToolListExact(tools, WINDOWS_BASH_DEFAULT_TOOLS)
+  );
+}
+
+function normalizeWindowsShellPathKey(shellPath: string): string {
+  const cleaned = shellPath.trim().replace(/^"+|"+$/gu, "").trim();
+  if (!cleaned) return "";
+  const normalized = win32.normalize(cleaned);
+  const stripped = /^[a-z]:\\$/iu.test(normalized)
+    ? normalized
+    : normalized.replace(/[\\/]+$/u, "");
+  return stripped.toLowerCase();
+}
+
+function isWindowsPowerShellExecutablePath(shellPath: string | undefined): boolean {
+  if (!shellPath) return false;
+  const cleaned = shellPath.trim().replace(/^"+|"+$/gu, "").trim();
+  if (!cleaned) return false;
+  const base = win32.basename(cleaned).toLowerCase();
+  return (
+    base === "pwsh.exe" ||
+    base === "powershell.exe" ||
+    base === "pwsh" ||
+    base === "powershell"
+  );
+}
+
+function resolveEffectiveWindowsPiShellConfig(
+  managedShellConfig: { shellPath: string; defaultTools: string[] } | { defaultTools: string[] },
+  detectedGitBashPath: string | undefined,
+  existing: {
+    readonly defaultTools?: readonly string[];
+    readonly shellPath?: string;
+  },
+): { shellPath?: string; defaultTools: string[] } {
+  const hasCustomDefaultTools =
+    existing.defaultTools !== undefined && !isManagedWindowsDefaultTools(existing.defaultTools);
+  const hasCustomShellPath =
+    existing.shellPath !== undefined &&
+    (!detectedGitBashPath ||
+      normalizeWindowsShellPathKey(existing.shellPath) !==
+        normalizeWindowsShellPathKey(detectedGitBashPath));
+  const isCustomPowerShellPath =
+    hasCustomShellPath && isWindowsPowerShellExecutablePath(existing.shellPath);
+  const customDefaultToolsExcludesBash =
+    hasCustomDefaultTools &&
+    !mergeSettingsDefaultTools(undefined, existing.defaultTools)!.some(
+      (name) => name.toLowerCase() === "bash",
+    );
+
+  const defaultTools = hasCustomDefaultTools
+    ? [...existing.defaultTools!]
+    : isCustomPowerShellPath
+      ? [...WINDOWS_POWERSHELL_DEFAULT_TOOLS]
+      : [...managedShellConfig.defaultTools];
+
+  const shellPath = hasCustomShellPath
+    ? existing.shellPath
+    : customDefaultToolsExcludesBash
+      ? undefined
+      : "shellPath" in managedShellConfig
+        ? managedShellConfig.shellPath
+        : undefined;
+
+  return {
+    ...(shellPath !== undefined ? { shellPath } : {}),
+    defaultTools,
+  };
 }
 
 export type WindowsShellMode = "auto" | "git-bash" | "powershell";
@@ -2380,6 +2438,19 @@ export async function startBundledPi(
       ? { readRegistryInstallPath: options.readRegistryInstallPath }
       : {}),
   });
+  const detectedGitBashPath =
+    targetPlatform === "win32"
+      ? "shellPath" in shellConfig
+        ? shellConfig.shellPath
+        : resolveWindowsGitBashPath({
+            platform: targetPlatform,
+            env,
+            ...(options.isFile ? { isFile: options.isFile } : {}),
+            ...(options.readRegistryInstallPath
+              ? { readRegistryInstallPath: options.readRegistryInstallPath }
+              : {}),
+          })
+      : undefined;
   if (!options.skipBinaryAccessCheck) {
     const executableChecks = [access(launcher, constants.X_OK)];
     if ("shellPath" in shellConfig) {
@@ -2498,18 +2569,13 @@ export async function startBundledPi(
       typeof existingObj?.shellPath === "string" && existingObj.shellPath.trim().length > 0
         ? existingObj.shellPath
         : undefined;
-    const preserveExplicitWindowsShell =
-      targetPlatform === "win32" &&
-      isExplicitWindowsPowerShellOrNonBashGlobalSettings({
-        ...(existingDefaultTools !== undefined ? { defaultTools: existingDefaultTools } : {}),
-        ...(existingShellPath !== undefined ? { shellPath: existingShellPath } : {}),
-      });
-    const effectiveShellConfig = preserveExplicitWindowsShell
-      ? {
-          ...(existingShellPath !== undefined ? { shellPath: existingShellPath } : {}),
-          defaultTools: existingDefaultTools,
-        }
-      : shellConfig;
+    const effectiveShellConfig =
+      targetPlatform === "win32"
+        ? resolveEffectiveWindowsPiShellConfig(shellConfig, detectedGitBashPath, {
+            ...(existingDefaultTools !== undefined ? { defaultTools: existingDefaultTools } : {}),
+            ...(existingShellPath !== undefined ? { shellPath: existingShellPath } : {}),
+          })
+        : shellConfig;
     const parsedDefault = defaultSlug ? parseModelSlug(defaultSlug) : null;
     await writeRuntimeConfig(settingsPath, {
       ...effectiveShellConfig,

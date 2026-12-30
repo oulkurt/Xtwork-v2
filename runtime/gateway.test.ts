@@ -3375,6 +3375,137 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
         await explicitShellRuntime.close();
       }
 
+      const shellPathOnlyDir = join(dir, "data-shell-path-only-pwsh");
+      mkdirSync(join(shellPathOnlyDir, "runtime", "pi"), { recursive: true });
+      writeFileSync(
+        join(shellPathOnlyDir, "runtime", "pi", "settings.json"),
+        JSON.stringify({
+          shellPath: "D:\\Portable\\PowerShell\\pwsh.exe",
+        }),
+      );
+      const shellPathOnlyRuntime = await startBundledPi(binaryPath, shellPathOnlyDir, gitEnv, {
+        skipBinaryAccessCheck: true,
+        platform: "win32",
+        isFile: isGitFile,
+      });
+      try {
+        const initial = JSON.parse(
+          readFileSync(join(shellPathOnlyRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.equal(initial.shellPath, "D:\\Portable\\PowerShell\\pwsh.exe");
+        assert.deepEqual(initial.defaultTools, [
+          "read",
+          "powershell",
+          "edit",
+          "write",
+          "ls",
+          "find",
+          "grep",
+        ]);
+        await shellPathOnlyRuntime.updateChannels([]);
+        const afterUpdate = JSON.parse(
+          readFileSync(join(shellPathOnlyRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.equal(afterUpdate.shellPath, "D:\\Portable\\PowerShell\\pwsh.exe");
+        assert.deepEqual(afterUpdate.defaultTools, [
+          "read",
+          "powershell",
+          "edit",
+          "write",
+          "ls",
+          "find",
+          "grep",
+        ]);
+      } finally {
+        await shellPathOnlyRuntime.close();
+      }
+
+      const customBashSubsetDir = join(dir, "data-custom-bash-subset");
+      mkdirSync(join(customBashSubsetDir, "runtime", "pi"), { recursive: true });
+      writeFileSync(
+        join(customBashSubsetDir, "runtime", "pi", "settings.json"),
+        JSON.stringify({
+          defaultTools: ["read", "bash"],
+        }),
+      );
+      const customBashSubsetRuntime = await startBundledPi(
+        binaryPath,
+        customBashSubsetDir,
+        gitEnv,
+        {
+          skipBinaryAccessCheck: true,
+          platform: "win32",
+          isFile: isGitFile,
+        },
+      );
+      try {
+        const initial = JSON.parse(
+          readFileSync(join(customBashSubsetRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.deepEqual(initial.defaultTools, ["read", "bash"]);
+        await customBashSubsetRuntime.updateChannels([]);
+        const afterUpdate = JSON.parse(
+          readFileSync(join(customBashSubsetRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.deepEqual(afterUpdate.defaultTools, ["read", "bash"]);
+      } finally {
+        await customBashSubsetRuntime.close();
+      }
+
+      const customModifierDir = join(dir, "data-custom-modifier-restrict");
+      mkdirSync(join(customModifierDir, "runtime", "pi"), { recursive: true });
+      writeFileSync(
+        join(customModifierDir, "runtime", "pi", "settings.json"),
+        JSON.stringify({
+          defaultTools: ["-edit", "-write", "+powershell"],
+        }),
+      );
+      const customModifierRuntime = await startBundledPi(binaryPath, customModifierDir, gitEnv, {
+        skipBinaryAccessCheck: true,
+        platform: "win32",
+        isFile: isGitFile,
+      });
+      try {
+        const initial = JSON.parse(
+          readFileSync(join(customModifierRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.deepEqual(initial.defaultTools, ["-edit", "-write", "+powershell"]);
+        await customModifierRuntime.updateChannels([]);
+        const afterUpdate = JSON.parse(
+          readFileSync(join(customModifierRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.deepEqual(afterUpdate.defaultTools, ["-edit", "-write", "+powershell"]);
+      } finally {
+        await customModifierRuntime.close();
+      }
+
+      const customBashPathDir = join(dir, "data-custom-bash-path");
+      mkdirSync(join(customBashPathDir, "runtime", "pi"), { recursive: true });
+      writeFileSync(
+        join(customBashPathDir, "runtime", "pi", "settings.json"),
+        JSON.stringify({
+          shellPath: "D:\\Custom\\Git\\bin\\bash.exe",
+        }),
+      );
+      const customBashPathRuntime = await startBundledPi(binaryPath, customBashPathDir, gitEnv, {
+        skipBinaryAccessCheck: true,
+        platform: "win32",
+        isFile: isGitFile,
+      });
+      try {
+        const initial = JSON.parse(
+          readFileSync(join(customBashPathRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.equal(initial.shellPath, "D:\\Custom\\Git\\bin\\bash.exe");
+        await customBashPathRuntime.updateChannels([]);
+        const afterUpdate = JSON.parse(
+          readFileSync(join(customBashPathRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.equal(afterUpdate.shellPath, "D:\\Custom\\Git\\bin\\bash.exe");
+      } finally {
+        await customBashPathRuntime.close();
+      }
+
       const legacyDir = join(dir, "data-legacy-v023");
       mkdirSync(join(legacyDir, "runtime", "pi"), { recursive: true });
       writeFileSync(
