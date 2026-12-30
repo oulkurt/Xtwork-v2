@@ -46,6 +46,11 @@ CREATE TABLE IF NOT EXISTS xtwork_legacy_import_threads (
   warnings_json TEXT NOT NULL,
   entry_keys_json TEXT NOT NULL DEFAULT '[]',
   seen_hashes_json TEXT NOT NULL DEFAULT '[]',
+  source_workspace_id TEXT,
+  source_workspace_name TEXT,
+  source_workspace_root TEXT,
+  target_project_id TEXT,
+  project_sync_mode TEXT,
   imported_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );

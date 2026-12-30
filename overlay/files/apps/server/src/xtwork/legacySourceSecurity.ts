@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import {
+  accessSync,
+  constants as fsConstants,
   createReadStream,
   existsSync,
   lstatSync,
@@ -70,6 +72,24 @@ const MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".rtf": "application/rtf",
 };
 
+export type LegacyProjectRootStatus =
+  | "available"
+  | "missing"
+  | "not_directory"
+  | "unavailable"
+  | "symlink_blocked"
+  | "unset";
+
+export interface LegacyProjectRootProbe {
+  readonly status: LegacyProjectRootStatus;
+  readonly rawPath?: string | undefined;
+  readonly realPath?: string | undefined;
+  readonly canonicalPathKey?: string | undefined;
+  readonly isWindowsPath: boolean;
+  readonly isUncPath: boolean;
+}
+
+const WINDOWS_RESERVED_DEVICE_SEGMENT_PATTERN = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
 const SAFE_ID_PATTERN = /^[\w.-]{1,200}$/;
 export const MAX_JSONL_LINE_BYTES = 16 * 1024 * 1024;
 const YIELD_INTERVAL_LINES = 200;
@@ -162,6 +182,220 @@ export function isSafeLegacyId(id: string): boolean {
     id !== ".." &&
     SAFE_ID_PATTERN.test(id)
   );
+}
+
+export function isWindowsDevicePath(rawPath: string): boolean {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) return false;
+  if (/^\\\\\.\\/i.test(trimmed) || /^\/\/\.\//.test(trimmed)) {
+    return true;
+  }
+  const stripped = trimmed
+    .replace(/^\\\\\?\\UNC\\/i, "//")
+    .replace(/^\\\\\?\\/, "")
+    .replaceAll("\\", "/");
+  const withoutDrive = stripped.replace(/^[A-Za-z]:/, "");
+  const segments = withoutDrive.split("/").filter((segment) => segment.length > 0);
+  return segments.some((segment) => WINDOWS_RESERVED_DEVICE_SEGMENT_PATTERN.test(segment));
+}
+
+function collapseDotSegments(segments: ReadonlyArray<string>): ReadonlyArray<string> {
+  const stack: string[] = [];
+  for (const segment of segments) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      if (stack.length > 0) stack.pop();
+      continue;
+    }
+    stack.push(segment);
+  }
+  return stack;
+}
+
+export function normalizeLegacyProjectPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0 || trimmed.includes("\0")) {
+    return "";
+  }
+  if (/^\\\\\.\\/i.test(trimmed) || /^\/\/\.\//.test(trimmed)) {
+    return "";
+  }
+  let working = trimmed;
+  let isUnc = false;
+  if (/^\\\\\?\\UNC\\/i.test(working)) {
+    isUnc = true;
+    working = working.slice(8);
+  } else if (/^\\\\\?\\/.test(working)) {
+    working = working.slice(4);
+  } else if (/^\\\\[^\\]/.test(working) || /^\/\/[^/]/.test(working)) {
+    isUnc = true;
+    working = working.slice(2);
+  }
+
+  const slashed = working.replaceAll("\\", "/");
+  if (isUnc) {
+    const rawParts = slashed.split("/").filter((segment) => segment.length > 0);
+    if (rawParts.length < 2) {
+      return rawParts.length === 1 ? `//${rawParts[0]!.toLowerCase()}` : "";
+    }
+    const server = rawParts[0]!.toLowerCase();
+    const share = rawParts[1]!.toLowerCase();
+    const rest = collapseDotSegments(rawParts.slice(2)).map((part) => part.toLowerCase());
+    return rest.length > 0 ? `//${server}/${share}/${rest.join("/")}` : `//${server}/${share}`;
+  }
+
+  const driveMatch = /^([A-Za-z]):(?:\/(.*))?$/.exec(slashed);
+  if (driveMatch) {
+    const drive = driveMatch[1]!.toLowerCase();
+    const restParts = collapseDotSegments((driveMatch[2] ?? "").split("/")).map((part) =>
+      part.toLowerCase(),
+    );
+    return restParts.length > 0 ? `${drive}:/${restParts.join("/")}` : `${drive}:/`;
+  }
+
+  if (slashed.startsWith("/")) {
+    const parts = collapseDotSegments(slashed.split("/"));
+    return parts.length > 0 ? `/${parts.join("/")}` : "/";
+  }
+
+  const relParts = collapseDotSegments(slashed.split("/"));
+  return relParts.join("/");
+}
+
+export function probeLegacyProjectDirectory(
+  rawPath: string | undefined,
+): LegacyProjectRootProbe {
+  if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
+    return { status: "unset", isWindowsPath: false, isUncPath: false };
+  }
+  const trimmed = rawPath.trim();
+  const isUncPath =
+    /^\\\\\?\\UNC\\/i.test(trimmed) || /^\\\\[^?\\]/.test(trimmed) || /^\/\/[^/]/.test(trimmed);
+  const isWindowsDrive = /^(?:\\\\\?\\)?[A-Za-z]:(?:[\\/]|$)/.test(trimmed);
+  const isWindowsPath = isUncPath || isWindowsDrive;
+
+  if (trimmed.includes("\0") || isWindowsDevicePath(trimmed)) {
+    return {
+      status: "unavailable",
+      rawPath: trimmed,
+      isWindowsPath,
+      isUncPath,
+    };
+  }
+
+  const canonicalRaw = normalizeLegacyProjectPath(trimmed);
+  if (!canonicalRaw) {
+    return {
+      status: "unavailable",
+      rawPath: trimmed,
+      isWindowsPath,
+      isUncPath,
+    };
+  }
+
+  if (process.platform !== "win32" && isWindowsPath) {
+    return {
+      status: "missing",
+      rawPath: trimmed,
+      canonicalPathKey: canonicalRaw,
+      isWindowsPath: true,
+      isUncPath,
+    };
+  }
+
+  if (process.platform === "win32" && !isWindowsPath && trimmed.startsWith("/")) {
+    return {
+      status: "missing",
+      rawPath: trimmed,
+      canonicalPathKey: canonicalRaw,
+      isWindowsPath: false,
+      isUncPath: false,
+    };
+  }
+
+  if (!isWindowsPath && !isAbsolute(trimmed)) {
+    return {
+      status: "unavailable",
+      rawPath: trimmed,
+      canonicalPathKey: canonicalRaw,
+      isWindowsPath: false,
+      isUncPath: false,
+    };
+  }
+
+  const resolved = resolve(trimmed);
+  let lst: ReturnType<typeof lstatSync>;
+  try {
+    lst = lstatSync(resolved);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return {
+        status: "missing",
+        rawPath: trimmed,
+        canonicalPathKey: normalizeLegacyProjectPath(resolved),
+        isWindowsPath,
+        isUncPath,
+      };
+    }
+    return {
+      status: "unavailable",
+      rawPath: trimmed,
+      canonicalPathKey: normalizeLegacyProjectPath(resolved),
+      isWindowsPath,
+      isUncPath,
+    };
+  }
+
+  if (lst.isSymbolicLink()) {
+    return {
+      status: "symlink_blocked",
+      rawPath: trimmed,
+      canonicalPathKey: normalizeLegacyProjectPath(resolved),
+      isWindowsPath,
+      isUncPath,
+    };
+  }
+
+  if (!lst.isDirectory()) {
+    return {
+      status: "not_directory",
+      rawPath: trimmed,
+      canonicalPathKey: normalizeLegacyProjectPath(resolved),
+      isWindowsPath,
+      isUncPath,
+    };
+  }
+
+  try {
+    const realPath = realpathSync(resolved);
+    if (!statSync(realPath).isDirectory()) {
+      return {
+        status: "not_directory",
+        rawPath: trimmed,
+        canonicalPathKey: normalizeLegacyProjectPath(realPath),
+        isWindowsPath,
+        isUncPath,
+      };
+    }
+    accessSync(realPath, fsConstants.R_OK);
+    return {
+      status: "available",
+      rawPath: trimmed,
+      realPath,
+      canonicalPathKey: normalizeLegacyProjectPath(realPath),
+      isWindowsPath,
+      isUncPath,
+    };
+  } catch {
+    return {
+      status: "unavailable",
+      rawPath: trimmed,
+      canonicalPathKey: normalizeLegacyProjectPath(resolved),
+      isWindowsPath,
+      isUncPath,
+    };
+  }
 }
 
 export function validateLegacySourceDir(rawDir: string):

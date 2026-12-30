@@ -43,10 +43,74 @@ export interface LegacyAttachmentStats {
   readonly oversized: number;
 }
 
+export type LegacyProjectRootStatus =
+  | "available"
+  | "missing"
+  | "not_directory"
+  | "unavailable"
+  | "symlink_blocked"
+  | "unset";
+
+export type LegacyWorkspaceRootKind = "local" | "managed" | "unset";
+
+export type LegacyProjectOverrideMode =
+  | "auto"
+  | "bind_path"
+  | "managed_group"
+  | "keep_scratch";
+
+export interface LegacyProjectOverride {
+  readonly workspaceId: string;
+  readonly mode: LegacyProjectOverrideMode;
+  readonly customPath?: string | undefined;
+  readonly targetProjectId?: string | undefined;
+  readonly projectTitle?: string | undefined;
+}
+
+export type LegacyWorkspaceSyncMode =
+  | "reuse_existing"
+  | "create_bound"
+  | "needs_rebind"
+  | "managed_group"
+  | "keep_scratch";
+
+export interface LegacyWorkspacePreviewGroup {
+  readonly workspaceId: string;
+  readonly name: string;
+  readonly slug?: string | undefined;
+  readonly rootKind: LegacyWorkspaceRootKind;
+  readonly originalRootPath?: string | undefined;
+  readonly rootStatus: LegacyProjectRootStatus;
+  readonly matchedExistingProject?: {
+    readonly projectId: string;
+    readonly title: string;
+    readonly workspaceRoot: string;
+  } | undefined;
+  readonly suggestedMode: LegacyWorkspaceSyncMode;
+  readonly effectiveMode: LegacyWorkspaceSyncMode;
+  readonly effectiveTitle: string;
+  readonly effectiveTargetPath?: string | undefined;
+  readonly conflictWarning?: string | undefined;
+  readonly sessionCount: number;
+  readonly importCount: number;
+  readonly updateCount: number;
+  readonly assignProjectCount: number;
+  readonly skipExistingCount: number;
+  readonly archivedCount: number;
+}
+
+export interface LegacySyncedProjectSummary {
+  readonly projectId: string;
+  readonly title: string;
+  readonly mode: string;
+  readonly sessionCount: number;
+}
+
 export type LegacySessionPreviewAction =
   | "import"
   | "update"
   | "import_as_copy"
+  | "assign_project"
   | "skip_existing"
   | "skip_empty"
   | "error";
@@ -58,6 +122,9 @@ export interface LegacySessionPreviewItem {
   readonly title: string;
   readonly action: LegacySessionPreviewAction;
   readonly existingThreadId?: string | undefined;
+  readonly workspaceId?: string | undefined;
+  readonly workspaceName?: string | undefined;
+  readonly targetProjectTitle?: string | undefined;
   readonly orphaned: boolean;
   readonly missingRecordFile: boolean;
   readonly rawLineCount: number;
@@ -80,6 +147,7 @@ export interface LegacyKindPreviewCounts {
   readonly importable: number;
   readonly updatable: number;
   readonly importAsCopy: number;
+  readonly assignableProject?: number | undefined;
   readonly alreadyImported: number;
   readonly empty: number;
   readonly corrupted: number;
@@ -101,6 +169,8 @@ export interface LegacyConversationPreviewResult {
     readonly available: boolean;
     readonly unavailableReason?: string | undefined;
   };
+  readonly needsScratchWorkspace?: boolean | undefined;
+  readonly workspaces?: ReadonlyArray<LegacyWorkspacePreviewGroup> | undefined;
   readonly modelStatus: {
     readonly hasConfiguredModel: boolean;
     readonly defaultModelLabel?: string | undefined;
@@ -119,6 +189,7 @@ export type LegacySessionImportOutcomeStatus =
   | "imported"
   | "updated"
   | "imported_as_copy"
+  | "project_assigned"
   | "skipped_existing"
   | "skipped_empty"
   | "failed";
@@ -130,6 +201,8 @@ export interface LegacySessionImportOutcome {
   readonly title: string;
   readonly status: LegacySessionImportOutcomeStatus;
   readonly threadId?: string | undefined;
+  readonly projectId?: string | undefined;
+  readonly projectTitle?: string | undefined;
   readonly archived: boolean;
   readonly pinned: boolean;
   readonly messageCount: number;
@@ -147,12 +220,15 @@ export interface LegacyConversationImportResult {
   readonly label: string;
   readonly targetProjectId: string;
   readonly targetProjectTitle: string;
+  readonly syncedProjects?: ReadonlyArray<LegacySyncedProjectSummary> | undefined;
   readonly indexDiagnostics: ReadonlyArray<LegacyIndexDiagnostic>;
   readonly summary: {
     readonly total: number;
     readonly imported: number;
     readonly updated: number;
     readonly importedAsCopy: number;
+    readonly projectAssigned?: number | undefined;
+    readonly projectsSynced?: number | undefined;
     readonly skippedExisting: number;
     readonly skippedEmpty: number;
     readonly failed: number;
@@ -269,6 +345,7 @@ export async function previewLegacyConversationSource(
     readonly includeChat?: boolean | undefined;
     readonly includeAgent?: boolean | undefined;
     readonly includeArchived?: boolean | undefined;
+    readonly projectOverrides?: ReadonlyArray<LegacyProjectOverride> | undefined;
   },
   signal?: AbortSignal,
 ): Promise<LegacyConversationPreviewResult> {
@@ -315,6 +392,7 @@ export async function executeLegacyConversationImport(
     readonly includeChat?: boolean | undefined;
     readonly includeAgent?: boolean | undefined;
     readonly includeArchived?: boolean | undefined;
+    readonly projectOverrides?: ReadonlyArray<LegacyProjectOverride> | undefined;
     readonly expectedPreviewFingerprint: string;
     readonly retrySessionKeys?: ReadonlyArray<string> | undefined;
   },

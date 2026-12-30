@@ -20,6 +20,7 @@ import {
   EventId,
   MessageId,
   PositiveInt,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
@@ -84,6 +85,7 @@ import {
 } from "./legacyContinuationFilter.ts";
 import {
   LegacyImportPreviewDriftedError,
+  LegacyImportProjectTargetError,
   LegacyImportValidationError,
   XtworkLegacyConversationImporter,
   layer as importerLayer,
@@ -94,7 +96,12 @@ import {
 } from "./legacyConversationParser.ts";
 import { createDeterministicAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import { resolveAttachmentRelativePath } from "../attachmentPaths.ts";
-import { sha256BufferHex } from "./legacySourceSecurity.ts";
+import {
+  isWindowsDevicePath,
+  normalizeLegacyProjectPath,
+  probeLegacyProjectDirectory,
+  sha256BufferHex,
+} from "./legacySourceSecurity.ts";
 
 const VALID_PNG_A = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
@@ -3600,6 +3607,508 @@ describe("legacy Xiaotong Work conversation parser and importer", () => {
               schedCase.armed.reqId,
             );
           }).pipe(Effect.provide(fullLayer));
+        } finally {
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it("normalizes Windows/UNC/POSIX project paths, probes directories read-only, and keeps contentHash unchanged when workspace metadata changes", async () => {
+    assert.equal(normalizeLegacyProjectPath("C:\\Dev\\App\\"), "c:/dev/app");
+    assert.equal(normalizeLegacyProjectPath("c:/dev/app/"), "c:/dev/app");
+    assert.equal(normalizeLegacyProjectPath("\\\\?\\C:\\Dev\\App\\"), "c:/dev/app");
+    assert.equal(
+      normalizeLegacyProjectPath("\\\\?\\UNC\\FileSrv\\Share\\Proj\\"),
+      "//filesrv/share/proj",
+    );
+    assert.equal(
+      normalizeLegacyProjectPath("\\\\FileSrv\\Share\\Proj\\"),
+      "//filesrv/share/proj",
+    );
+    assert.equal(normalizeLegacyProjectPath("//filesrv/share/proj/"), "//filesrv/share/proj");
+    assert.equal(normalizeLegacyProjectPath("/Users/alice/Proj/"), "/Users/alice/Proj");
+    assert.equal(normalizeLegacyProjectPath("\\\\.\\PhysicalDrive0"), "");
+    assert.equal(isWindowsDevicePath("C:\\work\\CON"), true);
+    assert.equal(isWindowsDevicePath("C:\\work\\nul.txt"), true);
+    assert.equal(isWindowsDevicePath("C:\\work\\normal"), false);
+
+    const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-ws-probe-"));
+    try {
+      const realDir = join(tempRoot, "real-proj");
+      const missingDir = join(tempRoot, "missing-proj");
+      const regularFile = join(tempRoot, "not-a-dir.txt");
+      const symlinkDir = join(tempRoot, "link-proj");
+      mkdirSync(realDir, { recursive: true });
+      writeFileSync(regularFile, "hello", "utf8");
+      symlinkSync(realDir, symlinkDir);
+
+      const avail = probeLegacyProjectDirectory(realDir);
+      assert.equal(avail.status, "available");
+      assert.isDefined(avail.realPath);
+      assert.isDefined(avail.canonicalPathKey);
+
+      assert.equal(probeLegacyProjectDirectory(missingDir).status, "missing");
+      assert.equal(existsSync(missingDir), false);
+      assert.equal(probeLegacyProjectDirectory(regularFile).status, "not_directory");
+      assert.equal(probeLegacyProjectDirectory(symlinkDir).status, "symlink_blocked");
+      assert.equal(probeLegacyProjectDirectory(undefined).status, "unset");
+      assert.equal(probeLegacyProjectDirectory("C:\\bad\\CON").status, "unavailable");
+
+      const sourceDir = join(tempRoot, ".xiaotong-work");
+      const managedFilesDir = join(tempRoot, "old-managed-files");
+      mkdirSync(join(sourceDir, "agent-sessions"), { recursive: true });
+      mkdirSync(managedFilesDir, { recursive: true });
+
+      writeJson(join(sourceDir, "agent-workspaces.json"), {
+        version: 2,
+        workspaces: [
+          { id: "w-local", name: "本地项目", slug: "local-proj", projectRootPath: realDir },
+          {
+            id: "w-managed",
+            name: "托管项目",
+            slug: "managed-proj",
+            projectFilesRootPath: managedFilesDir,
+          },
+          { id: "w-unset", name: "存量项目", slug: "legacy-unset" },
+        ],
+      });
+      writeJson(join(sourceDir, "agent-sessions.json"), {
+        version: 1,
+        sessions: [
+          { id: "s-local", title: "本地会话", workspaceId: "w-local", createdAt: 1700020000000 },
+          { id: "s-managed", title: "托管会话", workspaceId: "w-managed", createdAt: 1700020001000 },
+          { id: "s-unset", title: "存量会话", workspaceId: "w-unset", createdAt: 1700020002000 },
+        ],
+      });
+      for (const sid of ["s-local", "s-managed", "s-unset"]) {
+        writeJsonl(join(sourceDir, "agent-sessions", `${sid}.jsonl`), [
+          { type: "user", _createdAt: 1700020005000, message: { content: `hello ${sid}` } },
+          { type: "assistant", _createdAt: 1700020006000, message: { content: `reply ${sid}` } },
+        ]);
+      }
+
+      const first = await inspectLegacyConversationSource({ sourceDir });
+      assert.equal(first.workspaces.length, 3);
+      assert.equal(first.workspaces.find((w) => w.workspaceId === "w-local")?.rootKind, "local");
+      assert.equal(
+        first.workspaces.find((w) => w.workspaceId === "w-local")?.rootStatus,
+        "available",
+      );
+      assert.equal(
+        first.workspaces.find((w) => w.workspaceId === "w-managed")?.rootKind,
+        "managed",
+      );
+      assert.equal(first.workspaces.find((w) => w.workspaceId === "w-unset")?.rootKind, "unset");
+      const firstHash = first.conversations.find((c) => c.sourceSessionId === "s-local")!.contentHash;
+
+      writeJson(join(sourceDir, "agent-workspaces.json"), {
+        version: 2,
+        workspaces: [
+          { id: "w-local", name: "改名后的本地项目", slug: "local-proj", projectRootPath: missingDir },
+          {
+            id: "w-managed",
+            name: "托管项目",
+            slug: "managed-proj",
+            projectFilesRootPath: managedFilesDir,
+          },
+          { id: "w-unset", name: "存量项目", slug: "legacy-unset" },
+        ],
+      });
+
+      const second = await inspectLegacyConversationSource({ sourceDir });
+      const secondHash = second.conversations.find(
+        (c) => c.sourceSessionId === "s-local",
+      )!.contentHash;
+      assert.equal(secondHash, firstHash);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.effect(
+    "syncs agent workspaces with dedup, reuses existing non-scratch project without renaming, handles missing-dir three-way overrides, rejects scratch conflicts, and detects project plan drift",
+    () =>
+      Effect.gen(function* () {
+        const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-proj-sync-"));
+        try {
+          const baseDir = join(tempRoot, "state");
+          const sourceDir = join(tempRoot, ".xiaotong-work");
+          const existingDir = join(tempRoot, "existing-repo");
+          const sharedDir = join(tempRoot, "shared-repo");
+          const sameNameDirA = join(tempRoot, "dup-name-a");
+          const sameNameDirB = join(tempRoot, "dup-name-b");
+          const reboundDir = join(tempRoot, "rebound-repo");
+          const missingDirA = join(tempRoot, "missing-a");
+          const missingDirB = join(tempRoot, "missing-b");
+          const missingDirC = join(tempRoot, "missing-c");
+          for (const dir of [
+            baseDir,
+            join(sourceDir, "agent-sessions"),
+            join(sourceDir, "conversations"),
+            existingDir,
+            sharedDir,
+            sameNameDirA,
+            sameNameDirB,
+            reboundDir,
+          ]) {
+            mkdirSync(dir, { recursive: true });
+          }
+
+          writeJson(join(sourceDir, "conversations.json"), {
+            version: 1,
+            conversations: [{ id: "c-plain", title: "普通对话", createdAt: 1700030000000 }],
+          });
+          writeJsonl(join(sourceDir, "conversations", "c-plain.jsonl"), [
+            { id: "m1", role: "user", content: "普通提问", createdAt: 1700030001000 },
+          ]);
+
+          writeJson(join(sourceDir, "agent-workspaces.json"), {
+            version: 2,
+            workspaces: [
+              { id: "w-exist", name: "旧名字不应覆盖", slug: "exist", projectRootPath: existingDir },
+              { id: "w-shared-1", name: "同目录项目1", slug: "shared-1", projectRootPath: sharedDir },
+              {
+                id: "w-shared-2",
+                name: "同目录项目2",
+                slug: "shared-2",
+                projectRootPath: `${sharedDir}/`,
+              },
+              { id: "w-dup-a", name: "同名项目", slug: "dup", projectRootPath: sameNameDirA },
+              { id: "w-dup-b", name: "同名项目", slug: "dup", projectRootPath: sameNameDirB },
+              { id: "w-miss-rebind", name: "缺失重绑", slug: "miss-r", projectRootPath: missingDirA },
+              { id: "w-miss-managed", name: "缺失建分组", slug: "miss-m", projectRootPath: missingDirB },
+              { id: "w-miss-scratch", name: "缺失留无项目", slug: "miss-s", projectRootPath: missingDirC },
+            ],
+          });
+
+          const agentSpecs = [
+            { id: "a-exist", title: "复用项目会话", workspaceId: "w-exist" },
+            { id: "a-sh-1", title: "同目录会话1", workspaceId: "w-shared-1" },
+            { id: "a-sh-2", title: "同目录会话2", workspaceId: "w-shared-2" },
+            { id: "a-dup-a", title: "同名不同路径A", workspaceId: "w-dup-a" },
+            { id: "a-dup-b", title: "同名不同路径B", workspaceId: "w-dup-b" },
+            { id: "a-miss-r", title: "重绑会话", workspaceId: "w-miss-rebind" },
+            { id: "a-miss-m", title: "托管分组会话", workspaceId: "w-miss-managed" },
+            { id: "a-miss-s", title: "保留无项目会话", workspaceId: "w-miss-scratch" },
+          ];
+          writeJson(join(sourceDir, "agent-sessions.json"), {
+            version: 1,
+            sessions: agentSpecs.map((spec, idx) => ({
+              ...spec,
+              createdAt: 1700030010000 + idx * 1000,
+              updatedAt: 1700030010500 + idx * 1000,
+            })),
+          });
+          for (const spec of agentSpecs) {
+            writeJsonl(join(sourceDir, "agent-sessions", `${spec.id}.jsonl`), [
+              { type: "user", _createdAt: 1700030020000, message: { content: `msg ${spec.id}` } },
+            ]);
+          }
+
+          const harness = makeServerHarness(baseDir);
+          yield* Effect.gen(function* () {
+            const importer = yield* XtworkLegacyConversationImporter;
+            const projects = yield* ProjectService.ProjectService;
+            const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
+            const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+
+            const existingProject = yield* projects.create({
+              commandId: CommandId.make("cmd-preexisting-proj"),
+              projectId: ProjectId.make("proj-preexisting"),
+              title: "已有V2标题",
+              workspaceRoot: existingDir,
+            });
+
+            const scratch = yield* managedFolders.ensureScratchProject;
+            const scratchRootOpt = yield* managedFolders.scratchRoot;
+            if (scratchRootOpt._tag !== "Some") {
+              throw new Error("expected scratchRoot");
+            }
+            const scratchSubDir = join(scratchRootOpt.value, "nested-forbidden");
+            mkdirSync(scratchSubDir, { recursive: true });
+
+            const conflictExit = yield* Effect.exit(
+              importer.previewSource({
+                sourceDir,
+                projectOverrides: [
+                  {
+                    workspaceId: "w-miss-rebind",
+                    mode: "bind_path",
+                    customPath: scratchSubDir,
+                  },
+                ],
+              }),
+            );
+            if (!Exit.isFailure(conflictExit)) {
+              throw new Error("expected scratch conflict failure");
+            }
+            const conflictErr = conflictExit.cause.reasons[0];
+            assert.isTrue(
+              conflictErr?._tag === "Fail" &&
+                Schema.is(LegacyImportProjectTargetError)(conflictErr.error),
+            );
+
+            const overrides = [
+              { workspaceId: "w-miss-rebind", mode: "bind_path" as const, customPath: reboundDir },
+              { workspaceId: "w-miss-managed", mode: "managed_group" as const },
+              { workspaceId: "w-miss-scratch", mode: "keep_scratch" as const },
+            ];
+            const preview = yield* importer.previewSource({
+              sourceDir,
+              projectOverrides: overrides,
+            });
+            assert.equal(preview.workspaces.length, 8);
+            assert.equal(
+              preview.workspaces.find((w) => w.workspaceId === "w-exist")?.effectiveMode,
+              "reuse_existing",
+            );
+            assert.equal(
+              preview.workspaces.find((w) => w.workspaceId === "w-exist")?.effectiveTitle,
+              "已有V2标题",
+            );
+            assert.equal(
+              preview.workspaces.find((w) => w.workspaceId === "w-miss-rebind")?.effectiveMode,
+              "create_bound",
+            );
+            assert.equal(
+              preview.workspaces.find((w) => w.workspaceId === "w-miss-managed")?.effectiveMode,
+              "managed_group",
+            );
+            assert.equal(
+              preview.workspaces.find((w) => w.workspaceId === "w-miss-scratch")?.effectiveMode,
+              "keep_scratch",
+            );
+
+            const driftedExit = yield* Effect.exit(
+              importer.executeImport({
+                sourceDir,
+                projectOverrides: [
+                  { workspaceId: "w-miss-rebind", mode: "keep_scratch" },
+                  { workspaceId: "w-miss-managed", mode: "managed_group" },
+                  { workspaceId: "w-miss-scratch", mode: "keep_scratch" },
+                ],
+                expectedPreviewFingerprint: preview.previewFingerprint,
+              }),
+            );
+            if (!Exit.isFailure(driftedExit)) {
+              throw new Error("expected preview_drifted failure");
+            }
+            const driftedReason = driftedExit.cause.reasons[0];
+            assert.isTrue(
+              driftedReason?._tag === "Fail" &&
+                Schema.is(LegacyImportPreviewDriftedError)(driftedReason.error),
+            );
+
+            const result = yield* importer.executeImport({
+              sourceDir,
+              projectOverrides: overrides,
+              expectedPreviewFingerprint: preview.previewFingerprint,
+            });
+            assert.equal(result.summary.failed, 0);
+            assert.equal(result.summary.imported, 9);
+            assert.equal(result.summary.projectsSynced, 6);
+
+            const getThread = (sessionKey: string) => {
+              const item = result.items.find((i) => i.sessionKey === sessionKey)!;
+              return projectionStore.getThreadProjection(ThreadId.make(item.threadId!));
+            };
+
+            const tExist = yield* getThread("agent:a-exist");
+            assert.equal(tExist.thread.projectId, existingProject.id);
+            assert.equal(tExist.thread.runtimeMode, "approval-required");
+            const reloadedExisting = yield* projects.getById(existingProject.id);
+            if (reloadedExisting._tag !== "Some") {
+              throw new Error("expected preexisting project");
+            }
+            assert.equal(reloadedExisting.value.title, "已有V2标题");
+
+            const tSh1 = yield* getThread("agent:a-sh-1");
+            const tSh2 = yield* getThread("agent:a-sh-2");
+            assert.equal(tSh1.thread.projectId, tSh2.thread.projectId);
+            assert.notEqual(tSh1.thread.projectId, scratch.projectId);
+
+            const tDupA = yield* getThread("agent:a-dup-a");
+            const tDupB = yield* getThread("agent:a-dup-b");
+            assert.notEqual(tDupA.thread.projectId, tDupB.thread.projectId);
+
+            const tManaged = yield* getThread("agent:a-miss-m");
+            assert.equal(yield* managedFolders.isScratchProject(tManaged.thread.projectId), false);
+            assert.equal(existsSync(missingDirB), false);
+
+            const tKeepScratch = yield* getThread("agent:a-miss-s");
+            assert.equal(tKeepScratch.thread.projectId, scratch.projectId);
+            assert.isTrue((tKeepScratch.thread.tags ?? []).includes("原项目:缺失留无项目"));
+
+            const tPlainChat = yield* getThread("chat:c-plain");
+            assert.equal(tPlainChat.thread.projectId, scratch.projectId);
+
+            const rePreview = yield* importer.previewSource({ sourceDir });
+            const keepScratchItem = rePreview.sessions.find(
+              (s) => s.sessionKey === "agent:a-miss-s",
+            )!;
+            assert.equal(keepScratchItem.action, "skip_existing");
+          }).pipe(Effect.provide(harness));
+        } finally {
+          rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "backfills projectId for previously imported scratch agent threads via assign_project idempotently without overwriting manually moved threads or weakening continuation policy",
+    () =>
+      Effect.gen(function* () {
+        const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-backfill-"));
+        try {
+          const baseDir = join(tempRoot, "state");
+          const sourceDir = join(tempRoot, ".xiaotong-work");
+          const projDirA = join(tempRoot, "proj-alpha");
+          const manualProjDir = join(tempRoot, "manual-proj");
+          for (const dir of [
+            baseDir,
+            join(sourceDir, "agent-sessions"),
+            join(sourceDir, "conversations"),
+            projDirA,
+            manualProjDir,
+          ]) {
+            mkdirSync(dir, { recursive: true });
+          }
+
+          writeJson(join(sourceDir, "agent-workspaces.json"), {
+            version: 2,
+            workspaces: [{ id: "w-alpha", name: "Alpha 研发", slug: "alpha", projectRootPath: projDirA }],
+          });
+          writeJson(join(sourceDir, "agent-sessions.json"), {
+            version: 1,
+            sessions: [
+              { id: "a-backfill", title: "待补全对话", workspaceId: "w-alpha", createdAt: 1700040000000 },
+              { id: "a-manual", title: "用户手动移走对话", workspaceId: "w-alpha", createdAt: 1700040001000 },
+            ],
+          });
+          writeJsonl(join(sourceDir, "agent-sessions", "a-backfill.jsonl"), [
+            { type: "user", _createdAt: 1700040002000, message: { content: "ALPHA_SEARCH_TOKEN_991" } },
+            { type: "assistant", _createdAt: 1700040003000, message: { content: "历史答复" } },
+          ]);
+          writeJsonl(join(sourceDir, "agent-sessions", "a-manual.jsonl"), [
+            { type: "user", _createdAt: 1700040004000, message: { content: "手动移走内容" } },
+          ]);
+
+          const harness = makeServerHarness(baseDir);
+          yield* Effect.gen(function* () {
+            const importer = yield* XtworkLegacyConversationImporter;
+            const projects = yield* ProjectService.ProjectService;
+            const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
+            const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+            const eventSink = yield* EventSink.EventSinkV2;
+            const sql = yield* SqlClient.SqlClient;
+            const threadSearch = yield* ThreadSearch.ThreadSearch;
+
+            const scratch = yield* managedFolders.ensureScratchProject;
+            const initialPreview = yield* importer.previewSource({
+              sourceDir,
+              projectOverrides: [{ workspaceId: "w-alpha", mode: "keep_scratch" }],
+            });
+            const initialResult = yield* importer.executeImport({
+              sourceDir,
+              projectOverrides: [{ workspaceId: "w-alpha", mode: "keep_scratch" }],
+              expectedPreviewFingerprint: initialPreview.previewFingerprint,
+            });
+            assert.equal(initialResult.summary.imported, 2);
+
+            yield* sql`
+              UPDATE xtwork_legacy_import_threads
+              SET project_sync_mode = ${"scratch_default"}, target_project_id = ${scratch.projectId}
+            `;
+
+            const backfillTid = ThreadId.make(
+              initialResult.items.find((i) => i.sessionKey === "agent:a-backfill")!.threadId!,
+            );
+            const manualTid = ThreadId.make(
+              initialResult.items.find((i) => i.sessionKey === "agent:a-manual")!.threadId!,
+            );
+
+            yield* sql`
+              UPDATE xtwork_legacy_import_threads
+              SET min_continuation_ordinal = 2
+              WHERE thread_id = ${backfillTid}
+            `;
+
+            const manualProject = yield* projects.create({
+              commandId: CommandId.make("cmd-manual-proj"),
+              projectId: ProjectId.make("proj-manual-user"),
+              title: "用户自选项目",
+              workspaceRoot: manualProjDir,
+            });
+            const manualProjBefore = yield* projectionStore.getThreadProjection(manualTid);
+            yield* eventSink.write({
+              events: [
+                {
+                  id: EventId.make("ev-user-moved-manual"),
+                  type: "thread.metadata-updated",
+                  threadId: manualTid,
+                  providerInstanceId: manualProjBefore.thread.providerInstanceId,
+                  occurredAt: DateTime.makeUnsafe(1700040050000),
+                  payload: {
+                    ...manualProjBefore.thread,
+                    projectId: manualProject.id,
+                  },
+                },
+              ],
+            });
+
+            const beforeBackfillThread = yield* projectionStore.getThreadProjection(backfillTid);
+            const backfillPreview = yield* importer.previewSource({ sourceDir });
+            assert.equal(backfillPreview.counts.agent.assignableProject, 1);
+            assert.equal(
+              backfillPreview.sessions.find((s) => s.sessionKey === "agent:a-backfill")?.action,
+              "assign_project",
+            );
+            assert.equal(
+              backfillPreview.sessions.find((s) => s.sessionKey === "agent:a-manual")?.action,
+              "skip_existing",
+            );
+
+            const backfillResult = yield* importer.executeImport({
+              sourceDir,
+              expectedPreviewFingerprint: backfillPreview.previewFingerprint,
+            });
+            assert.equal(backfillResult.summary.failed, 0);
+            assert.equal(backfillResult.summary.projectAssigned, 1);
+            assert.equal(backfillResult.summary.projectsSynced, 1);
+            assert.equal(backfillResult.summary.skippedExisting, 1);
+            assert.equal(
+              backfillResult.items.find((i) => i.sessionKey === "agent:a-backfill")?.status,
+              "project_assigned",
+            );
+
+            const afterBackfillThread = yield* projectionStore.getThreadProjection(backfillTid);
+            assert.notEqual(afterBackfillThread.thread.projectId, scratch.projectId);
+            assert.equal(afterBackfillThread.thread.runtimeMode, "approval-required");
+            assert.equal(afterBackfillThread.messages.length, beforeBackfillThread.messages.length);
+            assert.equal(yield* readLegacyContinuationMinOrdinal(sql, backfillTid), 2);
+
+            const afterManualThread = yield* projectionStore.getThreadProjection(manualTid);
+            assert.equal(afterManualThread.thread.projectId, manualProject.id);
+
+            const searchInNewProject = yield* threadSearch.search({
+              query: "ALPHA_SEARCH_TOKEN_991",
+              limit: 10,
+            });
+            assert.isTrue(
+              searchInNewProject.matches.some(
+                (entry) =>
+                  entry.threadId === backfillTid &&
+                  entry.projectId === afterBackfillThread.thread.projectId,
+              ),
+            );
+
+            const thirdPreview = yield* importer.previewSource({ sourceDir });
+            assert.equal(thirdPreview.counts.agent.assignableProject, 0);
+            assert.equal(
+              thirdPreview.sessions.find((s) => s.sessionKey === "agent:a-backfill")?.action,
+              "skip_existing",
+            );
+          }).pipe(Effect.provide(harness));
         } finally {
           rmSync(tempRoot, { recursive: true, force: true });
         }

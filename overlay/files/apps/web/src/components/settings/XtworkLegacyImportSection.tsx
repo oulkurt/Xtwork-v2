@@ -48,10 +48,13 @@ import {
   previewLegacyConversationSource,
   type LegacyConversationImportResult,
   type LegacyConversationPreviewResult,
+  type LegacyProjectOverride,
   type LegacySessionImportOutcome,
   type LegacySessionImportOutcomeStatus,
   type LegacySessionPreviewAction,
   type LegacySessionPreviewItem,
+  type LegacyWorkspacePreviewGroup,
+  type LegacyWorkspaceSyncMode,
   type UnifiedLegacySourceSummary,
 } from "./legacyImportClient";
 
@@ -67,6 +70,7 @@ const PREVIEW_ACTION_META: Readonly<
   import: { label: "新导入", variant: "default" },
   update: { label: "追加新消息", variant: "secondary" },
   import_as_copy: { label: "新建副本", variant: "warning" },
+  assign_project: { label: "补全归属", variant: "secondary" },
   skip_existing: { label: "已存在", variant: "outline" },
   skip_empty: { label: "空会话", variant: "outline" },
   error: { label: "无法解析", variant: "error" },
@@ -84,9 +88,26 @@ const OUTCOME_STATUS_META: Readonly<
   imported: { label: "已导入", variant: "success" },
   updated: { label: "已追加", variant: "success" },
   imported_as_copy: { label: "已建副本", variant: "warning" },
+  project_assigned: { label: "已补全归属", variant: "success" },
   skipped_existing: { label: "已存在", variant: "outline" },
   skipped_empty: { label: "空会话", variant: "outline" },
   failed: { label: "失败", variant: "error" },
+};
+
+const WORKSPACE_MODE_META: Readonly<
+  Record<
+    LegacyWorkspaceSyncMode,
+    {
+      readonly label: string;
+      readonly variant: "default" | "secondary" | "outline" | "success" | "warning" | "error";
+    }
+  >
+> = {
+  reuse_existing: { label: "复用项目", variant: "success" },
+  create_bound: { label: "新建项目", variant: "default" },
+  needs_rebind: { label: "目录缺失", variant: "warning" },
+  managed_group: { label: "托管分组", variant: "secondary" },
+  keep_scratch: { label: "无项目工作区", variant: "outline" },
 };
 
 function distinctSessionWarnings(
@@ -112,7 +133,8 @@ function previewPriority(session: LegacySessionPreviewItem): number {
   if (
     session.action === "import" ||
     session.action === "update" ||
-    session.action === "import_as_copy"
+    session.action === "import_as_copy" ||
+    session.action === "assign_project"
   ) {
     return 2;
   }
@@ -125,7 +147,8 @@ function outcomePriority(item: LegacySessionImportOutcome): number {
   if (
     item.status === "imported" ||
     item.status === "updated" ||
-    item.status === "imported_as_copy"
+    item.status === "imported_as_copy" ||
+    item.status === "project_assigned"
   ) {
     return 2;
   }
@@ -212,6 +235,9 @@ export function XtworkLegacyImportSection({
     includeAgent: true,
     includeArchived: true,
   });
+  const [projectOverrides, setProjectOverrides] = useState<
+    Readonly<Record<string, LegacyProjectOverride>>
+  >({});
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [preview, setPreview] = useState<LegacyConversationPreviewResult | null>(null);
@@ -244,7 +270,8 @@ export function XtworkLegacyImportSection({
     const succeeded =
       importResult.summary.imported +
       importResult.summary.updated +
-      importResult.summary.importedAsCopy;
+      importResult.summary.importedAsCopy +
+      (importResult.summary.projectAssigned ?? 0);
     const message =
       importResult.summary.failed > 0
         ? succeeded > 0
@@ -311,7 +338,11 @@ export function XtworkLegacyImportSection({
   };
 
   const runPreview = useCallback(
-    async (source: UnifiedLegacySourceSummary, nextOptions: ImportOptionsState) => {
+    async (
+      source: UnifiedLegacySourceSummary,
+      nextOptions: ImportOptionsState,
+      nextOverrides: Readonly<Record<string, LegacyProjectOverride>>,
+    ) => {
       previewAbortRef.current?.abort();
       const controller = new AbortController();
       previewAbortRef.current = controller;
@@ -323,6 +354,7 @@ export function XtworkLegacyImportSection({
       setImportDrifted(false);
       setLiveAnnouncement("");
 
+      const overrideList = Object.values(nextOverrides);
       try {
         const data = await previewLegacyConversationSource(
           {
@@ -331,6 +363,7 @@ export function XtworkLegacyImportSection({
             includeChat: nextOptions.includeChat,
             includeAgent: nextOptions.includeAgent,
             includeArchived: nextOptions.includeArchived,
+            ...(overrideList.length > 0 ? { projectOverrides: overrideList } : {}),
           },
           controller.signal,
         );
@@ -361,21 +394,24 @@ export function XtworkLegacyImportSection({
       includeAgent: true,
       includeArchived: true,
     };
+    const emptyOverrides: Readonly<Record<string, LegacyProjectOverride>> = {};
     setActiveSource(source);
     setOptions(initialOptions);
+    setProjectOverrides(emptyOverrides);
     setPreview(null);
     setPreviewError(null);
     setImportResult(null);
     setImportError(null);
     setImportDrifted(false);
     setLiveAnnouncement("");
-    void runPreview(source, initialOptions);
+    void runPreview(source, initialOptions, emptyOverrides);
   };
 
   const handleCloseDialog = (restoreFocus = true) => {
     if (importing) return;
     previewAbortRef.current?.abort();
     setActiveSource(null);
+    setProjectOverrides({});
     setPreview(null);
     setPreviewError(null);
     setImportError(null);
@@ -396,7 +432,35 @@ export function XtworkLegacyImportSection({
     setOptions(next);
     setImportResult(null);
     setLiveAnnouncement("");
-    void runPreview(activeSource, next);
+    void runPreview(activeSource, next, projectOverrides);
+  };
+
+  const handleSetWorkspaceOverride = (
+    workspaceId: string,
+    override: LegacyProjectOverride | null,
+  ) => {
+    if (!activeSource || importing) return;
+    const next: Record<string, LegacyProjectOverride> = { ...projectOverrides };
+    if (override === null) {
+      delete next[workspaceId];
+    } else {
+      next[workspaceId] = override;
+    }
+    setProjectOverrides(next);
+    setImportResult(null);
+    setLiveAnnouncement("");
+    void runPreview(activeSource, options, next);
+  };
+
+  const handlePickWorkspaceDir = async (group: LegacyWorkspacePreviewGroup) => {
+    if (!activeSource || importing) return;
+    const picked = await window.desktopBridge?.pickFolder?.();
+    if (!picked) return;
+    handleSetWorkspaceOverride(group.workspaceId, {
+      workspaceId: group.workspaceId,
+      mode: "bind_path",
+      customPath: picked,
+    });
   };
 
   const handleRefreshPreviewFromResult = () => {
@@ -410,7 +474,7 @@ export function XtworkLegacyImportSection({
     requestAnimationFrame(() => {
       resultHeadingRef.current?.focus();
     });
-    void runPreview(activeSource, options);
+    void runPreview(activeSource, options, projectOverrides);
   };
 
   const handleConfirmImport = async (retrySessionKeys?: ReadonlyArray<string>) => {
@@ -420,6 +484,7 @@ export function XtworkLegacyImportSection({
     setImportError(null);
     setImportDrifted(false);
 
+    const overrideList = Object.values(projectOverrides);
     try {
       const result = await executeLegacyConversationImport({
         sourceDir: activeSource.sourceDir,
@@ -427,6 +492,7 @@ export function XtworkLegacyImportSection({
         includeChat: options.includeChat,
         includeAgent: options.includeAgent,
         includeArchived: options.includeArchived,
+        ...(overrideList.length > 0 ? { projectOverrides: overrideList } : {}),
         expectedPreviewFingerprint: preview.previewFingerprint,
         ...(retrySessionKeys && retrySessionKeys.length > 0 ? { retrySessionKeys } : {}),
       });
@@ -575,7 +641,17 @@ export function XtworkLegacyImportSection({
     return [...importResult.items].sort((a, b) => outcomePriority(a) - outcomePriority(b));
   }, [importResult]);
 
-  const totalActionable = preview
+  const workspaceGroups = preview?.workspaces ?? [];
+  const syncedWorkspaceCount = workspaceGroups.filter(
+    (group) =>
+      group.effectiveMode === "reuse_existing" ||
+      group.effectiveMode === "create_bound" ||
+      group.effectiveMode === "managed_group",
+  ).length;
+  const totalAssignProjectPreview = preview
+    ? (preview.counts.chat.assignableProject ?? 0) + (preview.counts.agent.assignableProject ?? 0)
+    : 0;
+  const totalWritePreview = preview
     ? preview.counts.chat.importable +
       preview.counts.chat.updatable +
       preview.counts.chat.importAsCopy +
@@ -583,6 +659,7 @@ export function XtworkLegacyImportSection({
       preview.counts.agent.updatable +
       preview.counts.agent.importAsCopy
     : 0;
+  const totalActionable = totalWritePreview + totalAssignProjectPreview;
 
   const totalMessagesPreview = preview
     ? preview.counts.chat.messages + preview.counts.agent.messages
@@ -599,6 +676,27 @@ export function XtworkLegacyImportSection({
   const totalSessionsPreview = preview
     ? preview.counts.chat.total + preview.counts.agent.total
     : 0;
+  const scratchUnavailableBlocked = Boolean(
+    preview && (preview.needsScratchWorkspace ?? true) && !preview.targetWorkspace.available,
+  );
+  const hasScratchTargetPreview = Boolean(
+    preview &&
+      ((options.includeChat && preview.counts.chat.total > 0) ||
+        preview.sessions.some((session) => session.targetProjectTitle === "无项目工作区") ||
+        syncedWorkspaceCount === 0),
+  );
+  const dialogTargetSummary =
+    syncedWorkspaceCount > 0 && hasScratchTargetPreview
+      ? `→ ${syncedWorkspaceCount} 个项目 + 无项目工作区`
+      : syncedWorkspaceCount > 0
+        ? `→ ${syncedWorkspaceCount} 个项目`
+        : "→ 无项目工作区";
+  const confirmButtonLabel =
+    totalAssignProjectPreview > 0 && totalWritePreview === 0
+      ? `确认补全归属（${totalAssignProjectPreview} 条会话）`
+      : totalAssignProjectPreview > 0
+        ? `确认导入与补全（${totalActionable} 条会话）`
+        : `确认导入（${totalActionable} 条会话）`;
   const isValidNoWritablePreview = Boolean(
     !importResult &&
       !previewLoading &&
@@ -606,7 +704,7 @@ export function XtworkLegacyImportSection({
       !importError &&
       !importDrifted &&
       preview &&
-      preview.targetWorkspace.available &&
+      !scratchUnavailableBlocked &&
       totalActionable === 0,
   );
   const isAllAlreadyImportedPreview = Boolean(
@@ -625,7 +723,8 @@ export function XtworkLegacyImportSection({
   const succeededOutcomeCount = importResult
     ? importResult.summary.imported +
       importResult.summary.updated +
-      importResult.summary.importedAsCopy
+      importResult.summary.importedAsCopy +
+      (importResult.summary.projectAssigned ?? 0)
     : 0;
   const hasActionableResultStep = Boolean(
     activeSource && (importDrifted || failedOutcomeKeys.length > 0),
@@ -729,8 +828,8 @@ export function XtworkLegacyImportSection({
         {detectState === "idle" ? (
           <div className="px-4 py-4 text-sm text-muted-foreground">
             {showCalendarAndVaultActions
-              ? "支持从旧版小瞳 Work（含开发版与备份目录）导入全部普通对话、Agent 会话及附件，并保留原有日程与笔记库导入入口。未点击检测前不会读取本机目录；确认预览后才会写入「无项目工作区」。"
-              : "支持从旧版小瞳 Work（含开发版与备份目录）导入对话、Agent 会话及附件（日程和笔记库可在「插件」中导入）。点击检测后才会读取本机目录，确认预览后才复制到「无项目工作区」，不改动旧文件，未配模型也能直接回看。"}
+              ? "支持从旧版小瞳 Work（含开发版与备份目录）导入普通对话、Agent 会话及附件，并同步原项目工作区与名称（含日程与笔记库入口）。未点击检测前不会读取本机目录。"
+              : "支持从旧版小瞳 Work（含开发版与备份目录）导入对话、Agent 会话及附件，并同步原项目工作区与名称（日程和笔记库可在「插件」中导入）。点击检测后才会读取本机目录，不改动旧文件。"}
           </div>
         ) : detectState === "loading" ? (
           <div className="flex items-center gap-2 px-4 py-4 text-sm text-muted-foreground">
@@ -918,7 +1017,7 @@ export function XtworkLegacyImportSection({
                   <span className="whitespace-nowrap">来源：</span>
                   {activeSource.label}
                 </span>
-                <span className="whitespace-nowrap">→ 无项目工作区</span>
+                <span className="whitespace-nowrap">{dialogTargetSummary}</span>
               </DialogDescription>
             ) : null}
           </DialogHeader>
@@ -967,6 +1066,16 @@ export function XtworkLegacyImportSection({
                       追加 <strong className="text-foreground">{importResult.summary.updated}</strong>
                     </span>
                   ) : null}
+                  {(importResult.summary.projectAssigned ?? 0) > 0 ? (
+                    <span>
+                      补全归属 <strong className="text-foreground">{importResult.summary.projectAssigned}</strong>
+                    </span>
+                  ) : null}
+                  {(importResult.summary.projectsSynced ?? 0) > 0 ? (
+                    <span>
+                      同步项目 <strong className="text-foreground">{importResult.summary.projectsSynced}</strong>
+                    </span>
+                  ) : null}
                   {importResult.summary.skippedExisting > 0 ? (
                     <span>已存在跳过 {importResult.summary.skippedExisting}</span>
                   ) : null}
@@ -1004,6 +1113,11 @@ export function XtworkLegacyImportSection({
                             <Badge variant={meta.variant} size="sm">
                               {meta.label}
                             </Badge>
+                            {item.projectTitle && item.projectTitle !== "无项目工作区" ? (
+                              <Badge variant="outline" size="sm">
+                                {item.projectTitle}
+                              </Badge>
+                            ) : null}
                             {item.archived ? (
                               <Badge variant="outline" size="sm">
                                 已归档
@@ -1113,7 +1227,7 @@ export function XtworkLegacyImportSection({
                           size="xs"
                           variant="outline"
                           className="xtwork-press"
-                          onClick={() => void runPreview(activeSource, options)}
+                          onClick={() => void runPreview(activeSource, options, projectOverrides)}
                         >
                           重新预览
                         </Button>
@@ -1136,7 +1250,7 @@ export function XtworkLegacyImportSection({
                               size="xs"
                               variant="outline"
                               className="xtwork-press"
-                              onClick={() => void runPreview(activeSource, options)}
+                              onClick={() => void runPreview(activeSource, options, projectOverrides)}
                             >
                               刷新预览
                             </Button>
@@ -1145,7 +1259,7 @@ export function XtworkLegacyImportSection({
                       </Alert>
                     ) : null}
 
-                    {!preview.targetWorkspace.available ? (
+                    {scratchUnavailableBlocked ? (
                       <Alert variant="error">
                         <AlertTriangleIcon />
                         <AlertTitle>目标工作区暂不可用</AlertTitle>
@@ -1165,10 +1279,24 @@ export function XtworkLegacyImportSection({
                     <div className="xtwork-tabular flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
                       {!isAllAlreadyImportedPreview ? (
                         <>
-                          <span>
-                            待写入 <strong className="text-foreground">{totalActionable}</strong>{" "}
-                            条会话
-                          </span>
+                          {totalWritePreview > 0 ? (
+                            <span>
+                              待写入 <strong className="text-foreground">{totalWritePreview}</strong>{" "}
+                              条会话
+                            </span>
+                          ) : null}
+                          {totalAssignProjectPreview > 0 ? (
+                            <span>
+                              可补全归属{" "}
+                              <strong className="text-foreground">{totalAssignProjectPreview}</strong>{" "}
+                              条
+                            </span>
+                          ) : null}
+                          {totalWritePreview === 0 && totalAssignProjectPreview === 0 ? (
+                            <span>
+                              待写入 <strong className="text-foreground">0</strong> 条会话
+                            </span>
+                          ) : null}
                           {totalSkippedExistingPreview > 0 ? (
                             <span>已存在跳过 {totalSkippedExistingPreview} 条</span>
                           ) : null}
@@ -1230,6 +1358,170 @@ export function XtworkLegacyImportSection({
                       </Alert>
                     ) : null}
 
+                    {workspaceGroups.length > 0 ? (
+                      <div
+                        className="divide-y divide-border rounded-lg border border-border"
+                        data-testid="legacy-workspace-sync-list"
+                      >
+                        <div className="flex items-center justify-between px-3 py-1.5 text-xs">
+                          <span className="font-medium text-foreground">项目同步</span>
+                          <span className="xtwork-tabular text-muted-foreground">
+                            {workspaceGroups.length} 个项目
+                          </span>
+                        </div>
+                        {workspaceGroups.map((group) => {
+                          const modeMeta = WORKSPACE_MODE_META[group.effectiveMode];
+                          const override = projectOverrides[group.workspaceId];
+                          const displayPath =
+                            group.effectiveMode === "keep_scratch"
+                              ? undefined
+                              : (group.effectiveTargetPath ?? group.originalRootPath);
+                          return (
+                            <div
+                              key={group.workspaceId}
+                              data-testid={`legacy-workspace-row-${group.workspaceId}`}
+                              className="space-y-1 px-3 py-2 text-xs"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  <FolderOpenIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                                  <span className="truncate font-medium text-foreground">
+                                    {group.effectiveTitle}
+                                  </span>
+                                  <Badge variant={modeMeta.variant} size="sm">
+                                    {modeMeta.label}
+                                  </Badge>
+                                  <span className="xtwork-tabular shrink-0 text-muted-foreground">
+                                    {group.sessionCount} 条
+                                    {group.assignProjectCount > 0
+                                      ? ` · 补全 ${group.assignProjectCount}`
+                                      : ""}
+                                  </span>
+                                </div>
+                                <div className="flex shrink-0 flex-wrap items-center gap-1">
+                                  {group.suggestedMode === "needs_rebind" ? (
+                                    <>
+                                      <Button
+                                        size="xs"
+                                        variant={override?.mode === "bind_path" ? "secondary" : "outline"}
+                                        disabled={importing}
+                                        aria-label={`重绑目录：${group.name}`}
+                                        onClick={() => void handlePickWorkspaceDir(group)}
+                                      >
+                                        重绑目录
+                                      </Button>
+                                      <Button
+                                        size="xs"
+                                        variant={
+                                          group.effectiveMode === "managed_group"
+                                            ? "secondary"
+                                            : "outline"
+                                        }
+                                        disabled={importing}
+                                        aria-pressed={group.effectiveMode === "managed_group"}
+                                        aria-label={`按原名建托管分组：${group.name}`}
+                                        onClick={() =>
+                                          handleSetWorkspaceOverride(group.workspaceId, {
+                                            workspaceId: group.workspaceId,
+                                            mode: "managed_group",
+                                          })
+                                        }
+                                      >
+                                        建托管分组
+                                      </Button>
+                                      <Button
+                                        size="xs"
+                                        variant={
+                                          group.effectiveMode === "keep_scratch"
+                                            ? "secondary"
+                                            : "outline"
+                                        }
+                                        disabled={importing}
+                                        aria-pressed={group.effectiveMode === "keep_scratch"}
+                                        aria-label={`归入无项目工作区：${group.name}`}
+                                        onClick={() =>
+                                          handleSetWorkspaceOverride(group.workspaceId, {
+                                            workspaceId: group.workspaceId,
+                                            mode: "keep_scratch",
+                                          })
+                                        }
+                                      >
+                                        无项目
+                                      </Button>
+                                    </>
+                                  ) : group.effectiveMode === "keep_scratch" ? (
+                                    <Button
+                                      size="xs"
+                                      variant="outline"
+                                      disabled={importing}
+                                      aria-label={`恢复项目同步：${group.name}`}
+                                      onClick={() =>
+                                        handleSetWorkspaceOverride(group.workspaceId, null)
+                                      }
+                                    >
+                                      恢复同步
+                                    </Button>
+                                  ) : (
+                                    <>
+                                      {group.rootKind !== "local" ? (
+                                        <Button
+                                          size="xs"
+                                          variant={override?.mode === "bind_path" ? "secondary" : "outline"}
+                                          disabled={importing}
+                                          aria-label={`重绑目录：${group.name}`}
+                                          onClick={() => void handlePickWorkspaceDir(group)}
+                                        >
+                                          重绑目录
+                                        </Button>
+                                      ) : null}
+                                      <Button
+                                        size="xs"
+                                        variant="outline"
+                                        disabled={importing}
+                                        aria-label={`归入无项目工作区：${group.name}`}
+                                        onClick={() =>
+                                          handleSetWorkspaceOverride(group.workspaceId, {
+                                            workspaceId: group.workspaceId,
+                                            mode: "keep_scratch",
+                                          })
+                                        }
+                                      >
+                                        无项目
+                                      </Button>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                              {displayPath ? (
+                                <details className="group min-w-0 max-w-full text-[11px] text-muted-foreground">
+                                  <summary
+                                    title={displayPath}
+                                    className="flex max-w-full min-w-0 cursor-pointer list-none items-center gap-1 rounded-sm font-mono select-none hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden"
+                                  >
+                                    <ChevronRightIcon
+                                      aria-hidden="true"
+                                      className="size-3 shrink-0 motion-safe:transition-transform group-open:rotate-90"
+                                    />
+                                    <span className="min-w-0 truncate group-open:hidden">
+                                      {shortPathLabel(displayPath)}
+                                    </span>
+                                  </summary>
+                                  <div className="mt-0.5 select-text pl-4 break-all [overflow-wrap:anywhere] font-mono">
+                                    {displayPath}
+                                  </div>
+                                </details>
+                              ) : null}
+                              {group.conflictWarning ? (
+                                <div className="text-amber-800 dark:text-amber-300">
+                                  {group.conflictWarning}
+                                </div>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+
                     {sortedPreviewSessions.length === 0 ? (
                       <div className="py-5 text-center text-sm text-muted-foreground">
                         当前筛选范围内没有可导入的对话记录。
@@ -1254,6 +1546,13 @@ export function XtworkLegacyImportSection({
                                   <Badge variant={meta.variant} size="sm">
                                     {meta.label}
                                   </Badge>
+                                  {session.kind === "agent" &&
+                                  session.targetProjectTitle &&
+                                  workspaceGroups.length > 0 ? (
+                                    <Badge variant="outline" size="sm">
+                                      {session.targetProjectTitle}
+                                    </Badge>
+                                  ) : null}
                                   {session.archived ? (
                                     <Badge variant="outline" size="sm">
                                       已归档
@@ -1377,7 +1676,7 @@ export function XtworkLegacyImportSection({
                     importing ||
                     previewLoading ||
                     !preview ||
-                    !preview.targetWorkspace.available ||
+                    scratchUnavailableBlocked ||
                     totalActionable === 0 ||
                     importDrifted
                   }
@@ -1390,7 +1689,7 @@ export function XtworkLegacyImportSection({
                       正在导入…
                     </>
                   ) : (
-                    `确认导入（${totalActionable} 条会话）`
+                    confirmButtonLabel
                   )}
                 </Button>
               </>

@@ -628,3 +628,398 @@ it("surfaces corrupted planning.db errors without faking zero counts and require
   expect(importVaultCalls).toEqual([]);
   await expect.element(screen.getByText(/已只读连接「UserConfirmedVault」/)).toBeVisible();
 });
+
+it("renders project sync groups, re-previews on missing-dir rebind/managed/scratch overrides, and executes assign_project backfill", async () => {
+  const previewPayloads: Array<Record<string, unknown>> = [];
+  const executePayloads: Array<Record<string, unknown>> = [];
+  let previewSeq = 0;
+
+  vi.stubGlobal("desktopBridge", {
+    xtwork: true,
+    pickFolder: vi.fn(async () => "/Users/test/ReboundProject"),
+  });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+
+      if (url === "/api/xtwork/legacy-import/sources") {
+        return Response.json({
+          sources: [
+            {
+              sourceDir: "/Users/test/.xiaotong-work",
+              label: "小瞳 Work（正式版）",
+              sourceKind: "xiaotong-work",
+              hasConversations: true,
+              hasAgentSessions: true,
+              chatConversationCount: 1,
+              agentSessionCount: 2,
+              indexDiagnostics: [],
+              calendarEventCount: 0,
+              calendarGroupCount: 0,
+              tagCount: 0,
+              calendarReminderCount: 0,
+            },
+          ],
+        });
+      }
+
+      if (url === "/api/xtwork/legacy-import/preview") {
+        previewSeq += 1;
+        previewPayloads.push(body);
+        const overrides = Array.isArray(body.projectOverrides)
+          ? (body.projectOverrides as Array<{
+              readonly workspaceId: string;
+              readonly mode: string;
+              readonly customPath?: string;
+            }>)
+          : [];
+        const missOverride = overrides.find((item) => item.workspaceId === "ws-missing");
+        const missingEffectiveMode =
+          missOverride?.mode === "bind_path"
+            ? "create_bound"
+            : missOverride?.mode === "managed_group"
+              ? "managed_group"
+              : missOverride?.mode === "keep_scratch"
+                ? "keep_scratch"
+                : "needs_rebind";
+        const missingAssignCount =
+          missingEffectiveMode === "create_bound" || missingEffectiveMode === "managed_group"
+            ? 1
+            : 0;
+        const missingTargetTitle =
+          missingEffectiveMode === "create_bound" || missingEffectiveMode === "managed_group"
+            ? "旧后端项目"
+            : "无项目工作区";
+
+        return Response.json({
+          sourceDir: "/Users/test/.xiaotong-work",
+          label: "小瞳 Work（正式版）",
+          previewFingerprint: `fp-proj-v${previewSeq}`,
+          targetWorkspace: {
+            projectId: "proj-scratch",
+            title: "无项目工作区",
+            isScratch: true,
+            available: true,
+          },
+          needsScratchWorkspace: false,
+          workspaces: [
+            {
+              workspaceId: "ws-ready",
+              name: "前端门户",
+              slug: "frontend-portal",
+              rootKind: "local",
+              originalRootPath: "/Users/test/Projects/frontend-portal",
+              rootStatus: "available",
+              suggestedMode: "create_bound",
+              effectiveMode: "create_bound",
+              effectiveTitle: "前端门户",
+              effectiveTargetPath: "/Users/test/Projects/frontend-portal",
+              sessionCount: 1,
+              importCount: 0,
+              updateCount: 0,
+              assignProjectCount: 1,
+              skipExistingCount: 0,
+              archivedCount: 0,
+            },
+            {
+              workspaceId: "ws-missing",
+              name: "旧后端项目",
+              slug: "legacy-backend",
+              rootKind: "local",
+              originalRootPath: "C:\\OldDisk\\legacy-backend",
+              rootStatus: "missing",
+              suggestedMode: "needs_rebind",
+              effectiveMode: missingEffectiveMode,
+              effectiveTitle: "旧后端项目",
+              effectiveTargetPath:
+                missOverride?.mode === "bind_path"
+                  ? missOverride.customPath
+                  : missingEffectiveMode === "managed_group"
+                    ? "/Users/test/Xtwork-v2/imported-projects/legacy-backend-1234abcd"
+                    : undefined,
+              sessionCount: 1,
+              importCount: 0,
+              updateCount: 0,
+              assignProjectCount: missingAssignCount,
+              skipExistingCount: missingAssignCount === 1 ? 0 : 1,
+              archivedCount: 0,
+            },
+          ],
+          modelStatus: { hasConfiguredModel: true },
+          indexDiagnostics: [],
+          counts: {
+            chat: {
+              total: 1,
+              importable: 0,
+              updatable: 0,
+              importAsCopy: 0,
+              assignableProject: 0,
+              alreadyImported: 1,
+              empty: 0,
+              corrupted: 0,
+              rawLines: 2,
+              messages: 2,
+              archived: 0,
+              pinned: 0,
+              withRelationships: 0,
+            },
+            agent: {
+              total: 2,
+              importable: 0,
+              updatable: 0,
+              importAsCopy: 0,
+              assignableProject: 1 + missingAssignCount,
+              alreadyImported: 1 - missingAssignCount,
+              empty: 0,
+              corrupted: 0,
+              rawLines: 6,
+              messages: 4,
+              archived: 0,
+              pinned: 0,
+              withRelationships: 0,
+            },
+            attachments: {
+              totalReferenced: 0,
+              importableImages: 0,
+              importableFiles: 0,
+              missing: 0,
+              blockedExternal: 0,
+              oversized: 0,
+            },
+          },
+          sessions: [
+            {
+              sessionKey: "agent:a1",
+              kind: "agent",
+              sourceSessionId: "a1",
+              title: "导航栏重构",
+              action: "assign_project",
+              existingThreadId: "legacy-agent-1",
+              workspaceId: "ws-ready",
+              workspaceName: "前端门户",
+              targetProjectTitle: "前端门户",
+              orphaned: false,
+              missingRecordFile: false,
+              rawLineCount: 3,
+              corruptedLineCount: 0,
+              messageCount: 2,
+              newMessageCount: 0,
+              archived: false,
+              pinned: false,
+              starred: false,
+              hasContextDivider: false,
+              attachmentStats: {
+                totalReferenced: 0,
+                importableImages: 0,
+                importableFiles: 0,
+                missing: 0,
+                blockedExternal: 0,
+                oversized: 0,
+              },
+              warnings: [],
+            },
+            {
+              sessionKey: "agent:a2",
+              kind: "agent",
+              sourceSessionId: "a2",
+              title: "接口排查",
+              action: missingAssignCount === 1 ? "assign_project" : "skip_existing",
+              existingThreadId: "legacy-agent-2",
+              workspaceId: "ws-missing",
+              workspaceName: "旧后端项目",
+              targetProjectTitle: missingTargetTitle,
+              orphaned: false,
+              missingRecordFile: false,
+              rawLineCount: 3,
+              corruptedLineCount: 0,
+              messageCount: 2,
+              newMessageCount: 0,
+              archived: false,
+              pinned: false,
+              starred: false,
+              hasContextDivider: false,
+              attachmentStats: {
+                totalReferenced: 0,
+                importableImages: 0,
+                importableFiles: 0,
+                missing: 0,
+                blockedExternal: 0,
+                oversized: 0,
+              },
+              warnings: [],
+            },
+            {
+              sessionKey: "chat:c1",
+              kind: "chat",
+              sourceSessionId: "c1",
+              title: "随手问一句",
+              action: "skip_existing",
+              existingThreadId: "legacy-chat-1",
+              targetProjectTitle: "无项目工作区",
+              orphaned: false,
+              missingRecordFile: false,
+              rawLineCount: 2,
+              corruptedLineCount: 0,
+              messageCount: 2,
+              newMessageCount: 0,
+              archived: false,
+              pinned: false,
+              starred: false,
+              hasContextDivider: false,
+              attachmentStats: {
+                totalReferenced: 0,
+                importableImages: 0,
+                importableFiles: 0,
+                missing: 0,
+                blockedExternal: 0,
+                oversized: 0,
+              },
+              warnings: [],
+            },
+          ],
+          notMigratedNotes: ["旧版工作区目录权限不会自动信任或授予。"],
+        });
+      }
+
+      if (url === "/api/xtwork/legacy-import/execute") {
+        executePayloads.push(body);
+        return Response.json({
+          sourceDir: "/Users/test/.xiaotong-work",
+          label: "小瞳 Work（正式版）",
+          targetProjectId: "proj-frontend",
+          targetProjectTitle: "前端门户",
+          syncedProjects: [
+            { projectId: "proj-frontend", title: "前端门户", mode: "created_project", sessionCount: 1 },
+            { projectId: "proj-backend", title: "旧后端项目", mode: "rebound", sessionCount: 1 },
+          ],
+          indexDiagnostics: [],
+          summary: {
+            total: 3,
+            imported: 0,
+            updated: 0,
+            importedAsCopy: 0,
+            projectAssigned: 2,
+            projectsSynced: 2,
+            skippedExisting: 1,
+            skippedEmpty: 0,
+            failed: 0,
+            messagesImported: 0,
+            rawLinesProcessed: 8,
+            corruptedLines: 0,
+            attachmentsImported: 0,
+            attachmentsMissing: 0,
+            attachmentsBlockedExternal: 0,
+            warningsCount: 0,
+          },
+          items: [
+            {
+              sessionKey: "agent:a1",
+              kind: "agent",
+              sourceSessionId: "a1",
+              title: "导航栏重构",
+              status: "project_assigned",
+              threadId: "legacy-agent-1",
+              projectId: "proj-frontend",
+              projectTitle: "前端门户",
+              archived: false,
+              pinned: false,
+              messageCount: 0,
+              rawLineCount: 3,
+              corruptedLineCount: 0,
+              attachmentsImported: 0,
+              attachmentsMissing: 0,
+              attachmentsBlockedExternal: 0,
+              warnings: [],
+            },
+            {
+              sessionKey: "agent:a2",
+              kind: "agent",
+              sourceSessionId: "a2",
+              title: "接口排查",
+              status: "project_assigned",
+              threadId: "legacy-agent-2",
+              projectId: "proj-backend",
+              projectTitle: "旧后端项目",
+              archived: false,
+              pinned: false,
+              messageCount: 0,
+              rawLineCount: 3,
+              corruptedLineCount: 0,
+              attachmentsImported: 0,
+              attachmentsMissing: 0,
+              attachmentsBlockedExternal: 0,
+              warnings: [],
+            },
+            {
+              sessionKey: "chat:c1",
+              kind: "chat",
+              sourceSessionId: "c1",
+              title: "随手问一句",
+              status: "skipped_existing",
+              threadId: "legacy-chat-1",
+              archived: false,
+              pinned: false,
+              messageCount: 0,
+              rawLineCount: 2,
+              corruptedLineCount: 0,
+              attachmentsImported: 0,
+              attachmentsMissing: 0,
+              attachmentsBlockedExternal: 0,
+              warnings: [],
+            },
+          ],
+          notMigratedNotes: ["旧版工作区目录权限不会自动信任或授予。"],
+        });
+      }
+
+      return Response.json({});
+    }),
+  );
+
+  await using screen = await render(
+    <XtworkLegacyImportSection sectionId="legacy-import-proj-sync" showCalendarAndVaultActions={false} />,
+  );
+
+  await screen.getByRole("button", { name: "检测本机旧版目录" }).click();
+  await screen.getByRole("button", { name: "预览并导入对话：小瞳 Work（正式版）" }).click();
+
+  await expect.element(screen.getByTestId("legacy-workspace-sync-list")).toBeVisible();
+  await expect.element(screen.getByText("→ 1 个项目 + 无项目工作区")).toBeVisible();
+  await expect
+    .element(screen.getByTestId("legacy-workspace-row-ws-ready").getByText("前端门户"))
+    .toBeVisible();
+  await expect
+    .element(screen.getByTestId("legacy-workspace-row-ws-missing").getByText("目录缺失"))
+    .toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "确认补全归属（1 条会话）" })).toBeVisible();
+
+  await screen.getByRole("button", { name: "按原名建托管分组：旧后端项目" }).click();
+  await expect
+    .element(screen.getByTestId("legacy-workspace-row-ws-missing").getByText("托管分组"))
+    .toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "确认补全归属（2 条会话）" })).toBeVisible();
+
+  await screen.getByRole("button", { name: "归入无项目工作区：旧后端项目" }).click();
+  await expect.element(screen.getByRole("button", { name: "确认补全归属（1 条会话）" })).toBeVisible();
+
+  await screen.getByRole("button", { name: "重绑目录：旧后端项目" }).click();
+  await expect.element(screen.getByText("→ 2 个项目 + 无项目工作区")).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "确认补全归属（2 条会话）" })).toBeVisible();
+
+  expect(previewPayloads.at(-1)?.projectOverrides).toEqual([
+    { workspaceId: "ws-missing", mode: "bind_path", customPath: "/Users/test/ReboundProject" },
+  ]);
+
+  await screen.getByRole("button", { name: "确认补全归属（2 条会话）" }).click();
+  await expect.element(screen.getByText("旧版对话导入完成")).toBeVisible();
+  await expect.element(screen.getByText(/同步项目/)).toBeVisible();
+  await expect.element(screen.getByText("已补全归属").first()).toBeVisible();
+  expect(executePayloads).toHaveLength(1);
+  expect(executePayloads[0]?.expectedPreviewFingerprint).toBe(`fp-proj-v${previewSeq}`);
+  expect(executePayloads[0]?.projectOverrides).toEqual([
+    { workspaceId: "ws-missing", mode: "bind_path", customPath: "/Users/test/ReboundProject" },
+  ]);
+});
