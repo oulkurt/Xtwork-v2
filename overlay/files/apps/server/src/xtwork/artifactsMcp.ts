@@ -10,9 +10,16 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
-import { resolveXtworkNavigatorCallerRole } from "../im/XtworkImService.ts";
+import {
+  isProtectedXtworkThread,
+  resolveXtworkNavigatorCallerRole,
+} from "../im/XtworkImService.ts";
 import { evaluateWritePolicy, isInsideRegisteredArtifactRoot } from "./artifactsEnforcer.ts";
-import { XtworkArtifacts, type ArtifactToolCaller } from "./artifactsService.ts";
+import {
+  XtworkArtifacts,
+  type ArtifactToolCaller,
+  type ArtifactsService,
+} from "./artifactsService.ts";
 
 export function isHtmlRenderToolName(name: string): boolean {
   return name === "html_render" || name === "t3_html_render" || name === "xtwork_html_render";
@@ -73,14 +80,51 @@ const INTERNAL_REPORT_INPUT_SCHEMA = {
 
 function resolveCaller(
   invocation: McpInvocationContext.McpInvocationScope | undefined,
+  artifacts?: ArtifactsService,
 ): ArtifactToolCaller | undefined {
   const thread = invocation?.thread;
   if (thread === undefined) return undefined;
-  const readOnly = resolveXtworkNavigatorCallerRole({ thread }) === "read_only_work_thread";
+  const threadId = String(thread.threadId);
+  const runId = thread.runId !== undefined ? String(thread.runId) : undefined;
+  const rawAttemptId = (thread as { readonly attemptId?: unknown }).attemptId;
+  const attemptId =
+    typeof rawAttemptId === "string" && rawAttemptId.trim() !== ""
+      ? rawAttemptId.trim()
+      : undefined;
+  const role = resolveXtworkNavigatorCallerRole(invocation);
+  const constraint =
+    runId !== undefined && typeof artifacts?.getRunConstraint === "function"
+      ? artifacts.getRunConstraint(threadId, runId)
+      : undefined;
+  const activeRunId =
+    typeof artifacts?.getActiveRunId === "function" ? artifacts.getActiveRunId(threadId) : undefined;
+  const attachedWorkspace =
+    typeof artifacts?.getAttachedWorkspace === "function"
+      ? artifacts.getAttachedWorkspace(threadId)
+      : undefined;
+  const attachedProjectId =
+    typeof artifacts?.getAttachedProjectId === "function"
+      ? artifacts.getAttachedProjectId(threadId)
+      : undefined;
+  const resolvedProjectId =
+    constraint !== undefined ? constraint.projectId : attachedProjectId;
+  const runSuperseded =
+    runId !== undefined && activeRunId !== undefined && activeRunId !== runId;
+  const readOnly =
+    role === "read_only_work_thread" ||
+    role === "protected" ||
+    role === "external" ||
+    isProtectedXtworkThread(threadId) ||
+    runSuperseded ||
+    constraint?.readOnly === true ||
+    constraint?.protected === true ||
+    constraint?.verified === false;
   return {
-    threadId: String(thread.threadId),
-    workspace: "",
-    ...(thread.runId !== undefined ? { runId: String(thread.runId) } : {}),
+    threadId,
+    workspace: constraint?.workspace ?? attachedWorkspace ?? "",
+    ...(runId !== undefined ? { runId } : {}),
+    ...(attemptId !== undefined ? { attemptId } : {}),
+    ...(resolvedProjectId !== undefined ? { projectId: resolvedProjectId } : {}),
     ...(readOnly ? { readOnly: true } : {}),
   };
 }
@@ -158,7 +202,7 @@ export const layer = Layer.effectDiscard(
           const invocation = Option.getOrUndefined(
             yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
           );
-          const caller = resolveCaller(invocation);
+          const caller = resolveCaller(invocation, artifacts);
           if (caller === undefined) {
             return toolError("Open Artifacts 工具只能在小瞳会话内调用。");
           }
@@ -196,7 +240,24 @@ export const layer = Layer.effectDiscard(
         const invocation = Option.getOrUndefined(
           yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
         );
-        const caller = resolveCaller(invocation);
+        const caller = resolveCaller(invocation, artifacts);
+        const writeAllowed =
+          caller === undefined
+            ? true
+            : caller.readOnly === true
+              ? false
+              : yield* artifacts.verifyRunWriteAllowed(caller);
+        if (!writeAllowed) {
+          const deniedPayload = {
+            allowed: false,
+            reason: "当前会话为只读或受保护模式，禁止直接写入文件。",
+          };
+          return new McpSchema.CallToolResult({
+            isError: false,
+            content: [{ type: "text", text: JSON.stringify(deniedPayload) }],
+            structuredContent: deniedPayload,
+          });
+        }
         const record = isRecord(input) ? input : {};
         const toolName =
           (typeof record.tool_name === "string" && record.tool_name) ||
@@ -252,9 +313,14 @@ export const layer = Layer.effectDiscard(
         const invocation = Option.getOrUndefined(
           yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
         );
-        const caller = resolveCaller(invocation);
+        const caller = resolveCaller(invocation, artifacts);
         if (caller === undefined) {
           return toolError("artifact__report_writes 只能在小瞳会话内调用。");
+        }
+        const writeAllowed =
+          caller.readOnly === true ? false : yield* artifacts.verifyRunWriteAllowed(caller);
+        if (!writeAllowed) {
+          return toolError("当前会话为只读或受保护模式，无法上报文件写入。");
         }
         const record = isRecord(input) ? input : {};
         const rawPaths = Array.isArray(record.paths)

@@ -1124,6 +1124,23 @@ describe("Chief Navigator V1 Slice 2: real work-thread dispatch, incremental mig
               projectService: rt.projectService as never,
             });
 
+            yield* Effect.acquireRelease(
+              Effect.sync(() => {
+                setActiveXtworkPolicyHook({
+                  isProtectedThread: leaders.isProtectedThreadSync,
+                  resolveProviderPolicy: leaders.resolveProviderPolicySync,
+                  hasPersistedRunPolicy: leaders.hasRunPolicySync,
+                  bindRunPolicyInTxn: (c, t, r) =>
+                    leaders.bindRunPolicySql(c, t, r).pipe(Effect.mapError(imError)),
+                  publishBoundRunPolicySync: leaders.publishBoundRunPolicySync,
+                  recordNativeThreadPolicy: (t, n, d) =>
+                    leaders.recordNativeThreadPolicy(t, n, d).pipe(Effect.mapError(imError)),
+                  getProtectedContext: leaders.getProtectedContextSync,
+                });
+              }),
+              () => Effect.sync(() => setActiveXtworkPolicyHook(undefined)),
+            );
+
             const chiefPsId = ProviderSessionId.make("ps-chief-turn2");
             const chiefProviderThread: OrchestrationV2ProviderThread = {
               id: idAllocator.derive.providerThread({ driver: piDriver, nativeThreadId: "native-chief" }),

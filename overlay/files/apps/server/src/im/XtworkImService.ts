@@ -130,12 +130,24 @@ import {
   type LeaderInstructionService,
 } from "./XtworkLeaderInstructions.ts";
 
-export const READ_ONLY_WORK_THREAD_POLICY_DIGEST = "xtwork:work-thread:read";
+import {
+  isXtworkWorkThreadPrefix,
+  READ_ONLY_WORK_THREAD_POLICY_DIGEST,
+  setXtworkLiveWritePolicyVerifier,
+  setXtworkThreadPolicyProbe,
+  type XtworkLiveWritePolicyQuery,
+  type XtworkLiveWritePolicyVerdict,
+} from "./XtworkThreadPolicySnapshot.ts";
+
+export { isXtworkWorkThreadPrefix, READ_ONLY_WORK_THREAD_POLICY_DIGEST };
 
 export interface XtworkWorkThreadStartCheck {
   readonly allowed: boolean;
   readonly reason?: string;
   readonly workspaceMode?: WorkspaceMode;
+  readonly isWorkThread?: boolean;
+  readonly protected?: boolean;
+  readonly policyVersion?: string;
 }
 
 export interface XtworkMcpCallerSnapshot {
@@ -159,6 +171,9 @@ export interface XtworkPolicyHook {
     readonly providerInstanceId: string;
     readonly providerDriver?: string;
   }) => Effect.Effect<XtworkWorkThreadStartCheck>;
+  readonly verifyLiveWritePolicy?: (
+    query: XtworkLiveWritePolicyQuery,
+  ) => Effect.Effect<XtworkLiveWritePolicyVerdict>;
   readonly resolveProviderPolicy: (
     threadId: string,
     runId?: string | null,
@@ -184,6 +199,39 @@ let activeCoordinatorRecovery: (() => Effect.Effect<void, ImError>) | undefined;
 
 export function setActiveXtworkPolicyHook(hook: XtworkPolicyHook | undefined): void {
   activePolicyHook = hook;
+  if (hook === undefined) {
+    setXtworkThreadPolicyProbe(undefined);
+    setXtworkLiveWritePolicyVerifier(undefined);
+    return;
+  }
+  setXtworkThreadPolicyProbe((threadId, runId) => {
+    const isProtected = hook.isProtectedThread(threadId) || isImThread(threadId);
+    const providerPolicy = hook.resolveProviderPolicy(threadId, runId);
+    const failClosed = providerPolicy.failClosed === true;
+    const isReadOnlyDigest = providerPolicy.policyDigest === READ_ONLY_WORK_THREAD_POLICY_DIGEST;
+    return {
+      protected: isProtected || providerPolicy.protected,
+      readOnly: isProtected || providerPolicy.protected || failClosed || isReadOnlyDigest,
+      failClosed,
+      policyDigest: providerPolicy.policyDigest,
+    };
+  });
+  setXtworkLiveWritePolicyVerifier((query) => {
+    if (hook.verifyLiveWritePolicy !== undefined) {
+      return hook.verifyLiveWritePolicy(query);
+    }
+    const isProtected = hook.isProtectedThread(query.threadId) || isImThread(query.threadId);
+    const providerPolicy = hook.resolveProviderPolicy(query.threadId, query.runId);
+    const failClosed = providerPolicy.failClosed === true;
+    const isReadOnlyDigest = providerPolicy.policyDigest === READ_ONLY_WORK_THREAD_POLICY_DIGEST;
+    const readOnly = isProtected || providerPolicy.protected || failClosed || isReadOnlyDigest;
+    return Effect.succeed({
+      allowed: !readOnly,
+      protected: isProtected || providerPolicy.protected,
+      readOnly,
+      failClosed,
+    });
+  });
 }
 
 export function setRegisteredCoordinatorRecovery(
@@ -217,8 +265,14 @@ export function verifyXtworkWorkThreadTurnStart(input: {
   readonly providerInstanceId: string;
   readonly providerDriver?: string;
 }): Effect.Effect<XtworkWorkThreadStartCheck> {
-  if (!input.threadId || isProtectedXtworkThread(input.threadId)) {
-    return Effect.succeed({ allowed: true });
+  if (!input.threadId) {
+    return Effect.succeed({
+      allowed: false,
+      reason: "缺少会话标识，已拒绝本次启动。",
+    });
+  }
+  if (isProtectedXtworkThread(input.threadId)) {
+    return Effect.succeed({ allowed: true, protected: true });
   }
   if (activePolicyHook?.verifyWorkThreadTurnStart) {
     return activePolicyHook.verifyWorkThreadTurnStart(input).pipe(
@@ -227,6 +281,14 @@ export function verifyXtworkWorkThreadTurnStart(input: {
         reason: "无法验证工作线程的执行权限，已拒绝本次启动。",
       })),
     );
+  }
+  if (isXtworkWorkThreadPrefix(input.threadId)) {
+    return Effect.succeed({
+      allowed: false,
+      workspaceMode: "read",
+      isWorkThread: true,
+      reason: "工作线程权限校验服务不可用，已拒绝本次启动。",
+    });
   }
   return Effect.succeed({ allowed: true });
 }
@@ -277,6 +339,14 @@ export function resolveXtworkProviderPolicy(
   if (activePolicyHook) return activePolicyHook.resolveProviderPolicy(threadId, runId, resumingNativeThreadId);
   if (isImThread(threadId)) {
     return { protected: true, policyDigest: null, failClosed: true, policyChanged: false };
+  }
+  if (isXtworkWorkThreadPrefix(threadId)) {
+    return {
+      protected: false,
+      policyDigest: READ_ONLY_WORK_THREAD_POLICY_DIGEST,
+      failClosed: true,
+      policyChanged: false,
+    };
   }
   return { protected: false, policyDigest: null, failClosed: false, policyChanged: false };
 }
@@ -1329,21 +1399,56 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
         }).pipe(Effect.orElseSucceed(() => "")),
       verifyWorkThreadTurnStart: (input) =>
         Effect.gen(function* () {
-          if (!taskQueue) return { allowed: true };
+          if (!taskQueue) {
+            return {
+              allowed: false,
+              reason: "工作线程任务存储不可用，无法验证执行权限。",
+            };
+          }
           const cached = taskQueue.getTaskBindingByThreadSync(input.threadId);
-          const task = cached
-            ? yield* taskQueue.getTask(cached.taskId).pipe(Effect.orElseSucceed(() => undefined))
-            : yield* taskQueue.getTaskByThreadId(input.threadId).pipe(Effect.orElseSucceed(() => undefined));
-          if (!task || task.originThreadId === null) {
+          const taskResult = cached
+            ? yield* taskQueue.getTask(cached.taskId).pipe(Effect.result)
+            : yield* taskQueue.getTaskByThreadId(input.threadId).pipe(Effect.result);
+          if (taskResult._tag === "Failure") {
+            return {
+              allowed: false,
+              ...(cached ? { workspaceMode: cached.workspaceMode, isWorkThread: cached.isWorkThread } : {}),
+              reason: "无法读取工作线程的任务绑定信息，已拒绝本次启动。",
+            };
+          }
+          const task = taskResult.success;
+          if (!task) {
+            if (cached?.isWorkThread || isXtworkWorkThreadPrefix(input.threadId)) {
+              return {
+                allowed: false,
+                workspaceMode: cached?.workspaceMode ?? "read",
+                isWorkThread: true,
+                reason: "找不到工作线程对应的任务记录，已拒绝本次启动。",
+              };
+            }
             return { allowed: true };
           }
-          const assignee =
-            leaders.getLeaderSync(task.leaderId) ??
-            (yield* leaders.getLeader(task.leaderId).pipe(Effect.orElseSucceed(() => undefined)));
+          if (task.originThreadId === null) {
+            return { allowed: true };
+          }
+          let assignee = leaders.getLeaderSync(task.leaderId);
+          if (!assignee) {
+            const assigneeResult = yield* leaders.getLeader(task.leaderId).pipe(Effect.result);
+            if (assigneeResult._tag === "Failure") {
+              return {
+                allowed: false,
+                workspaceMode: task.workspaceMode,
+                isWorkThread: true,
+                reason: "无法读取目标领航员权限信息，已拒绝本次启动。",
+              };
+            }
+            assignee = assigneeResult.success;
+          }
           if (!assignee || assignee.status === "archived") {
             return {
               allowed: false,
               workspaceMode: task.workspaceMode,
+              isWorkThread: true,
               reason: "该工作线程所属的领航员已归档或不存在，无法继续执行。",
             };
           }
@@ -1351,33 +1456,106 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
             return {
               allowed: false,
               workspaceMode: task.workspaceMode,
+              isWorkThread: true,
               reason: "该工作线程所属的领航员当前处于暂停状态。",
             };
           }
-          const originLeader =
-            task.originLeaderId && task.originLeaderId !== assignee.id
-              ? leaders.getLeaderSync(task.originLeaderId) ??
-                (yield* leaders.getLeader(task.originLeaderId).pipe(Effect.orElseSucceed(() => undefined)))
-              : undefined;
+          if (!task.originLeaderId) {
+            return {
+              allowed: false,
+              workspaceMode: task.workspaceMode,
+              isWorkThread: true,
+              reason: "工作线程缺少来源领航员标识，已拒绝本次启动。",
+            };
+          }
+          let originLeader =
+            task.originLeaderId === assignee.id
+              ? assignee
+              : leaders.getLeaderSync(task.originLeaderId);
+          if (!originLeader) {
+            const originResult = yield* leaders.getLeader(task.originLeaderId).pipe(Effect.result);
+            if (originResult._tag === "Failure") {
+              return {
+                allowed: false,
+                workspaceMode: task.workspaceMode,
+                isWorkThread: true,
+                reason: "无法读取来源领航员权限信息，已拒绝本次启动。",
+              };
+            }
+            originLeader = originResult.success;
+          }
+          if (!originLeader || originLeader.status === "archived") {
+            return {
+              allowed: false,
+              workspaceMode: task.workspaceMode,
+              isWorkThread: true,
+              reason: "来源领航员已归档或不存在，无法继续执行。",
+            };
+          }
+          const liveProjectId = typeof input.projectId === "string" ? input.projectId.trim() : "";
+          if (!liveProjectId) {
+            return {
+              allowed: false,
+              workspaceMode: task.workspaceMode,
+              isWorkThread: true,
+              reason: "缺少实时项目标识，无法验证工作线程项目一致性。",
+            };
+          }
           if (task.projectId === null) {
+            if (!projects) {
+              return {
+                allowed: false,
+                workspaceMode: task.workspaceMode,
+                isWorkThread: true,
+                reason: "无法验证无项目工作区的 scratch 映射，已拒绝本次启动。",
+              };
+            }
+            const scratchResult = yield* projects.isScratchProject(ProjectId.make(liveProjectId)).pipe(Effect.result);
+            if (scratchResult._tag === "Failure" || scratchResult.success !== true) {
+              return {
+                allowed: false,
+                workspaceMode: task.workspaceMode,
+                isWorkThread: true,
+                reason: "当前会话项目与无项目工作线程不匹配或无法验证 scratch 映射。",
+              };
+            }
             const assigneeAllowed = scopeAllowsNoProject(assignee.awarenessScope);
-            const originAllowed = originLeader ? scopeAllowsNoProject(originLeader.awarenessScope) : true;
+            const originAllowed = scopeAllowsNoProject(originLeader.awarenessScope);
             if (!assigneeAllowed || !originAllowed) {
               return {
                 allowed: false,
                 workspaceMode: task.workspaceMode,
+                isWorkThread: true,
                 reason: "当前领航员权限范围已变更，不再允许在无项目工作区执行此任务。",
               };
             }
           } else {
+            if (liveProjectId !== task.projectId) {
+              return {
+                allowed: false,
+                workspaceMode: task.workspaceMode,
+                isWorkThread: true,
+                reason: "当前会话所属项目与工作线程绑定项目不一致，已拒绝本次启动。",
+              };
+            }
+            if (projects) {
+              const scratchResult = yield* projects.isScratchProject(ProjectId.make(liveProjectId)).pipe(Effect.result);
+              if (scratchResult._tag === "Failure" || scratchResult.success === true) {
+                return {
+                  allowed: false,
+                  workspaceMode: task.workspaceMode,
+                  isWorkThread: true,
+                  reason: "工作线程目标项目映射异常，已拒绝本次启动。",
+                };
+              }
+            }
             const assigneeAllowed = scopeAllowsProject(assignee.awarenessScope, task.projectId);
-            const originAllowed = originLeader
-              ? scopeAllowsProject(originLeader.awarenessScope, task.projectId)
-              : true;
+            const originAllowed = scopeAllowsProject(originLeader.awarenessScope, task.projectId);
             if (!assigneeAllowed || !originAllowed) {
               return {
                 allowed: false,
                 workspaceMode: task.workspaceMode,
+                isWorkThread: true,
                 reason: "当前领航员权限范围已变更，不再允许访问目标项目。",
               };
             }
@@ -1390,18 +1568,280 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
               return {
                 allowed: false,
                 workspaceMode: "read",
+                isWorkThread: true,
                 reason: "只读模式工作线程仅支持内置小瞳 Agent（Pi）执行，当前提供方不支持强制只读工具限制。",
               };
             }
           }
-          return { allowed: true, workspaceMode: task.workspaceMode };
+          const policyVersion = `${task.id}:${task.revision}:${task.workspaceMode}:${task.projectId ?? "scratch"}:${assignee.updatedAt}:${originLeader.updatedAt}`;
+          return {
+            allowed: true,
+            workspaceMode: task.workspaceMode,
+            isWorkThread: true,
+            policyVersion,
+          };
+        }),
+      verifyLiveWritePolicy: (query) =>
+        Effect.gen(function* () {
+          const threadId = query.threadId.trim();
+          if (threadId === "") {
+            return {
+              allowed: false,
+              protected: false,
+              readOnly: true,
+              failClosed: true,
+              reason: "missing_thread_id",
+            };
+          }
+          if (leaders.isProtectedThreadSync(threadId) || isImThread(threadId)) {
+            return {
+              allowed: false,
+              protected: true,
+              readOnly: true,
+              failClosed: false,
+              reason: "protected_thread",
+            };
+          }
+          const basePolicy = leaders.resolveProviderPolicySync(threadId, query.runId);
+          if (basePolicy.protected || basePolicy.failClosed) {
+            return {
+              allowed: false,
+              protected: basePolicy.protected,
+              readOnly: true,
+              failClosed: basePolicy.failClosed,
+              reason: "leader_policy_denied",
+            };
+          }
+          const requestedTaskId =
+            typeof query.taskId === "string" && query.taskId.trim() !== ""
+              ? query.taskId.trim()
+              : undefined;
+          if (!taskQueue) {
+            if (isXtworkWorkThreadPrefix(threadId) || requestedTaskId !== undefined) {
+              return {
+                allowed: false,
+                protected: false,
+                readOnly: true,
+                failClosed: true,
+                reason: "task_queue_unavailable",
+              };
+            }
+            return {
+              allowed: true,
+              protected: false,
+              readOnly: false,
+              failClosed: false,
+            };
+          }
+          const cached = taskQueue.getTaskBindingByThreadSync(threadId);
+          const taskResult =
+            requestedTaskId !== undefined
+              ? yield* taskQueue.getTask(requestedTaskId).pipe(Effect.result)
+              : cached !== undefined
+                ? yield* taskQueue.getTask(cached.taskId).pipe(Effect.result)
+                : yield* taskQueue.getTaskByThreadId(threadId).pipe(Effect.result);
+          if (taskResult._tag === "Failure") {
+            return {
+              allowed: false,
+              protected: false,
+              readOnly: true,
+              failClosed: true,
+              reason: "task_sql_failed",
+            };
+          }
+          const task = taskResult.success;
+          if (!task) {
+            if (
+              cached?.isWorkThread ||
+              isXtworkWorkThreadPrefix(threadId) ||
+              requestedTaskId !== undefined
+            ) {
+              return {
+                allowed: false,
+                protected: false,
+                readOnly: true,
+                failClosed: true,
+                reason: "missing_work_thread_task",
+              };
+            }
+            return {
+              allowed: true,
+              protected: false,
+              readOnly: false,
+              failClosed: false,
+            };
+          }
+          if (task.workspaceMode === "read") {
+            return {
+              allowed: false,
+              protected: false,
+              readOnly: true,
+              failClosed: false,
+              reason: "read_only_work_thread",
+            };
+          }
+          const assigneeResult = yield* leaders.getLeader(task.leaderId).pipe(Effect.result);
+          if (assigneeResult._tag === "Failure") {
+            return {
+              allowed: false,
+              protected: false,
+              readOnly: true,
+              failClosed: true,
+              reason: "assignee_lookup_failed",
+            };
+          }
+          const assignee = assigneeResult.success;
+          if (!assignee || assignee.status === "archived" || assignee.status === "paused") {
+            return {
+              allowed: false,
+              protected: false,
+              readOnly: true,
+              failClosed: false,
+              reason: "assignee_unavailable",
+            };
+          }
+          if (task.originThreadId !== null) {
+            if (!task.originLeaderId) {
+              return {
+                allowed: false,
+                protected: false,
+                readOnly: true,
+                failClosed: true,
+                reason: "missing_origin_leader",
+              };
+            }
+            const originResult =
+              task.originLeaderId === assignee.id
+                ? { _tag: "Success" as const, success: assignee }
+                : yield* leaders.getLeader(task.originLeaderId).pipe(Effect.result);
+            if (originResult._tag === "Failure") {
+              return {
+                allowed: false,
+                protected: false,
+                readOnly: true,
+                failClosed: true,
+                reason: "origin_leader_lookup_failed",
+              };
+            }
+            const originLeader = originResult.success;
+            if (!originLeader || originLeader.status === "archived") {
+              return {
+                allowed: false,
+                protected: false,
+                readOnly: true,
+                failClosed: false,
+                reason: "origin_leader_archived",
+              };
+            }
+            if (task.projectId === null) {
+              if (query.projectId !== undefined && query.projectId !== null) {
+                if (!projects) {
+                  return {
+                    allowed: false,
+                    protected: false,
+                    readOnly: true,
+                    failClosed: true,
+                    reason: "scratch_verifier_unavailable",
+                  };
+                }
+                const scratchResult = yield* projects
+                  .isScratchProject(ProjectId.make(query.projectId))
+                  .pipe(Effect.result);
+                if (scratchResult._tag === "Failure" || scratchResult.success !== true) {
+                  return {
+                    allowed: false,
+                    protected: false,
+                    readOnly: true,
+                    failClosed: scratchResult._tag === "Failure",
+                    reason: "scratch_project_mismatch",
+                  };
+                }
+              }
+              if (
+                !scopeAllowsNoProject(assignee.awarenessScope) ||
+                !scopeAllowsNoProject(originLeader.awarenessScope)
+              ) {
+                return {
+                  allowed: false,
+                  protected: false,
+                  readOnly: true,
+                  failClosed: false,
+                  reason: "no_project_scope_denied",
+                };
+              }
+            } else {
+              if (query.projectId !== undefined && query.projectId !== task.projectId) {
+                return {
+                  allowed: false,
+                  protected: false,
+                  readOnly: true,
+                  failClosed: false,
+                  reason: "project_mismatch",
+                };
+              }
+              if (projects && query.projectId !== undefined && query.projectId !== null) {
+                const scratchResult = yield* projects
+                  .isScratchProject(ProjectId.make(query.projectId))
+                  .pipe(Effect.result);
+                if (scratchResult._tag === "Failure" || scratchResult.success === true) {
+                  return {
+                    allowed: false,
+                    protected: false,
+                    readOnly: true,
+                    failClosed: scratchResult._tag === "Failure",
+                    reason: "project_scratch_mismatch",
+                  };
+                }
+              }
+              if (
+                !scopeAllowsProject(assignee.awarenessScope, task.projectId) ||
+                !scopeAllowsProject(originLeader.awarenessScope, task.projectId)
+              ) {
+                return {
+                  allowed: false,
+                  protected: false,
+                  readOnly: true,
+                  failClosed: false,
+                  reason: "project_scope_denied",
+                };
+              }
+            }
+          }
+          return {
+            allowed: true,
+            protected: false,
+            readOnly: false,
+            failClosed: false,
+            projectId: task.projectId,
+          };
         }),
       resolveProviderPolicy: (threadId, runId, resumingNativeThreadId) => {
         const policy = leaders.resolveProviderPolicySync(threadId, runId, resumingNativeThreadId);
         if (policy.protected) return policy;
+        if (!taskQueue && isXtworkWorkThreadPrefix(threadId)) {
+          return { ...policy, failClosed: true, policyDigest: READ_ONLY_WORK_THREAD_POLICY_DIGEST };
+        }
         const boundTask = taskQueue?.getTaskBindingByThreadSync(threadId);
-        if (boundTask?.isWorkThread && boundTask.workspaceMode === "read") {
-          return { ...policy, policyDigest: READ_ONLY_WORK_THREAD_POLICY_DIGEST };
+        if (boundTask === undefined && isXtworkWorkThreadPrefix(threadId)) {
+          return { ...policy, failClosed: true, policyDigest: READ_ONLY_WORK_THREAD_POLICY_DIGEST };
+        }
+        if (boundTask?.isWorkThread) {
+          const assignee = leaders.getLeaderSync(boundTask.leaderId);
+          const origin = boundTask.originLeaderId
+            ? leaders.getLeaderSync(boundTask.originLeaderId)
+            : undefined;
+          if (
+            !assignee ||
+            assignee.status === "archived" ||
+            assignee.status === "paused" ||
+            !origin ||
+            origin.status === "archived"
+          ) {
+            return { ...policy, failClosed: true, policyDigest: READ_ONLY_WORK_THREAD_POLICY_DIGEST };
+          }
+          if (boundTask.workspaceMode === "read") {
+            return { ...policy, policyDigest: READ_ONLY_WORK_THREAD_POLICY_DIGEST };
+          }
         }
         const role = pinnedRole(threadId);
         return role === "ordinary" ? policy : { ...policy, policyDigest: `xtwork:${role}` };

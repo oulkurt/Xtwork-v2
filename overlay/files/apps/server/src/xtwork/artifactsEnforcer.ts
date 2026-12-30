@@ -29,9 +29,11 @@ import {
 import * as Effect from "effect/Effect";
 
 // @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off globalJsonInEffect:off
+import { verifyXtworkLiveWritePolicy } from "../im/XtworkThreadPolicySnapshot.ts";
 import {
   ArtifactsServiceError,
   extractArtifactIdentity,
+  type ArtifactRunConstraint,
   type ArtifactToolCaller,
   type ArtifactToolResult,
   type ArtifactsService,
@@ -732,6 +734,10 @@ export interface EnforcerTurnInput {
   readonly scanStrayFiles?: boolean;
   readonly turnStartedAtMs?: number;
   readonly repairAttempt?: number;
+  readonly readOnly?: boolean;
+  readonly runConstraint?: ArtifactRunConstraint | null;
+  readonly requireRunAuthorization?: boolean;
+  readonly requireAttachedSession?: boolean;
   readonly requestRepair?: ((validation: {
     readonly artifactId: string;
     readonly artifactUrl: string;
@@ -775,16 +781,140 @@ function toolResultSignalsFailure(result: ArtifactToolResult): boolean {
   return /(^|[^a-z])(fail|failed|error|错误|失败)([^a-z]|$)/u.test(haystack) && !/(^|[^a-z])(pass|passed|ok|通过)([^a-z]|$)/u.test(haystack);
 }
 
+interface EnforcerWriteAuthInput {
+  readonly threadId: string;
+  readonly runId: string;
+  readonly workspace: string;
+  readonly projectId?: string | null;
+  readonly taskId?: string | null;
+  readonly readOnly?: boolean;
+  readonly runConstraint?: ArtifactRunConstraint | null;
+  readonly requireRunAuthorization?: boolean;
+  readonly requireAttachedSession?: boolean;
+}
+
+function isEnforcerWriteDisallowed(
+  service: ArtifactsService,
+  input: EnforcerWriteAuthInput,
+): boolean {
+  if (input.readOnly === true) return true;
+  if (input.requireAttachedSession === true) {
+    if (typeof service.isSessionAttached !== "function" || !service.isSessionAttached(input.threadId)) {
+      return true;
+    }
+    const attachedWs =
+      typeof service.getAttachedWorkspace === "function"
+        ? normalizeMatchKey(service.getAttachedWorkspace(input.threadId) ?? "")
+        : "";
+    const inputWs = normalizeMatchKey(input.workspace);
+    if (attachedWs === "" || inputWs === "" || attachedWs !== inputWs) {
+      return true;
+    }
+  }
+  const activeRunId =
+    typeof service.getActiveRunId === "function" ? service.getActiveRunId(input.threadId) : undefined;
+  if (activeRunId !== undefined && activeRunId !== input.runId) {
+    return true;
+  }
+  const liveConstraint =
+    typeof service.getRunConstraint === "function"
+      ? service.getRunConstraint(input.threadId, input.runId)
+      : undefined;
+  const constraint = liveConstraint ?? input.runConstraint ?? undefined;
+  if (input.requireRunAuthorization === true && constraint === undefined) {
+    return true;
+  }
+  if (constraint !== undefined) {
+    if (constraint.readOnly || constraint.protected || !constraint.verified) {
+      return true;
+    }
+    const constraintWs = normalizeMatchKey(constraint.workspace);
+    const inputWs = normalizeMatchKey(input.workspace);
+    if (constraintWs !== "" && inputWs !== "" && constraintWs !== inputWs) {
+      return true;
+    }
+    if (
+      input.projectId !== undefined &&
+      constraint.projectId !== null &&
+      input.projectId !== constraint.projectId
+    ) {
+      return true;
+    }
+  }
+  if (typeof service.isRunWriteAllowed === "function") {
+    const allowed = service.isRunWriteAllowed({
+      threadId: input.threadId,
+      runId: input.runId,
+      workspace: input.workspace,
+      ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+      ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+      ...(input.readOnly !== undefined ? { readOnly: input.readOnly } : {}),
+      ...(input.requireRunAuthorization === true ? { requireVerifiedRunConstraint: true } : {}),
+      ...(input.requireAttachedSession === true ? { requireAttachedSession: true } : {}),
+    });
+    if (!allowed) return true;
+  }
+  return false;
+}
+
+const isEnforcerWriteDisallowedAsync = Effect.fnUntraced(function* (
+  service: ArtifactsService,
+  input: EnforcerWriteAuthInput,
+) {
+  if (isEnforcerWriteDisallowed(service, input)) return true;
+  if (typeof service.verifyRunWriteAllowed === "function") {
+    const allowed = yield* service.verifyRunWriteAllowed({
+      threadId: input.threadId,
+      runId: input.runId,
+      workspace: input.workspace,
+      ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+      ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+      ...(input.readOnly !== undefined ? { readOnly: input.readOnly } : {}),
+      ...(input.requireRunAuthorization === true ? { requireVerifiedRunConstraint: true } : {}),
+      ...(input.requireAttachedSession === true ? { requireAttachedSession: true } : {}),
+    });
+    if (!allowed) return true;
+  } else {
+    const verdict = yield* verifyXtworkLiveWritePolicy({
+      threadId: input.threadId,
+      runId: input.runId,
+      workspace: input.workspace,
+      ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+      ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+    });
+    if (!verdict.allowed || verdict.protected || verdict.readOnly || verdict.failClosed) {
+      return true;
+    }
+  }
+  return isEnforcerWriteDisallowed(service, input);
+});
+
 export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
   service: ArtifactsService,
   input: EnforcerTurnInput,
 ) {
+  if (yield* isEnforcerWriteDisallowedAsync(service, input)) {
+    return {
+      artifactsCreated: [],
+      validations: [],
+      repairRequested: false,
+      autoWrapped: false,
+      classification: {
+        requiresArtifact: false,
+        reason: "read_only_or_unauthorized",
+        suggestedType: null,
+      },
+    } satisfies EnforcerTurnResult;
+  }
+
   const callerBase = {
     threadId: input.threadId,
     workspace: input.workspace,
     runId: input.runId,
     ...(input.messageId !== undefined && input.messageId !== null ? { messageId: input.messageId } : {}),
     ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+    ...(input.requireRunAuthorization === true ? { requireVerifiedRunConstraint: true } : {}),
+    ...(input.requireAttachedSession === true ? { requireAttachedSession: true } : {}),
   } as const;
 
   const created: ArtifactRecord[] = [];
@@ -1262,11 +1392,21 @@ export const enforceTeamTurnOutput = Effect.fnUntraced(function* (
   service: ArtifactsService,
   input: EnforceTeamTurnInput,
 ) {
+  const teamAuthInput: EnforcerWriteAuthInput = {
+    threadId: input.threadId,
+    runId: input.runId,
+    workspace: input.workspace,
+    requireAttachedSession: true,
+  };
+  if (yield* isEnforcerWriteDisallowedAsync(service, teamAuthInput)) {
+    return { artifacts: [], summaries: [], autoWrapped: false } satisfies EnforceTeamTurnResult;
+  }
   const caller: ArtifactToolCaller = {
     threadId: input.threadId,
     workspace: input.workspace,
     runId: input.runId,
     messageId: input.messageId,
+    requireAttachedSession: true,
   };
   const nowMs = (input.now ?? new Date()).getTime();
 
@@ -1309,6 +1449,7 @@ export const enforceTeamTurnOutput = Effect.fnUntraced(function* (
     text: input.text,
     isDiscussionSummary: true,
     scanStrayFiles: true,
+    requireAttachedSession: true,
     ...(input.writtenFiles !== undefined ? { writtenFiles: input.writtenFiles } : {}),
     ...(input.now !== undefined ? { now: input.now } : {}),
   }).pipe(
@@ -1365,12 +1506,28 @@ export interface EnsureTaskDeliverablesResult {
 
 export const ensureTaskDeliverablesRegistered = Effect.fnUntraced(function* (
   service: ArtifactsService,
-  input: EnsureTaskDeliverablesInput,
+  input: EnsureTaskDeliverablesInput & { readonly readOnly?: boolean },
 ) {
+  const taskAuthInput: EnforcerWriteAuthInput = {
+    threadId: input.threadId,
+    runId: input.runId,
+    workspace: input.workspace,
+    taskId: input.taskId,
+    ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+    ...(input.readOnly !== undefined ? { readOnly: input.readOnly } : {}),
+  };
+  if (yield* isEnforcerWriteDisallowedAsync(service, taskAuthInput)) {
+    return {
+      deliverables: input.deliverables,
+      artifacts: [],
+      autoWrappedCount: 0,
+    } satisfies EnsureTaskDeliverablesResult;
+  }
   const caller: ArtifactToolCaller = {
     threadId: input.threadId,
     workspace: input.workspace,
     runId: input.runId,
+    taskId: input.taskId,
     ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
   };
   const now = input.now ?? new Date();
@@ -1402,6 +1559,9 @@ export const ensureTaskDeliverablesRegistered = Effect.fnUntraced(function* (
   };
 
   const stampLeaderTask = Effect.fnUntraced(function* (artifact: ArtifactRecord) {
+    if (yield* isEnforcerWriteDisallowedAsync(service, taskAuthInput)) {
+      return artifact;
+    }
     const validated = yield* runSupportsCheckValidation(service, caller, artifact, nowMs);
     const next: ArtifactRecord = {
       ...validated,
@@ -1414,6 +1574,9 @@ export const ensureTaskDeliverablesRegistered = Effect.fnUntraced(function* (
   });
 
   const wrapTextArtifact = Effect.fnUntraced(function* (title: string, text: string) {
+    if (yield* isEnforcerWriteDisallowedAsync(service, taskAuthInput)) {
+      return null;
+    }
     const publishResult = yield* service
       .callTool(
         "Artifact",

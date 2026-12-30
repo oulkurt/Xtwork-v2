@@ -629,7 +629,12 @@ export const makeLeaderTaskQueue = Effect.fnUntraced(function* (deps: {
     threadId ? taskBindingByThread.get(threadId) : undefined;
 
   const isLeaderTaskThreadSync = (threadId: string | undefined): boolean =>
-    Boolean(threadId && (taskBindingByThread.has(threadId) || threadId.startsWith("xtwork-task-")));
+    Boolean(
+      threadId &&
+        (taskBindingByThread.has(threadId) ||
+          threadId.startsWith("xtwork-task-") ||
+          threadId.startsWith("xtwork-work-")),
+    );
 
   const getTask = (taskId: string) =>
     sql<TaskRow>`
