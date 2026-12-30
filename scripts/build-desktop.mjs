@@ -506,49 +506,94 @@ if (isNativeHostTarget) {
     }
   }
   if (isWindows) {
-    const { resolveWindowsGitBashPath } = await import("../runtime/gateway.ts");
+    const { resolveBundledPiShellConfig, resolveWindowsGitBashPath } = await import("../runtime/gateway.ts");
     const gitBashPath = resolveWindowsGitBashPath({ platform: "win32", env: process.env });
     if (!gitBashPath) {
       console.log("Packaged Windows Git Bash smoke skipped (native Git Bash not installed)");
     } else {
+      const { PI_T3_MCP_EXTENSION_SOURCE } = await import(
+        pathToFileURL(join(t3, "packages", "provider-pi", "src", "server", "mcpExtensionSource.ts")).href
+      );
       const gitBashSmoke = mkdtempSync(join(tmpdir(), "xtwork-git-bash-小瞳 空格-"));
       try {
+        const agentDir = join(gitBashSmoke, "agent");
+        mkdirSync(agentDir, { recursive: true });
+        const shellConfig = resolveBundledPiShellConfig(join(appResources, "runtime", "pi"), "win32", {
+          env: process.env,
+        });
+        writeFileSync(join(agentDir, "settings.json"), `${JSON.stringify(shellConfig, null, 2)}\n`);
+        const extPath = join(gitBashSmoke, "pi-t3-mcp-extension.ts");
+        writeFileSync(extPath, PI_T3_MCP_EXTENSION_SOURCE);
         const bundledNodeBin = join(appResources, "node", "bin");
         const baseSmokeEnv = minimalSmokeEnv(gitBashSmoke);
-        const bashProbe = spawnSync(
-          gitBashPath,
-          [
-            "-c",
-            'echo ok && pwd && printf "utf8-ok" > "中文 文件.txt" && cat "中文 文件.txt" && printf "\n" && MSYS_NO_PATHCONV=1 cmd /c echo msys-ok && node -v && printf "PY=%s|GW=%s\n" "${PYTHONUTF8:-}" "${XTWORK_MODEL_GATEWAY_TOKEN:-}"',
-          ],
+        const canaries = {
+          XTWORK_MODEL_GATEWAY_TOKEN: "canary-gw-secret",
+          XTWORK_MODEL_UPSTREAM_KEY_FILE: "canary-ukf-secret",
+          T3_MCP_BEARER_TOKEN: "canary-t3t-secret",
+          T3_MCP_URL: "http://127.0.0.1:0/canary-t3u-secret",
+        };
+        const smokeCommand =
+          'echo ok && pwd && printf "utf8-ok" > "中文 文件.txt" && cat "中文 文件.txt" && printf "\n" && MSYS_NO_PATHCONV=1 cmd /c echo msys-ok && node -v && printf "PY=%s|GW=%s|T3T=%s|T3U=%s|UKF=%s|END\n" "${PYTHONUTF8:-}" "${XTWORK_MODEL_GATEWAY_TOKEN:-}" "${T3_MCP_BEARER_TOKEN:-}" "${T3_MCP_URL:-}" "${XTWORK_MODEL_UPSTREAM_KEY_FILE:-}"';
+        const bashProbe = spawnPackaged(
+          packagedPiBin,
+          ["--mode", "rpc", "--no-session", "--extension", extPath],
           {
             cwd: gitBashSmoke,
             env: {
               ...baseSmokeEnv,
-              PATH: `${baseSmokeEnv.PATH};${bundledNodeBin}`,
-              PYTHONUTF8: "1",
+              ...(process.env.ProgramFiles ? { ProgramFiles: process.env.ProgramFiles } : {}),
+              ...(process.env["ProgramFiles(x86)"]
+                ? { "ProgramFiles(x86)": process.env["ProgramFiles(x86)"] }
+                : {}),
+              ...(process.env.LocalAppData ? { LocalAppData: process.env.LocalAppData } : {}),
+              PI_CODING_AGENT_DIR: agentDir,
+              PI_SKIP_VERSION_CHECK: "1",
+              PI_TELEMETRY: "0",
+              XTWORK_BUNDLED_NODE_BIN: bundledNodeBin,
+              XTWORK_WINDOWS_BASH_PATH: gitBashPath,
+              ...canaries,
             },
+            input: `${JSON.stringify({ id: "win-bash-smoke", type: "bash", command: smokeCommand })}\n`,
             encoding: "utf8",
-            timeout: 15_000,
+            timeout: 20_000,
             killSignal: "SIGKILL",
             windowsHide: true,
           },
         );
         if (bashProbe.error) throw bashProbe.error;
-        const out = bashProbe.stdout ?? "";
+        const responses = (bashProbe.stdout ?? "")
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .flatMap((line) => {
+            try {
+              return [JSON.parse(line)];
+            } catch {
+              return [];
+            }
+          });
+        const bashResponse = responses.find(
+          (entry) => entry?.type === "response" && entry?.id === "win-bash-smoke",
+        );
+        const out = typeof bashResponse?.data?.output === "string" ? bashResponse.data.output : "";
+        const lines = out.split(/\r?\n/).map((line) => line.trim());
+        const leakedCanary = Object.values(canaries).find((value) => out.includes(value));
         if (
           bashProbe.status !== 0 ||
-          !out.includes("ok") ||
-          !out.includes("utf8-ok") ||
-          !out.includes("msys-ok") ||
-          !out.includes(`v${lock.node}`) ||
-          !out.includes("PY=1|GW=")
+          bashResponse?.success !== true ||
+          bashResponse?.data?.exitCode !== 0 ||
+          !lines.includes("ok") ||
+          !lines.includes("utf8-ok") ||
+          !lines.includes("msys-ok") ||
+          !lines.includes(`v${lock.node}`) ||
+          !lines.includes("PY=1|GW=|T3T=|T3U=|UKF=|END") ||
+          leakedCanary !== undefined
         ) {
           throw new Error(
-            `Packaged Windows Git Bash smoke failed (status=${bashProbe.status}): ${bashProbe.stderr || out}`,
+            `Packaged Windows Git Bash smoke failed (status=${bashProbe.status}, leaked=${leakedCanary ?? "none"}): ${bashProbe.stderr || bashProbe.stdout}`,
           );
         }
-        console.log(`Packaged Windows native Git Bash smoke verified (${gitBashPath})`);
+        console.log(`Packaged Windows native Git Bash smoke verified via Pi RPC extension (${gitBashPath})`);
       } finally {
         rmSync(gitBashSmoke, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
       }

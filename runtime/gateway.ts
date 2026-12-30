@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalFetch:off globalDate:off -- The standalone gateway uses Node HTTP streams.
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
-import { constants, statSync } from "node:fs";
+import { closeSync, constants, openSync, readSync, statSync } from "node:fs";
 import {
   access,
   lstat,
@@ -2048,11 +2048,22 @@ export interface ResolveBundledPiShellConfigOptions {
   readonly readRegistryInstallPath?: () => string | undefined;
 }
 
-function isRegularFileSync(filePath: string): boolean {
+export function isWindowsPeFileSync(filePath: string): boolean {
+  let fd: number | undefined;
   try {
-    return statSync(filePath).isFile();
+    if (!statSync(filePath).isFile()) return false;
+    fd = openSync(filePath, "r");
+    const header = Buffer.alloc(2);
+    const bytesRead = readSync(fd, header, 0, 2, 0);
+    return bytesRead === 2 && header[0] === 0x4d && header[1] === 0x5a;
   } catch {
     return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
   }
 }
 
@@ -2066,6 +2077,49 @@ function readWindowsEnv(env: NodeJS.ProcessEnv, name: string): string | undefine
     }
   }
   return undefined;
+}
+
+function normalizeWindowsDriveAbsolutePath(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.trim().replace(/^"+|"+$/gu, "").trim();
+  if (!cleaned || cleaned.includes("\0")) return undefined;
+  if (/^[\\/]{2}\.[\\/]/u.test(cleaned)) return undefined;
+  if (/^[\\/]{2}\?[\\/]unc[\\/]/iu.test(cleaned)) return undefined;
+  if (/^[\\/]{2}(?!\?[\\/])/u.test(cleaned)) return undefined;
+  const withoutPrefix = /^[\\/]{2}\?[\\/]/u.test(cleaned) ? cleaned.slice(4) : cleaned;
+  if (!/^[a-z]:[\\/]/iu.test(withoutPrefix)) return undefined;
+  const normalized = win32.normalize(withoutPrefix);
+  if (!/^[a-z]:\\/iu.test(normalized) || normalized.startsWith("\\\\")) return undefined;
+  return normalized;
+}
+
+function resolveGitForWindowsRoot(normalizedBashPath: string): string | undefined {
+  if (win32.basename(normalizedBashPath).toLowerCase() !== "bash.exe") return undefined;
+  const binDir = win32.dirname(normalizedBashPath);
+  if (win32.basename(binDir).toLowerCase() !== "bin") return undefined;
+  const parent = win32.dirname(binDir);
+  const gitRoot = win32.basename(parent).toLowerCase() === "usr" ? win32.dirname(parent) : parent;
+  if (!gitRoot || /^[a-z]:\\?$/iu.test(gitRoot)) return undefined;
+  return gitRoot;
+}
+
+function isValidGitForWindowsBash(
+  normalizedBashPath: string,
+  isExecutableFile: (filePath: string) => boolean,
+): boolean {
+  const gitRoot = resolveGitForWindowsRoot(normalizedBashPath);
+  if (!gitRoot) return false;
+  if (!isExecutableFile(normalizedBashPath)) return false;
+  const gitCandidates = [
+    win32.join(gitRoot, "cmd", "git.exe"),
+    win32.join(gitRoot, "bin", "git.exe"),
+    win32.join(gitRoot, "git.exe"),
+    win32.join(gitRoot, "mingw64", "bin", "git.exe"),
+    win32.join(gitRoot, "ucrt64", "bin", "git.exe"),
+    win32.join(gitRoot, "clangarm64", "bin", "git.exe"),
+    win32.join(gitRoot, "mingw32", "bin", "git.exe"),
+  ];
+  return gitCandidates.some((candidate) => isExecutableFile(candidate));
 }
 
 function collectWindowsPathDirs(env: NodeJS.ProcessEnv): string[] {
@@ -2106,13 +2160,16 @@ export function isWslBashPath(
   if (!shellPath) return false;
   const cleaned = shellPath.trim().replace(/^"+|"+$/gu, "").trim();
   if (!cleaned) return false;
-  const normalized = win32.normalize(cleaned).toLowerCase();
+  if (/^[\\/]{2}\?[\\/]unc[\\/]/iu.test(cleaned)) return false;
+  const withoutPrefix = /^[\\/]{2}\?[\\/]/u.test(cleaned) ? cleaned.slice(4) : cleaned;
+  const normalized = win32.normalize(withoutPrefix).toLowerCase();
   const segments = normalized.split("\\").filter((segment) => segment.length > 0);
   const base = segments.at(-1);
   if (base !== "bash.exe" && base !== "bash") return false;
   if (segments.includes("windowsapps")) return true;
-  const systemRoot = readWindowsEnv(env, "SystemRoot") ?? readWindowsEnv(env, "windir");
-  if (systemRoot && /^[a-z]:[\\/]/i.test(systemRoot)) {
+  const rawSystemRoot = readWindowsEnv(env, "SystemRoot") ?? readWindowsEnv(env, "windir");
+  const systemRoot = normalizeWindowsDriveAbsolutePath(rawSystemRoot);
+  if (systemRoot) {
     const matchedSystemRoot = ["system32", "sysnative", "syswow64"].some(
       (dir) =>
         normalized === win32.join(systemRoot, dir, "bash.exe").toLowerCase() ||
@@ -2144,18 +2201,16 @@ export function resolveWindowsGitBashPath(
   const platform = options.platform ?? process.platform;
   if (platform !== "win32") return undefined;
   const env = options.env ?? process.env;
-  const isFile = options.isFile ?? isRegularFileSync;
+  const isFile = options.isFile ?? isWindowsPeFileSync;
   const seen = new Set<string>();
   const tryCandidate = (raw: string | undefined): string | undefined => {
-    if (!raw) return undefined;
-    const cleaned = raw.trim().replace(/^"+|"+$/gu, "").trim();
-    if (!cleaned) return undefined;
-    const normalized = win32.normalize(cleaned);
+    const normalized = normalizeWindowsDriveAbsolutePath(raw);
+    if (!normalized) return undefined;
     const key = normalized.toLowerCase();
     if (seen.has(key)) return undefined;
     seen.add(key);
     if (isWslBashPath(normalized, env)) return undefined;
-    return isFile(normalized) ? normalized : undefined;
+    return isValidGitForWindowsBash(normalized, isFile) ? normalized : undefined;
   };
 
   const explicit = tryCandidate(readWindowsEnv(env, "XTWORK_WINDOWS_BASH_PATH"));
@@ -2175,23 +2230,26 @@ export function resolveWindowsGitBashPath(
 
   const pathDirs = collectWindowsPathDirs(env);
   for (const dir of pathDirs) {
-    const gitExe = win32.join(dir, "git.exe");
+    const normalizedDir = normalizeWindowsDriveAbsolutePath(dir);
+    if (!normalizedDir) continue;
+    const gitExe = win32.join(normalizedDir, "git.exe");
     if (!isFile(gitExe)) continue;
-    for (const derived of deriveGitBashCandidatesFromGitDir(dir)) {
+    for (const derived of deriveGitBashCandidatesFromGitDir(normalizedDir)) {
       const found = tryCandidate(derived);
       if (found) return found;
     }
   }
 
   for (const dir of pathDirs) {
-    const normalizedDir = win32.normalize(dir).replace(/[\\/]+$/u, "");
+    const normalizedDir = normalizeWindowsDriveAbsolutePath(dir)?.replace(/[\\/]+$/u, "");
+    if (!normalizedDir) continue;
     const leaf = win32.basename(normalizedDir).toLowerCase();
     const parent = win32.dirname(normalizedDir);
     if (leaf === "bin" && win32.basename(parent).toLowerCase() === "usr") {
       const preferredLauncher = tryCandidate(win32.join(win32.dirname(parent), "bin", "bash.exe"));
       if (preferredLauncher) return preferredLauncher;
     }
-    const found = tryCandidate(win32.join(dir, "bash.exe"));
+    const found = tryCandidate(win32.join(normalizedDir, "bash.exe"));
     if (found) return found;
   }
 
