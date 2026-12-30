@@ -340,6 +340,52 @@ it.layer(NodeServices.layer)("artifactsService", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("indexes a native 0.40.4 publish result without an artifact event", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-native-" });
+      const published = {
+        url: "open-artifacts://artifact/art_native",
+        root: `${dir}/deck`,
+        file_path: `${dir}/deck`,
+        view_url: "http://127.0.0.1:4800/a/art_native",
+        type_url: "open-artifacts://type/slides",
+        instructions: "See open-artifacts://artifact/art_other",
+      };
+      const { service } = yield* bootFakeAndService(dir, {
+        fakeOptions: { handle: (method) => method === "tools.call" ? published : undefined },
+      });
+      const result = yield* service.callTool(
+        "Artifact",
+        { action: "publish", type_url: published.type_url, title: "Deck" },
+        { ...defaultCaller, runId: "native-run" },
+      );
+      expect(result.structuredContent?.url).toBe(published.url);
+      expect(yield* service.listArtifacts()).toMatchObject([{
+        artifactId: "art_native",
+        artifactUrl: published.url,
+        artifactType: "slides",
+        rootPath: published.root,
+        viewUrl: published.view_url,
+        runId: "native-run",
+      }]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("keeps a native conflict containing an existing artifact URL as an error", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-conflict-" });
+      const error = { code: "conflict", message: "Already the artifact open-artifacts://artifact/art_old." };
+      const { service } = yield* bootFakeAndService(dir, {
+        fakeOptions: { handle: (method) => method === "tools.call" ? { error } : undefined },
+      });
+      const result = yield* service.callTool("Artifact", { action: "publish" }, defaultCaller);
+      expect(result.isError).toBe(true);
+      expect(yield* service.listArtifacts()).toEqual([]);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("routes Artifact tools to the daemon, records artifacts and emits SSE events", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

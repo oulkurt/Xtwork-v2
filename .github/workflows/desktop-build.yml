@@ -115,6 +115,12 @@ jobs:
         shell: bash
         run: node scripts/build-server.mjs
 
+      - name: Test Open Artifacts against the packaged daemon
+        if: runner.os == 'Linux'
+        shell: bash
+        working-directory: .build/t3code/apps/server
+        run: pnpm run test src/xtwork/artifactsService.test.ts src/xtwork/artifactsLibrary.test.ts src/xtwork/artifactsRoutes.test.ts
+
       - name: Run repository checks and unit tests
         shell: bash
         env:

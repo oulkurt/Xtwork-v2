@@ -378,7 +378,7 @@ export const serveArtifacts = Effect.fnUntraced(function* (service: ArtifactsSer
       if (text.trim() === "" && !Array.isArray(body.writtenFiles)) {
         return errorResponse("缺少待封装的文本内容。", 400);
       }
-      const runId = asNonEmptyString(body.runId) ?? `wrap-${Date.now()}`;
+      const runId = asNonEmptyString(body.runId) ?? `wrap-${randomUUID()}`;
       const rawWrittenFiles = Array.isArray(body.writtenFiles)
         ? body.writtenFiles.filter((entry): entry is string => typeof entry === "string")
         : [];
@@ -394,7 +394,7 @@ export const serveArtifacts = Effect.fnUntraced(function* (service: ArtifactsSer
       }
       const typeHint = asNonEmptyString(body.artifactType);
       const projectId = asNonEmptyString(body.projectId);
-      const result = yield* finalizeTurnWithEnforcer(service, {
+      return yield* finalizeTurnWithEnforcer(service, {
         threadId,
         workspace,
         runId,
@@ -408,18 +408,16 @@ export const serveArtifacts = Effect.fnUntraced(function* (service: ArtifactsSer
         isGitSourceOnly: body.isGitSourceOnly === true,
       }).pipe(
         Effect.match({
-          onSuccess: (value) => value,
-          onFailure: () => null,
+          onFailure: serviceErrorResponse,
+          onSuccess: ({ artifactsCreated, classification }) => {
+            const artifact = artifactsCreated[0] ?? null;
+            if (artifact === null && classification.requiresArtifact) {
+              return errorResponse("产物封装失败。", 502, { code: "ARTIFACTS_WRAP_PUBLISH_FAILED" });
+            }
+            return jsonResponse({ artifact, classification });
+          },
         }),
       );
-      if (result === null) {
-        return errorResponse("产物封装失败。", 500);
-      }
-      const artifact = result.artifactsCreated[0];
-      if (artifact === undefined) {
-        return jsonResponse({ artifact: null, classification: result.classification });
-      }
-      return jsonResponse({ artifact, classification: result.classification });
     }
 
     if (action === "synthesize") {

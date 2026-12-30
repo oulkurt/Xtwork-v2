@@ -387,42 +387,32 @@ function artifactIdFromUrl(url: string): string | undefined {
   return extractArtifactIdFromUrl(url) ?? undefined;
 }
 
-function extractArtifactIdentity(
-  result: ArtifactToolResult,
-): { readonly artifactId: string; readonly artifactUrl: string } | undefined {
-  const candidates: unknown[] = [];
-  if (isRecord(result.structuredContent)) {
-    candidates.push(result.structuredContent);
-    if (isRecord(result.structuredContent.artifact)) {
-      candidates.push(result.structuredContent.artifact);
-    }
+export function extractArtifactIdentity(result: ArtifactToolResult | null) {
+  if (result === null || result.isError || result.structuredContent?.error) return null;
+  const fromUrl = (value: unknown) => {
+    const url = normalizeNonEmpty(value);
+    if (url === undefined) return null;
+    const id = extractArtifactIdFromUrl(url);
+    return id === null ? null : { artifactId: id, artifactUrl: url };
+  };
+  const fromRecord = (value: Record<string, unknown>) => {
+    const nested = isRecord(value.artifact) ? value.artifact : undefined;
+    return fromUrl(value.url ?? value.artifactUrl) ?? fromUrl(nested?.url ?? nested?.artifactUrl);
+  };
+  if (result.structuredContent) {
+    const identity = fromRecord(result.structuredContent);
+    if (identity !== null) return identity;
   }
   for (const part of result.content) {
     if (typeof part.text !== "string") continue;
     const parsed = parseJsonSafe(part.text);
-    if (isRecord(parsed)) {
-      candidates.push(parsed);
-      if (isRecord(parsed.artifact)) candidates.push(parsed.artifact);
-    }
-    const urlMatch = /open-artifacts:\/\/artifact\/[A-Za-z0-9_-]+/u.exec(part.text);
-    if (urlMatch && isValidArtifactUrl(urlMatch[0])) {
-      const id = extractArtifactIdFromUrl(urlMatch[0]);
-      if (id !== null) {
-        return { artifactId: id, artifactUrl: urlMatch[0] };
-      }
-    }
+    if (isRecord(parsed) && (parsed.error || parsed.isError)) return null;
+    const identity = isRecord(parsed)
+      ? fromRecord(parsed)
+      : fromUrl(/open-artifacts:\/\/artifact\/[A-Za-z0-9_-]+/u.exec(part.text)?.[0]);
+    if (identity !== null) return identity;
   }
-  for (const candidate of candidates) {
-    if (!isRecord(candidate)) continue;
-    const url = normalizeNonEmpty(candidate.url) ?? normalizeNonEmpty(candidate.artifactUrl);
-    if (url !== undefined && isValidArtifactUrl(url)) {
-      const id = extractArtifactIdFromUrl(url);
-      if (id !== null) {
-        return { artifactId: id, artifactUrl: url };
-      }
-    }
-  }
-  return undefined;
+  return null;
 }
 
 const CREATE_TABLE_SQL = `CREATE TABLE IF NOT EXISTS xtwork_artifacts (
@@ -1080,21 +1070,20 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
           code: "ARTIFACTS_TOOL_CALL_FAILED",
         }),
     });
+    const structuredContent = result.structuredContent ?? (Array.isArray(result.content) ? undefined : result);
     const shaped: ArtifactToolResult = {
       content: Array.isArray(result.content) ? result.content : [],
-      ...(result.isError !== undefined ? { isError: result.isError } : {}),
-      ...(result.structuredContent !== undefined
-        ? { structuredContent: result.structuredContent }
-        : {}),
+      isError: result.isError === true || result.error !== undefined || result.ok === false,
+      ...(structuredContent !== undefined ? { structuredContent } : {}),
     };
 
-    if (shaped.isError !== true) {
+    if (name === "Artifact" && (args.action === "publish" || args.action === "adopt")) {
       const identity = extractArtifactIdentity(shaped);
-      if (identity !== undefined) {
+      if (identity !== null) {
         const existing = yield* lookupArtifact(identity.artifactId);
         const nowMs = Date.now();
         const typeFromArgs = isOpenArtifactType(args.type) ? args.type : undefined;
-        const typeUrl = typeof args.type_url === "string" ? args.type_url : "";
+        const typeUrl = normalizeNonEmpty(result.type_url) ?? normalizeNonEmpty(args.type_url) ?? "";
         const typeFromUrl = (() => {
           const match = /^open-artifacts:\/\/type\/([a-z-]+)/u.exec(typeUrl);
           return match !== null && isOpenArtifactType(match[1]) ? match[1] : undefined;
@@ -1107,7 +1096,9 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
           artifactType,
           title:
             normalizeNonEmpty(args.title) ?? existing?.title ?? identity.artifactId,
-          rootPath: existing?.rootPath ?? "",
+          rootPath: validateArtifactStorageRootPath(normalizeNonEmpty(result.root) ?? "", {
+            platform, realpathSync: options?.realpathSync,
+          }) ?? existing?.rootPath ?? "",
           workspaceRoot: workspace || existing?.workspaceRoot || "",
           projectId: caller.projectId ?? existing?.projectId ?? null,
           threadId: caller.threadId,
@@ -1120,12 +1111,12 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
           sourceMode: existing?.sourceMode ?? "native_tool",
           validationStatus: existing?.validationStatus ?? "pending",
           validationSummary: existing?.validationSummary ?? null,
-          viewUrl: existing?.viewUrl ?? null,
+          viewUrl: normalizeNonEmpty(result.view_url) ?? existing?.viewUrl ?? null,
           thumbnailUrl: existing?.thumbnailUrl ?? null,
           createdAt: existing?.createdAt ?? nowMs,
           updatedAt: nowMs,
         };
-        yield* persistUpsert(record).pipe(Effect.ignore);
+        yield* persistUpsert(record);
         emitEvent({ type: "artifact_upserted", artifact: record });
       }
     }

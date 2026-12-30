@@ -31,6 +31,7 @@ import * as Effect from "effect/Effect";
 // @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off globalJsonInEffect:off
 import {
   ArtifactsServiceError,
+  extractArtifactIdentity,
   type ArtifactToolCaller,
   type ArtifactToolResult,
   type ArtifactsService,
@@ -753,42 +754,6 @@ export interface EnforcerTurnResult {
   readonly classification: ClassifyTurnOutputResult;
 }
 
-function artifactIdentityFromResult(
-  result: ArtifactToolResult,
-): { readonly artifactId: string; readonly artifactUrl: string } | null {
-  const structured = result.structuredContent;
-  if (structured !== undefined) {
-    const url = typeof structured.url === "string" ? structured.url : undefined;
-    const id = typeof structured.id === "string" ? structured.id : undefined;
-    if (url !== undefined && /^open-artifacts:\/\/artifact\/[A-Za-z0-9_-]+$/u.test(url)) {
-      return { artifactId: id ?? url.slice("open-artifacts://artifact/".length), artifactUrl: url };
-    }
-    const nested = structured.artifact;
-    if (typeof nested === "object" && nested !== null) {
-      const nestedRecord = nested as Record<string, unknown>;
-      const nestedUrl = typeof nestedRecord.url === "string" ? nestedRecord.url : undefined;
-      const nestedId = typeof nestedRecord.id === "string" ? nestedRecord.id : undefined;
-      if (nestedUrl !== undefined && /^open-artifacts:\/\/artifact\/[A-Za-z0-9_-]+$/u.test(nestedUrl)) {
-        return {
-          artifactId: nestedId ?? nestedUrl.slice("open-artifacts://artifact/".length),
-          artifactUrl: nestedUrl,
-        };
-      }
-    }
-  }
-  for (const part of result.content) {
-    if (typeof part.text !== "string") continue;
-    const match = /open-artifacts:\/\/artifact\/[A-Za-z0-9_-]+/u.exec(part.text);
-    if (match !== null) {
-      return {
-        artifactId: match[0].slice("open-artifacts://artifact/".length),
-        artifactUrl: match[0],
-      };
-    }
-  }
-  return null;
-}
-
 function summarizeToolResult(result: ArtifactToolResult): string {
   const parts: string[] = [];
   for (const part of result.content) {
@@ -1068,51 +1033,47 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
   }
 
   if (created.length === 0 && (deliverableFiles.length === 0 || input.text.trim() !== "")) {
-    const publishResult = yield* service
-      .callTool(
-        "Artifact",
-        {
-          action: "publish",
-          type_url: `open-artifacts://type/${artifactType}`,
-          title: deriveTitle(input.text, artifactType),
-          open: "never",
-        },
-        callerBase,
-      )
-      .pipe(Effect.orElseSucceed(() => null));
-    const identity = publishResult !== null ? artifactIdentityFromResult(publishResult) : null;
-
-    if (identity !== null && input.text.trim() !== "") {
-      yield* service
-        .callTool(
-          "Artifact",
-          {
-            action: "call",
-            url: identity.artifactUrl,
-            name: "import",
-            args: {
-              format: artifactType === "sheets" ? "csv" : "markdown",
-              content: input.text,
-            },
-          },
-          callerBase,
-        )
-        .pipe(Effect.ignore);
-    }
-
+    const title = deriveTitle(input.text, artifactType);
+    const folder = buildArtifactFolderPath(effectiveRoot, { title, now, platform: statusResult?.platform });
+    const publishResult = yield* service.callTool(
+      "Artifact",
+      {
+        action: "publish",
+        type_url: `open-artifacts://type/${artifactType}`,
+        title,
+        folder,
+        open: "never",
+      },
+      callerBase,
+    );
+    const identity = extractArtifactIdentity(publishResult);
     if (identity !== null) {
-      const rootPath = buildArtifactFolderPath(effectiveRoot, {
-        title: deriveTitle(input.text, artifactType),
-        artifactId: identity.artifactId,
-        now,
-        platform: statusResult?.platform,
-      });
+      if (input.text.trim() !== "") {
+        const write = artifactType === "docs"
+          ? { name: "create", args: { call: { name: title, doc: { markdown: input.text } } } }
+          : {
+              name: "import",
+              args: { format: artifactType === "sheets" ? "csv" : "markdown", content: input.text },
+            };
+        const written = yield* service.callTool(
+          "Artifact",
+          { action: "call", url: identity.artifactUrl, ...write },
+          callerBase,
+        );
+        if (written.isError) {
+          return yield* new ArtifactsServiceError({
+            status: 502,
+            message: "写入产物内容失败。",
+            code: "ARTIFACTS_WRAP_WRITE_FAILED",
+          });
+        }
+      }
+      const published = yield* service.getArtifact(identity.artifactId);
       yield* recordCreated({
-        artifactId: identity.artifactId,
-        artifactUrl: identity.artifactUrl,
+        ...identity,
         artifactType,
-        title: deriveTitle(input.text, artifactType),
-        rootPath,
+        title,
+        rootPath: published?.rootPath || folder,
         workspaceRoot: input.workspace,
         projectId: input.projectId ?? null,
         threadId: input.threadId,
@@ -1125,10 +1086,10 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
         sourceMode: "auto_wrapped",
         validationStatus: ARTIFACT_TYPE_META[artifactType].supportsCheck ? "pending" : "not_applicable",
         validationSummary: null,
-        viewUrl: null,
+        viewUrl: published?.viewUrl ?? null,
         thumbnailUrl: null,
-        createdAt: nowMs,
-        updatedAt: nowMs,
+        createdAt: published?.createdAt ?? nowMs,
+        updatedAt: published?.updatedAt ?? nowMs,
       });
     }
   }
@@ -1188,9 +1149,7 @@ export const adoptOrImportDeliverable = Effect.fnUntraced(function* (
   const adoptResult = yield* service
     .callTool("Artifact", { action: "adopt", folder: containedPath }, caller)
     .pipe(Effect.orElseSucceed(() => null));
-  const adoptIdentity = adoptResult !== null && adoptResult.isError !== true
-    ? artifactIdentityFromResult(adoptResult)
-    : null;
+  const adoptIdentity = extractArtifactIdentity(adoptResult);
   if (adoptIdentity !== null) {
     return { ...adoptIdentity, adopted: true } as const;
   }
@@ -1207,9 +1166,7 @@ export const adoptOrImportDeliverable = Effect.fnUntraced(function* (
       caller,
     )
     .pipe(Effect.orElseSucceed(() => null));
-  const publishIdentity = publishResult !== null && publishResult.isError !== true
-    ? artifactIdentityFromResult(publishResult)
-    : null;
+  const publishIdentity = extractArtifactIdentity(publishResult);
   if (publishIdentity === null) return null;
 
   const content = readDeliverableContent(caller.workspace, containedPath);
@@ -1469,9 +1426,7 @@ export const ensureTaskDeliverablesRegistered = Effect.fnUntraced(function* (
         caller,
       )
       .pipe(Effect.orElseSucceed(() => null));
-    const identity = publishResult !== null && publishResult.isError !== true
-      ? artifactIdentityFromResult(publishResult)
-      : null;
+    const identity = extractArtifactIdentity(publishResult);
     if (identity === null) return null;
     if (text.trim() !== "") {
       yield* service
@@ -1781,7 +1736,7 @@ export const synthesizeComparisonArtifact = (
             }),
         ),
       );
-    const identity = publishResult.isError !== true ? artifactIdentityFromResult(publishResult) : null;
+    const identity = extractArtifactIdentity(publishResult);
     if (identity === null) {
       return yield* new ArtifactsServiceError({
         status: 502,

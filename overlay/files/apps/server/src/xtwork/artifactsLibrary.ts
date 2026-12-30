@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as nodePath from "node:path";
 
 import {
+  extractArtifactIdFromUrl,
   isOpenArtifactType,
   isValidArtifactUrl,
   OPEN_ARTIFACTS_BUILTIN_TYPES,
@@ -17,9 +18,11 @@ import * as Effect from "effect/Effect";
 import { isValidWorkspaceRootPath } from "./artifactsEnforcer.ts";
 import {
   ArtifactsServiceError,
+  extractArtifactIdentity,
   type ArtifactsService,
 } from "./artifactsService.ts";
 import {
+  buildArtifactFolderPath,
   resolveArtifactStorageRoot,
   validateArtifactStorageRootPath,
   type RealpathSyncFn,
@@ -309,72 +312,6 @@ export const listArtifactTemplates = Effect.fnUntraced(function* (
   return merged.filter((template) => templateMatchesFilter(template, filter));
 });
 
-function extractArtifactIdentityFromToolResult(
-  result: {
-    readonly content: ReadonlyArray<{ readonly type: string; readonly text?: string | undefined }>;
-    readonly structuredContent?: Record<string, unknown> | undefined;
-  },
-): { readonly artifactId: string; readonly artifactUrl: string } | undefined {
-  const candidates: unknown[] = [];
-  if (isRecord(result.structuredContent)) {
-    candidates.push(result.structuredContent);
-    if (isRecord(result.structuredContent.artifact)) {
-      candidates.push(result.structuredContent.artifact);
-    }
-  }
-  for (const part of result.content) {
-    if (typeof part.text !== "string") continue;
-    const urlMatch = /open-artifacts:\/\/artifact\/[A-Za-z0-9_-]+/u.exec(part.text);
-    if (urlMatch && isValidArtifactUrl(urlMatch[0])) {
-      const id = urlMatch[0].slice("open-artifacts://artifact/".length);
-      return { artifactId: id, artifactUrl: urlMatch[0] };
-    }
-    try {
-      const parsed: unknown = JSON.parse(part.text);
-      if (isRecord(parsed)) {
-        candidates.push(parsed);
-        if (isRecord(parsed.artifact)) candidates.push(parsed.artifact);
-      }
-    } catch {
-      continue;
-    }
-  }
-  for (const candidate of candidates) {
-    if (!isRecord(candidate)) continue;
-    const url = normalizeNonEmpty(candidate.url) ?? normalizeNonEmpty(candidate.artifactUrl);
-    if (url !== undefined && isValidArtifactUrl(url)) {
-      return { artifactId: url.slice("open-artifacts://artifact/".length), artifactUrl: url };
-    }
-  }
-  return undefined;
-}
-
-function resolveArtifactFolderHint(
-  service: ArtifactsLibraryServiceLike,
-  input: {
-    readonly workspace?: string | undefined;
-    readonly projectId?: string | null | undefined;
-    readonly platform?: string | undefined;
-    readonly realpathSync?: RealpathSyncFn | undefined;
-  },
-): string | undefined {
-  try {
-    const resolution = resolveArtifactStorageRoot({
-      platform: input.platform ?? process.platform,
-      config: service.getConfigSync(),
-      projectId: input.projectId ?? null,
-      workspaceRoot: input.workspace ?? null,
-      scratchCwd: null,
-      documentsDir: null,
-      dataDir: nodePath.dirname(service.getPrivateHomeDir()),
-      realpathSync: input.realpathSync,
-    });
-    return normalizeNonEmpty(resolution.effectiveRoot);
-  } catch {
-    return undefined;
-  }
-}
-
 export const createArtifactFromTemplate = Effect.fnUntraced(function* (
   service: ArtifactsLibraryServiceLike,
   input: CreateArtifactFromTemplateInput,
@@ -413,108 +350,73 @@ export const createArtifactFromTemplate = Effect.fnUntraced(function* (
   }
   const title = normalizeNonEmpty(input.title) ?? template.defaultTitle ?? template.name;
   const threadId = normalizeNonEmpty(input.threadId) ?? ARTIFACTS_LIBRARY_IMPORT_THREAD_ID;
-  const folder = resolveArtifactFolderHint(service, {
-    workspace: input.workspace,
+  const status = yield* service.getSettingsStatus({
+    workspaceRoot: input.workspace ?? null,
     projectId: input.projectId ?? null,
   });
+  const folder = buildArtifactFolderPath(status.effectiveRoot, { title, platform: status.platform });
   const nowMs = Date.now();
 
-  if (typeof service.createFromTemplate === "function") {
+  if (template.installed && typeof service.createFromTemplate === "function") {
     const created = yield* service.createFromTemplate({
       template: templateId,
       title,
-      ...(folder !== undefined ? { folder } : {}),
+      folder,
       language: LIBRARY_TEMPLATE_LANGUAGE,
-    }).pipe(Effect.option);
-    if (created._tag === "Some" && !isValidArtifactUrl(created.value.url)) {
+    });
+    if (!isValidArtifactUrl(created.url) || extractArtifactIdFromUrl(created.url) !== created.id) {
       return yield* new ArtifactsServiceError({
         status: 502,
         message: "从模板创建产物失败：产物链接无效。",
         code: "ARTIFACTS_TEMPLATE_CREATE_FAILED",
       });
     }
-    if (created._tag === "Some" && isValidArtifactUrl(created.value.url)) {
-      const record: ArtifactRecord = {
-        artifactId: created.value.id,
-        artifactUrl: created.value.url,
-        artifactType,
-        title: normalizeNonEmpty(created.value.title) ?? title,
-        rootPath: folder ?? "",
-        workspaceRoot: input.workspace ?? "",
-        projectId: input.projectId ?? null,
-        threadId,
-        sourceMode: "native_tool",
-        validationStatus: "pending",
-        createdAt: nowMs,
-        updatedAt: nowMs,
-      };
-      yield* service.recordArtifact(record).pipe(Effect.ignore);
-      return {
-        artifact: record,
-        viewUrl: normalizeNonEmpty(created.value.viewUrl) ?? null,
-        prompt:
-          normalizeNonEmpty(input.prompt) ??
-          normalizeNonEmpty(created.value.prompt) ??
-          `请基于模板「${template.name}」继续完善产物 ${created.value.url}`,
-      } satisfies CreateArtifactFromTemplateResult;
-    }
+    const record: ArtifactRecord = {
+      artifactId: created.id,
+      artifactUrl: created.url,
+      artifactType,
+      title: normalizeNonEmpty(created.title) ?? title,
+      rootPath: folder,
+      workspaceRoot: input.workspace ?? "",
+      projectId: input.projectId ?? null,
+      threadId,
+      sourceMode: "native_tool",
+      validationStatus: "pending",
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    };
+    yield* service.recordArtifact(record);
+    return {
+      artifact: record,
+      viewUrl: normalizeNonEmpty(created.viewUrl) ?? null,
+      prompt:
+        normalizeNonEmpty(input.prompt) ??
+        normalizeNonEmpty(created.prompt) ??
+        `请基于模板「${template.name}」继续完善产物 ${created.url}`,
+    } satisfies CreateArtifactFromTemplateResult;
   }
 
-  const publishArgs: Record<string, unknown> = {
+  const publishArgs = {
     action: "publish",
     type_url: `open-artifacts://type/${artifactType}`,
     title,
+    folder,
   };
-  if (folder !== undefined) publishArgs.folder = folder;
   const result = yield* service.callTool("Artifact", publishArgs, {
     threadId,
     workspace: input.workspace ?? "",
     ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
   });
-  if (result.isError === true) {
+  const identity = extractArtifactIdentity(result);
+  const record = identity === null ? undefined : yield* service.getArtifact(identity.artifactId);
+  if (record === undefined) {
     return yield* new ArtifactsServiceError({
       status: 502,
-      message: "从模板创建产物失败。",
+      message: result.isError ? "从模板创建产物失败。" : "从模板创建产物失败：缺少产物记录。",
       code: "ARTIFACTS_TEMPLATE_CREATE_FAILED",
     });
   }
-  const identity = extractArtifactIdentityFromToolResult(result);
-  if (identity === undefined) {
-    return yield* new ArtifactsServiceError({
-      status: 502,
-      message: "从模板创建产物失败：缺少产物标识。",
-      code: "ARTIFACTS_TEMPLATE_CREATE_FAILED",
-    });
-  }
-  const existing = yield* service.getArtifact(identity.artifactId);
-  if (existing !== undefined) {
-    const viewUrl = yield* service.getViewUrl(identity.artifactId).pipe(
-      Effect.orElseSucceed(() => null),
-    );
-    return {
-      artifact: existing,
-      viewUrl,
-      prompt:
-        normalizeNonEmpty(input.prompt) ??
-        `请基于模板「${template.name}」继续完善产物 ${identity.artifactUrl}`,
-    } satisfies CreateArtifactFromTemplateResult;
-  }
-  const record: ArtifactRecord = {
-    artifactId: identity.artifactId,
-    artifactUrl: identity.artifactUrl,
-    artifactType,
-    title,
-    rootPath: folder ?? "",
-    workspaceRoot: input.workspace ?? "",
-    projectId: input.projectId ?? null,
-    threadId,
-    sourceMode: "native_tool",
-    validationStatus: "pending",
-    createdAt: nowMs,
-    updatedAt: nowMs,
-  };
-  yield* service.recordArtifact(record).pipe(Effect.ignore);
-  const viewUrl = yield* service.getViewUrl(identity.artifactId).pipe(
+  const viewUrl = yield* service.getViewUrl(record.artifactId).pipe(
     Effect.orElseSucceed(() => null),
   );
   return {
@@ -522,7 +424,7 @@ export const createArtifactFromTemplate = Effect.fnUntraced(function* (
     viewUrl,
     prompt:
       normalizeNonEmpty(input.prompt) ??
-      `请基于模板「${template.name}」继续完善产物 ${identity.artifactUrl}`,
+      `请基于模板「${template.name}」继续完善产物 ${record.artifactUrl}`,
   } satisfies CreateArtifactFromTemplateResult;
 });
 
