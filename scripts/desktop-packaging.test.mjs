@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import {
   OPEN_ARTIFACTS_PACKAGED_TYPES,
+  assertWindowsGitBashRpcSmokeResponse,
   isOpenArtifactsKitInstalled,
   parseDesktopTargetArg,
   precompressStaticClient,
@@ -14,6 +15,7 @@ import {
   pruneServerNodeModules,
   resolveDesktopTarget,
   resolveOpenArtifactsRuntimeSourceDir,
+  runPiRpcRequest,
   stageOpenArtifactsRuntime,
   stageWindowsNodeDistribution,
   stripNpmPackageDocs,
@@ -571,4 +573,109 @@ test("stageWindowsNodeDistribution arranges node.exe, cmd wrappers, license, and
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("runPiRpcRequest keeps stdin open until validated response arrives and then closes stdin for graceful exit", async () => {
+  const canaries = {
+    XTWORK_MODEL_GATEWAY_TOKEN: "canary-gw-secret",
+    XTWORK_MODEL_UPSTREAM_KEY_FILE: "canary-ukf-secret",
+    T3_MCP_BEARER_TOKEN: "canary-t3t-secret",
+    T3_MCP_URL: "http://127.0.0.1:0/canary-t3u-secret",
+  };
+  const mockServerScript = [
+    "let buf = \"\";",
+    "let replied = false;",
+    "process.stdin.setEncoding(\"utf8\");",
+    "process.stdin.on(\"end\", () => { process.exit(0); });",
+    "process.stdin.on(\"data\", (chunk) => {",
+    "  buf += chunk;",
+    "  const idx = buf.indexOf(\"\\n\");",
+    "  if (idx === -1 || replied) return;",
+    "  const req = JSON.parse(buf.slice(0, idx));",
+    "  replied = true;",
+    "  setTimeout(() => {",
+    "    process.stdout.write(JSON.stringify({ type: \"event\", name: \"running\" }) + \"\\n\");",
+    "    process.stdout.write(JSON.stringify({",
+    "      id: req.id,",
+    "      type: \"response\",",
+    "      success: true,",
+    "      data: { exitCode: 0, output: \"ok\\n/c/work\\nutf8-ok\\nmsys-ok\\nv26.13.1\\nPY=1|GW=|T3T=|T3U=|UKF=|END\\n\" },",
+    "    }) + \"\\n\");",
+    "  }, 80);",
+    "});",
+  ].join("\n");
+
+  let validated = false;
+  const result = await runPiRpcRequest({
+    program: process.execPath,
+    args: ["-e", mockServerScript],
+    request: { id: "win-bash-smoke", type: "bash", command: "echo ok" },
+    cwd: process.cwd(),
+    env: process.env,
+    timeoutMs: 5_000,
+    isWindows: false,
+    validateResponse: (response) => {
+      assertWindowsGitBashRpcSmokeResponse(response, {
+        expectedNodeVersion: "26.13.1",
+        canaries,
+      });
+      validated = true;
+    },
+  });
+  assert.equal(validated, true);
+  assert.equal(result.status, 0);
+  assert.equal(result.response?.success, true);
+
+  await assert.rejects(
+    runPiRpcRequest({
+      program: process.execPath,
+      args: ["-e", mockServerScript],
+      request: { id: "win-bash-smoke", type: "bash", command: "echo ok" },
+      cwd: process.cwd(),
+      env: process.env,
+      timeoutMs: 5_000,
+      isWindows: false,
+      validateResponse: (response) => {
+        assertWindowsGitBashRpcSmokeResponse(
+          {
+            ...response,
+            data: {
+              exitCode: 0,
+              output: "ok\nutf8-ok\nmsys-ok\nv26.13.1\nPY=1|GW=canary-gw-secret|T3T=|T3U=|UKF=|END\n",
+            },
+          },
+          { expectedNodeVersion: "26.13.1", canaries },
+        );
+      },
+    }),
+    /leaked=canary-gw-secret/,
+  );
+
+  assert.throws(
+    () =>
+      assertWindowsGitBashRpcSmokeResponse(
+        {
+          success: true,
+          data: {
+            exitCode: 0,
+            output: "not-ok\nutf8-ok\nmsys-ok\nv26.13.1\nPY=1|GW=|T3T=|T3U=|UKF=|END\n",
+          },
+        },
+        { expectedNodeVersion: "26.13.1", canaries },
+      ),
+    /Packaged Windows Git Bash smoke failed/,
+  );
+
+  await assert.rejects(
+    runPiRpcRequest({
+      program: process.execPath,
+      args: ["-e", "process.stdin.resume();"],
+      request: { id: "timeout-req", type: "bash", command: "sleep 10" },
+      cwd: process.cwd(),
+      env: process.env,
+      timeoutMs: 150,
+      isWindows: false,
+    }),
+    /timed out after 150ms/,
+  );
 });

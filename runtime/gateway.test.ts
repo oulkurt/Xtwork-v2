@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { describe, it } from "node:test";
 import { zstdCompressSync } from "node:zlib";
 import {
@@ -25,7 +25,11 @@ import {
   extractZhipuCodingTeamApiToken,
   GATEWAY_TOKEN_HEADER,
   type GatewayChannelConfig,
+  isWindowsPeFileSync,
+  isWslBashPath,
   resolveFallbackModel,
+  resolveWindowsGitBashPath,
+  resolveWindowsShellMode,
   rewriteDeepSeekV4AnthropicBody,
   resolveBundledPiShellConfig,
   startBundledPi,
@@ -2761,19 +2765,394 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
     }
   });
 
-  it("resolves the pi shell config to pi-shell with read-only dir tools on posix and powershell plus read-only dir tools on windows", () => {
-    const piDir = join(tmpdir(), "app", "runtime", "pi");
+  it("resolves the pi shell config to pi-shell on posix and prefers native Git Bash with PowerShell fallback on windows", () => {
+    const piDir = "/app/runtime/pi";
     for (const platform of ["darwin", "linux"] as const) {
       assert.deepEqual(resolveBundledPiShellConfig(piDir, platform), {
-        shellPath: join(piDir, "pi-shell"),
+        shellPath: posix.join(piDir, "pi-shell"),
         defaultTools: ["+ls", "+find", "+grep"],
       });
     }
-    const windowsConfig = resolveBundledPiShellConfig("C:\\app\\runtime\\pi", "win32");
-    assert.deepEqual(windowsConfig, {
+    const fallbackConfig = resolveBundledPiShellConfig("C:\\app\\runtime\\pi", "win32", {
+      env: { ProgramFiles: "C:\\Program Files", SystemRoot: "C:\\Windows" },
+      isFile: () => false,
+    });
+    assert.deepEqual(fallbackConfig, {
       defaultTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
     });
-    assert.equal("shellPath" in windowsConfig, false);
+    assert.equal("shellPath" in fallbackConfig, false);
+
+    const gitBashExe = "C:\\Program Files\\Git\\bin\\bash.exe";
+    const gitCmdExe = "C:\\Program Files\\Git\\cmd\\git.exe";
+    const hasGitBash = (filePath: string) => {
+      const lower = filePath.toLowerCase();
+      return lower === gitBashExe.toLowerCase() || lower === gitCmdExe.toLowerCase();
+    };
+    const gitBashConfig = resolveBundledPiShellConfig("C:\\app\\runtime\\pi", "win32", {
+      env: { ProgramFiles: "C:\\Program Files", SystemRoot: "C:\\Windows" },
+      isFile: hasGitBash,
+    });
+    assert.deepEqual(gitBashConfig, {
+      shellPath: gitBashExe,
+      defaultTools: ["read", "bash", "edit", "write", "ls", "find", "grep"],
+    });
+
+    const forcedPowerShellConfig = resolveBundledPiShellConfig("C:\\app\\runtime\\pi", "win32", {
+      env: {
+        ProgramFiles: "C:\\Program Files",
+        SystemRoot: "C:\\Windows",
+        XTWORK_WINDOWS_SHELL: "powershell",
+      },
+      isFile: hasGitBash,
+    });
+    assert.deepEqual(forcedPowerShellConfig, {
+      defaultTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
+    });
+    assert.equal("shellPath" in forcedPowerShellConfig, false);
+  });
+
+  it("resolves native Windows Git Bash by precedence, derives from git.exe on PATH, preserves Unicode paths, and excludes all WSL variants", () => {
+    const makeFs = (files: readonly string[]) => {
+      const normalized = new Set(files.map((entry) => entry.toLowerCase()));
+      return (filePath: string) => normalized.has(filePath.toLowerCase());
+    };
+
+    assert.equal(resolveWindowsShellMode({}), "auto");
+    assert.equal(resolveWindowsShellMode({ xtwork_windows_shell: "Git-Bash" }), "git-bash");
+    assert.equal(resolveWindowsShellMode({ XTWORK_WINDOWS_SHELL: "PowerShell" }), "powershell");
+    assert.equal(resolveWindowsShellMode({ XTWORK_WINDOWS_SHELL: "unknown" }), "auto");
+
+    for (const wslPath of [
+      "C:\\Windows\\System32\\bash.exe",
+      "c:\\windows\\sysnative\\bash.exe",
+      "C:\\WINDOWS\\SysWOW64\\BASH.EXE",
+      "C:\\Windows\\System32\\bash",
+      "C:\\Users\\张三\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe",
+      "D:\\CustomWin\\System32\\bash.exe",
+      "D:\\CustomWin\\Sysnative\\bash.exe",
+      "D:\\CustomWin\\SysWOW64\\bash.exe",
+      "\\\\?\\D:\\CustomWin\\System32\\bash.exe",
+      "//?/D:/CustomWin/System32/bash.exe",
+      "\\\\?\\C:\\Windows\\Sysnative\\bash.exe",
+      "\\\\?\\C:\\Users\\张三\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe",
+    ]) {
+      assert.equal(isWslBashPath(wslPath, { SystemRoot: "D:\\CustomWin" }), true, wslPath);
+    }
+    assert.equal(isWslBashPath("\\\\?\\D:\\WinOS\\System32\\bash.exe", { SystemRoot: "D:\\WinOS" }), true);
+    assert.equal(isWslBashPath("C:\\Program Files\\Git\\bin\\bash.exe", { SystemRoot: "C:\\Windows" }), false);
+    assert.equal(isWslBashPath("C:\\用户\\张三\\Git\\bin\\bash.exe", { SystemRoot: "C:\\Windows" }), false);
+
+    assert.equal(
+      resolveWindowsGitBashPath({
+        platform: "darwin",
+        env: { ProgramFiles: "C:\\Program Files" },
+        isFile: () => true,
+      }),
+      undefined,
+    );
+
+    const unicodeExplicit = "C:\\用户\\张三\\Git\\bin\\bash.exe";
+    const unicodeGit = "C:\\用户\\张三\\Git\\cmd\\git.exe";
+    const pf = "C:\\Program Files\\Git\\bin\\bash.exe";
+    const pfGit = "C:\\Program Files\\Git\\cmd\\git.exe";
+    const pf86 = "C:\\Program Files (x86)\\Git\\bin\\bash.exe";
+    const pf86Git = "C:\\Program Files (x86)\\Git\\cmd\\git.exe";
+    const localApp = "C:\\Users\\张三\\AppData\\Local\\Programs\\Git\\bin\\bash.exe";
+    const localAppGit = "C:\\Users\\张三\\AppData\\Local\\Programs\\Git\\cmd\\git.exe";
+    assert.equal(
+      resolveWindowsGitBashPath({
+        platform: "win32",
+        env: {
+          XTWORK_WINDOWS_BASH_PATH: unicodeExplicit,
+          ProgramFiles: "C:\\Program Files",
+          SystemRoot: "C:\\Windows",
+        },
+        isFile: makeFs([unicodeExplicit, unicodeGit, pf, pfGit]),
+      }),
+      unicodeExplicit,
+    );
+
+    assert.equal(
+      resolveWindowsGitBashPath({
+        platform: "win32",
+        env: {
+          XTWORK_WINDOWS_BASH_PATH: "\\\\?\\C:\\Program Files\\Git\\bin\\bash.exe",
+          SystemRoot: "C:\\Windows",
+        },
+        isFile: makeFs([pf, pfGit]),
+      }),
+      pf,
+    );
+
+    assert.equal(
+      resolveWindowsGitBashPath({
+        platform: "win32",
+        env: {
+          XTWORK_WINDOWS_BASH_PATH: "C:\\Windows\\System32\\bash.exe",
+          ProgramFiles: "C:\\Program Files",
+          SystemRoot: "C:\\Windows",
+        },
+        isFile: makeFs(["C:\\Windows\\System32\\bash.exe", pf, pfGit]),
+      }),
+      pf,
+    );
+
+    const standardEnv = {
+      ProgramFiles: "C:\\Program Files",
+      "ProgramFiles(x86)": "C:\\Program Files (x86)",
+      LocalAppData: "C:\\Users\\张三\\AppData\\Local",
+      SystemRoot: "C:\\Windows",
+    };
+    assert.equal(
+      resolveWindowsGitBashPath({
+        platform: "win32",
+        env: standardEnv,
+        isFile: makeFs([pf, pfGit, pf86, pf86Git, localApp, localAppGit]),
+      }),
+      pf,
+    );
+    assert.equal(
+      resolveWindowsGitBashPath({
+        platform: "win32",
+        env: standardEnv,
+        isFile: makeFs([pf86, pf86Git, localApp, localAppGit]),
+      }),
+      pf86,
+    );
+    assert.equal(
+      resolveWindowsGitBashPath({
+        platform: "win32",
+        env: standardEnv,
+        isFile: makeFs([localApp, localAppGit]),
+      }),
+      localApp,
+    );
+
+    for (const subdir of ["cmd", "bin", "mingw64\\bin", "ucrt64\\bin", "clangarm64\\bin", "mingw32\\bin"]) {
+      const rootDir = "D:\\工具 目录\\Git";
+      const gitDir = `${rootDir}\\${subdir}`;
+      const expectedBash = `${rootDir}\\bin\\bash.exe`;
+      assert.equal(
+        resolveWindowsGitBashPath({
+          platform: "win32",
+          env: {
+            SystemRoot: "C:\\Windows",
+            PATH: `C:\\Windows\\System32;${gitDir}`,
+          },
+          isFile: makeFs([
+            "C:\\Windows\\System32\\bash.exe",
+            `${gitDir}\\git.exe`,
+            `${rootDir}\\cmd\\git.exe`,
+            expectedBash,
+          ]),
+        }),
+        expectedBash,
+        subdir,
+      );
+    }
+
+    assert.equal(
+      resolveWindowsGitBashPath({
+        platform: "win32",
+        env: {
+          SystemRoot: "C:\\Windows",
+          XTWORK_WINDOWS_BASH_PATH: "D:\\GitPortable\\bin\\bash.exe",
+        },
+        isFile: makeFs(["D:\\GitPortable\\bin\\bash.exe", "D:\\GitPortable\\git-bash.exe"]),
+      }),
+      "D:\\GitPortable\\bin\\bash.exe",
+    );
+
+    assert.equal(
+      resolveWindowsGitBashPath({
+        platform: "win32",
+        env: {
+          SystemRoot: "D:\\WinOS",
+          PATH: "D:\\WinOS\\System32;C:\\Users\\dev\\AppData\\Local\\Microsoft\\WindowsApps;D:\\PortableGit\\usr\\bin",
+        },
+        isFile: makeFs([
+          "D:\\WinOS\\System32\\bash.exe",
+          "C:\\Users\\dev\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe",
+          "D:\\PortableGit\\usr\\bin\\bash.exe",
+          "D:\\PortableGit\\bin\\bash.exe",
+          "D:\\PortableGit\\cmd\\git.exe",
+        ]),
+      }),
+      "D:\\PortableGit\\bin\\bash.exe",
+    );
+
+    assert.equal(
+      resolveWindowsGitBashPath({
+        platform: "win32",
+        env: {
+          SystemRoot: "D:\\WinOS",
+          XTWORK_WINDOWS_BASH_PATH: "D:\\PortableGit\\usr\\bin\\bash.exe",
+        },
+        isFile: makeFs([
+          "D:\\PortableGit\\usr\\bin\\bash.exe",
+          "D:\\PortableGit\\cmd\\git.exe",
+        ]),
+      }),
+      "D:\\PortableGit\\usr\\bin\\bash.exe",
+    );
+
+    assert.equal(
+      resolveWindowsGitBashPath({
+        platform: "win32",
+        env: {
+          SystemRoot: "C:\\Windows",
+          PATH: "C:\\Windows\\System32;C:\\Windows\\Sysnative;C:\\Windows\\SysWOW64;C:\\Users\\dev\\AppData\\Local\\Microsoft\\WindowsApps",
+        },
+        isFile: makeFs([
+          "C:\\Windows\\System32\\bash.exe",
+          "C:\\Windows\\Sysnative\\bash.exe",
+          "C:\\Windows\\SysWOW64\\bash.exe",
+          "C:\\Users\\dev\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe",
+        ]),
+      }),
+      undefined,
+    );
+
+    assert.equal(
+      resolveWindowsGitBashPath({
+        platform: "win32",
+        env: { SystemRoot: "C:\\Windows" },
+        isFile: makeFs(["E:\\Dev\\Git\\bin\\bash.exe", "E:\\Dev\\Git\\cmd\\git.exe"]),
+        readRegistryInstallPath: () => "E:\\Dev\\Git",
+      }),
+      "E:\\Dev\\Git\\bin\\bash.exe",
+    );
+  });
+
+  it("rejects extended-prefix WSL, UNC, device, relative, non-bash.exe, MSYS2, and non-PE candidates with PowerShell fallback", () => {
+    const probed: string[] = [];
+    const trackingFs = (files: readonly string[]) => {
+      const normalized = new Set(files.map((entry) => entry.toLowerCase()));
+      return (filePath: string) => {
+        probed.push(filePath);
+        return normalized.has(filePath.toLowerCase());
+      };
+    };
+
+    const invalidExplicitPaths = [
+      "\\\\?\\D:\\WinOS\\System32\\bash.exe",
+      "//?/D:/WinOS/System32/bash.exe",
+      "\\\\server\\share\\Git\\bin\\bash.exe",
+      "//server/share/Git/bin/bash.exe",
+      "\\\\?\\UNC\\server\\share\\Git\\bin\\bash.exe",
+      "\\\\.\\C:\\Program Files\\Git\\bin\\bash.exe",
+      ".\\Git\\bin\\bash.exe",
+      "Git\\bin\\bash.exe",
+      "bash.exe",
+      "\\Git\\bin\\bash.exe",
+      "C:Git\\bin\\bash.exe",
+      "C:\\Program Files\\Git\\bin\\bash.cmd",
+      "C:\\Program Files\\Git\\bin\\bash.bat",
+      "C:\\Program Files\\Git\\bin\\sh.exe",
+      "C:\\Program Files\\Git\\bin\\bash",
+      "C:\\msys64\\usr\\bin\\bash.exe",
+      "C:\\Tools\\bash.exe",
+      "C:\\Custom\\bin\\bash.exe",
+    ];
+
+    for (const candidate of invalidExplicitPaths) {
+      probed.length = 0;
+      const cfg = resolveBundledPiShellConfig("C:\\app\\runtime\\pi", "win32", {
+        env: {
+          SystemRoot: "D:\\WinOS",
+          XTWORK_WINDOWS_BASH_PATH: candidate,
+          PATH: "\\\\server\\share\\Git\\bin;.\\Git\\bin;C:\\msys64\\mingw64\\bin;C:\\msys64\\ucrt64\\bin;C:\\msys64\\usr\\bin",
+        },
+        isFile: trackingFs([
+          candidate,
+          "D:\\WinOS\\System32\\bash.exe",
+          "D:\\WinOS\\cmd\\git.exe",
+          "C:\\Program Files\\Git\\cmd\\git.exe",
+          "C:\\msys64\\usr\\bin\\bash.exe",
+          "C:\\msys64\\usr\\bin\\git.exe",
+          "C:\\msys64\\mingw64\\bin\\git.exe",
+          "C:\\msys64\\ucrt64\\bin\\git.exe",
+          "C:\\msys64\\msys2.exe",
+          "C:\\msys64\\msys2_shell.cmd",
+          "C:\\Tools\\bash.exe",
+          "C:\\Custom\\bin\\bash.exe",
+        ]),
+      });
+      assert.deepEqual(
+        cfg,
+        { defaultTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"] },
+        candidate,
+      );
+      assert.equal("shellPath" in cfg, false, candidate);
+      assert.equal(
+        probed.some((p) => p.startsWith("\\\\") || p.startsWith("//")),
+        false,
+        `must not stat UNC/device path for ${candidate}`,
+      );
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), "xtwork-pe-check-"));
+    try {
+      const validPe = join(dir, "bash.exe");
+      const twoByteMz = join(dir, "two-byte-mz.exe");
+      const shortMz = join(dir, "short-mz.exe");
+      const lowOffsetPe = join(dir, "low-offset.exe");
+      const oobOffsetPe = join(dir, "oob-offset.exe");
+      const badSignaturePe = join(dir, "bad-sig.exe");
+      const fakeScript = join(dir, "fake.exe");
+      const emptyFile = join(dir, "empty.exe");
+      const subDir = join(dir, "subdir");
+
+      const validBuf = Buffer.alloc(136, 0);
+      validBuf[0] = 0x4d;
+      validBuf[1] = 0x5a;
+      validBuf.writeUInt32LE(0x80, 0x3c);
+      validBuf[0x80] = 0x50;
+      validBuf[0x81] = 0x45;
+      validBuf[0x82] = 0x00;
+      validBuf[0x83] = 0x00;
+
+      const lowOffsetBuf = Buffer.alloc(128, 0);
+      lowOffsetBuf[0] = 0x4d;
+      lowOffsetBuf[1] = 0x5a;
+      lowOffsetBuf.writeUInt32LE(0x20, 0x3c);
+      lowOffsetBuf[0x20] = 0x50;
+      lowOffsetBuf[0x21] = 0x45;
+
+      const oobOffsetBuf = Buffer.alloc(128, 0);
+      oobOffsetBuf[0] = 0x4d;
+      oobOffsetBuf[1] = 0x5a;
+      oobOffsetBuf.writeUInt32LE(0x400, 0x3c);
+
+      const badSigBuf = Buffer.alloc(128, 0);
+      badSigBuf[0] = 0x4d;
+      badSigBuf[1] = 0x5a;
+      badSigBuf.writeUInt32LE(0x40, 0x3c);
+      badSigBuf[0x40] = 0x4e;
+      badSigBuf[0x41] = 0x45;
+
+      writeFileSync(validPe, validBuf);
+      writeFileSync(twoByteMz, Buffer.from([0x4d, 0x5a]));
+      writeFileSync(shortMz, Buffer.from([0x4d, 0x5a, 0x90, 0x00]));
+      writeFileSync(lowOffsetPe, lowOffsetBuf);
+      writeFileSync(oobOffsetPe, oobOffsetBuf);
+      writeFileSync(badSignaturePe, badSigBuf);
+      writeFileSync(fakeScript, "@echo off\r\necho fake\r\n");
+      writeFileSync(emptyFile, "");
+      mkdirSync(subDir);
+      assert.equal(isWindowsPeFileSync(validPe), true);
+      assert.equal(isWindowsPeFileSync(twoByteMz), false);
+      assert.equal(isWindowsPeFileSync(shortMz), false);
+      assert.equal(isWindowsPeFileSync(lowOffsetPe), false);
+      assert.equal(isWindowsPeFileSync(oobOffsetPe), false);
+      assert.equal(isWindowsPeFileSync(badSignaturePe), false);
+      assert.equal(isWindowsPeFileSync(fakeScript), false);
+      assert.equal(isWindowsPeFileSync(emptyFile), false);
+      assert.equal(isWindowsPeFileSync(subDir), false);
+      assert.equal(isWindowsPeFileSync(join(dir, "missing.exe")), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("keeps only explicit compaction settings across startup, channel changes and rollback", async () => {
@@ -2813,21 +3192,28 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
     }
   });
 
-  it("compiles settings.json with the powershell and read-only dir tools and no shellPath on windows", async () => {
+  it("compiles settings.json with Git Bash shellPath when present and falls back to powershell without shellPath on windows", async () => {
     const dir = mkdtempSync(join(tmpdir(), "xtwork-gw-winsettings-"));
     try {
       const piDir = join(dir, "pi");
       mkdirSync(piDir, { recursive: true });
       const binaryPath = join(piDir, "pi.cmd");
       writeFileSync(binaryPath, "@echo off\r\n");
-      const dataDir = join(dir, "data");
-      const runtime = await startBundledPi(binaryPath, dataDir, {}, {
-        skipBinaryAccessCheck: true,
-        platform: "win32",
-      });
+
+      const fallbackDataDir = join(dir, "data-fallback");
+      const fallbackRuntime = await startBundledPi(
+        binaryPath,
+        fallbackDataDir,
+        { SystemRoot: "C:\\Windows" },
+        {
+          skipBinaryAccessCheck: true,
+          platform: "win32",
+          isFile: () => false,
+        },
+      );
       try {
         const settings = JSON.parse(
-          readFileSync(join(runtime.agentDir, "settings.json"), "utf8"),
+          readFileSync(join(fallbackRuntime.agentDir, "settings.json"), "utf8"),
         ) as Record<string, unknown>;
         assert.deepEqual(settings.defaultTools, [
           "read",
@@ -2840,7 +3226,352 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
         ]);
         assert.equal("shellPath" in settings, false);
       } finally {
-        await runtime.close();
+        await fallbackRuntime.close();
+      }
+
+      const gitBashExe = "C:\\用户\\张三\\Git\\bin\\bash.exe";
+      const gitCmdExe = "C:\\用户\\张三\\Git\\cmd\\git.exe";
+      const gitBashDataDir = join(dir, "data-gitbash");
+      const gitBashRuntime = await startBundledPi(
+        binaryPath,
+        gitBashDataDir,
+        {
+          SystemRoot: "C:\\Windows",
+          XTWORK_WINDOWS_BASH_PATH: gitBashExe,
+        },
+        {
+          skipBinaryAccessCheck: true,
+          platform: "win32",
+          isFile: (filePath) => {
+            const lower = filePath.toLowerCase();
+            return lower === gitBashExe.toLowerCase() || lower === gitCmdExe.toLowerCase();
+          },
+        },
+      );
+      try {
+        const settings = JSON.parse(
+          readFileSync(join(gitBashRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.equal(settings.shellPath, gitBashExe);
+        assert.equal(String(settings.shellPath).toLowerCase().endsWith(".exe"), true);
+        assert.deepEqual(settings.defaultTools, [
+          "read",
+          "bash",
+          "edit",
+          "write",
+          "ls",
+          "find",
+          "grep",
+        ]);
+      } finally {
+        await gitBashRuntime.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves explicit global Windows PowerShell settings across startup and updateChannels while smoothly upgrading legacy v0.2.3 defaults", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "xtwork-gw-win-explicit-ps-"));
+    try {
+      const piDir = join(dir, "pi");
+      mkdirSync(piDir, { recursive: true });
+      const binaryPath = join(piDir, "pi.cmd");
+      writeFileSync(binaryPath, "@echo off\r\n");
+      const gitBashExe = "C:\\Program Files\\Git\\bin\\bash.exe";
+      const gitCmdExe = "C:\\Program Files\\Git\\cmd\\git.exe";
+      const isGitFile = (filePath: string) => {
+        const lower = filePath.toLowerCase();
+        return lower === gitBashExe.toLowerCase() || lower === gitCmdExe.toLowerCase();
+      };
+      const gitEnv = {
+        SystemRoot: "C:\\Windows",
+        ProgramFiles: "C:\\Program Files",
+      };
+
+      const customPsDir = join(dir, "data-custom-ps");
+      mkdirSync(join(customPsDir, "runtime", "pi"), { recursive: true });
+      writeFileSync(
+        join(customPsDir, "runtime", "pi", "settings.json"),
+        JSON.stringify({ defaultTools: ["read", "powershell"] }),
+      );
+      const customPsRuntime = await startBundledPi(binaryPath, customPsDir, gitEnv, {
+        skipBinaryAccessCheck: true,
+        platform: "win32",
+        isFile: isGitFile,
+      });
+      try {
+        const initial = JSON.parse(
+          readFileSync(join(customPsRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.deepEqual(initial.defaultTools, ["read", "powershell"]);
+        assert.equal("shellPath" in initial, false);
+        await customPsRuntime.updateChannels([]);
+        const afterUpdate = JSON.parse(
+          readFileSync(join(customPsRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.deepEqual(afterUpdate.defaultTools, ["read", "powershell"]);
+        assert.equal("shellPath" in afterUpdate, false);
+      } finally {
+        await customPsRuntime.close();
+      }
+
+      const minusBashDir = join(dir, "data-minus-bash");
+      mkdirSync(join(minusBashDir, "runtime", "pi"), { recursive: true });
+      writeFileSync(
+        join(minusBashDir, "runtime", "pi", "settings.json"),
+        JSON.stringify({ defaultTools: ["-bash", "+powershell"] }),
+      );
+      const minusBashRuntime = await startBundledPi(binaryPath, minusBashDir, gitEnv, {
+        skipBinaryAccessCheck: true,
+        platform: "win32",
+        isFile: isGitFile,
+      });
+      try {
+        const initial = JSON.parse(
+          readFileSync(join(minusBashRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.deepEqual(initial.defaultTools, ["-bash", "+powershell"]);
+        assert.equal("shellPath" in initial, false);
+        await minusBashRuntime.updateChannels([]);
+        const afterUpdate = JSON.parse(
+          readFileSync(join(minusBashRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.deepEqual(afterUpdate.defaultTools, ["-bash", "+powershell"]);
+        assert.equal("shellPath" in afterUpdate, false);
+      } finally {
+        await minusBashRuntime.close();
+      }
+
+      const explicitShellDir = join(dir, "data-explicit-shell");
+      mkdirSync(join(explicitShellDir, "runtime", "pi"), { recursive: true });
+      writeFileSync(
+        join(explicitShellDir, "runtime", "pi", "settings.json"),
+        JSON.stringify({
+          defaultTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
+          shellPath: "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+        }),
+      );
+      const explicitShellRuntime = await startBundledPi(binaryPath, explicitShellDir, gitEnv, {
+        skipBinaryAccessCheck: true,
+        platform: "win32",
+        isFile: isGitFile,
+      });
+      try {
+        const initial = JSON.parse(
+          readFileSync(join(explicitShellRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.deepEqual(initial.defaultTools, [
+          "read",
+          "powershell",
+          "edit",
+          "write",
+          "ls",
+          "find",
+          "grep",
+        ]);
+        assert.equal(initial.shellPath, "C:\\Program Files\\PowerShell\\7\\pwsh.exe");
+      } finally {
+        await explicitShellRuntime.close();
+      }
+
+      const shellPathOnlyDir = join(dir, "data-shell-path-only-pwsh");
+      mkdirSync(join(shellPathOnlyDir, "runtime", "pi"), { recursive: true });
+      writeFileSync(
+        join(shellPathOnlyDir, "runtime", "pi", "settings.json"),
+        JSON.stringify({
+          shellPath: "D:\\Portable\\PowerShell\\pwsh.exe",
+        }),
+      );
+      const shellPathOnlyRuntime = await startBundledPi(binaryPath, shellPathOnlyDir, gitEnv, {
+        skipBinaryAccessCheck: true,
+        platform: "win32",
+        isFile: isGitFile,
+      });
+      try {
+        const initial = JSON.parse(
+          readFileSync(join(shellPathOnlyRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.equal(initial.shellPath, "D:\\Portable\\PowerShell\\pwsh.exe");
+        assert.deepEqual(initial.defaultTools, [
+          "read",
+          "powershell",
+          "edit",
+          "write",
+          "ls",
+          "find",
+          "grep",
+        ]);
+        await shellPathOnlyRuntime.updateChannels([]);
+        const afterUpdate = JSON.parse(
+          readFileSync(join(shellPathOnlyRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.equal(afterUpdate.shellPath, "D:\\Portable\\PowerShell\\pwsh.exe");
+        assert.deepEqual(afterUpdate.defaultTools, [
+          "read",
+          "powershell",
+          "edit",
+          "write",
+          "ls",
+          "find",
+          "grep",
+        ]);
+      } finally {
+        await shellPathOnlyRuntime.close();
+      }
+
+      const customBashSubsetDir = join(dir, "data-custom-bash-subset");
+      mkdirSync(join(customBashSubsetDir, "runtime", "pi"), { recursive: true });
+      writeFileSync(
+        join(customBashSubsetDir, "runtime", "pi", "settings.json"),
+        JSON.stringify({
+          defaultTools: ["read", "bash"],
+        }),
+      );
+      const customBashSubsetRuntime = await startBundledPi(
+        binaryPath,
+        customBashSubsetDir,
+        gitEnv,
+        {
+          skipBinaryAccessCheck: true,
+          platform: "win32",
+          isFile: isGitFile,
+        },
+      );
+      try {
+        const initial = JSON.parse(
+          readFileSync(join(customBashSubsetRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.deepEqual(initial.defaultTools, ["read", "bash"]);
+        await customBashSubsetRuntime.updateChannels([]);
+        const afterUpdate = JSON.parse(
+          readFileSync(join(customBashSubsetRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.deepEqual(afterUpdate.defaultTools, ["read", "bash"]);
+      } finally {
+        await customBashSubsetRuntime.close();
+      }
+
+      const customModifierDir = join(dir, "data-custom-modifier-restrict");
+      mkdirSync(join(customModifierDir, "runtime", "pi"), { recursive: true });
+      writeFileSync(
+        join(customModifierDir, "runtime", "pi", "settings.json"),
+        JSON.stringify({
+          defaultTools: ["-edit", "-write", "+powershell"],
+        }),
+      );
+      const customModifierRuntime = await startBundledPi(binaryPath, customModifierDir, gitEnv, {
+        skipBinaryAccessCheck: true,
+        platform: "win32",
+        isFile: isGitFile,
+      });
+      try {
+        const initial = JSON.parse(
+          readFileSync(join(customModifierRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.deepEqual(initial.defaultTools, ["-edit", "-write", "+powershell"]);
+        await customModifierRuntime.updateChannels([]);
+        const afterUpdate = JSON.parse(
+          readFileSync(join(customModifierRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.deepEqual(afterUpdate.defaultTools, ["-edit", "-write", "+powershell"]);
+      } finally {
+        await customModifierRuntime.close();
+      }
+
+      const customBashPathDir = join(dir, "data-custom-bash-path");
+      mkdirSync(join(customBashPathDir, "runtime", "pi"), { recursive: true });
+      writeFileSync(
+        join(customBashPathDir, "runtime", "pi", "settings.json"),
+        JSON.stringify({
+          shellPath: "D:\\Custom\\Git\\bin\\bash.exe",
+        }),
+      );
+      const customBashPathRuntime = await startBundledPi(binaryPath, customBashPathDir, gitEnv, {
+        skipBinaryAccessCheck: true,
+        platform: "win32",
+        isFile: isGitFile,
+      });
+      try {
+        const initial = JSON.parse(
+          readFileSync(join(customBashPathRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.equal(initial.shellPath, "D:\\Custom\\Git\\bin\\bash.exe");
+        await customBashPathRuntime.updateChannels([]);
+        const afterUpdate = JSON.parse(
+          readFileSync(join(customBashPathRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.equal(afterUpdate.shellPath, "D:\\Custom\\Git\\bin\\bash.exe");
+      } finally {
+        await customBashPathRuntime.close();
+      }
+
+      const legacyDir = join(dir, "data-legacy-v023");
+      mkdirSync(join(legacyDir, "runtime", "pi"), { recursive: true });
+      writeFileSync(
+        join(legacyDir, "runtime", "pi", "settings.json"),
+        JSON.stringify({
+          defaultTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
+          transport: "sse",
+        }),
+      );
+      const legacyRuntime = await startBundledPi(binaryPath, legacyDir, gitEnv, {
+        skipBinaryAccessCheck: true,
+        platform: "win32",
+        isFile: isGitFile,
+      });
+      try {
+        const upgraded = JSON.parse(
+          readFileSync(join(legacyRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.equal(upgraded.shellPath, gitBashExe);
+        assert.deepEqual(upgraded.defaultTools, [
+          "read",
+          "bash",
+          "edit",
+          "write",
+          "ls",
+          "find",
+          "grep",
+        ]);
+      } finally {
+        await legacyRuntime.close();
+      }
+
+      const legacyForcedPsDir = join(dir, "data-legacy-forced-ps");
+      mkdirSync(join(legacyForcedPsDir, "runtime", "pi"), { recursive: true });
+      writeFileSync(
+        join(legacyForcedPsDir, "runtime", "pi", "settings.json"),
+        JSON.stringify({
+          defaultTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
+        }),
+      );
+      const legacyForcedPsRuntime = await startBundledPi(
+        binaryPath,
+        legacyForcedPsDir,
+        { ...gitEnv, XTWORK_WINDOWS_SHELL: "powershell" },
+        {
+          skipBinaryAccessCheck: true,
+          platform: "win32",
+          isFile: isGitFile,
+        },
+      );
+      try {
+        const kept = JSON.parse(
+          readFileSync(join(legacyForcedPsRuntime.agentDir, "settings.json"), "utf8"),
+        ) as Record<string, unknown>;
+        assert.equal("shellPath" in kept, false);
+        assert.deepEqual(kept.defaultTools, [
+          "read",
+          "powershell",
+          "edit",
+          "write",
+          "ls",
+          "find",
+          "grep",
+        ]);
+      } finally {
+        await legacyForcedPsRuntime.close();
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -2863,7 +3594,7 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
         const settings = JSON.parse(
           readFileSync(join(runtime.agentDir, "settings.json"), "utf8"),
         ) as Record<string, unknown>;
-        assert.equal(settings.shellPath, join(piDir, "pi-shell"));
+        assert.equal(settings.shellPath, posix.join(piDir, "pi-shell"));
         assert.deepEqual(settings.defaultTools, ["+ls", "+find", "+grep"]);
       } finally {
         await runtime.close();
@@ -3181,6 +3912,10 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
       Xtwork_Bundled_Node_Bin: "C:\\Program Files\\小瞳 Work\\resources\\node\\bin",
       PSModulePath: "C:\\Program Files\\WindowsPowerShell\\Modules",
       pythonutf8: "0",
+      MSYS_NO_PATHCONV: "1",
+      msys2_arg_conv_excl: "*",
+      xtwork_windows_shell: "git-bash",
+      XTWORK_WINDOWS_BASH_PATH: "C:\\用户\\张三\\Git\\bin\\bash.exe",
       GH_TOKEN: "ghp-leaked",
       OPENAI_API_KEY: "sk-win-leaked",
     };
@@ -3193,6 +3928,10 @@ describe("multi-protocol Proxy-Only model gateway & OAuth helpers (ADR-012 M1b-G
     assert.equal(winEnv.SystemRoot, "C:\\Windows");
     assert.equal(winEnv.PSModulePath, "C:\\Program Files\\WindowsPowerShell\\Modules");
     assert.equal(winEnv.pythonutf8, "0");
+    assert.equal(winEnv.MSYS_NO_PATHCONV, "1");
+    assert.equal(winEnv.msys2_arg_conv_excl, "*");
+    assert.equal(winEnv.xtwork_windows_shell, "git-bash");
+    assert.equal(winEnv.XTWORK_WINDOWS_BASH_PATH, "C:\\用户\\张三\\Git\\bin\\bash.exe");
     assert.equal("GH_TOKEN" in winEnv, false);
     assert.equal("OPENAI_API_KEY" in winEnv, false);
   });

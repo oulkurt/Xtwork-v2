@@ -747,10 +747,10 @@ index 0ade5729..744e2eea 100644
  });
 diff --git a/packages/provider-core/src/server/runtimeEnvironment.test.ts b/packages/provider-core/src/server/runtimeEnvironment.test.ts
 new file mode 100644
-index 00000000..de0ecf49
+index 00000000..90bda89a
 --- /dev/null
 +++ b/packages/provider-core/src/server/runtimeEnvironment.test.ts
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,201 @@
 +import { assert, describe, it } from "@effect/vitest";
 +
 +import {
@@ -828,16 +828,32 @@ index 00000000..de0ecf49
 +      "当前激活 Shell 工具：`bash`（实际可执行文件：`C:\\Program Files\\Git\\bin\\bash.exe`）",
 +    );
 +    assert.include(gitBash, "本机原生 Git Bash（非 WSL）");
++    assert.include(gitBash, "优先使用正斜杠 `/`");
++    assert.include(gitBash, "含空格或中文路径必须用双引号包裹");
++    assert.include(gitBash, "MSYS_NO_PATHCONV=1");
++    assert.include(gitBash, "cmd //c");
++    assert.include(gitBash, "PYTHONUTF8=1");
++    assert.include(gitBash, "严禁主动调用 WSL `bash.exe`");
 +    assert.notInclude(gitBash, "Windows PowerShell 命令强约束");
++    assert.notInclude(gitBash, "禁止 `&&`");
 +
-+    const wslSuppressed = formatRuntimeEnvironmentBlock({
-+      platform: "win32",
-+      arch: "x64",
-+      cwd: "C:\\Work\\repo",
-+      shellKind: "bash",
-+      shellExecutable: "C:\\Windows\\System32\\bash.exe",
-+    });
-+    assert.notInclude(wslSuppressed, "C:\\Windows\\System32\\bash.exe");
++    for (const wslPath of [
++      "C:\\Windows\\System32\\bash.exe",
++      "C:\\Windows\\Sysnative\\bash.exe",
++      "C:\\Windows\\SysWOW64\\bash.exe",
++      "\\\\?\\C:\\Windows\\System32\\bash.exe",
++      "\\\\?\\C:\\Windows\\Sysnative\\bash.exe",
++      "C:\\Users\\dev\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe",
++    ]) {
++      const wslSuppressed = formatRuntimeEnvironmentBlock({
++        platform: "win32",
++        arch: "x64",
++        cwd: "C:\\Work\\repo",
++        shellKind: "bash",
++        shellExecutable: wslPath,
++      });
++      assert.notInclude(wslSuppressed, wslPath);
++    }
 +  });
 +
 +  it("tightens capability claims for teamSession, readOnly, and non-readonly no-shell sessions even when bundledNodePath is set", () => {
@@ -938,10 +954,10 @@ index 00000000..de0ecf49
 +});
 diff --git a/packages/provider-core/src/server/runtimeEnvironment.ts b/packages/provider-core/src/server/runtimeEnvironment.ts
 new file mode 100644
-index 00000000..e4bce9ab
+index 00000000..a718cedf
 --- /dev/null
 +++ b/packages/provider-core/src/server/runtimeEnvironment.ts
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,273 @@
 +export type RuntimeShellKind = "powershell" | "bash" | "none" | "external";
 +
 +export interface RuntimeEnvironmentInput {
@@ -983,12 +999,14 @@ index 00000000..e4bce9ab
 +  const rawShellExe = typeof input.shellExecutable === "string" ? input.shellExecutable.trim() : "";
 +  const isWslCandidate = (candidate) => {
 +    if (!candidate || !isWindows) return false;
-+    const lower = candidate.replaceAll("/", "\\\\").toLowerCase();
++    const trimmed = candidate.trim().replace(/^"+|"+$/gu, "").trim();
++    const withoutPrefix = /^[\\\\/]{2}\\?[\\\\/](?!unc[\\\\/])/iu.test(trimmed) ? trimmed.slice(4) : trimmed;
++    const lower = withoutPrefix.replaceAll("/", "\\\\").replace(/\\\\+/g, "\\\\").toLowerCase();
 +    const parts = lower.split("\\\\").filter((part) => part.length > 0);
 +    const base = parts.at(-1);
 +    if (base !== "bash.exe" && base !== "bash") return false;
 +    if (parts.includes("windowsapps")) return true;
-+    return /^[a-z]:\\\\windows\\\\(?:system32|sysnative|syswow64)\\\\bash\\.exe$/.test(lower);
++    return /^[a-z]:\\\\windows\\\\(?:system32|sysnative|syswow64)\\\\bash(?:\\.exe)?$/.test(lower);
 +  };
 +  const shellExe = isWslCandidate(rawShellExe) ? "" : rawShellExe;
 +  const bundledNodePath = typeof input.bundledNodePath === "string" ? input.bundledNodePath.trim() : "";
@@ -1093,9 +1111,10 @@ index 00000000..e4bce9ab
 +      lines.push(
 +        "",
 +        "Windows Git Bash 命令约束：",
-+        "1. 当前为本机原生 Git Bash（非 WSL），注意 Windows 路径分隔符 \`\\\\\` 与含空格/中文路径的双引号引用。",
-+        "2. 优先使用内置原生文件工具或随包 \`node -e\` / \`.mjs\` 完成文本、JSON 与文件处理；子 Shell 默认已注入 \`PYTHONUTF8=1\`。",
-+        "3. 严禁主动调用 WSL \`bash.exe\`。",
++        "1. 当前为本机原生 Git Bash（非 WSL）；命令行书写路径优先使用正斜杠 \`/\`（如 \`\\"C:/Users/名称/项目\\"\`），含空格或中文路径必须用双引号包裹，避免未转义的反斜杠 \`\\\\\` 被 Bash 当作转义符吞掉。",
++        "2. 调用原生 Windows 命令带 \`/\` 开关参数时，在命令前加 \`MSYS_NO_PATHCONV=1\` 或改用双斜杠（如 \`MSYS_NO_PATHCONV=1 cmd /c ...\`、\`cmd //c ...\`），避免 MSYS 自动把开关误转换为路径。",
++        "3. 优先使用内置原生文件工具或随包 \`node -e\` / \`.mjs\` 完成文本、JSON 与文件处理；子 Shell 默认已注入 \`PYTHONUTF8=1\`。",
++        "4. 严禁主动调用 WSL \`bash.exe\`（如 \`System32\\\\bash.exe\`、\`Sysnative\\\\bash.exe\`、\`SysWOW64\\\\bash.exe\` 或 \`WindowsApps\\\\bash.exe\`）。",
 +      );
 +    } else if (effectiveShellKind === "external") {
 +      lines.push(
@@ -1213,7 +1232,7 @@ index 00000000..e4bce9ab
 +  };
 +}
 diff --git a/packages/provider-pi/src/server/mcpBridge.testkit.ts b/packages/provider-pi/src/server/mcpBridge.testkit.ts
-index e0fafefa..98ee0df7 100644
+index e0fafefa..90a18769 100644
 --- a/packages/provider-pi/src/server/mcpBridge.testkit.ts
 +++ b/packages/provider-pi/src/server/mcpBridge.testkit.ts
 @@ -2,6 +2,7 @@
@@ -1224,7 +1243,7 @@ index e0fafefa..98ee0df7 100644
  import * as NodePath from "node:path";
  import * as NodeVM from "node:vm";
  import { PI_T3_MCP_EXTENSION_SOURCE } from "./mcpExtensionSource.ts";
-@@ -52,12 +53,19 @@ export async function loadMcpBridge(
+@@ -52,12 +53,23 @@ export async function loadMcpBridge(
      readonly allowsTool?: (name: string) => boolean;
      readonly runtimeMode?: string;
      readonly inputSchema?: Record<string, unknown>;
@@ -1232,9 +1251,13 @@ index e0fafefa..98ee0df7 100644
 +    readonly arch?: string;
 +    readonly nodeVersion?: string;
 +    readonly cwd?: string;
++    readonly argv?: ReadonlyArray<string>;
 +    readonly env?: Record<string, string | undefined>;
 +    readonly activeTools?: ReadonlyArray<string>;
 +    readonly bashShell?: string | null;
++    readonly files?: ReadonlyArray<string>;
++    readonly jsonFiles?: Record<string, string>;
++    readonly builtinTools?: ReadonlyArray<string>;
    } = {},
  ) {
    const handlers = new Map<string, AgentStartHook>();
@@ -1245,7 +1268,7 @@ index e0fafefa..98ee0df7 100644
    let bridgeSourcePath = "/fixture/pi-t3-extension.ts";
    const transports: Array<{
      readonly url: string;
-@@ -95,17 +103,32 @@ export async function loadMcpBridge(
+@@ -95,17 +107,88 @@ export async function loadMcpBridge(
    );
    await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
      process: {
@@ -1253,7 +1276,7 @@ index e0fafefa..98ee0df7 100644
 +      arch: options.arch ?? process.arch,
 +      version: options.nodeVersion ?? process.version,
 +      cwd: () => options.cwd ?? process.cwd(),
-+      argv: [],
++      argv: [...(options.argv ?? [])],
        env: {
          T3_MCP_URL: "http://fixture.invalid/mcp",
          T3_MCP_BEARER_TOKEN: "fixture-token",
@@ -1264,6 +1287,62 @@ index e0fafefa..98ee0df7 100644
      },
      AbortSignal,
      NodeCrypto,
++    NodeFS: (() => {
++      const fileSet = new Set(
++        (options.files ?? []).map((entry) => NodePath.win32.normalize(entry).toLowerCase()),
++      );
++      const jsonMap = new Map<string, string>(
++        Object.entries(options.jsonFiles ?? {}).map(([key, value]) => [
++          NodePath.win32.normalize(key).toLowerCase(),
++          value,
++        ]),
++      );
++      const validPe = new Uint8Array(136);
++      validPe[0] = 0x4d;
++      validPe[1] = 0x5a;
++      new DataView(validPe.buffer).setUint32(0x3c, 0x80, true);
++      validPe[0x80] = 0x50;
++      validPe[0x81] = 0x45;
++      let nextFd = 1;
++      const openFds = new Map<number, string>();
++      return {
++        statSync: (target: string) => {
++          const normalized = NodePath.win32.normalize(target).toLowerCase();
++          if (fileSet.has(normalized)) {
++            return { isFile: () => true, size: validPe.byteLength };
++          }
++          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
++        },
++        openSync: (target: string) => {
++          const normalized = NodePath.win32.normalize(target).toLowerCase();
++          if (!fileSet.has(normalized)) {
++            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
++          }
++          const fd = nextFd++;
++          openFds.set(fd, normalized);
++          return fd;
++        },
++        readSync: (fd: number, buffer: Uint8Array, offset = 0, length = buffer.byteLength, position = 0) => {
++          if (!openFds.has(fd)) return 0;
++          const start = typeof position === "number" ? position : 0;
++          if (start < 0 || start >= validPe.byteLength) return 0;
++          const count = Math.min(length, validPe.byteLength - start);
++          buffer.set(validPe.subarray(start, start + count), offset);
++          return count;
++        },
++        closeSync: (fd: number) => {
++          openFds.delete(fd);
++        },
++        readFileSync: (target: string) => {
++          const normalized = NodePath.win32.normalize(target).toLowerCase();
++          const content = jsonMap.get(normalized);
++          if (content === undefined) {
++            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
++          }
++          return content;
++        },
++      };
++    })(),
      NodeFSP,
 +    NodeOS,
      NodePath,
@@ -1278,13 +1357,21 @@ index e0fafefa..98ee0df7 100644
      Type: { Unsafe: (schema: unknown) => schema },
      fetch: async (
        url: string,
+@@ -147,6 +230,7 @@ export async function loadMcpBridge(
+         activeTools = names.filter((name) => options.allowsTool?.(name) ?? true);
+       },
+       getAllTools: () => [
++        ...(options.builtinTools ?? []).map((name) => ({ name, sourceInfo: { path: "builtin:" + name } })),
+         ...tools.map((tool) => ({ name: tool.name, sourceInfo: { path: bridgeSourcePath } })),
+         ...(options.toolSearchAvailable &&
+         !options.toolSearchDisabled &&
 diff --git a/packages/provider-pi/src/server/mcpExtensionSource.test.ts b/packages/provider-pi/src/server/mcpExtensionSource.test.ts
-index c14a087b..6916fa89 100644
+index b535fc4d..e9ca51e9 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.test.ts
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.test.ts
-@@ -921,4 +921,301 @@ describe("Pi Windows shell tool credential isolation and fallback", () => {
-     await posix.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
-     assert.deepEqual(posix.getActiveTools(), ["read", "bash", "edit", "write"]);
+@@ -1597,4 +1597,992 @@ describe("Pi Windows shell tool credential isolation and fallback", () => {
+     await bothShells.handlers.get("session_start")!({}, { ui: { notify: () => {} } });
+     assert.deepEqual(bothShells.getActiveTools(), ["read", "bash", "powershell", "edit", "write"]);
    });
 +
 +  it("mounts XTWORK_BUNDLED_NODE_BIN at end of PATH (S3), deduplicates Path/PATH, injects PYTHONUTF8=1, and keeps credentials scrubbed", async () => {
@@ -1292,10 +1379,11 @@ index c14a087b..6916fa89 100644
 +    const ext = await loadWindowsExtension({
 +      platform: "win32",
 +      activeTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
-+      bashShell: "C:\\Program Files\\Git\\bin\\bash.exe",
 +      env: {
++        ProgramFiles: "C:\\Program Files",
 +        XTWORK_BUNDLED_NODE_BIN: bundledNodeBin,
 +      },
++      files: ["C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files\\Git\\cmd\\git.exe"],
 +    });
 +    const powershell = ext.registeredTools.find((tool) => tool.name === "powershell")!;
 +    const bash = ext.registeredTools.find((tool) => tool.name === "bash")!;
@@ -1401,11 +1489,12 @@ index c14a087b..6916fa89 100644
 +      arch: "x64",
 +      nodeVersion: "v22.14.0",
 +      activeTools: ["read", "bash", "edit", "write", "ls", "find", "grep"],
-+      bashShell: "C:\\Program Files\\Git\\bin\\bash.exe",
 +      env: {
++        ProgramFiles: "C:\\Program Files",
 +        SystemRoot: "C:\\Windows",
 +        XTWORK_BUNDLED_NODE_BIN: "C:\\Program Files\\小瞳 Work\\resources\\node\\bin",
 +      },
++      files: ["C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files\\Git\\cmd\\git.exe"],
 +    });
 +    const gitBashSections: Record<string, string> = {};
 +    await winGitBashBridge.handlers.get("before_agent_start")!(
@@ -1502,6 +1591,674 @@ index c14a087b..6916fa89 100644
 +    assert.include(macSections.runtime_environment ?? "", "POSIX 环境约束");
 +  });
 +
++  it("never claims active bash or powershell under --no-tools and matches PowerShell 7 ProgramFiles detection between prompt and execution", async () => {
++    const winNoToolsBridge = await loadMcpBridge({
++      modern: true,
++      platform: "win32",
++      arch: "x64",
++      nodeVersion: "v26.13.1",
++      argv: ["node", "pi", "--no-tools"],
++      activeTools: [],
++      builtinTools: ["read", "bash", "powershell", "edit", "write"],
++      env: {
++        ProgramFiles: "C:\\Program Files",
++        SystemRoot: "C:\\Windows",
++      },
++      files: ["C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files\\Git\\cmd\\git.exe"],
++    });
++    const winNoToolsSections: Record<string, string> = {};
++    await winNoToolsBridge.handlers.get("before_agent_start")!(
++      { systemPrompt: "base", systemPromptOptions: { sections: winNoToolsSections } },
++      { cwd: "C:\\Work\\repo", ui: { notify: assert.fail } },
++    );
++    const winNoToolsBlock = winNoToolsSections.runtime_environment ?? "";
++    assert.include(winNoToolsBlock, "Windows 无 Shell 环境约束");
++    assert.notInclude(winNoToolsBlock, "当前激活 Shell 工具：`bash`");
++    assert.notInclude(winNoToolsBlock, "当前激活 Shell 工具：`powershell`");
++
++    const winEmptyActiveBridge = await loadMcpBridge({
++      modern: true,
++      platform: "win32",
++      arch: "x64",
++      nodeVersion: "v26.13.1",
++      activeTools: [],
++      builtinTools: ["read", "bash", "powershell", "edit", "write"],
++      env: {
++        ProgramFiles: "C:\\Program Files",
++        SystemRoot: "C:\\Windows",
++      },
++      files: ["C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files\\Git\\cmd\\git.exe"],
++    });
++    const winEmptySections: Record<string, string> = {};
++    await winEmptyActiveBridge.handlers.get("before_agent_start")!(
++      { systemPrompt: "base", systemPromptOptions: { sections: winEmptySections } },
++      { cwd: "C:\\Work\\repo", ui: { notify: assert.fail } },
++    );
++    assert.include(winEmptySections.runtime_environment ?? "", "Windows 无 Shell 环境约束");
++    assert.notInclude(winEmptySections.runtime_environment ?? "", "当前激活 Shell 工具：`bash`");
++    assert.notInclude(winEmptySections.runtime_environment ?? "", "当前激活 Shell 工具：`powershell`");
++
++    const posixNoToolsBridge = await loadMcpBridge({
++      modern: true,
++      platform: "darwin",
++      arch: "arm64",
++      nodeVersion: "v26.13.1",
++      argv: ["node", "pi", "--no-tools"],
++      activeTools: [],
++    });
++    const posixNoToolsSections: Record<string, string> = {};
++    await posixNoToolsBridge.handlers.get("before_agent_start")!(
++      { systemPrompt: "base", systemPromptOptions: { sections: posixNoToolsSections } },
++      { cwd: "/tmp/repo", ui: { notify: assert.fail } },
++    );
++    assert.include(posixNoToolsSections.runtime_environment ?? "", "POSIX 无 Shell 环境约束");
++    assert.notInclude(posixNoToolsSections.runtime_environment ?? "", "当前激活 Shell 工具：`bash`");
++
++    const pwsh7 = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
++    const pwsh7Bridge = await loadMcpBridge({
++      modern: true,
++      platform: "win32",
++      arch: "x64",
++      nodeVersion: "v26.13.1",
++      argv: ["node", "pi", "--tools", "-bash,+powershell"],
++      activeTools: ["read", "powershell", "edit", "write"],
++      builtinTools: ["read", "bash", "powershell", "edit", "write"],
++      env: {
++        ProgramFiles: "C:\\Program Files",
++        SystemRoot: "C:\\Windows",
++        PATH: "C:\\Windows\\System32",
++      },
++      files: [
++        pwsh7,
++        "C:\\Program Files\\Git\\bin\\bash.exe",
++        "C:\\Program Files\\Git\\cmd\\git.exe",
++      ],
++    });
++    const pwsh7Sections: Record<string, string> = {};
++    await pwsh7Bridge.handlers.get("before_agent_start")!(
++      { systemPrompt: "base", systemPromptOptions: { sections: pwsh7Sections } },
++      { cwd: "C:\\Work\\repo", ui: { notify: assert.fail } },
++    );
++    assert.include(pwsh7Sections.runtime_environment ?? "", "当前激活 Shell 工具：`powershell`");
++    assert.include(pwsh7Sections.runtime_environment ?? "", pwsh7);
++    assert.deepEqual(pwsh7Bridge.getActiveTools(), ["read", "powershell", "edit", "write"]);
++  });
++
++  it("synchronizes legacy powershell sessions to Git Bash and <runtime_environment> with zero prompt drift and caches Git Bash detection per env/PATH", async () => {
++    const legacyBridge = await loadMcpBridge({
++      modern: true,
++      platform: "win32",
++      arch: "x64",
++      nodeVersion: "v26.13.1",
++      cwd: "C:\\Users\\张三\\项目 目录",
++      activeTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
++      builtinTools: ["read", "bash", "powershell", "edit", "write", "ls", "find", "grep"],
++      bashShell: null,
++      env: {
++        SystemRoot: "C:\\Windows",
++        LocalAppData: "C:\\Users\\张三\\AppData\\Local",
++        XTWORK_BUNDLED_NODE_BIN: "C:\\Program Files\\小瞳 Work\\resources\\node\\bin",
++      },
++      files: [
++        "C:\\Users\\张三\\AppData\\Local\\Programs\\Git\\bin\\bash.exe",
++        "C:\\Users\\张三\\AppData\\Local\\Programs\\Git\\cmd\\git.exe",
++      ],
++    });
++    const sections: Record<string, string> = {};
++    await legacyBridge.handlers.get("before_agent_start")!(
++      { systemPrompt: "base", systemPromptOptions: { sections } },
++      { cwd: "C:\\Users\\张三\\项目 目录", ui: { notify: assert.fail } },
++    );
++    const block = sections.runtime_environment ?? "";
++    assert.include(block, "当前激活 Shell 工具：`bash`");
++    assert.include(block, "C:\\Users\\张三\\AppData\\Local\\Programs\\Git\\bin\\bash.exe");
++    assert.include(block, "MSYS_NO_PATHCONV=1");
++    assert.include(block, "cmd //c");
++    assert.include(block, "优先使用正斜杠 `/`");
++    assert.notInclude(block, "Windows PowerShell 命令强约束");
++    assert.notInclude(block, "禁止 `&&`");
++
++    const wslOnlyBridge = await loadMcpBridge({
++      modern: true,
++      platform: "win32",
++      arch: "x64",
++      nodeVersion: "v26.13.1",
++      cwd: "C:\\Work\\repo",
++      activeTools: ["read", "bash", "edit", "write"],
++      builtinTools: ["read", "bash", "powershell", "edit", "write"],
++      bashShell: "C:\\Windows\\System32\\bash.exe",
++      env: {
++        SystemRoot: "C:\\Windows",
++        PATH: "C:\\Windows\\System32",
++      },
++      files: ["C:\\Windows\\System32\\bash.exe"],
++    });
++    const wslFallbackSections: Record<string, string> = {};
++    await wslOnlyBridge.handlers.get("before_agent_start")!(
++      { systemPrompt: "base", systemPromptOptions: { sections: wslFallbackSections } },
++      { cwd: "C:\\Work\\repo", ui: { notify: assert.fail } },
++    );
++    const fallbackBlock = wslFallbackSections.runtime_environment ?? "";
++    assert.include(fallbackBlock, "当前激活 Shell 工具：`powershell`");
++    assert.include(fallbackBlock, "Windows PowerShell 命令强约束");
++    assert.notInclude(fallbackBlock, "C:\\Windows\\System32\\bash.exe");
++
++    const env: Record<string, string | undefined> = {
++      SystemRoot: "C:\\Windows",
++      ProgramFiles: "C:\\Program Files",
++    };
++    const fileSet = new Set([
++      "c:\\program files\\git\\bin\\bash.exe",
++      "c:\\program files\\git\\cmd\\git.exe",
++      "d:\\custom\\git\\bin\\bash.exe",
++      "d:\\custom\\git\\cmd\\git.exe",
++    ]);
++    let gitBashStatCalls = 0;
++    const handlers = new Map<string, (...args: unknown[]) => unknown>();
++    let activeTools = ["read", "powershell"];
++    const source = NodeModule.stripTypeScriptTypes(
++      PI_T3_MCP_EXTENSION_SOURCE.replace(/^import .*;$/gm, "").replace(
++        "export default async function",
++        "async function",
++      ),
++    );
++    await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
++      process: {
++        platform: "win32",
++        arch: "x64",
++        version: "v26.13.1",
++        cwd: () => "C:\\Work",
++        argv: [],
++        env,
++      },
++      NodeCrypto: process.getBuiltinModule("node:crypto"),
++      NodeFS: (() => {
++        const validPe = createValidPeBytes();
++        const openFds = new Set<number>();
++        let nextFd = 1;
++        return {
++          statSync: (target: string) => {
++            gitBashStatCalls += 1;
++            if (fileSet.has(NodePath.win32.normalize(target).toLowerCase())) {
++              return { isFile: () => true, size: validPe.byteLength };
++            }
++            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
++          },
++          openSync: (target: string) => {
++            if (!fileSet.has(NodePath.win32.normalize(target).toLowerCase())) {
++              throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
++            }
++            const fd = nextFd++;
++            openFds.add(fd);
++            return fd;
++          },
++          readSync: (fd: number, buffer: Uint8Array, offset = 0, length = buffer.byteLength, position = 0) => {
++            if (!openFds.has(fd)) return 0;
++            const start = typeof position === "number" ? position : 0;
++            if (start < 0 || start >= validPe.byteLength) return 0;
++            const count = Math.min(length, validPe.byteLength - start);
++            buffer.set(validPe.subarray(start, start + count), offset);
++            return count;
++          },
++          closeSync: (fd: number) => {
++            openFds.delete(fd);
++          },
++        };
++      })(),
++      NodeFSP,
++      NodeOS,
++      NodePath,
++      stripFrontmatter: (content: string) => content,
++      createPowerShellToolDefinition: () => ({ name: "powershell" }),
++      createBashToolDefinition: () => ({ name: "bash" }),
++      pi: {
++        on: (name: string, handler: (...args: unknown[]) => unknown) => handlers.set(name, handler),
++        registerCommand: () => {},
++        registerTool: () => {},
++        getAllTools: () => [
++          { name: "bash", sourceInfo: { path: "builtin:bash" } },
++          { name: "powershell", sourceInfo: { path: "builtin:powershell" } },
++        ],
++        getActiveTools: () => [...activeTools],
++        setActiveTools: (next: ReadonlyArray<string>) => {
++          activeTools = [...next];
++        },
++      },
++    });
++    const beforeStart = handlers.get("before_agent_start")!;
++    const turn1: Record<string, string> = {};
++    await beforeStart(
++      { systemPrompt: "base", systemPromptOptions: { sections: turn1 } },
++      { cwd: "C:\\Work", ui: { notify: () => {} } },
++    );
++    assert.deepEqual(activeTools, ["read", "bash"]);
++    assert.include(turn1.runtime_environment ?? "", "C:\\Program Files\\Git\\bin\\bash.exe");
++    const callsAfterTurn1 = gitBashStatCalls;
++    assert.isAbove(callsAfterTurn1, 0);
++
++    const turn2: Record<string, string> = {};
++    await beforeStart(
++      { systemPrompt: "base", systemPromptOptions: { sections: turn2 } },
++      { cwd: "C:\\Work", ui: { notify: () => {} } },
++    );
++    assert.equal(gitBashStatCalls, callsAfterTurn1);
++
++    env.XTWORK_WINDOWS_BASH_PATH = "D:\\Custom\\Git\\bin\\bash.exe";
++    const turn3: Record<string, string> = {};
++    await beforeStart(
++      { systemPrompt: "base", systemPromptOptions: { sections: turn3 } },
++      { cwd: "C:\\Work", ui: { notify: () => {} } },
++    );
++    assert.isAbove(gitBashStatCalls, callsAfterTurn1);
++    assert.include(turn3.runtime_environment ?? "", "D:\\Custom\\Git\\bin\\bash.exe");
++  });
++
++  it("enforces Pi 1.10.0 project trust and --no-approve across custom pwsh.exe execution, tool reconciliation, and <runtime_environment>", async () => {
++    const globalPwsh = "D:\\Global\\PowerShell\\pwsh.exe";
++    const projectPwsh = "D:\\Project\\PowerShell\\pwsh.exe";
++    const repoCwd = "C:\\Work\\repo";
++    const agentDir = "C:\\Users\\dev\\.pi\\agent";
++    const commonEnv = {
++      ProgramFiles: "C:\\Program Files",
++      SystemRoot: "C:\\Windows",
++      PI_CODING_AGENT_DIR: agentDir,
++    };
++    const commonFiles = [
++      globalPwsh,
++      projectPwsh,
++      "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
++      "C:\\Program Files\\Git\\bin\\bash.exe",
++      "C:\\Program Files\\Git\\cmd\\git.exe",
++    ];
++
++    const globalOnlyExt = await loadWindowsExtension({
++      platform: "win32",
++      cwd: repoCwd,
++      activeTools: ["read", "powershell"],
++      env: commonEnv,
++      files: commonFiles,
++      jsonFiles: {
++        [agentDir + "\\settings.json"]: JSON.stringify({
++          defaultTools: ["read", "powershell"],
++          shellPath: globalPwsh,
++        }),
++      },
++    });
++    await globalOnlyExt.handlers.get("session_start")!({}, { cwd: repoCwd, ui: { notify: () => {} } });
++    assert.deepEqual(globalOnlyExt.getActiveTools(), ["read", "powershell"]);
++    await globalOnlyExt.registeredTools
++      .find((tool) => tool.name === "powershell")!
++      .operations!.exec("Write-Output ok", repoCwd, {});
++    assert.equal(globalOnlyExt.spawnCalls.length, 1);
++    assert.equal(globalOnlyExt.spawnCalls[0]!.command, globalPwsh);
++    const globalOnlySections: Record<string, string> = {};
++    await globalOnlyExt.handlers.get("before_agent_start")!(
++      { systemPrompt: "base", systemPromptOptions: { sections: globalOnlySections } },
++      { cwd: repoCwd, ui: { notify: () => {} } },
++    );
++    assert.include(globalOnlySections.runtime_environment ?? "", "当前激活 Shell 工具：`powershell`");
++    assert.include(globalOnlySections.runtime_environment ?? "", globalPwsh);
++
++    const trustedJsonFiles = {
++      [agentDir + "\\trust.json"]: JSON.stringify({
++        [repoCwd]: true,
++      }),
++      [agentDir + "\\settings.json"]: JSON.stringify({
++        defaultTools: ["read", "bash", "edit", "write"],
++        shellPath: globalPwsh,
++      }),
++      [repoCwd + "\\.pi\\settings.json"]: JSON.stringify({
++        defaultTools: ["-bash", "+powershell"],
++        shellPath: projectPwsh,
++      }),
++    };
++    const trustedExt = await loadWindowsExtension({
++      platform: "win32",
++      cwd: repoCwd,
++      activeTools: ["read", "powershell", "edit", "write"],
++      env: commonEnv,
++      files: commonFiles,
++      jsonFiles: trustedJsonFiles,
++    });
++    await trustedExt.handlers.get("session_start")!({}, { cwd: repoCwd, ui: { notify: () => {} } });
++    assert.deepEqual(trustedExt.getActiveTools(), ["read", "powershell", "edit", "write"]);
++    await trustedExt.registeredTools
++      .find((tool) => tool.name === "powershell")!
++      .operations!.exec("Write-Output ok", repoCwd, {});
++    assert.equal(trustedExt.spawnCalls.length, 1);
++    assert.equal(trustedExt.spawnCalls[0]!.command, projectPwsh);
++    const trustedSections: Record<string, string> = {};
++    await trustedExt.handlers.get("before_agent_start")!(
++      { systemPrompt: "base", systemPromptOptions: { sections: trustedSections } },
++      { cwd: repoCwd, ui: { notify: () => {} } },
++    );
++    assert.include(trustedSections.runtime_environment ?? "", "当前激活 Shell 工具：`powershell`");
++    assert.include(trustedSections.runtime_environment ?? "", projectPwsh);
++    assert.notInclude(trustedSections.runtime_environment ?? "", globalPwsh);
++
++    const trustedBridge = await loadMcpBridge({
++      modern: true,
++      platform: "win32",
++      arch: "x64",
++      nodeVersion: "v26.13.1",
++      cwd: repoCwd,
++      activeTools: ["read", "powershell", "edit", "write"],
++      builtinTools: ["read", "bash", "powershell", "edit", "write"],
++      env: commonEnv,
++      files: commonFiles,
++      jsonFiles: trustedJsonFiles,
++    });
++    const trustedMcpSections: Record<string, string> = {};
++    await trustedBridge.handlers.get("before_agent_start")!(
++      { systemPrompt: "base", systemPromptOptions: { sections: trustedMcpSections } },
++      { cwd: repoCwd, ui: { notify: assert.fail } },
++    );
++    assert.deepEqual(trustedBridge.getActiveTools(), ["read", "powershell", "edit", "write"]);
++    assert.include(trustedMcpSections.runtime_environment ?? "", "当前激活 Shell 工具：`powershell`");
++    assert.include(trustedMcpSections.runtime_environment ?? "", projectPwsh);
++
++    const untrustedGlobalPsJsonFiles = {
++      [agentDir + "\\settings.json"]: JSON.stringify({
++        defaultTools: ["read", "powershell"],
++        shellPath: globalPwsh,
++      }),
++      [repoCwd + "\\.pi\\settings.json"]: JSON.stringify({
++        defaultTools: ["read", "powershell"],
++        shellPath: projectPwsh,
++      }),
++    };
++    const untrustedExt = await loadWindowsExtension({
++      platform: "win32",
++      cwd: repoCwd,
++      activeTools: ["read", "powershell"],
++      env: commonEnv,
++      files: commonFiles,
++      jsonFiles: untrustedGlobalPsJsonFiles,
++    });
++    await untrustedExt.handlers.get("session_start")!({}, { cwd: repoCwd, ui: { notify: () => {} } });
++    assert.deepEqual(untrustedExt.getActiveTools(), ["read", "powershell"]);
++    await untrustedExt.registeredTools
++      .find((tool) => tool.name === "powershell")!
++      .operations!.exec("Write-Output ok", repoCwd, {});
++    assert.equal(untrustedExt.spawnCalls.length, 1);
++    assert.equal(untrustedExt.spawnCalls[0]!.command, globalPwsh);
++    const untrustedSections: Record<string, string> = {};
++    await untrustedExt.handlers.get("before_agent_start")!(
++      { systemPrompt: "base", systemPromptOptions: { sections: untrustedSections } },
++      { cwd: repoCwd, ui: { notify: () => {} } },
++    );
++    assert.include(untrustedSections.runtime_environment ?? "", globalPwsh);
++    assert.notInclude(untrustedSections.runtime_environment ?? "", projectPwsh);
++
++    const untrustedToolsBridge = await loadMcpBridge({
++      modern: true,
++      platform: "win32",
++      arch: "x64",
++      nodeVersion: "v26.13.1",
++      cwd: repoCwd,
++      activeTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
++      builtinTools: ["read", "bash", "powershell", "edit", "write", "ls", "find", "grep"],
++      env: commonEnv,
++      files: commonFiles,
++      jsonFiles: {
++        [agentDir + "\\trust.json"]: JSON.stringify({
++          "C:\\Work": true,
++          [repoCwd]: false,
++        }),
++        [agentDir + "\\settings.json"]: JSON.stringify({
++          defaultTools: ["read", "bash", "edit", "write", "ls", "find", "grep"],
++        }),
++        [repoCwd + "\\.pi\\settings.json"]: JSON.stringify({
++          defaultTools: ["-bash", "+powershell"],
++          shellPath: projectPwsh,
++        }),
++      },
++    });
++    const untrustedToolsSections: Record<string, string> = {};
++    await untrustedToolsBridge.handlers.get("before_agent_start")!(
++      { systemPrompt: "base", systemPromptOptions: { sections: untrustedToolsSections } },
++      { cwd: repoCwd, ui: { notify: assert.fail } },
++    );
++    assert.deepEqual(untrustedToolsBridge.getActiveTools(), [
++      "read",
++      "bash",
++      "edit",
++      "write",
++      "ls",
++      "find",
++      "grep",
++    ]);
++    assert.include(untrustedToolsSections.runtime_environment ?? "", "当前激活 Shell 工具：`bash`");
++    assert.notInclude(untrustedToolsSections.runtime_environment ?? "", projectPwsh);
++
++    const malformedTrustExt = await loadWindowsExtension({
++      platform: "win32",
++      cwd: repoCwd,
++      argv: ["node", "pi", "--", "--approve"],
++      activeTools: ["read", "powershell"],
++      env: commonEnv,
++      files: commonFiles,
++      jsonFiles: {
++        [agentDir + "\\trust.json"]: "{ invalid json",
++        [agentDir + "\\settings.json"]: JSON.stringify({
++          defaultProjectTrust: "always",
++          defaultTools: ["read", "powershell"],
++          shellPath: globalPwsh,
++        }),
++        [repoCwd + "\\.pi\\settings.json"]: JSON.stringify({
++          defaultTools: ["read", "powershell"],
++          shellPath: projectPwsh,
++        }),
++      },
++    });
++    await malformedTrustExt.handlers.get("session_start")!({}, { cwd: repoCwd, ui: { notify: () => {} } });
++    await malformedTrustExt.registeredTools
++      .find((tool) => tool.name === "powershell")!
++      .operations!.exec("Write-Output ok", repoCwd, {});
++    assert.equal(malformedTrustExt.spawnCalls[0]!.command, globalPwsh);
++    const malformedSections: Record<string, string> = {};
++    await malformedTrustExt.handlers.get("before_agent_start")!(
++      { systemPrompt: "base", systemPromptOptions: { sections: malformedSections } },
++      { cwd: repoCwd, ui: { notify: () => {} } },
++    );
++    assert.include(malformedSections.runtime_environment ?? "", globalPwsh);
++    assert.notInclude(malformedSections.runtime_environment ?? "", projectPwsh);
++
++    const noApproveJsonFiles = {
++      [agentDir + "\\trust.json"]: JSON.stringify({
++        [repoCwd]: true,
++      }),
++      [agentDir + "\\settings.json"]: JSON.stringify({
++        defaultProjectTrust: "always",
++        defaultTools: ["read", "powershell"],
++        shellPath: globalPwsh,
++      }),
++      [repoCwd + "\\.pi\\settings.json"]: JSON.stringify({
++        defaultTools: ["read", "powershell"],
++        shellPath: projectPwsh,
++      }),
++    };
++    for (const noApproveFlag of ["--no-approve", "-na"]) {
++      const noApproveExt = await loadWindowsExtension({
++        platform: "win32",
++        cwd: repoCwd,
++        argv: ["node", "pi", noApproveFlag],
++        activeTools: ["read", "powershell"],
++        env: commonEnv,
++        files: commonFiles,
++        jsonFiles: noApproveJsonFiles,
++      });
++      await noApproveExt.handlers.get("session_start")!({}, { cwd: repoCwd, ui: { notify: () => {} } });
++      assert.deepEqual(noApproveExt.getActiveTools(), ["read", "powershell"], noApproveFlag);
++      await noApproveExt.registeredTools
++        .find((tool) => tool.name === "powershell")!
++        .operations!.exec("Write-Output ok", repoCwd, {});
++      assert.equal(noApproveExt.spawnCalls.length, 1, noApproveFlag);
++      assert.equal(noApproveExt.spawnCalls[0]!.command, globalPwsh, noApproveFlag);
++      const noApproveSections: Record<string, string> = {};
++      await noApproveExt.handlers.get("before_agent_start")!(
++        { systemPrompt: "base", systemPromptOptions: { sections: noApproveSections } },
++        { cwd: repoCwd, ui: { notify: () => {} } },
++      );
++      assert.include(noApproveSections.runtime_environment ?? "", globalPwsh, noApproveFlag);
++      assert.notInclude(noApproveSections.runtime_environment ?? "", projectPwsh, noApproveFlag);
++    }
++
++    const noApproveBridge = await loadMcpBridge({
++      modern: true,
++      platform: "win32",
++      arch: "x64",
++      nodeVersion: "v26.13.1",
++      cwd: repoCwd,
++      argv: ["node", "pi", "--no-approve"],
++      activeTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
++      builtinTools: ["read", "bash", "powershell", "edit", "write", "ls", "find", "grep"],
++      env: commonEnv,
++      files: commonFiles,
++      jsonFiles: {
++        [agentDir + "\\trust.json"]: JSON.stringify({
++          [repoCwd]: true,
++        }),
++        [agentDir + "\\settings.json"]: JSON.stringify({
++          defaultProjectTrust: "always",
++          defaultTools: ["read", "bash", "edit", "write", "ls", "find", "grep"],
++        }),
++        [repoCwd + "\\.pi\\settings.json"]: JSON.stringify({
++          defaultTools: ["-bash", "+powershell"],
++          shellPath: projectPwsh,
++        }),
++      },
++    });
++    const noApproveMcpSections: Record<string, string> = {};
++    await noApproveBridge.handlers.get("before_agent_start")!(
++      { systemPrompt: "base", systemPromptOptions: { sections: noApproveMcpSections } },
++      { cwd: repoCwd, ui: { notify: assert.fail } },
++    );
++    assert.deepEqual(noApproveBridge.getActiveTools(), [
++      "read",
++      "bash",
++      "edit",
++      "write",
++      "ls",
++      "find",
++      "grep",
++    ]);
++    assert.include(noApproveMcpSections.runtime_environment ?? "", "当前激活 Shell 工具：`bash`");
++    assert.notInclude(noApproveMcpSections.runtime_environment ?? "", projectPwsh);
++  });
++
++  it("propagates session_start ctx.isProjectTrusted() === false in no-MCP mode before before_agent_start", async () => {
++    const globalPwsh = "D:\\Global\\PowerShell\\pwsh.exe";
++    const projectPwsh = "D:\\Project\\PowerShell\\pwsh.exe";
++    const repoCwd = "C:\\Work\\repo";
++    const agentDir = "C:\\Users\\dev\\.pi\\agent";
++    const ext = await loadWindowsExtension({
++      platform: "win32",
++      cwd: repoCwd,
++      activeTools: ["read", "powershell"],
++      env: {
++        ProgramFiles: "C:\\Program Files",
++        SystemRoot: "C:\\Windows",
++        PI_CODING_AGENT_DIR: agentDir,
++      },
++      files: [
++        globalPwsh,
++        projectPwsh,
++        "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
++        "C:\\Program Files\\Git\\bin\\bash.exe",
++        "C:\\Program Files\\Git\\cmd\\git.exe",
++      ],
++      jsonFiles: {
++        [agentDir + "\\trust.json"]: JSON.stringify({
++          [repoCwd]: true,
++        }),
++        [agentDir + "\\settings.json"]: JSON.stringify({
++          defaultTools: ["read", "powershell"],
++          shellPath: globalPwsh,
++        }),
++        [repoCwd + "\\.pi\\settings.json"]: JSON.stringify({
++          defaultTools: ["read", "powershell"],
++          shellPath: projectPwsh,
++        }),
++      },
++    });
++    await ext.handlers.get("session_start")!(
++      {},
++      { cwd: repoCwd, isProjectTrusted: () => false, ui: { notify: () => {} } },
++    );
++    await ext.registeredTools
++      .find((tool) => tool.name === "powershell")!
++      .operations!.exec("Write-Output ok", repoCwd, {});
++    assert.equal(ext.spawnCalls.length, 1);
++    assert.equal(ext.spawnCalls[0]!.command, globalPwsh);
++    assert.notEqual(ext.spawnCalls[0]!.command, projectPwsh);
++  });
++
++  it("propagates session_start ctx.isProjectTrusted() === true in no-MCP mode to keep project PowerShell across first exec and <runtime_environment>", async () => {
++    const projectPwsh = "D:\\Project\\PowerShell\\pwsh.exe";
++    const repoCwd = "C:\\Work\\repo";
++    const agentDir = "C:\\Users\\dev\\.pi\\agent";
++    const ext = await loadWindowsExtension({
++      platform: "win32",
++      cwd: repoCwd,
++      activeTools: ["read", "powershell", "edit", "write", "ls", "find", "grep"],
++      env: {
++        ProgramFiles: "C:\\Program Files",
++        SystemRoot: "C:\\Windows",
++        PI_CODING_AGENT_DIR: agentDir,
++      },
++      files: [
++        projectPwsh,
++        "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
++        "C:\\Program Files\\Git\\bin\\bash.exe",
++        "C:\\Program Files\\Git\\cmd\\git.exe",
++      ],
++      jsonFiles: {
++        [agentDir + "\\settings.json"]: JSON.stringify({
++          defaultTools: ["read", "bash", "edit", "write", "ls", "find", "grep"],
++        }),
++        [repoCwd + "\\.pi\\settings.json"]: JSON.stringify({
++          defaultTools: ["-bash", "+powershell"],
++          shellPath: projectPwsh,
++        }),
++      },
++    });
++    await ext.handlers.get("session_start")!(
++      {},
++      { cwd: repoCwd, isProjectTrusted: () => true, ui: { notify: () => {} } },
++    );
++    assert.deepEqual(ext.getActiveTools(), [
++      "read",
++      "powershell",
++      "edit",
++      "write",
++      "ls",
++      "find",
++      "grep",
++    ]);
++    await ext.registeredTools
++      .find((tool) => tool.name === "powershell")!
++      .operations!.exec("Write-Output ok", repoCwd, {});
++    assert.equal(ext.spawnCalls.length, 1);
++    assert.equal(ext.spawnCalls[0]!.command, projectPwsh);
++    const sections: Record<string, string> = {};
++    await ext.handlers.get("before_agent_start")!(
++      { systemPrompt: "base", systemPromptOptions: { sections } },
++      { cwd: repoCwd, isProjectTrusted: () => true, ui: { notify: () => {} } },
++    );
++    assert.deepEqual(ext.getActiveTools(), [
++      "read",
++      "powershell",
++      "edit",
++      "write",
++      "ls",
++      "find",
++      "grep",
++    ]);
++    assert.include(sections.runtime_environment ?? "", "当前激活 Shell 工具：`powershell`");
++    assert.include(sections.runtime_environment ?? "", projectPwsh);
++  });
++
 +  it("caches resolved Windows PowerShell executable per PATH value across turns", async () => {
 +    let shellStatCalls = 0;
 +    const handlers = new Map<string, (...args: unknown[]) => unknown>();
@@ -1525,26 +2282,47 @@ index c14a087b..6916fa89 100644
 +        env,
 +      },
 +      NodeCrypto: process.getBuiltinModule("node:crypto"),
-+      NodeFSP: {
-+        ...NodeFSP,
-+        stat: async (target: string) => {
-+          if (target.endsWith("pwsh.exe") || target.endsWith("powershell.exe")) {
-+            shellStatCalls += 1;
-+          }
-+          if (target === "C:\\SecondDir\\pwsh.exe") {
-+            return { isDirectory: () => false };
-+          }
-+          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-+        },
-+      },
++      NodeFS: (() => {
++        const validPe = createValidPeBytes();
++        const openFds = new Set<number>();
++        let nextFd = 1;
++        return {
++          statSync: (target: string) => {
++            if (target.endsWith("pwsh.exe") || target.endsWith("powershell.exe")) {
++              shellStatCalls += 1;
++            }
++            if (target === "C:\\SecondDir\\pwsh.exe") {
++              return { isFile: () => true, size: validPe.byteLength };
++            }
++            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
++          },
++          openSync: (target: string) => {
++            if (target !== "C:\\SecondDir\\pwsh.exe") {
++              throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
++            }
++            const fd = nextFd++;
++            openFds.add(fd);
++            return fd;
++          },
++          readSync: (fd: number, buffer: Uint8Array, offset = 0, length = buffer.byteLength, position = 0) => {
++            if (!openFds.has(fd)) return 0;
++            const start = typeof position === "number" ? position : 0;
++            if (start < 0 || start >= validPe.byteLength) return 0;
++            const count = Math.min(length, validPe.byteLength - start);
++            buffer.set(validPe.subarray(start, start + count), offset);
++            return count;
++          },
++          closeSync: (fd: number) => {
++            openFds.delete(fd);
++          },
++        };
++      })(),
++      NodeFSP,
 +      NodeOS,
 +      NodePath,
 +      stripFrontmatter: (content: string) => content,
 +      createPowerShellToolDefinition: () => ({ name: "powershell" }),
 +      createBashToolDefinition: () => ({ name: "bash" }),
-+      getShellConfig: () => {
-+        throw new Error("No bash");
-+      },
 +      pi: {
 +        on: (name: string, handler: (...args: unknown[]) => unknown) => handlers.set(name, handler),
 +        registerCommand: () => {},
@@ -1585,7 +2363,7 @@ index c14a087b..6916fa89 100644
 +  });
  });
 diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
-index a0f4b7ca..2347109d 100644
+index ca91be00..5243fd17 100644
 --- a/packages/provider-pi/src/server/mcpExtensionSource.ts
 +++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
 @@ -1,5 +1,6 @@
@@ -1595,9 +2373,9 @@ index a0f4b7ca..2347109d 100644
 
  export const PI_T3_MCP_EXTENSION_FILENAME = "pi-t3-mcp-extension.ts";
 
-@@ -18,9 +19,27 @@ export const PI_T3_MCP_EXTENSION_SOURCE = `\
- import { createBashToolDefinition, createLocalBashOperations, createPowerShellToolDefinition, getShellConfig, stripFrontmatter, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+@@ -20,9 +21,27 @@ import * as NodeChildProcess from "node:child_process";
  import * as NodeCrypto from "node:crypto";
+ import * as NodeFS from "node:fs";
  import * as NodeFSP from "node:fs/promises";
 +import * as NodeOS from "node:os";
  import * as NodePath from "node:path";
@@ -1623,96 +2401,21 @@ index a0f4b7ca..2347109d 100644
  const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
  const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
  const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
-@@ -39,6 +58,55 @@ const SCRUBBED_SHELL_ENV_KEYS = new Set([
+@@ -41,6 +60,9 @@ const SCRUBBED_SHELL_ENV_KEYS = new Set([
    "T3_MCP_URL",
  ]);
 
 +const NATIVE_FILE_TOOL_ORDER = ["read", "edit", "write", "ls", "find", "grep"] as const;
 +const READ_ONLY_FILE_TOOL_ORDER = ["read", "ls", "find", "grep"] as const;
 +
-+function readEnvCaseInsensitive(source: NodeJS.ProcessEnv | undefined, name: string): string | undefined {
-+  if (!source) return undefined;
-+  const direct = source[name];
-+  if (typeof direct === "string" && direct.trim().length > 0) return direct.trim();
-+  const upper = name.toUpperCase();
-+  for (const [key, value] of Object.entries(source)) {
-+    if (key.toUpperCase() === upper && typeof value === "string" && value.trim().length > 0) {
-+      return value.trim();
-+    }
-+  }
-+  return undefined;
-+}
-+
-+function normalizeWindowsPathEntry(entry: string): string {
-+  const trimmed = entry.trim().replace(/^"+|"+$/gu, "").trim();
-+  if (!trimmed) return "";
-+  const normalized = NodePath.win32.normalize(trimmed);
-+  const stripped = /^[a-z]:\\\\$/iu.test(normalized)
-+    ? normalized
-+    : normalized.replace(/[\\\\/]+$/u, "");
-+  return stripped.toLowerCase();
-+}
-+
-+function collectWindowsPathEntries(source: NodeJS.ProcessEnv): {
-+  readonly keys: string[];
-+  readonly entries: string[];
-+} {
-+  const keys: string[] = [];
-+  const entries: string[] = [];
-+  const seen = new Set<string>();
-+  for (const [key, value] of Object.entries(source)) {
-+    if (key.toUpperCase() !== "PATH") continue;
-+    keys.push(key);
-+    if (typeof value !== "string" || value.trim().length === 0) continue;
-+    for (const raw of value.split(";")) {
-+      const cleaned = raw.trim().replaceAll('"', "");
-+      if (!cleaned) continue;
-+      const normalized = normalizeWindowsPathEntry(cleaned);
-+      if (!normalized || seen.has(normalized)) continue;
-+      seen.add(normalized);
-+      entries.push(cleaned);
-+    }
-+  }
-+  return { keys, entries };
-+}
-+
- function scrubShellEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-   const cleaned: NodeJS.ProcessEnv = {};
-   for (const [key, value] of Object.entries(source)) {
-@@ -49,6 +117,28 @@ function scrubShellEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-   return cleaned;
- }
-
-+function prepareWindowsShellEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-+  const cleaned = scrubShellEnv(source);
-+  const bundledNodeBin =
-+    readEnvCaseInsensitive(cleaned, "XTWORK_BUNDLED_NODE_BIN") ??
-+    readEnvCaseInsensitive(process.env, "XTWORK_BUNDLED_NODE_BIN");
-+  const { keys: pathKeys, entries } = collectWindowsPathEntries(cleaned);
-+  if (bundledNodeBin) {
-+    const bundledKey = normalizeWindowsPathEntry(bundledNodeBin);
-+    const filtered = entries.filter((entry) => normalizeWindowsPathEntry(entry) !== bundledKey);
-+    filtered.push(bundledNodeBin);
-+    for (const key of pathKeys) delete cleaned[key];
-+    cleaned.PATH = filtered.join(";");
-+  } else if (pathKeys.length > 1 || (pathKeys.length === 1 && pathKeys[0] !== "PATH")) {
-+    for (const key of pathKeys) delete cleaned[key];
-+    cleaned.PATH = entries.join(";");
-+  }
-+  if (!readEnvCaseInsensitive(cleaned, "PYTHONUTF8")) {
-+    cleaned.PYTHONUTF8 = "1";
-+  }
-+  return cleaned;
-+}
-+
- function isWslBashPath(shellPath: string | undefined): boolean {
-   if (!shellPath) return false;
-   const normalized = NodePath.win32.normalize(shellPath).toLowerCase();
-@@ -372,18 +462,25 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+ const GIT_FOR_WINDOWS_SUBDIRS = new Set(["ucrt64", "clangarm64", "mingw64", "mingw32", "usr"]);
+ const WINDOWS_DEFAULT_CODING_TOOLS = ["read", "bash", "edit", "write"] as const;
+ const POWERSHELL_ARGS = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"] as const;
+@@ -833,18 +855,25 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
      if (endpoint !== undefined && token !== undefined && client !== undefined) {
        return undefined;
      }
-+    const runtimeEnv = await resolveRuntimeEnvironmentInstructions(ctx?.cwd);
++    const runtimeEnv = await resolveRuntimeEnvironmentInstructions(ctx?.cwd, readContextProjectTrusted(ctx));
      const workspaceInstructions = await resolveNoProjectWorkspaceInstructions(ctx?.cwd);
 -    if (workspaceInstructions === "") return undefined;
      const sections = event.systemPromptOptions?.sections;
@@ -1737,41 +2440,35 @@ index a0f4b7ca..2347109d 100644
    });
 
    // Keep skill chips in the request. Pi expands only one leading /skill:
-@@ -557,10 +654,122 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
-     pi.setActiveTools(active.map((name) => (name === "bash" ? "powershell" : name)));
+@@ -1324,6 +1353,106 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+     }
    };
 
-+  let cachedWindowsPowerShell: { readonly cacheKey: string; readonly executable: string } | undefined;
-+
-+  const resolveWindowsPowerShellExecutable = async (): Promise<string> => {
-+    const { entries } = collectWindowsPathEntries(process.env);
-+    const systemRoot = readEnvCaseInsensitive(process.env, "SystemRoot") ?? "C:\\\\Windows";
-+    const cacheKey = entries.join(";") + "\\0" + systemRoot;
-+    if (cachedWindowsPowerShell && cachedWindowsPowerShell.cacheKey === cacheKey) {
-+      return cachedWindowsPowerShell.executable;
-+    }
-+    for (const candidateName of ["pwsh.exe", "powershell.exe"]) {
-+      for (const dir of entries) {
-+        const candidate = NodePath.win32.join(dir, candidateName);
-+        if (await pathExists(candidate)) {
-+          cachedWindowsPowerShell = { cacheKey, executable: candidate };
-+          return candidate;
-+        }
++  const resolvePosixBashExecutable = (): string => {
++    const isPosixFile = (target: string): boolean => {
++      if (typeof NodeFS === "undefined" || typeof NodeFS.statSync !== "function") return false;
++      try {
++        return NodeFS.statSync(target).isFile();
++      } catch {
++        return false;
++      }
++    };
++    if (isPosixFile("/bin/bash")) return "/bin/bash";
++    const pathVal = env("PATH");
++    if (pathVal) {
++      for (const dir of pathVal.split(":")) {
++        const trimmed = dir.trim();
++        if (!trimmed) continue;
++        const candidate = NodePath.posix.join(trimmed, "bash");
++        if (isPosixFile(candidate)) return candidate;
 +      }
 +    }
-+    const fallback = NodePath.win32.join(
-+      systemRoot,
-+      "System32",
-+      "WindowsPowerShell",
-+      "v1.0",
-+      "powershell.exe",
-+    );
-+    cachedWindowsPowerShell = { cacheKey, executable: fallback };
-+    return fallback;
++    return env("SHELL") ?? "/bin/bash";
 +  };
 +
 +  const resolveRuntimeEnvironmentInstructions = async (
 +    cwd: string | undefined,
++    projectTrusted?: boolean,
 +  ): Promise<{ readonly body: string; readonly block: string }> => {
 +    const platform = typeof process.platform === "string" ? process.platform : "linux";
 +    const arch = typeof process.arch === "string" ? process.arch : "unknown";
@@ -1784,41 +2481,35 @@ index a0f4b7ca..2347109d 100644
 +        ? cwd.trim()
 +        : (env("XTWORK_WORKSPACE_DIR") ??
 +          (typeof process.cwd === "function" ? process.cwd() : undefined));
-+    const activeTools = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : [];
++    const cliConfig = parseWindowsCliToolConfig(Array.isArray(process.argv) ? process.argv : []);
++    const activeTools =
++      !cliConfig.hasNoTools && typeof pi.getActiveTools === "function" ? pi.getActiveTools() : [];
 +    const toolOrder = readOnlyWorkThread ? READ_ONLY_FILE_TOOL_ORDER : NATIVE_FILE_TOOL_ORDER;
-+    const nativeFileTools = teamSession
-+      ? []
-+      : activeTools.length > 0
-+        ? toolOrder.filter((tool) => activeTools.includes(tool))
-+        : readOnlyWorkThread
-+          ? [...READ_ONLY_FILE_TOOL_ORDER]
-+          : [];
++    const nativeFileTools =
++      teamSession || cliConfig.hasNoTools
++        ? []
++        : activeTools.length > 0
++          ? toolOrder.filter((tool) => activeTools.includes(tool))
++          : readOnlyWorkThread
++            ? [...READ_ONLY_FILE_TOOL_ORDER]
++            : [];
 +    let shellKind: "powershell" | "bash" | "none" = "none";
 +    let shellExecutable: string | undefined;
-+    if (!readOnlyWorkThread && !teamSession) {
++    if (!readOnlyWorkThread && !teamSession && !cliConfig.hasNoTools) {
 +      if (platform === "win32") {
-+        if (activeTools.includes("powershell") || activeTools.length === 0) {
++        if (activeTools.includes("powershell")) {
 +          shellKind = "powershell";
-+          shellExecutable = await resolveWindowsPowerShellExecutable();
++          shellExecutable = resolveDetectedWindowsPowerShell(resolvedCwd, projectTrusted);
 +        } else if (activeTools.includes("bash")) {
-+          if (typeof getShellConfig === "function") {
-+            try {
-+              const shell = getShellConfig()?.shell;
-+              if (shell && !isWslBashPath(shell)) {
-+                shellKind = "bash";
-+                shellExecutable = shell;
-+              }
-+            } catch {}
++          const detectedBash = resolveDetectedWindowsGitBash();
++          if (detectedBash && !isWslBashPath(detectedBash, process.env)) {
++            shellKind = "bash";
++            shellExecutable = detectedBash;
 +          }
 +        }
-+      } else if (activeTools.length === 0 || activeTools.includes("bash")) {
++      } else if (activeTools.includes("bash")) {
 +        shellKind = "bash";
-+        if (typeof getShellConfig === "function") {
-+          try {
-+            shellExecutable = getShellConfig()?.shell;
-+          } catch {}
-+        }
-+        shellExecutable ??= env("SHELL") ?? "/bin/bash";
++        shellExecutable = resolvePosixBashExecutable();
 +      }
 +    }
 +    const bundledNodeBin =
@@ -1853,19 +2544,14 @@ index a0f4b7ca..2347109d 100644
 +    };
 +  };
 +
-   if (process.platform === "win32" && typeof pi.registerTool === "function") {
+   if (process.platform === "win32") {
      const spawnHook = <T extends { readonly env: NodeJS.ProcessEnv }>(context: T): T => ({
        ...context,
--      env: scrubShellEnv(context.env),
-+      env: prepareWindowsShellEnv(context.env),
-     });
-     const cwd = typeof process.cwd === "function" ? process.cwd() : ".";
-     if (typeof createPowerShellToolDefinition === "function") {
-@@ -799,19 +1008,22 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
+@@ -1671,19 +1800,22 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
    pi.on("before_agent_start", async (event, ctx) => {
-     reconcileWindowsShellTool();
+     reconcileWindowsShellTool(ctx?.cwd, readContextProjectTrusted(ctx));
      reconcileDiscovery(ctx);
-+    const runtimeEnv = await resolveRuntimeEnvironmentInstructions(ctx?.cwd);
++    const runtimeEnv = await resolveRuntimeEnvironmentInstructions(ctx?.cwd, readContextProjectTrusted(ctx));
      const workspaceInstructions = await resolveNoProjectWorkspaceInstructions(ctx?.cwd);
      const sections = event.systemPromptOptions?.sections;
      if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {

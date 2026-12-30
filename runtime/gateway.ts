@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalFetch:off globalDate:off -- The standalone gateway uses Node HTTP streams.
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
-import { constants } from "node:fs";
+import { closeSync, constants, openSync, readSync, statSync } from "node:fs";
 import {
   access,
   lstat,
@@ -20,7 +20,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import https from "node:https";
 import type { LookupFunction } from "node:net";
 import { Readable } from "node:stream";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, posix, resolve, win32 } from "node:path";
 import { createZstdDecompress } from "node:zlib";
 import {
   assertStrictOAuthDestination,
@@ -2008,6 +2008,8 @@ export interface StartBundledPiOptions {
   /** Skip executable permission checks on `binaryPath` / `pi-shell` (for unit tests). */
   readonly skipBinaryAccessCheck?: boolean;
   readonly platform?: NodeJS.Platform;
+  readonly isFile?: (filePath: string) => boolean;
+  readonly readRegistryInstallPath?: () => string | undefined;
   /** Optional lifecycle hook invoked right before atomically committing a Pi config file (for tests). */
   readonly onBeforeCommitFile?: (file: "settings.json" | "models.json") => void | Promise<void>;
 }
@@ -2026,18 +2028,397 @@ function shouldEnableDevFallback(
 }
 
 const READ_ONLY_DIR_TOOLS = ["ls", "find", "grep"] as const;
-const WINDOWS_DEFAULT_TOOLS = ["read", "powershell", "edit", "write", ...READ_ONLY_DIR_TOOLS] as const;
+const WINDOWS_POWERSHELL_DEFAULT_TOOLS = ["read", "powershell", "edit", "write", ...READ_ONLY_DIR_TOOLS] as const;
+const WINDOWS_BASH_DEFAULT_TOOLS = ["read", "bash", "edit", "write", ...READ_ONLY_DIR_TOOLS] as const;
 const POSIX_DEFAULT_TOOL_MODIFIERS = READ_ONLY_DIR_TOOLS.map((tool) => `+${tool}`);
+const WINDOWS_DEFAULT_CODING_TOOLS = ["read", "bash", "edit", "write"] as const;
+const GIT_FOR_WINDOWS_SUBDIRS = new Set(["ucrt64", "clangarm64", "mingw64", "mingw32", "usr"]);
+
+function applyToolModifiersList(
+  base: readonly string[],
+  entries: readonly string[],
+): string[] {
+  const result = [...base];
+  for (const raw of entries) {
+    const entry = raw.trim();
+    if (!entry) continue;
+    if (entry.startsWith("+")) {
+      const name = entry.slice(1).trim();
+      if (name && !result.some((item) => item.toLowerCase() === name.toLowerCase())) {
+        result.push(name);
+      }
+    } else if (entry.startsWith("-")) {
+      const name = entry.slice(1).trim();
+      const idx = result.findIndex((item) => item.toLowerCase() === name.toLowerCase());
+      if (idx !== -1) result.splice(idx, 1);
+    } else if (!result.some((item) => item.toLowerCase() === entry.toLowerCase())) {
+      result.push(entry);
+    }
+  }
+  return result;
+}
+
+function mergeSettingsDefaultTools(
+  base: readonly string[] | undefined,
+  override: readonly string[] | undefined,
+): string[] | undefined {
+  if (override === undefined) return base ? [...base] : undefined;
+  const isModifier = (entry: string) => {
+    const trimmed = entry.trim();
+    return trimmed.startsWith("+") || trimmed.startsWith("-");
+  };
+  const hasPlain = override.some((entry) => !isModifier(entry));
+  if (hasPlain || override.length === 0) {
+    const plain = override.filter((entry) => !isModifier(entry));
+    return applyToolModifiersList(plain, override.filter(isModifier));
+  }
+  return applyToolModifiersList(base ?? WINDOWS_DEFAULT_CODING_TOOLS, override);
+}
+
+function matchesToolListExact(
+  tools: readonly string[],
+  expected: readonly string[],
+): boolean {
+  return tools.length === expected.length && expected.every((tool, index) => tools[index] === tool);
+}
+
+function isManagedWindowsDefaultTools(tools: readonly string[]): boolean {
+  return (
+    matchesToolListExact(tools, WINDOWS_POWERSHELL_DEFAULT_TOOLS) ||
+    matchesToolListExact(tools, WINDOWS_BASH_DEFAULT_TOOLS)
+  );
+}
+
+function normalizeWindowsShellPathKey(shellPath: string): string {
+  const cleaned = shellPath.trim().replace(/^"+|"+$/gu, "").trim();
+  if (!cleaned) return "";
+  const normalized = win32.normalize(cleaned);
+  const stripped = /^[a-z]:\\$/iu.test(normalized)
+    ? normalized
+    : normalized.replace(/[\\/]+$/u, "");
+  return stripped.toLowerCase();
+}
+
+function isWindowsPowerShellExecutablePath(shellPath: string | undefined): boolean {
+  if (!shellPath) return false;
+  const cleaned = shellPath.trim().replace(/^"+|"+$/gu, "").trim();
+  if (!cleaned) return false;
+  const base = win32.basename(cleaned).toLowerCase();
+  return (
+    base === "pwsh.exe" ||
+    base === "powershell.exe" ||
+    base === "pwsh" ||
+    base === "powershell"
+  );
+}
+
+function resolveEffectiveWindowsPiShellConfig(
+  managedShellConfig: { shellPath: string; defaultTools: string[] } | { defaultTools: string[] },
+  detectedGitBashPath: string | undefined,
+  existing: {
+    readonly defaultTools?: readonly string[];
+    readonly shellPath?: string;
+  },
+): { shellPath?: string; defaultTools: string[] } {
+  const hasCustomDefaultTools =
+    existing.defaultTools !== undefined && !isManagedWindowsDefaultTools(existing.defaultTools);
+  const hasCustomShellPath =
+    existing.shellPath !== undefined &&
+    (!detectedGitBashPath ||
+      normalizeWindowsShellPathKey(existing.shellPath) !==
+        normalizeWindowsShellPathKey(detectedGitBashPath));
+  const isCustomPowerShellPath =
+    hasCustomShellPath && isWindowsPowerShellExecutablePath(existing.shellPath);
+  const customDefaultToolsExcludesBash =
+    hasCustomDefaultTools &&
+    !mergeSettingsDefaultTools(undefined, existing.defaultTools)!.some(
+      (name) => name.toLowerCase() === "bash",
+    );
+
+  const defaultTools = hasCustomDefaultTools
+    ? [...existing.defaultTools!]
+    : isCustomPowerShellPath
+      ? [...WINDOWS_POWERSHELL_DEFAULT_TOOLS]
+      : [...managedShellConfig.defaultTools];
+
+  const shellPath = hasCustomShellPath
+    ? existing.shellPath
+    : customDefaultToolsExcludesBash
+      ? undefined
+      : "shellPath" in managedShellConfig
+        ? managedShellConfig.shellPath
+        : undefined;
+
+  return {
+    ...(shellPath !== undefined ? { shellPath } : {}),
+    defaultTools,
+  };
+}
+
+export type WindowsShellMode = "auto" | "git-bash" | "powershell";
+
+export interface ResolveWindowsGitBashOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly isFile?: (filePath: string) => boolean;
+  readonly readRegistryInstallPath?: () => string | undefined;
+}
+
+export interface ResolveBundledPiShellConfigOptions {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly isFile?: (filePath: string) => boolean;
+  readonly readRegistryInstallPath?: () => string | undefined;
+}
+
+export function isWindowsPeFileSync(filePath: string): boolean {
+  let fd: number | undefined;
+  try {
+    const stats = statSync(filePath);
+    if (!stats.isFile() || stats.size < 64) return false;
+    fd = openSync(filePath, "r");
+    const dosHeader = Buffer.alloc(64);
+    if (readSync(fd, dosHeader, 0, 64, 0) !== 64) return false;
+    if (dosHeader[0] !== 0x4d || dosHeader[1] !== 0x5a) return false;
+    const peOffset = dosHeader.readUInt32LE(0x3c);
+    if (peOffset < 64 || peOffset + 4 > stats.size) return false;
+    const peSignature = Buffer.alloc(4);
+    if (readSync(fd, peSignature, 0, 4, peOffset) !== 4) return false;
+    return (
+      peSignature[0] === 0x50 &&
+      peSignature[1] === 0x45 &&
+      peSignature[2] === 0x00 &&
+      peSignature[3] === 0x00
+    );
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function readWindowsEnv(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  const direct = env[name];
+  if (typeof direct === "string" && direct.trim().length > 0) return direct.trim();
+  const upper = name.toUpperCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() === upper && typeof value === "string" && value.trim().length > 0) {
+      return value.trim();
+    }
+  }
+  return undefined;
+}
+
+function normalizeWindowsDriveAbsolutePath(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.trim().replace(/^"+|"+$/gu, "").trim();
+  if (!cleaned || cleaned.includes("\0")) return undefined;
+  if (/^[\\/]{2}\.[\\/]/u.test(cleaned)) return undefined;
+  if (/^[\\/]{2}\?[\\/]unc[\\/]/iu.test(cleaned)) return undefined;
+  if (/^[\\/]{2}(?!\?[\\/])/u.test(cleaned)) return undefined;
+  const withoutPrefix = /^[\\/]{2}\?[\\/]/u.test(cleaned) ? cleaned.slice(4) : cleaned;
+  if (!/^[a-z]:[\\/]/iu.test(withoutPrefix)) return undefined;
+  const normalized = win32.normalize(withoutPrefix);
+  if (!/^[a-z]:\\/iu.test(normalized) || normalized.startsWith("\\\\")) return undefined;
+  return normalized;
+}
+
+function resolveGitForWindowsRoot(normalizedBashPath: string): string | undefined {
+  if (win32.basename(normalizedBashPath).toLowerCase() !== "bash.exe") return undefined;
+  const binDir = win32.dirname(normalizedBashPath);
+  if (win32.basename(binDir).toLowerCase() !== "bin") return undefined;
+  const parent = win32.dirname(binDir);
+  const gitRoot = win32.basename(parent).toLowerCase() === "usr" ? win32.dirname(parent) : parent;
+  if (!gitRoot || /^[a-z]:\\?$/iu.test(gitRoot)) return undefined;
+  return gitRoot;
+}
+
+function isValidGitForWindowsBash(
+  normalizedBashPath: string,
+  isExecutableFile: (filePath: string) => boolean,
+): boolean {
+  const gitRoot = resolveGitForWindowsRoot(normalizedBashPath);
+  if (!gitRoot) return false;
+  if (!isExecutableFile(normalizedBashPath)) return false;
+  const hasCmdGit = isExecutableFile(win32.join(gitRoot, "cmd", "git.exe"));
+  const hasGitBashLauncher = isExecutableFile(win32.join(gitRoot, "git-bash.exe"));
+  if (!hasCmdGit && !hasGitBashLauncher) return false;
+  if (isExecutableFile(win32.join(gitRoot, "msys2.exe")) && !hasGitBashLauncher) return false;
+  return true;
+}
+
+function collectWindowsPathDirs(env: NodeJS.ProcessEnv): string[] {
+  const dirs: string[] = [];
+  const seen = new Set<string>();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() !== "PATH" || typeof value !== "string" || value.trim().length === 0) {
+      continue;
+    }
+    for (const rawEntry of value.split(";")) {
+      const cleaned = rawEntry.trim().replace(/^"+|"+$/gu, "").trim();
+      if (!cleaned) continue;
+      const normalized = win32.normalize(cleaned);
+      const dedupKey = (/^[a-z]:\\$/iu.test(normalized)
+        ? normalized
+        : normalized.replace(/[\\/]+$/u, "")
+      ).toLowerCase();
+      if (!dedupKey || seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      dirs.push(cleaned);
+    }
+  }
+  return dirs;
+}
+
+export function resolveWindowsShellMode(env: NodeJS.ProcessEnv = process.env): WindowsShellMode {
+  const raw = readWindowsEnv(env, "XTWORK_WINDOWS_SHELL")?.toLowerCase();
+  if (raw === "powershell" || raw === "git-bash" || raw === "auto") {
+    return raw;
+  }
+  return "auto";
+}
+
+export function isWslBashPath(
+  shellPath: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!shellPath) return false;
+  const cleaned = shellPath.trim().replace(/^"+|"+$/gu, "").trim();
+  if (!cleaned) return false;
+  if (/^[\\/]{2}\?[\\/]unc[\\/]/iu.test(cleaned)) return false;
+  const withoutPrefix = /^[\\/]{2}\?[\\/]/u.test(cleaned) ? cleaned.slice(4) : cleaned;
+  const normalized = win32.normalize(withoutPrefix).toLowerCase();
+  const segments = normalized.split("\\").filter((segment) => segment.length > 0);
+  const base = segments.at(-1);
+  if (base !== "bash.exe" && base !== "bash") return false;
+  if (segments.includes("windowsapps")) return true;
+  const rawSystemRoot = readWindowsEnv(env, "SystemRoot") ?? readWindowsEnv(env, "windir");
+  const systemRoot = normalizeWindowsDriveAbsolutePath(rawSystemRoot);
+  if (systemRoot) {
+    const matchedSystemRoot = ["system32", "sysnative", "syswow64"].some(
+      (dir) =>
+        normalized === win32.join(systemRoot, dir, "bash.exe").toLowerCase() ||
+        normalized === win32.join(systemRoot, dir, "bash").toLowerCase(),
+    );
+    if (matchedSystemRoot) return true;
+  }
+  return /^[a-z]:\\windows\\(?:system32|sysnative|syswow64)\\bash(?:\.exe)?$/.test(normalized);
+}
+
+function deriveGitBashCandidatesFromGitDir(dir: string): string[] {
+  const normalized = win32.normalize(dir).replace(/[\\/]+$/u, "");
+  const leaf = win32.basename(normalized).toLowerCase();
+  const parent = win32.dirname(normalized);
+  const parentLeaf = win32.basename(parent).toLowerCase();
+  const candidates: string[] = [];
+  if (leaf === "bin" && GIT_FOR_WINDOWS_SUBDIRS.has(parentLeaf)) {
+    candidates.push(win32.join(win32.dirname(parent), "bin", "bash.exe"));
+  }
+  if (leaf === "cmd" || leaf === "bin" || GIT_FOR_WINDOWS_SUBDIRS.has(leaf)) {
+    candidates.push(win32.join(parent, "bin", "bash.exe"));
+  }
+  return candidates;
+}
+
+export function resolveWindowsGitBashPath(
+  options: ResolveWindowsGitBashOptions = {},
+): string | undefined {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "win32") return undefined;
+  const env = options.env ?? process.env;
+  const isFile = options.isFile ?? isWindowsPeFileSync;
+  const seen = new Set<string>();
+  const tryCandidate = (raw: string | undefined): string | undefined => {
+    const normalized = normalizeWindowsDriveAbsolutePath(raw);
+    if (!normalized) return undefined;
+    const key = normalized.toLowerCase();
+    if (seen.has(key)) return undefined;
+    seen.add(key);
+    if (isWslBashPath(normalized, env)) return undefined;
+    return isValidGitForWindowsBash(normalized, isFile) ? normalized : undefined;
+  };
+
+  const explicit = tryCandidate(readWindowsEnv(env, "XTWORK_WINDOWS_BASH_PATH"));
+  if (explicit) return explicit;
+
+  const programFiles = readWindowsEnv(env, "ProgramFiles");
+  const programFilesX86 = readWindowsEnv(env, "ProgramFiles(x86)");
+  const localAppData = readWindowsEnv(env, "LocalAppData");
+  for (const standardCandidate of [
+    programFiles ? win32.join(programFiles, "Git", "bin", "bash.exe") : undefined,
+    programFilesX86 ? win32.join(programFilesX86, "Git", "bin", "bash.exe") : undefined,
+    localAppData ? win32.join(localAppData, "Programs", "Git", "bin", "bash.exe") : undefined,
+  ]) {
+    const found = tryCandidate(standardCandidate);
+    if (found) return found;
+  }
+
+  const pathDirs = collectWindowsPathDirs(env);
+  for (const dir of pathDirs) {
+    const normalizedDir = normalizeWindowsDriveAbsolutePath(dir);
+    if (!normalizedDir) continue;
+    const gitExe = win32.join(normalizedDir, "git.exe");
+    if (!isFile(gitExe)) continue;
+    for (const derived of deriveGitBashCandidatesFromGitDir(normalizedDir)) {
+      const found = tryCandidate(derived);
+      if (found) return found;
+    }
+  }
+
+  for (const dir of pathDirs) {
+    const normalizedDir = normalizeWindowsDriveAbsolutePath(dir)?.replace(/[\\/]+$/u, "");
+    if (!normalizedDir) continue;
+    const leaf = win32.basename(normalizedDir).toLowerCase();
+    const parent = win32.dirname(normalizedDir);
+    if (leaf === "bin" && win32.basename(parent).toLowerCase() === "usr") {
+      const preferredLauncher = tryCandidate(win32.join(win32.dirname(parent), "bin", "bash.exe"));
+      if (preferredLauncher) return preferredLauncher;
+    }
+    const found = tryCandidate(win32.join(normalizedDir, "bash.exe"));
+    if (found) return found;
+  }
+
+  if (options.readRegistryInstallPath) {
+    const installPath = options.readRegistryInstallPath()?.trim();
+    if (installPath) {
+      const found = tryCandidate(win32.join(installPath, "bin", "bash.exe"));
+      if (found) return found;
+    }
+  }
+
+  return undefined;
+}
 
 export function resolveBundledPiShellConfig(
   piDir: string,
   platform: NodeJS.Platform = process.platform,
+  options: ResolveBundledPiShellConfigOptions = {},
 ): { shellPath: string; defaultTools: string[] } | { defaultTools: string[] } {
   if (platform === "win32") {
-    return { defaultTools: [...WINDOWS_DEFAULT_TOOLS] };
+    const env = options.env ?? process.env;
+    if (resolveWindowsShellMode(env) !== "powershell") {
+      const gitBashPath = resolveWindowsGitBashPath({
+        platform,
+        env,
+        ...(options.isFile ? { isFile: options.isFile } : {}),
+        ...(options.readRegistryInstallPath
+          ? { readRegistryInstallPath: options.readRegistryInstallPath }
+          : {}),
+      });
+      if (gitBashPath) {
+        return {
+          shellPath: gitBashPath,
+          defaultTools: [...WINDOWS_BASH_DEFAULT_TOOLS],
+        };
+      }
+    }
+    return { defaultTools: [...WINDOWS_POWERSHELL_DEFAULT_TOOLS] };
   }
   return {
-    shellPath: join(piDir, "pi-shell"),
+    shellPath: posix.join(piDir, "pi-shell"),
     defaultTools: [...POSIX_DEFAULT_TOOL_MODIFIERS],
   };
 }
@@ -2049,7 +2430,27 @@ export async function startBundledPi(
   options: StartBundledPiOptions = {},
 ) {
   const launcher = resolve(binaryPath);
-  const shellConfig = resolveBundledPiShellConfig(dirname(launcher), options.platform ?? process.platform);
+  const targetPlatform = options.platform ?? process.platform;
+  const shellConfig = resolveBundledPiShellConfig(dirname(launcher), targetPlatform, {
+    env,
+    ...(options.isFile ? { isFile: options.isFile } : {}),
+    ...(options.readRegistryInstallPath
+      ? { readRegistryInstallPath: options.readRegistryInstallPath }
+      : {}),
+  });
+  const detectedGitBashPath =
+    targetPlatform === "win32"
+      ? "shellPath" in shellConfig
+        ? shellConfig.shellPath
+        : resolveWindowsGitBashPath({
+            platform: targetPlatform,
+            env,
+            ...(options.isFile ? { isFile: options.isFile } : {}),
+            ...(options.readRegistryInstallPath
+              ? { readRegistryInstallPath: options.readRegistryInstallPath }
+              : {}),
+          })
+      : undefined;
   if (!options.skipBinaryAccessCheck) {
     const executableChecks = [access(launcher, constants.X_OK)];
     if ("shellPath" in shellConfig) {
@@ -2156,11 +2557,28 @@ export async function startBundledPi(
       throw error;
     });
     const parsed: unknown = JSON.parse(raw);
-    const compaction =
-      parsed && typeof parsed === "object" && "compaction" in parsed ? parsed.compaction : undefined;
+    const existingObj =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : undefined;
+    const compaction = existingObj?.compaction;
+    const existingDefaultTools = Array.isArray(existingObj?.defaultTools)
+      ? existingObj.defaultTools.filter((entry): entry is string => typeof entry === "string")
+      : undefined;
+    const existingShellPath =
+      typeof existingObj?.shellPath === "string" && existingObj.shellPath.trim().length > 0
+        ? existingObj.shellPath
+        : undefined;
+    const effectiveShellConfig =
+      targetPlatform === "win32"
+        ? resolveEffectiveWindowsPiShellConfig(shellConfig, detectedGitBashPath, {
+            ...(existingDefaultTools !== undefined ? { defaultTools: existingDefaultTools } : {}),
+            ...(existingShellPath !== undefined ? { shellPath: existingShellPath } : {}),
+          })
+        : shellConfig;
     const parsedDefault = defaultSlug ? parseModelSlug(defaultSlug) : null;
     await writeRuntimeConfig(settingsPath, {
-      ...shellConfig,
+      ...effectiveShellConfig,
       // Deterministic HTTP/SSE transport ensures Codex & all channels route reliably via the local loopback proxy.
       transport: "sse",
       ...(compaction && typeof compaction === "object" && !Array.isArray(compaction) ? { compaction } : {}),
