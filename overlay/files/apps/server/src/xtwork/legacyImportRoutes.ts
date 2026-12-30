@@ -15,9 +15,11 @@ type EnvironmentAuthService = EnvironmentAuth["Service"];
 import { isRecord } from "../mcp/XtworkPluginHost.ts";
 import {
   layer as importerLayer,
+  validateProjectOverridesInput,
   XtworkLegacyConversationImporter,
   type LegacyConversationImporterShape,
   type LegacyImportError,
+  type LegacyProjectOverride,
 } from "./legacyConversationImporter.ts";
 
 const decodeJson = Schema.decodeUnknownEffect(Schema.Json);
@@ -116,6 +118,21 @@ function parseStrictRetrySessionKeys(obj: Record<string, unknown>):
   return { ok: true, value: normalized };
 }
 
+function parseStrictProjectOverrides(obj: Record<string, unknown>):
+  | { readonly ok: true; readonly value: ReadonlyArray<LegacyProjectOverride> | undefined }
+  | { readonly ok: false; readonly error: string } {
+  if (!("projectOverrides" in obj) || obj.projectOverrides === undefined) {
+    return { ok: true, value: undefined };
+  }
+  const validated = validateProjectOverridesInput(
+    obj.projectOverrides as ReadonlyArray<LegacyProjectOverride>,
+  );
+  if (!validated.ok) {
+    return { ok: false, error: validated.error };
+  }
+  return { ok: true, value: Array.from(validated.byWorkspaceId.values()) };
+}
+
 function mapImportError(error: LegacyImportError) {
   switch (error._tag) {
     case "LegacyImportBusyError":
@@ -124,6 +141,8 @@ function mapImportError(error: LegacyImportError) {
       return errorResponse(error.message, 409, "preview_drifted");
     case "LegacyImportValidationError":
       return errorResponse(error.message, 400, "invalid_source");
+    case "LegacyImportProjectTargetError":
+      return errorResponse(error.message, 400, "invalid_project_target");
     case "LegacyImportTargetUnavailableError":
       return errorResponse(error.message, 409, "target_workspace_unavailable");
     case "LegacyImportExecutionError":
@@ -157,10 +176,14 @@ const previewSourceHandler = Effect.fn("XtworkLegacyImportRoutes.previewSource")
 ) {
   const auth = yield* authorize(authService, false);
   if (!auth.ok) return auth.response;
-  const body = yield* readJsonObject(auth.request, 64);
+  const body = yield* readJsonObject(auth.request, 128);
   if (Option.isNone(body)) return errorResponse("无效的 JSON 请求体。", 400);
   const sourceDir = optionalString(body.value, "sourceDir");
   if (!sourceDir) return errorResponse("缺少 sourceDir 参数。", 400);
+  const overridesParsed = parseStrictProjectOverrides(body.value);
+  if (!overridesParsed.ok) {
+    return errorResponse(overridesParsed.error, 400, "invalid_project_target");
+  }
   return yield* importer
     .previewSource({
       sourceDir,
@@ -168,6 +191,7 @@ const previewSourceHandler = Effect.fn("XtworkLegacyImportRoutes.previewSource")
       includeChat: optionalBoolean(body.value, "includeChat"),
       includeAgent: optionalBoolean(body.value, "includeAgent"),
       includeArchived: optionalBoolean(body.value, "includeArchived"),
+      projectOverrides: overridesParsed.value,
     })
     .pipe(
       Effect.map((preview) => jsonResponse(preview)),
@@ -193,6 +217,10 @@ const executeImportHandler = Effect.fn("XtworkLegacyImportRoutes.executeImport")
   if (!retryParsed.ok) {
     return errorResponse(retryParsed.error, 400, "invalid_retry_keys");
   }
+  const overridesParsed = parseStrictProjectOverrides(body.value);
+  if (!overridesParsed.ok) {
+    return errorResponse(overridesParsed.error, 400, "invalid_project_target");
+  }
   return yield* importer
     .executeImport({
       sourceDir,
@@ -200,6 +228,7 @@ const executeImportHandler = Effect.fn("XtworkLegacyImportRoutes.executeImport")
       includeChat: optionalBoolean(body.value, "includeChat"),
       includeAgent: optionalBoolean(body.value, "includeAgent"),
       includeArchived: optionalBoolean(body.value, "includeArchived"),
+      projectOverrides: overridesParsed.value,
       expectedPreviewFingerprint,
       retrySessionKeys: retryParsed.value,
     })

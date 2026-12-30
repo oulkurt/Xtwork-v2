@@ -6,18 +6,21 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  realpathSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   ChatAttachmentId,
+  CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   EventId,
   MessageId,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+  ProjectId,
   ThreadId,
   TurnItemId,
   type ChatAttachment,
@@ -26,7 +29,6 @@ import {
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2TurnItem,
-  type ProjectId,
   type RuntimeMode,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -44,10 +46,13 @@ import {
 import * as ServerConfig from "../config.ts";
 import { inferImageExtension } from "../imageMime.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
+import { threadHasUnfinishedWork } from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { type ArtifactRecord, XtworkArtifacts } from "./artifactsService.ts";
 import { PI_INHERIT_MODEL, PI_INSTANCE_ID } from "./bundledPiSettings.ts";
 import { inspectElectronSourceDir, type PlanningDbReadErrorCode } from "./electronImporter.ts";
 import {
@@ -69,9 +74,22 @@ import {
   type LegacyParsedTurnEntry,
   type LegacyResolvedAttachment,
   type LegacySourceCandidate,
+  type LegacyWorkspaceRootKind,
   type ParsedLegacyConversation,
+  type ParsedLegacyWorkspace,
 } from "./legacyConversationParser.ts";
-import { isRecord, sha256BufferHex, sha256Hex } from "./legacySourceSecurity.ts";
+import {
+  ensureManagedImportedProjectDirectory,
+  isRecord,
+  isWindowsDevicePath,
+  normalizeLegacyProjectPath,
+  sha256BufferHex,
+  sha256Hex,
+  validateManagedImportedProjectLocation,
+  validateSyncTargetProjectDirectory,
+  type LegacyProjectRootStatus,
+  type SyncTargetDirectoryValidationResult,
+} from "./legacySourceSecurity.ts";
 
 const IMPORT_EVENT_PREFIX = "xtwork-legacy-import:v1";
 const WRITE_BATCH_SIZE = 150;
@@ -81,7 +99,7 @@ export const LEGACY_NOT_MIGRATED_NOTES: ReadonlyArray<string> = [
   "旧版 Pi 后台进程与运行态不会迁移，导入后仅保留历史记录并在新版安全工作区中续聊。",
   "旧版模型 API 密钥、OAuth 凭据与账号登录态不会迁移，请在新版「模型渠道」中单独配置。",
   "旧版定时自动任务不会迁移，相关历史会话会作为普通对话只读保留。",
-  "旧版工作区目录与本地文件夹权限不会自动信任或授予，导入对话统一归入新版「无项目工作区」。",
+  "旧版工作区目录权限不会自动信任或授予；仅在你预览确认的项目目录上创建或复用项目分组，默认运行模式仍为「需要批准」。旧版普通对话无项目归属，继续保留在「无项目工作区」。",
 ];
 
 export class LegacyImportBusyError extends Schema.TaggedError<
@@ -112,6 +130,13 @@ export class LegacyImportTargetUnavailableError extends Schema.TaggedError<
   message: Schema.String,
 }) {}
 
+export class LegacyImportProjectTargetError extends Schema.TaggedError<
+  LegacyImportProjectTargetError,
+  { readonly brand: unique symbol }
+>()("LegacyImportProjectTargetError", {
+  message: Schema.String,
+}) {}
+
 export class LegacyImportExecutionError extends Schema.TaggedError<
   LegacyImportExecutionError,
   { readonly brand: unique symbol }
@@ -122,6 +147,7 @@ export class LegacyImportExecutionError extends Schema.TaggedError<
 export type LegacyImportError =
   | LegacyImportBusyError
   | LegacyImportValidationError
+  | LegacyImportProjectTargetError
   | LegacyImportPreviewDriftedError
   | LegacyImportTargetUnavailableError
   | LegacyImportExecutionError;
@@ -151,10 +177,64 @@ export interface UnifiedLegacySourceSummary {
   readonly vaultRequiresManualSelection?: boolean | undefined;
 }
 
+export type LegacyProjectOverrideMode =
+  | "auto"
+  | "bind_path"
+  | "managed_group"
+  | "keep_scratch";
+
+export interface LegacyProjectOverride {
+  readonly workspaceId: string;
+  readonly mode: LegacyProjectOverrideMode;
+  readonly customPath?: string | undefined;
+  readonly targetProjectId?: string | undefined;
+  readonly projectTitle?: string | undefined;
+}
+
+export type LegacyWorkspaceSyncMode =
+  | "reuse_existing"
+  | "create_bound"
+  | "needs_rebind"
+  | "managed_group"
+  | "keep_scratch";
+
+export interface LegacyWorkspacePreviewGroup {
+  readonly workspaceId: string;
+  readonly name: string;
+  readonly slug?: string | undefined;
+  readonly rootKind: LegacyWorkspaceRootKind;
+  readonly originalRootPath?: string | undefined;
+  readonly rootStatus: LegacyProjectRootStatus;
+  readonly matchedExistingProject?: {
+    readonly projectId: string;
+    readonly title: string;
+    readonly workspaceRoot: string;
+  } | undefined;
+  readonly suggestedMode: LegacyWorkspaceSyncMode;
+  readonly effectiveMode: LegacyWorkspaceSyncMode;
+  readonly effectiveTitle: string;
+  readonly effectiveTargetPath?: string | undefined;
+  readonly conflictWarning?: string | undefined;
+  readonly sessionCount: number;
+  readonly importCount: number;
+  readonly updateCount: number;
+  readonly assignProjectCount: number;
+  readonly skipExistingCount: number;
+  readonly archivedCount: number;
+}
+
+export interface LegacySyncedProjectSummary {
+  readonly projectId: string;
+  readonly title: string;
+  readonly mode: string;
+  readonly sessionCount: number;
+}
+
 export type LegacySessionPreviewAction =
   | "import"
   | "update"
   | "import_as_copy"
+  | "assign_project"
   | "skip_existing"
   | "skip_empty"
   | "error";
@@ -166,6 +246,9 @@ export interface LegacySessionPreviewItem {
   readonly title: string;
   readonly action: LegacySessionPreviewAction;
   readonly existingThreadId?: string | undefined;
+  readonly workspaceId?: string | undefined;
+  readonly workspaceName?: string | undefined;
+  readonly targetProjectTitle?: string | undefined;
   readonly orphaned: boolean;
   readonly missingRecordFile: boolean;
   readonly rawLineCount: number;
@@ -188,6 +271,7 @@ export interface LegacyKindPreviewCounts {
   readonly importable: number;
   readonly updatable: number;
   readonly importAsCopy: number;
+  readonly assignableProject: number;
   readonly alreadyImported: number;
   readonly empty: number;
   readonly corrupted: number;
@@ -209,6 +293,8 @@ export interface LegacyConversationPreviewResult {
     readonly available: boolean;
     readonly unavailableReason?: string | undefined;
   };
+  readonly needsScratchWorkspace: boolean;
+  readonly workspaces: ReadonlyArray<LegacyWorkspacePreviewGroup>;
   readonly modelStatus: {
     readonly hasConfiguredModel: boolean;
     readonly defaultModelLabel?: string | undefined;
@@ -227,6 +313,7 @@ export type LegacySessionImportOutcomeStatus =
   | "imported"
   | "updated"
   | "imported_as_copy"
+  | "project_assigned"
   | "skipped_existing"
   | "skipped_empty"
   | "failed";
@@ -238,6 +325,8 @@ export interface LegacySessionImportOutcome {
   readonly title: string;
   readonly status: LegacySessionImportOutcomeStatus;
   readonly threadId?: string | undefined;
+  readonly projectId?: string | undefined;
+  readonly projectTitle?: string | undefined;
   readonly archived: boolean;
   readonly pinned: boolean;
   readonly messageCount: number;
@@ -255,12 +344,15 @@ export interface LegacyConversationImportResult {
   readonly label: string;
   readonly targetProjectId: string;
   readonly targetProjectTitle: string;
+  readonly syncedProjects: ReadonlyArray<LegacySyncedProjectSummary>;
   readonly indexDiagnostics: ReadonlyArray<LegacyIndexDiagnostic>;
   readonly summary: {
     readonly total: number;
     readonly imported: number;
     readonly updated: number;
     readonly importedAsCopy: number;
+    readonly projectAssigned: number;
+    readonly projectsSynced: number;
     readonly skippedExisting: number;
     readonly skippedEmpty: number;
     readonly failed: number;
@@ -292,6 +384,11 @@ interface LedgerRow {
   readonly warnings_json: string;
   readonly entry_keys_json?: string | null;
   readonly seen_hashes_json?: string | null;
+  readonly source_workspace_id?: string | null;
+  readonly source_workspace_name?: string | null;
+  readonly source_workspace_root?: string | null;
+  readonly target_project_id?: string | null;
+  readonly project_sync_mode?: string | null;
   readonly imported_at: string;
   readonly updated_at: string;
 }
@@ -299,6 +396,9 @@ interface LedgerRow {
 interface SessionClassification {
   readonly action: LegacySessionPreviewAction;
   readonly existingThreadId?: ThreadId | undefined;
+  readonly existingThreadProjectId?: ProjectId | undefined;
+  readonly existingThreadRuntimeMode?: RuntimeMode | undefined;
+  readonly existingThreadWorktreePath?: string | null | undefined;
   readonly ledgerRow?: LedgerRow | undefined;
   readonly appendStartIndex: number;
   readonly copyHash?: string | undefined;
@@ -357,25 +457,125 @@ function buildLedgerKey(
     : `${kind}:${sourceSessionId}:${originFingerprint}`;
 }
 
+const MAX_PROJECT_OVERRIDES = 200;
+const MAX_OVERRIDE_ID_LENGTH = 200;
+const MAX_OVERRIDE_PATH_LENGTH = 1024;
+const ALLOWED_OVERRIDE_MODES = new Set<LegacyProjectOverrideMode>([
+  "auto",
+  "bind_path",
+  "managed_group",
+  "keep_scratch",
+]);
+
+interface ResolvedWorkspacePlan {
+  readonly workspace: ParsedLegacyWorkspace;
+  readonly displayName: string;
+  readonly managedFolderName: string;
+  readonly matchedExistingProject?: {
+    readonly projectId: ProjectId;
+    readonly title: string;
+    readonly workspaceRoot: string;
+  } | undefined;
+  readonly suggestedMode: LegacyWorkspaceSyncMode;
+  readonly effectiveMode: LegacyWorkspaceSyncMode;
+  readonly effectiveTitle: string;
+  readonly effectiveTargetPath?: string | undefined;
+  readonly effectiveCanonicalKey?: string | undefined;
+  readonly conflictWarning?: string | undefined;
+  readonly overrideApplied: boolean;
+  readonly overrideMode?: LegacyProjectOverrideMode | undefined;
+}
+
+interface WorkspaceProjectTargetPlan {
+  readonly workspaceId: string;
+  readonly effectiveMode: LegacyWorkspaceSyncMode;
+  readonly targetIdentity: string;
+  readonly matchedExistingProjectId: string | null;
+  readonly effectiveTargetPath: string | null;
+  readonly effectiveTitle: string;
+}
+
 interface SessionPreviewTargetPlan {
   readonly action: LegacySessionPreviewAction;
   readonly existingThreadId: string | null;
+  readonly existingThreadProjectId: string | null;
+  readonly existingThreadRuntimeMode: RuntimeMode | null;
+  readonly existingThreadWorktreePath: string | null;
   readonly ledgerKey: string | null;
   readonly ledgerContentHash: string | null;
   readonly appendStartIndex: number;
+  readonly workspaceId: string | null;
+  readonly workspaceEffectiveMode: LegacyWorkspaceSyncMode | null;
+  readonly workspaceTargetIdentity: string | null;
+  readonly workspaceTargetPath: string | null;
+  readonly workspaceMatchedProjectId: string | null;
+}
+
+interface PreviewPlanSnapshot {
+  readonly sessions: ReadonlyMap<string, SessionPreviewTargetPlan>;
+  readonly workspaces: ReadonlyMap<string, WorkspaceProjectTargetPlan>;
 }
 
 const MAX_PREVIEW_PLAN_SNAPSHOTS = 64;
 
+function computeWorkspaceTargetIdentity(plan: ResolvedWorkspacePlan): string {
+  if (plan.effectiveMode === "reuse_existing" && plan.matchedExistingProject) {
+    return `existing:${plan.matchedExistingProject.projectId}`;
+  }
+  if (plan.effectiveMode === "create_bound") {
+    return `will_create:bound:${plan.effectiveCanonicalKey ?? plan.effectiveTargetPath ?? ""}`;
+  }
+  if (plan.effectiveMode === "managed_group") {
+    return `will_create:managed:${plan.effectiveCanonicalKey ?? plan.effectiveTargetPath ?? ""}`;
+  }
+  return plan.effectiveMode;
+}
+
+function toWorkspaceProjectTargetPlan(plan: ResolvedWorkspacePlan): WorkspaceProjectTargetPlan {
+  return {
+    workspaceId: plan.workspace.workspaceId,
+    effectiveMode: plan.effectiveMode,
+    targetIdentity: computeWorkspaceTargetIdentity(plan),
+    matchedExistingProjectId: plan.matchedExistingProject?.projectId ?? null,
+    effectiveTargetPath: plan.effectiveTargetPath ?? null,
+    effectiveTitle: plan.effectiveTitle,
+  };
+}
+
+function sameWorkspaceProjectTargetPlan(
+  left: WorkspaceProjectTargetPlan | undefined,
+  right: WorkspaceProjectTargetPlan | undefined,
+): boolean {
+  if (!left && !right) return true;
+  if (!left || !right) return false;
+  return (
+    left.workspaceId === right.workspaceId &&
+    left.effectiveMode === right.effectiveMode &&
+    left.targetIdentity === right.targetIdentity &&
+    left.matchedExistingProjectId === right.matchedExistingProjectId &&
+    left.effectiveTargetPath === right.effectiveTargetPath &&
+    left.effectiveTitle === right.effectiveTitle
+  );
+}
+
 function toSessionPreviewTargetPlan(
   classified: SessionClassification,
+  workspacePlan?: ResolvedWorkspacePlan,
 ): SessionPreviewTargetPlan {
   return {
     action: classified.action,
     existingThreadId: classified.existingThreadId ?? null,
+    existingThreadProjectId: classified.existingThreadProjectId ?? null,
+    existingThreadRuntimeMode: classified.existingThreadRuntimeMode ?? null,
+    existingThreadWorktreePath: classified.existingThreadWorktreePath ?? null,
     ledgerKey: classified.ledgerRow?.ledger_key ?? null,
     ledgerContentHash: classified.ledgerRow?.content_hash ?? null,
     appendStartIndex: classified.appendStartIndex,
+    workspaceId: workspacePlan?.workspace.workspaceId ?? null,
+    workspaceEffectiveMode: workspacePlan?.effectiveMode ?? null,
+    workspaceTargetIdentity: workspacePlan ? computeWorkspaceTargetIdentity(workspacePlan) : null,
+    workspaceTargetPath: workspacePlan?.effectiveTargetPath ?? null,
+    workspaceMatchedProjectId: workspacePlan?.matchedExistingProject?.projectId ?? null,
   };
 }
 
@@ -387,10 +587,152 @@ function sameSessionPreviewTargetPlan(
   return (
     left.action === right.action &&
     left.existingThreadId === right.existingThreadId &&
+    left.existingThreadProjectId === right.existingThreadProjectId &&
+    left.existingThreadRuntimeMode === right.existingThreadRuntimeMode &&
+    left.existingThreadWorktreePath === right.existingThreadWorktreePath &&
     left.ledgerKey === right.ledgerKey &&
     left.ledgerContentHash === right.ledgerContentHash &&
-    left.appendStartIndex === right.appendStartIndex
+    left.appendStartIndex === right.appendStartIndex &&
+    left.workspaceId === right.workspaceId &&
+    left.workspaceEffectiveMode === right.workspaceEffectiveMode &&
+    left.workspaceTargetIdentity === right.workspaceTargetIdentity &&
+    left.workspaceTargetPath === right.workspaceTargetPath &&
+    left.workspaceMatchedProjectId === right.workspaceMatchedProjectId
   );
+}
+
+function isNonScratchWorkspaceMode(mode: LegacyWorkspaceSyncMode): boolean {
+  return mode === "reuse_existing" || mode === "create_bound" || mode === "managed_group";
+}
+
+function sanitizeLegacyProjectTagName(rawName: string): string {
+  return rawName
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .trim()
+    .slice(0, 48);
+}
+
+function sanitizeManagedFolderSlug(raw: string): string {
+  const cleaned = raw
+    .normalize("NFKC")
+    .replace(/[\u0000-\u001f\u007f<>:"/\\|?*]+/g, "-")
+    .replace(/\s+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[.-]+|[.-]+$/g, "")
+    .slice(0, 40);
+  if (!cleaned || isWindowsDevicePath(cleaned)) {
+    return "workspace";
+  }
+  return cleaned;
+}
+
+function buildManagedImportedProjectFolderName(
+  ws: ParsedLegacyWorkspace,
+  displayName: string,
+): string {
+  const slugBase = sanitizeManagedFolderSlug(ws.slug ?? displayName);
+  const hash = sha256Hex(
+    JSON.stringify([ws.workspaceId, ws.originalRootPath ?? "", displayName]),
+  ).slice(0, 8);
+  return `${slugBase}-${hash}`;
+}
+
+function deriveDeterministicImportedProjectId(canonicalTargetKey: string): ProjectId {
+  return ProjectId.make(`legacy-proj-${sha256Hex(canonicalTargetKey).slice(0, 20)}`);
+}
+
+function tryRealpathSync(targetPath: string): string | undefined {
+  try {
+    return realpathSync(targetPath);
+  } catch {
+    return undefined;
+  }
+}
+
+export function validateProjectOverridesInput(
+  rawOverrides: ReadonlyArray<LegacyProjectOverride> | undefined,
+):
+  | { readonly ok: true; readonly byWorkspaceId: ReadonlyMap<string, LegacyProjectOverride> }
+  | { readonly ok: false; readonly error: string } {
+  const map = new Map<string, LegacyProjectOverride>();
+  if (rawOverrides === undefined) {
+    return { ok: true, byWorkspaceId: map };
+  }
+  if (!Array.isArray(rawOverrides)) {
+    return { ok: false, error: "项目同步覆盖配置格式无效。" };
+  }
+  if (rawOverrides.length > MAX_PROJECT_OVERRIDES) {
+    return { ok: false, error: "项目同步覆盖配置数量超过上限。" };
+  }
+  for (const item of rawOverrides) {
+    if (!isRecord(item)) {
+      return { ok: false, error: "项目同步覆盖配置项格式无效。" };
+    }
+    const workspaceIdRaw = item.workspaceId;
+    if (
+      typeof workspaceIdRaw !== "string" ||
+      workspaceIdRaw.includes("\0") ||
+      workspaceIdRaw.trim().length === 0 ||
+      workspaceIdRaw.trim().length > MAX_OVERRIDE_ID_LENGTH
+    ) {
+      return { ok: false, error: "项目同步配置包含无效的 workspaceId。" };
+    }
+    const workspaceId = workspaceIdRaw.trim();
+    if (map.has(workspaceId)) {
+      return { ok: false, error: "项目同步配置包含重复的 workspaceId。" };
+    }
+    const mode = item.mode;
+    if (typeof mode !== "string" || !ALLOWED_OVERRIDE_MODES.has(mode as LegacyProjectOverrideMode)) {
+      return { ok: false, error: "项目同步配置包含无效的同步模式。" };
+    }
+    let customPath: string | undefined;
+    if (item.customPath !== undefined) {
+      if (
+        typeof item.customPath !== "string" ||
+        item.customPath.includes("\0") ||
+        item.customPath.trim().length === 0 ||
+        item.customPath.trim().length > MAX_OVERRIDE_PATH_LENGTH
+      ) {
+        return { ok: false, error: "项目同步配置包含无效的目录路径。" };
+      }
+      customPath = item.customPath.trim();
+    }
+    let targetProjectId: string | undefined;
+    if (item.targetProjectId !== undefined) {
+      if (
+        typeof item.targetProjectId !== "string" ||
+        item.targetProjectId.includes("\0") ||
+        item.targetProjectId.trim().length === 0 ||
+        item.targetProjectId.trim().length > MAX_OVERRIDE_ID_LENGTH
+      ) {
+        return { ok: false, error: "项目同步配置包含无效的目标项目标识。" };
+      }
+      targetProjectId = item.targetProjectId.trim();
+    }
+    let projectTitle: string | undefined;
+    if (item.projectTitle !== undefined) {
+      if (
+        typeof item.projectTitle !== "string" ||
+        item.projectTitle.includes("\0") ||
+        item.projectTitle.trim().length === 0 ||
+        item.projectTitle.trim().length > MAX_OVERRIDE_ID_LENGTH
+      ) {
+        return { ok: false, error: "项目同步配置包含无效的项目名称。" };
+      }
+      projectTitle = item.projectTitle.trim();
+    }
+    if (mode === "bind_path" && !customPath && !targetProjectId) {
+      return { ok: false, error: "重绑本机目录时必须提供有效的目录路径或目标项目。" };
+    }
+    map.set(workspaceId, {
+      workspaceId,
+      mode: mode as LegacyProjectOverrideMode,
+      customPath,
+      targetProjectId,
+      projectTitle,
+    });
+  }
+  return { ok: true, byWorkspaceId: map };
 }
 
 function computeSourcePreviewFingerprint(input: {
@@ -399,6 +741,7 @@ function computeSourcePreviewFingerprint(input: {
   readonly includeAgent: boolean;
   readonly includeArchived: boolean;
   readonly indexDiagnostics: ReadonlyArray<LegacyIndexDiagnostic>;
+  readonly scopedWorkspaces: ReadonlyArray<ParsedLegacyWorkspace>;
   readonly scopedConversations: ReadonlyArray<ParsedLegacyConversation>;
 }): string {
   return sha256Hex(
@@ -408,6 +751,15 @@ function computeSourcePreviewFingerprint(input: {
       includeAgent: input.includeAgent,
       includeArchived: input.includeArchived,
       diagnostics: input.indexDiagnostics,
+      workspaces: input.scopedWorkspaces.map((ws) => [
+        ws.workspaceId,
+        ws.name ?? "",
+        ws.slug ?? "",
+        ws.rootKind,
+        ws.originalRootPath ?? "",
+        ws.rootStatus,
+        ws.canonicalPathKey ?? "",
+      ]),
       sessions: input.scopedConversations.map((conv) => [
         conv.sessionKey,
         conv.originFingerprint,
@@ -422,19 +774,39 @@ function computeSourcePreviewFingerprint(input: {
 
 function computeTargetPreviewFingerprint(
   planEntries: ReadonlyArray<readonly [string, SessionPreviewTargetPlan]>,
+  projectPlanEntries: ReadonlyArray<WorkspaceProjectTargetPlan>,
 ): string {
-  const sorted = [...planEntries].sort((a, b) => a[0].localeCompare(b[0]));
+  const sortedSessions = [...planEntries].sort((a, b) => a[0].localeCompare(b[0]));
+  const sortedProjects = [...projectPlanEntries].sort((a, b) =>
+    a.workspaceId.localeCompare(b.workspaceId),
+  );
   return sha256Hex(
-    JSON.stringify(
-      sorted.map(([sessionKey, plan]) => [
+    JSON.stringify({
+      projects: sortedProjects.map((project) => [
+        project.workspaceId,
+        project.effectiveMode,
+        project.targetIdentity,
+        project.matchedExistingProjectId,
+        project.effectiveTargetPath,
+        project.effectiveTitle,
+      ]),
+      sessions: sortedSessions.map(([sessionKey, plan]) => [
         sessionKey,
         plan.action,
         plan.existingThreadId,
+        plan.existingThreadProjectId,
+        plan.existingThreadRuntimeMode,
+        plan.existingThreadWorktreePath,
         plan.ledgerKey,
         plan.ledgerContentHash,
         plan.appendStartIndex,
+        plan.workspaceId,
+        plan.workspaceEffectiveMode,
+        plan.workspaceTargetIdentity,
+        plan.workspaceTargetPath,
+        plan.workspaceMatchedProjectId,
       ]),
-    ),
+    }),
   ).slice(0, 32);
 }
 
@@ -522,6 +894,7 @@ function emptyKindCounts(): LegacyKindPreviewCounts {
     importable: 0,
     updatable: 0,
     importAsCopy: 0,
+    assignableProject: 0,
     alreadyImported: 0,
     empty: 0,
     corrupted: 0,
@@ -543,6 +916,7 @@ function bumpKindCounts(
     importable: current.importable + (action === "import" ? 1 : 0),
     updatable: current.updatable + (action === "update" ? 1 : 0),
     importAsCopy: current.importAsCopy + (action === "import_as_copy" ? 1 : 0),
+    assignableProject: current.assignableProject + (action === "assign_project" ? 1 : 0),
     alreadyImported: current.alreadyImported + (action === "skip_existing" ? 1 : 0),
     empty: current.empty + (action === "skip_empty" ? 1 : 0),
     corrupted: current.corrupted + (action === "error" || conv.corruptedLineCount > 0 ? 1 : 0),
@@ -1106,6 +1480,7 @@ export interface LegacyConversationImporterShape {
     readonly includeChat?: boolean | undefined;
     readonly includeAgent?: boolean | undefined;
     readonly includeArchived?: boolean | undefined;
+    readonly projectOverrides?: ReadonlyArray<LegacyProjectOverride> | undefined;
   }) => Effect.Effect<LegacyConversationPreviewResult, LegacyImportError>;
   readonly executeImport: (input: {
     readonly sourceDir: string;
@@ -1113,6 +1488,7 @@ export interface LegacyConversationImporterShape {
     readonly includeChat?: boolean | undefined;
     readonly includeAgent?: boolean | undefined;
     readonly includeArchived?: boolean | undefined;
+    readonly projectOverrides?: ReadonlyArray<LegacyProjectOverride> | undefined;
     readonly expectedPreviewFingerprint: string;
     readonly retrySessionKeys?: ReadonlyArray<string> | undefined;
   }) => Effect.Effect<LegacyConversationImportResult, LegacyImportError>;
@@ -1130,22 +1506,24 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const eventSink = yield* EventSink.EventSinkV2;
   const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+  const threadCommandExecutor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
   const projectService = yield* ProjectService.ProjectService;
   const serverConfig = yield* ServerConfig.ServerConfig;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const artifactsService = Option.getOrUndefined(yield* Effect.serviceOption(XtworkArtifacts));
   let schemaEnsured = false;
   let importInFlight = false;
-  const previewPlanSnapshots = new Map<string, ReadonlyMap<string, SessionPreviewTargetPlan>>();
+  const previewPlanSnapshots = new Map<string, PreviewPlanSnapshot>();
 
   const rememberPreviewPlan = (
     fingerprint: string,
-    planMap: ReadonlyMap<string, SessionPreviewTargetPlan>,
+    snapshot: PreviewPlanSnapshot,
   ) => {
     if (previewPlanSnapshots.has(fingerprint)) {
       previewPlanSnapshots.delete(fingerprint);
     }
-    previewPlanSnapshots.set(fingerprint, planMap);
+    previewPlanSnapshots.set(fingerprint, snapshot);
     while (previewPlanSnapshots.size > MAX_PREVIEW_PLAN_SNAPSHOTS) {
       const oldestKey = previewPlanSnapshots.keys().next().value;
       if (oldestKey === undefined) break;
@@ -1174,6 +1552,31 @@ const make = Effect.gen(function* () {
         "ALTER TABLE xtwork_legacy_import_threads ADD COLUMN seen_hashes_json TEXT NOT NULL DEFAULT '[]'",
       );
     }
+    if (!colNames.has("source_workspace_id")) {
+      yield* sql.unsafe(
+        "ALTER TABLE xtwork_legacy_import_threads ADD COLUMN source_workspace_id TEXT",
+      );
+    }
+    if (!colNames.has("source_workspace_name")) {
+      yield* sql.unsafe(
+        "ALTER TABLE xtwork_legacy_import_threads ADD COLUMN source_workspace_name TEXT",
+      );
+    }
+    if (!colNames.has("source_workspace_root")) {
+      yield* sql.unsafe(
+        "ALTER TABLE xtwork_legacy_import_threads ADD COLUMN source_workspace_root TEXT",
+      );
+    }
+    if (!colNames.has("target_project_id")) {
+      yield* sql.unsafe(
+        "ALTER TABLE xtwork_legacy_import_threads ADD COLUMN target_project_id TEXT",
+      );
+    }
+    if (!colNames.has("project_sync_mode")) {
+      yield* sql.unsafe(
+        "ALTER TABLE xtwork_legacy_import_threads ADD COLUMN project_sync_mode TEXT",
+      );
+    }
     schemaEnsured = true;
   });
 
@@ -1190,6 +1593,15 @@ const make = Effect.gen(function* () {
     ),
   );
 
+  const readLedgerColumnNames = sql<{ readonly name: string }>`
+    PRAGMA table_info(xtwork_legacy_import_threads)
+  `.pipe(
+    Effect.map((cols) => new Set(cols.map((col) => col.name))),
+    Effect.mapError(
+      () => new LegacyImportExecutionError({ message: "读取导入记录表结构失败，请稍后重试。" }),
+    ),
+  );
+
   const findLedgerRowsForSession = (
     kind: LegacyConversationKind,
     sourceSessionId: string,
@@ -1199,6 +1611,48 @@ const make = Effect.gen(function* () {
       if (allowMissingTable) {
         const exists = yield* ledgerTableExists;
         if (!exists) return [];
+      }
+      const colNames = yield* readLedgerColumnNames;
+      const hasProjectSyncCols =
+        colNames.has("source_workspace_id") &&
+        colNames.has("source_workspace_name") &&
+        colNames.has("source_workspace_root") &&
+        colNames.has("target_project_id") &&
+        colNames.has("project_sync_mode");
+      if (hasProjectSyncCols) {
+        return yield* sql<LedgerRow>`
+          SELECT
+            ledger_key,
+            kind,
+            source_session_id,
+            origin_fingerprint,
+            content_hash,
+            thread_id,
+            imported_item_count,
+            imported_message_count,
+            corrupted_line_count,
+            min_continuation_ordinal,
+            last_source_dir,
+            status,
+            warnings_json,
+            entry_keys_json,
+            seen_hashes_json,
+            source_workspace_id,
+            source_workspace_name,
+            source_workspace_root,
+            target_project_id,
+            project_sync_mode,
+            imported_at,
+            updated_at
+          FROM xtwork_legacy_import_threads
+          WHERE kind = ${kind}
+            AND source_session_id = ${sourceSessionId}
+          ORDER BY updated_at DESC
+        `.pipe(
+          Effect.mapError(
+            () => new LegacyImportExecutionError({ message: "查询已有导入记录失败，请稍后重试。" }),
+          ),
+        );
       }
       return yield* sql<LedgerRow>`
         SELECT
@@ -1217,6 +1671,11 @@ const make = Effect.gen(function* () {
           warnings_json,
           entry_keys_json,
           seen_hashes_json,
+          NULL AS source_workspace_id,
+          NULL AS source_workspace_name,
+          NULL AS source_workspace_root,
+          NULL AS target_project_id,
+          NULL AS project_sync_mode,
           imported_at,
           updated_at
         FROM xtwork_legacy_import_threads
@@ -1231,11 +1690,12 @@ const make = Effect.gen(function* () {
     });
 
   const inspectExistingThreadState = (threadId: ThreadId) =>
-    projectionStore.getThreadRecords(threadId, ["runs"]).pipe(
+    projectionStore.getThreadRecords(threadId, ["runs", "runtimeRequests"]).pipe(
       Effect.map((records) => ({
         exists: true as const,
         deleted: records.thread.deletedAt !== null,
         hasRuns: records.runs.length > 0,
+        hasUnfinishedWork: threadHasUnfinishedWork(records),
         thread: records.thread,
       })),
       Effect.catchTags({
@@ -1244,6 +1704,7 @@ const make = Effect.gen(function* () {
             exists: false as const,
             deleted: false,
             hasRuns: false,
+            hasUnfinishedWork: false,
             thread: null,
           }),
       }),
@@ -1251,6 +1712,311 @@ const make = Effect.gen(function* () {
         () => new LegacyImportExecutionError({ message: "读取已有对话状态失败，请稍后重试。" }),
       ),
     );
+
+  const collectScratchRootKeys = Effect.gen(function* () {
+    const rawRoots =
+      managedFolders.allScratchRoots !== undefined
+        ? yield* managedFolders.allScratchRoots
+        : Option.match(yield* managedFolders.scratchRoot, {
+            onNone: () => [] as ReadonlyArray<string>,
+            onSome: (root) => [root],
+          });
+    const keys = new Set<string>();
+    for (const root of rawRoots) {
+      const resolvedRoot = resolve(root);
+      const normResolved = normalizeLegacyProjectPath(resolvedRoot);
+      if (normResolved) keys.add(normResolved);
+      const real = tryRealpathSync(resolvedRoot);
+      if (real) {
+        const normReal = normalizeLegacyProjectPath(real);
+        if (normReal) keys.add(normReal);
+      }
+    }
+    return [...keys];
+  });
+
+  const buildWorkspacePlans = Effect.fn("XtworkLegacyImport.buildWorkspacePlans")(function* (input: {
+    readonly scopedWorkspaces: ReadonlyArray<ParsedLegacyWorkspace>;
+    readonly overridesByWorkspaceId: ReadonlyMap<string, LegacyProjectOverride>;
+    readonly legacySourceDir: string;
+  }): Effect.fn.Return<
+    {
+      readonly plansByWorkspaceId: ReadonlyMap<string, ResolvedWorkspacePlan>;
+      readonly scratchRootKeys: ReadonlyArray<string>;
+      readonly legacySourceDirKey: string;
+    },
+    LegacyImportProjectTargetError | LegacyImportExecutionError
+  > {
+    const scratchRootKeys = yield* collectScratchRootKeys;
+    const legacySourceDirKey = normalizeLegacyProjectPath(
+      tryRealpathSync(input.legacySourceDir) ?? resolve(input.legacySourceDir),
+    );
+    const shells = yield* projectService.listShells().pipe(
+      Effect.mapError(
+        () => new LegacyImportExecutionError({ message: "读取已有项目列表失败，请稍后重试。" }),
+      ),
+    );
+
+    const nonScratchById = new Map<
+      string,
+      {
+        readonly projectId: ProjectId;
+        readonly title: string;
+        readonly workspaceRoot: string;
+        readonly validation: SyncTargetDirectoryValidationResult;
+      }
+    >();
+    const nonScratchByCanonicalKey = new Map<
+      string,
+      {
+        readonly projectId: ProjectId;
+        readonly title: string;
+        readonly workspaceRoot: string;
+        readonly realPath: string;
+        readonly canonicalPathKey: string;
+      }
+    >();
+
+    for (const shell of shells) {
+      const isScratch = yield* managedFolders.isScratchProject(shell.id);
+      if (isScratch) continue;
+      const validation = validateSyncTargetProjectDirectory({
+        rawPath: shell.workspaceRoot,
+        scratchRootKeys,
+        legacySourceDirKey,
+      });
+      nonScratchById.set(shell.id, {
+        projectId: shell.id,
+        title: shell.title,
+        workspaceRoot: shell.workspaceRoot,
+        validation,
+      });
+      if (validation.ok && !nonScratchByCanonicalKey.has(validation.canonicalPathKey)) {
+        nonScratchByCanonicalKey.set(validation.canonicalPathKey, {
+          projectId: shell.id,
+          title: shell.title,
+          workspaceRoot: validation.realPath,
+          realPath: validation.realPath,
+          canonicalPathKey: validation.canonicalPathKey,
+        });
+      }
+    }
+
+    const plansByWorkspaceId = new Map<string, ResolvedWorkspacePlan>();
+    for (const ws of input.scopedWorkspaces) {
+      const displayName = ws.name?.trim() || ws.slug?.trim() || ws.workspaceId;
+      const managedFolderName = buildManagedImportedProjectFolderName(ws, displayName);
+      const managedCheck = validateManagedImportedProjectLocation({
+        baseDir: serverConfig.baseDir,
+        folderName: managedFolderName,
+        scratchRootKeys,
+        legacySourceDirKey,
+      });
+
+      let suggestedMode: LegacyWorkspaceSyncMode;
+      let suggestedMatch:
+        | {
+            readonly projectId: ProjectId;
+            readonly title: string;
+            readonly workspaceRoot: string;
+            readonly canonicalPathKey: string;
+          }
+        | undefined;
+      let suggestedTargetPath: string | undefined;
+      let suggestedCanonicalKey: string | undefined;
+      let conflictWarning: string | undefined;
+
+      if (ws.rootKind === "local") {
+        const localCheck = validateSyncTargetProjectDirectory({
+          rawPath: ws.originalRootPath,
+          scratchRootKeys,
+          legacySourceDirKey,
+        });
+        if (localCheck.ok) {
+          const existing = nonScratchByCanonicalKey.get(localCheck.canonicalPathKey);
+          if (existing) {
+            suggestedMode = "reuse_existing";
+            suggestedMatch = existing;
+            suggestedTargetPath = existing.workspaceRoot;
+            suggestedCanonicalKey = existing.canonicalPathKey;
+          } else {
+            suggestedMode = "create_bound";
+            suggestedTargetPath = localCheck.realPath;
+            suggestedCanonicalKey = localCheck.canonicalPathKey;
+          }
+        } else {
+          suggestedMode = "needs_rebind";
+          if (
+            localCheck.reason === "scratch_conflict" ||
+            localCheck.reason === "legacy_source_conflict" ||
+            localCheck.reason === "symlink_blocked"
+          ) {
+            conflictWarning = localCheck.error;
+          }
+        }
+      } else {
+        const originalCheck = ws.originalRootPath
+          ? validateSyncTargetProjectDirectory({
+              rawPath: ws.originalRootPath,
+              scratchRootKeys,
+              legacySourceDirKey,
+            })
+          : undefined;
+        const existingByOriginal =
+          originalCheck && originalCheck.ok
+            ? nonScratchByCanonicalKey.get(originalCheck.canonicalPathKey)
+            : undefined;
+        const existingByManaged = managedCheck.ok
+          ? nonScratchByCanonicalKey.get(managedCheck.canonicalPathKey)
+          : undefined;
+        if (existingByOriginal) {
+          suggestedMode = "reuse_existing";
+          suggestedMatch = existingByOriginal;
+          suggestedTargetPath = existingByOriginal.workspaceRoot;
+          suggestedCanonicalKey = existingByOriginal.canonicalPathKey;
+        } else if (existingByManaged) {
+          suggestedMode = "reuse_existing";
+          suggestedMatch = existingByManaged;
+          suggestedTargetPath = existingByManaged.workspaceRoot;
+          suggestedCanonicalKey = existingByManaged.canonicalPathKey;
+        } else if (!managedCheck.ok) {
+          suggestedMode = "needs_rebind";
+          conflictWarning = managedCheck.error;
+        } else {
+          suggestedMode = "managed_group";
+          suggestedTargetPath = managedCheck.managedPath;
+          suggestedCanonicalKey = managedCheck.canonicalPathKey;
+        }
+      }
+
+      const override = input.overridesByWorkspaceId.get(ws.workspaceId);
+      let effectiveMode: LegacyWorkspaceSyncMode = suggestedMode;
+      let matchedExistingProject:
+        | { readonly projectId: ProjectId; readonly title: string; readonly workspaceRoot: string }
+        | undefined = suggestedMatch
+        ? {
+            projectId: suggestedMatch.projectId,
+            title: suggestedMatch.title,
+            workspaceRoot: suggestedMatch.workspaceRoot,
+          }
+        : undefined;
+      let effectiveTitle = override?.projectTitle?.trim() || displayName;
+      let effectiveTargetPath: string | undefined = suggestedTargetPath;
+      let effectiveCanonicalKey: string | undefined = suggestedCanonicalKey;
+      let effectiveConflict = conflictWarning;
+
+      if (override && override.mode !== "auto") {
+        if (override.mode === "keep_scratch") {
+          effectiveMode = "keep_scratch";
+          matchedExistingProject = undefined;
+          effectiveTitle = displayName;
+          effectiveTargetPath = undefined;
+          effectiveCanonicalKey = undefined;
+          effectiveConflict = undefined;
+        } else if (override.mode === "managed_group") {
+          if (!managedCheck.ok) {
+            return yield* new LegacyImportProjectTargetError({
+              message: managedCheck.error,
+            });
+          }
+          const existingManaged = nonScratchByCanonicalKey.get(managedCheck.canonicalPathKey);
+          if (existingManaged) {
+            effectiveMode = "reuse_existing";
+            matchedExistingProject = {
+              projectId: existingManaged.projectId,
+              title: existingManaged.title,
+              workspaceRoot: existingManaged.workspaceRoot,
+            };
+            effectiveTitle = existingManaged.title;
+            effectiveTargetPath = existingManaged.workspaceRoot;
+            effectiveCanonicalKey = existingManaged.canonicalPathKey;
+          } else {
+            effectiveMode = "managed_group";
+            matchedExistingProject = undefined;
+            effectiveTitle = override.projectTitle?.trim() || displayName;
+            effectiveTargetPath = managedCheck.managedPath;
+            effectiveCanonicalKey = managedCheck.canonicalPathKey;
+          }
+          effectiveConflict = undefined;
+        } else if (override.mode === "bind_path") {
+          if (override.targetProjectId) {
+            const targetProject = nonScratchById.get(override.targetProjectId);
+            if (!targetProject) {
+              return yield* new LegacyImportProjectTargetError({
+                message: "所选目标项目不存在或为无项目工作区，请重新选择。",
+              });
+            }
+            if (!targetProject.validation.ok) {
+              return yield* new LegacyImportProjectTargetError({
+                message: targetProject.validation.error,
+              });
+            }
+            effectiveMode = "reuse_existing";
+            matchedExistingProject = {
+              projectId: targetProject.projectId,
+              title: targetProject.title,
+              workspaceRoot: targetProject.validation.realPath,
+            };
+            effectiveTitle = targetProject.title;
+            effectiveTargetPath = targetProject.validation.realPath;
+            effectiveCanonicalKey = targetProject.validation.canonicalPathKey;
+            effectiveConflict = undefined;
+          } else {
+            const customCheck = validateSyncTargetProjectDirectory({
+              rawPath: override.customPath,
+              scratchRootKeys,
+              legacySourceDirKey,
+            });
+            if (!customCheck.ok) {
+              return yield* new LegacyImportProjectTargetError({
+                message: customCheck.error,
+              });
+            }
+            const existing = nonScratchByCanonicalKey.get(customCheck.canonicalPathKey);
+            if (existing) {
+              effectiveMode = "reuse_existing";
+              matchedExistingProject = {
+                projectId: existing.projectId,
+                title: existing.title,
+                workspaceRoot: existing.workspaceRoot,
+              };
+              effectiveTitle = existing.title;
+              effectiveTargetPath = existing.workspaceRoot;
+              effectiveCanonicalKey = existing.canonicalPathKey;
+            } else {
+              effectiveMode = "create_bound";
+              matchedExistingProject = undefined;
+              effectiveTitle = override.projectTitle?.trim() || displayName;
+              effectiveTargetPath = customCheck.realPath;
+              effectiveCanonicalKey = customCheck.canonicalPathKey;
+            }
+            effectiveConflict = undefined;
+          }
+        }
+      } else if (suggestedMode === "reuse_existing" && suggestedMatch) {
+        effectiveTitle = suggestedMatch.title;
+        effectiveTargetPath = suggestedMatch.workspaceRoot;
+        effectiveCanonicalKey = suggestedMatch.canonicalPathKey;
+      }
+
+      plansByWorkspaceId.set(ws.workspaceId, {
+        workspace: ws,
+        displayName,
+        managedFolderName,
+        matchedExistingProject,
+        suggestedMode,
+        effectiveMode,
+        effectiveTitle,
+        effectiveTargetPath,
+        effectiveCanonicalKey,
+        conflictWarning: effectiveConflict,
+        overrideApplied: override !== undefined && override.mode !== "auto",
+        overrideMode: override?.mode,
+      });
+    }
+
+    return { plansByWorkspaceId, scratchRootKeys, legacySourceDirKey };
+  });
 
   const resolveTurnItemOrdinal = (
     threadId: ThreadId,
@@ -1310,9 +2076,55 @@ const make = Effect.gen(function* () {
     return existingBound === incomingBound;
   });
 
+  const shouldBackfillProjectAssignment = Effect.fn(
+    "XtworkLegacyImport.shouldBackfillProjectAssignment",
+  )(function* (
+    conv: ParsedLegacyConversation,
+    row: LedgerRow,
+    state: {
+      readonly exists: true;
+      readonly deleted: boolean;
+      readonly hasRuns: boolean;
+      readonly hasUnfinishedWork: boolean;
+      readonly thread: OrchestrationV2AppThread;
+    },
+    workspacePlan?: ResolvedWorkspacePlan,
+  ): Effect.fn.Return<boolean, LegacyImportExecutionError> {
+    if (conv.kind !== "agent" || !workspacePlan) {
+      return false;
+    }
+    if (!isNonScratchWorkspaceMode(workspacePlan.effectiveMode)) {
+      return false;
+    }
+    if (state.hasUnfinishedWork) {
+      return false;
+    }
+    if (state.thread.runtimeMode !== IMPORTED_THREAD_SAFE_RUNTIME_MODE) {
+      return false;
+    }
+    if (state.thread.worktreePath !== null) {
+      return false;
+    }
+    if (row.project_sync_mode === "user_kept_scratch" && !workspacePlan.overrideApplied) {
+      return false;
+    }
+    const isInScratch = yield* managedFolders.isScratchProject(state.thread.projectId);
+    if (!isInScratch) {
+      return false;
+    }
+    if (
+      workspacePlan.matchedExistingProject &&
+      state.thread.projectId === workspacePlan.matchedExistingProject.projectId
+    ) {
+      return false;
+    }
+    return true;
+  });
+
   const classifyConversation = Effect.fn("XtworkLegacyImport.classifyConversation")(function* (
     conv: ParsedLegacyConversation,
     allowMissingTable: boolean,
+    workspacePlan?: ResolvedWorkspacePlan,
   ): Effect.fn.Return<SessionClassification, LegacyImportExecutionError> {
     if (conv.unreadable) {
       return {
@@ -1346,9 +2158,18 @@ const make = Effect.gen(function* () {
       if (state.exists && !state.deleted) {
         if (row.status === "completed" || row.status === "partial") {
           if (isExactCurrent) {
+            const canAssign = yield* shouldBackfillProjectAssignment(
+              conv,
+              row,
+              state,
+              workspacePlan,
+            );
             return {
-              action: "skip_existing" as const,
+              action: canAssign ? ("assign_project" as const) : ("skip_existing" as const),
               existingThreadId: existingId,
+              existingThreadProjectId: state.thread.projectId,
+              existingThreadRuntimeMode: state.thread.runtimeMode,
+              existingThreadWorktreePath: state.thread.worktreePath,
               ledgerRow: row,
               appendStartIndex: 0,
               reimportIndex: 0,
@@ -1363,9 +2184,18 @@ const make = Effect.gen(function* () {
             isShortPrefix,
           );
           if (compatible) {
+            const canAssign = yield* shouldBackfillProjectAssignment(
+              conv,
+              row,
+              state,
+              workspacePlan,
+            );
             return {
-              action: "skip_existing" as const,
+              action: canAssign ? ("assign_project" as const) : ("skip_existing" as const),
               existingThreadId: existingId,
+              existingThreadProjectId: state.thread.projectId,
+              existingThreadRuntimeMode: state.thread.runtimeMode,
+              existingThreadWorktreePath: state.thread.worktreePath,
               ledgerRow: row,
               appendStartIndex: 0,
               reimportIndex: 0,
@@ -1382,6 +2212,7 @@ const make = Effect.gen(function* () {
           readonly exists: true;
           readonly deleted: boolean;
           readonly hasRuns: boolean;
+          readonly hasUnfinishedWork: boolean;
           readonly thread: OrchestrationV2AppThread;
         }
       | undefined;
@@ -1401,19 +2232,35 @@ const make = Effect.gen(function* () {
               isShortPrefix,
             );
             if (continuationCompatible) {
+              const canAssign = yield* shouldBackfillProjectAssignment(
+                conv,
+                row,
+                state,
+                workspacePlan,
+              );
               return {
-                action: "skip_existing" as const,
+                action: canAssign ? ("assign_project" as const) : ("skip_existing" as const),
                 existingThreadId: existingId,
+                existingThreadProjectId: state.thread.projectId,
+                existingThreadRuntimeMode: state.thread.runtimeMode,
+                existingThreadWorktreePath: state.thread.worktreePath,
                 ledgerRow: row,
                 appendStartIndex: 0,
                 reimportIndex: 0,
               };
             }
           }
-          if (!state.hasRuns && isStrictPrefixExtension(prevFingerprints, conv.entryFingerprints)) {
+          if (
+            !state.hasRuns &&
+            !state.hasUnfinishedWork &&
+            isStrictPrefixExtension(prevFingerprints, conv.entryFingerprints)
+          ) {
             return {
               action: "update" as const,
               existingThreadId: existingId,
+              existingThreadProjectId: state.thread.projectId,
+              existingThreadRuntimeMode: state.thread.runtimeMode,
+              existingThreadWorktreePath: state.thread.worktreePath,
               ledgerRow: row,
               appendStartIndex: prevFingerprints.length,
               reimportIndex: 0,
@@ -1434,6 +2281,9 @@ const make = Effect.gen(function* () {
       return {
         action: "import_as_copy" as const,
         existingThreadId: ThreadId.make(activeSameOriginRow.thread_id),
+        existingThreadProjectId: activeSameOriginState.thread.projectId,
+        existingThreadRuntimeMode: activeSameOriginState.thread.runtimeMode,
+        existingThreadWorktreePath: activeSameOriginState.thread.worktreePath,
         ledgerRow: activeSameOriginRow,
         appendStartIndex: 0,
         copyHash: conv.contentHash,
@@ -1581,6 +2431,11 @@ const make = Effect.gen(function* () {
       return yield* new LegacyImportValidationError({ message: validated.error });
     }
 
+    const parsedOverrides = validateProjectOverridesInput(input.projectOverrides);
+    if (!parsedOverrides.ok) {
+      return yield* new LegacyImportProjectTargetError({ message: parsedOverrides.error });
+    }
+
     const includeChat = input.includeChat !== false;
     const includeAgent = input.includeAgent !== false;
     const includeArchived = input.includeArchived !== false;
@@ -1603,12 +2458,29 @@ const make = Effect.gen(function* () {
       ? inspected.conversations
       : inspected.conversations.filter((conv) => !conv.metadata.archived);
 
+    const referencedWorkspaceIds = new Set<string>();
+    for (const conv of filteredConversations) {
+      if (conv.kind === "agent" && conv.metadata.workspaceId) {
+        referencedWorkspaceIds.add(conv.metadata.workspaceId);
+      }
+    }
+    const scopedWorkspaces = inspected.workspaces.filter((ws) =>
+      referencedWorkspaceIds.has(ws.workspaceId),
+    );
+
+    const { plansByWorkspaceId } = yield* buildWorkspacePlans({
+      scopedWorkspaces,
+      overridesByWorkspaceId: parsedOverrides.byWorkspaceId,
+      legacySourceDir: inspected.sourceDir,
+    });
+
     const sourceFp = computeSourcePreviewFingerprint({
       sourceDir: inspected.sourceDir,
       includeChat,
       includeAgent,
       includeArchived,
       indexDiagnostics: inspected.indexDiagnostics,
+      scopedWorkspaces,
       scopedConversations: filteredConversations,
     });
 
@@ -1623,13 +2495,69 @@ const make = Effect.gen(function* () {
     let missing = 0;
     let blockedExternal = 0;
     let oversized = 0;
+    let needsScratchWorkspace = false;
+
+    const workspaceStats = new Map<
+      string,
+      {
+        sessionCount: number;
+        importCount: number;
+        updateCount: number;
+        assignProjectCount: number;
+        skipExistingCount: number;
+        archivedCount: number;
+      }
+    >();
+    for (const ws of scopedWorkspaces) {
+      workspaceStats.set(ws.workspaceId, {
+        sessionCount: 0,
+        importCount: 0,
+        updateCount: 0,
+        assignProjectCount: 0,
+        skipExistingCount: 0,
+        archivedCount: 0,
+      });
+    }
 
     const sessions: LegacySessionPreviewItem[] = [];
     const planEntries: Array<readonly [string, SessionPreviewTargetPlan]> = [];
 
     for (const conv of filteredConversations) {
-      const classified = yield* classifyConversation(conv, true);
-      planEntries.push([conv.sessionKey, toSessionPreviewTargetPlan(classified)]);
+      const workspacePlan =
+        conv.kind === "agent" && conv.metadata.workspaceId
+          ? plansByWorkspaceId.get(conv.metadata.workspaceId)
+          : undefined;
+      const classified = yield* classifyConversation(conv, true, workspacePlan);
+      planEntries.push([conv.sessionKey, toSessionPreviewTargetPlan(classified, workspacePlan)]);
+
+      const usesNonScratchTarget =
+        workspacePlan !== undefined && isNonScratchWorkspaceMode(workspacePlan.effectiveMode);
+      if (
+        (classified.action === "import" || classified.action === "import_as_copy") &&
+        !usesNonScratchTarget
+      ) {
+        needsScratchWorkspace = true;
+      }
+
+      if (workspacePlan) {
+        const stats = workspaceStats.get(workspacePlan.workspace.workspaceId);
+        if (stats) {
+          stats.sessionCount += 1;
+          if (classified.action === "import" || classified.action === "import_as_copy") {
+            stats.importCount += 1;
+          } else if (classified.action === "update") {
+            stats.updateCount += 1;
+          } else if (classified.action === "assign_project") {
+            stats.assignProjectCount += 1;
+          } else if (classified.action === "skip_existing") {
+            stats.skipExistingCount += 1;
+          }
+          if (conv.metadata.archived) {
+            stats.archivedCount += 1;
+          }
+        }
+      }
+
       if (conv.kind === "chat") {
         chatCounts = bumpKindCounts(chatCounts, conv, classified.action);
       } else {
@@ -1658,6 +2586,10 @@ const make = Effect.gen(function* () {
             ? conv.messageCount
             : 0;
 
+      const targetProjectTitle = usesNonScratchTarget
+        ? workspacePlan.effectiveTitle
+        : "无项目工作区";
+
       sessions.push({
         sessionKey: conv.sessionKey,
         kind: conv.kind,
@@ -1665,6 +2597,9 @@ const make = Effect.gen(function* () {
         title: conv.title,
         action: classified.action,
         existingThreadId: classified.existingThreadId,
+        workspaceId: conv.metadata.workspaceId,
+        workspaceName: workspacePlan?.displayName ?? conv.metadata.workspaceName,
+        targetProjectTitle,
         orphaned: conv.orphaned,
         missingRecordFile: conv.missingRecordFile,
         rawLineCount: conv.rawLineCount,
@@ -1683,15 +2618,55 @@ const make = Effect.gen(function* () {
       });
     }
 
-    const targetFp = computeTargetPreviewFingerprint(planEntries);
+    const workspaces: LegacyWorkspacePreviewGroup[] = scopedWorkspaces.map((ws) => {
+      const plan = plansByWorkspaceId.get(ws.workspaceId)!;
+      const stats = workspaceStats.get(ws.workspaceId)!;
+      return {
+        workspaceId: ws.workspaceId,
+        name: plan.displayName,
+        slug: ws.slug,
+        rootKind: ws.rootKind,
+        originalRootPath: ws.originalRootPath,
+        rootStatus: ws.rootStatus,
+        matchedExistingProject: plan.matchedExistingProject
+          ? {
+              projectId: plan.matchedExistingProject.projectId,
+              title: plan.matchedExistingProject.title,
+              workspaceRoot: plan.matchedExistingProject.workspaceRoot,
+            }
+          : undefined,
+        suggestedMode: plan.suggestedMode,
+        effectiveMode: plan.effectiveMode,
+        effectiveTitle: plan.effectiveTitle,
+        effectiveTargetPath: plan.effectiveTargetPath,
+        conflictWarning: plan.conflictWarning,
+        sessionCount: stats.sessionCount,
+        importCount: stats.importCount,
+        updateCount: stats.updateCount,
+        assignProjectCount: stats.assignProjectCount,
+        skipExistingCount: stats.skipExistingCount,
+        archivedCount: stats.archivedCount,
+      };
+    });
+
+    const projectPlanEntries = Array.from(plansByWorkspaceId.values(), toWorkspaceProjectTargetPlan);
+    const projectPlansMap = new Map<string, WorkspaceProjectTargetPlan>(
+      projectPlanEntries.map((entry) => [entry.workspaceId, entry] as const),
+    );
+    const targetFp = computeTargetPreviewFingerprint(planEntries, projectPlanEntries);
     const previewFingerprint = `${sourceFp}:${targetFp}`;
-    rememberPreviewPlan(previewFingerprint, new Map(planEntries));
+    rememberPreviewPlan(previewFingerprint, {
+      sessions: new Map(planEntries),
+      workspaces: projectPlansMap,
+    });
 
     return {
       sourceDir: inspected.sourceDir,
       label: inspected.label,
       previewFingerprint,
       targetWorkspace,
+      needsScratchWorkspace,
+      workspaces,
       modelStatus: {
         hasConfiguredModel: modelState.hasConfiguredModel,
         defaultModelLabel: modelState.defaultModelLabel,
@@ -1736,6 +2711,11 @@ const make = Effect.gen(function* () {
         return yield* new LegacyImportValidationError({ message: validated.error });
       }
 
+      const parsedOverrides = validateProjectOverridesInput(input.projectOverrides);
+      if (!parsedOverrides.ok) {
+        return yield* new LegacyImportProjectTargetError({ message: parsedOverrides.error });
+      }
+
       if (input.retrySessionKeys !== undefined) {
         if (
           !Array.isArray(input.retrySessionKeys) ||
@@ -1777,12 +2757,30 @@ const make = Effect.gen(function* () {
         ? inspected.conversations
         : inspected.conversations.filter((conv) => !conv.metadata.archived);
 
+      const referencedWorkspaceIds = new Set<string>();
+      for (const conv of scopedByOptions) {
+        if (conv.kind === "agent" && conv.metadata.workspaceId) {
+          referencedWorkspaceIds.add(conv.metadata.workspaceId);
+        }
+      }
+      const scopedWorkspaces = inspected.workspaces.filter((ws) =>
+        referencedWorkspaceIds.has(ws.workspaceId),
+      );
+
+      const { plansByWorkspaceId, scratchRootKeys, legacySourceDirKey } =
+        yield* buildWorkspacePlans({
+          scopedWorkspaces,
+          overridesByWorkspaceId: parsedOverrides.byWorkspaceId,
+          legacySourceDir: inspected.sourceDir,
+        });
+
       const liveSourceFp = computeSourcePreviewFingerprint({
         sourceDir: inspected.sourceDir,
         includeChat,
         includeAgent,
         includeArchived,
         indexDiagnostics: inspected.indexDiagnostics,
+        scopedWorkspaces,
         scopedConversations: scopedByOptions,
       });
 
@@ -1808,50 +2806,424 @@ const make = Effect.gen(function* () {
 
       const savedPreviewPlan = previewPlanSnapshots.get(expectedFingerprint);
       const expectedTargetPlanByKey = new Map<string, SessionPreviewTargetPlan>();
+      const liveProjectPlanEntries = Array.from(
+        plansByWorkspaceId.values(),
+        toWorkspaceProjectTargetPlan,
+      );
+      const liveProjectPlansMap = new Map<string, WorkspaceProjectTargetPlan>(
+        liveProjectPlanEntries.map((entry) => [entry.workspaceId, entry] as const),
+      );
 
       if (input.retrySessionKeys !== undefined && savedPreviewPlan !== undefined) {
         for (const conv of targetConversations) {
-          const liveClassified = yield* classifyConversation(conv, true);
-          const livePlan = toSessionPreviewTargetPlan(liveClassified);
-          const expectedPlan = savedPreviewPlan.get(conv.sessionKey);
+          const wsPlan =
+            conv.kind === "agent" && conv.metadata.workspaceId
+              ? plansByWorkspaceId.get(conv.metadata.workspaceId)
+              : undefined;
+          const liveClassified = yield* classifyConversation(conv, true, wsPlan);
+          const livePlan = toSessionPreviewTargetPlan(liveClassified, wsPlan);
+          const expectedPlan = savedPreviewPlan.sessions.get(conv.sessionKey);
           if (!sameSessionPreviewTargetPlan(expectedPlan, livePlan)) {
             return yield* new LegacyImportPreviewDriftedError({
               message: "待重试对话的目标状态在预览后发生变化，已取消写入。请重新预览确认后再导入。",
             });
+          }
+          if (wsPlan) {
+            const expectedWsPlan = savedPreviewPlan.workspaces.get(wsPlan.workspace.workspaceId);
+            const liveWsPlan = liveProjectPlansMap.get(wsPlan.workspace.workspaceId);
+            if (!sameWorkspaceProjectTargetPlan(expectedWsPlan, liveWsPlan)) {
+              return yield* new LegacyImportPreviewDriftedError({
+                message: "待重试对话的目标项目配置在预览后发生变化，已取消写入。请重新预览确认后再导入。",
+              });
+            }
           }
           expectedTargetPlanByKey.set(conv.sessionKey, livePlan);
         }
       } else {
         const livePlanEntries: Array<readonly [string, SessionPreviewTargetPlan]> = [];
         for (const conv of scopedByOptions) {
-          const liveClassified = yield* classifyConversation(conv, true);
-          const livePlan = toSessionPreviewTargetPlan(liveClassified);
+          const wsPlan =
+            conv.kind === "agent" && conv.metadata.workspaceId
+              ? plansByWorkspaceId.get(conv.metadata.workspaceId)
+              : undefined;
+          const liveClassified = yield* classifyConversation(conv, true, wsPlan);
+          const livePlan = toSessionPreviewTargetPlan(liveClassified, wsPlan);
           livePlanEntries.push([conv.sessionKey, livePlan]);
           expectedTargetPlanByKey.set(conv.sessionKey, livePlan);
         }
-        const liveTargetFp = computeTargetPreviewFingerprint(livePlanEntries);
+        const liveTargetFp = computeTargetPreviewFingerprint(
+          livePlanEntries,
+          liveProjectPlanEntries,
+        );
         if (liveTargetFp !== parsedExpectedFp.targetFp) {
           return yield* new LegacyImportPreviewDriftedError({
-            message: "目标对话状态在预览后发生变化，已取消写入。请重新预览确认后再导入。",
+            message: "目标对话或项目状态在预览后发生变化，已取消写入。请重新预览确认后再导入。",
           });
         }
       }
 
-      const ensuredProject = yield* managedFolders.ensureScratchProject.pipe(
-        Effect.mapError(
-          () =>
-            new LegacyImportTargetUnavailableError({
-              message:
-                "无法准备「无项目工作区」，请先在通用设置中选择有效的无项目目录并检查访问权限。",
-            }),
-        ),
-      );
-      const targetProjectId: ProjectId = ensuredProject.projectId;
-      const targetProjectTitle = "无项目工作区";
+      const needsScratch = targetConversations.some((conv) => {
+        const expected = expectedTargetPlanByKey.get(conv.sessionKey);
+        if (!expected) return false;
+        if (expected.action !== "import" && expected.action !== "import_as_copy") return false;
+        const wsPlan =
+          conv.kind === "agent" && conv.metadata.workspaceId
+            ? plansByWorkspaceId.get(conv.metadata.workspaceId)
+            : undefined;
+        return wsPlan === undefined || !isNonScratchWorkspaceMode(wsPlan.effectiveMode);
+      });
+
+      let cachedScratchProject: { readonly projectId: ProjectId; readonly title: string } | undefined;
+      const ensureScratch = Effect.gen(function* () {
+        if (cachedScratchProject) return cachedScratchProject;
+        const ensured = yield* managedFolders.ensureScratchProject.pipe(
+          Effect.mapError(
+            () =>
+              new LegacyImportTargetUnavailableError({
+                message:
+                  "无法准备「无项目工作区」，请先在通用设置中选择有效的无项目目录并检查访问权限。",
+              }),
+          ),
+        );
+        cachedScratchProject = { projectId: ensured.projectId, title: "无项目工作区" };
+        return cachedScratchProject;
+      });
+
+      if (needsScratch) {
+        yield* ensureScratch;
+      }
 
       yield* ensureLedgerSchema.pipe(
         Effect.mapError(() => new LegacyImportExecutionError({ message: "初始化导入记录表失败。" })),
       );
+
+      interface ResolvedTargetProject {
+        readonly projectId: ProjectId;
+        readonly title: string;
+        readonly workspaceRoot?: string | undefined;
+        readonly syncMode: string;
+        readonly isScratch: boolean;
+      }
+
+      const resolvedProjectByCanonicalKey = new Map<string, ResolvedTargetProject>();
+      const resolvedProjectByWorkspaceId = new Map<string, ResolvedTargetProject>();
+      const failedProjectByWorkspaceId = new Map<string, string>();
+      const syncedProjectMap = new Map<
+        string,
+        { readonly projectId: string; readonly title: string; readonly mode: string; sessionCount: number }
+      >();
+
+      const recordSyncedProject = (project: ResolvedTargetProject) => {
+        if (project.isScratch) return;
+        const existing = syncedProjectMap.get(project.projectId);
+        if (existing) {
+          existing.sessionCount += 1;
+        } else {
+          syncedProjectMap.set(project.projectId, {
+            projectId: project.projectId,
+            title: project.title,
+            mode: project.syncMode,
+            sessionCount: 1,
+          });
+        }
+      };
+
+      const allocateFreshProjectId = Effect.fn("XtworkLegacyImport.allocateFreshProjectId")(
+        function* (canonicalKey: string) {
+          let attempt = 0;
+          while (true) {
+            const candidate = deriveDeterministicImportedProjectId(
+              attempt === 0 ? canonicalKey : `${canonicalKey}:r${attempt}`,
+            );
+            const existing = yield* projectService
+              .getById(candidate, { includeDeleted: true })
+              .pipe(
+                Effect.mapError(
+                  () => new LegacyImportExecutionError({ message: "检查目标项目标识失败。" }),
+                ),
+              );
+            if (Option.isNone(existing)) return candidate;
+            attempt += 1;
+          }
+        },
+      );
+
+      const ensureWorkspaceTargetProject = Effect.fn(
+        "XtworkLegacyImport.ensureWorkspaceTargetProject",
+      )(function* (
+        plan: ResolvedWorkspacePlan,
+      ): Effect.fn.Return<
+        ResolvedTargetProject,
+        LegacyImportExecutionError | LegacyImportPreviewDriftedError
+      > {
+        const cachedWs = resolvedProjectByWorkspaceId.get(plan.workspace.workspaceId);
+        if (cachedWs) return cachedWs;
+        const priorFailure = failedProjectByWorkspaceId.get(plan.workspace.workspaceId);
+        if (priorFailure) {
+          return yield* new LegacyImportExecutionError({ message: priorFailure });
+        }
+
+        const resolveAndCache = Effect.gen(function* () {
+          if (plan.effectiveMode === "reuse_existing" && plan.matchedExistingProject) {
+            const existing = yield* projectService
+              .getById(plan.matchedExistingProject.projectId)
+              .pipe(
+                Effect.mapError(
+                  () =>
+                    new LegacyImportExecutionError({
+                      message: `无法读取目标项目「${plan.effectiveTitle}」，请刷新预览后重试。`,
+                    }),
+                ),
+              );
+            if (Option.isNone(existing) || existing.value.deletedAt !== null) {
+              return yield* new LegacyImportPreviewDriftedError({
+                message: `目标项目「${plan.effectiveTitle}」在预览后已不存在，请刷新预览后重试。`,
+              });
+            }
+            if (yield* managedFolders.isScratchProject(existing.value.id)) {
+              return yield* new LegacyImportExecutionError({
+                message: `目标项目「${plan.effectiveTitle}」为无项目工作区，无法作为同步项目复用。`,
+              });
+            }
+            const validatedDir = validateSyncTargetProjectDirectory({
+              rawPath: existing.value.workspaceRoot,
+              scratchRootKeys,
+              legacySourceDirKey,
+            });
+            if (!validatedDir.ok) {
+              return yield* new LegacyImportExecutionError({
+                message: validatedDir.error,
+              });
+            }
+            if (
+              plan.effectiveCanonicalKey &&
+              validatedDir.canonicalPathKey !== plan.effectiveCanonicalKey
+            ) {
+              return yield* new LegacyImportPreviewDriftedError({
+                message: `目标项目「${plan.effectiveTitle}」绑定目录在预览后发生变化，请刷新预览后重试。`,
+              });
+            }
+            const resolved: ResolvedTargetProject = {
+              projectId: existing.value.id,
+              title: existing.value.title,
+              workspaceRoot: validatedDir.realPath,
+              syncMode: "bound_existing",
+              isScratch: false,
+            };
+            if (plan.effectiveCanonicalKey) {
+              resolvedProjectByCanonicalKey.set(plan.effectiveCanonicalKey, resolved);
+            }
+            resolvedProjectByCanonicalKey.set(validatedDir.canonicalPathKey, resolved);
+            resolvedProjectByWorkspaceId.set(plan.workspace.workspaceId, resolved);
+            return resolved;
+          }
+
+          if (plan.effectiveMode === "create_bound") {
+            if (!plan.effectiveTargetPath || !plan.effectiveCanonicalKey) {
+              return yield* new LegacyImportExecutionError({
+                message: `项目「${plan.effectiveTitle}」缺少有效目标目录，请刷新预览后重试。`,
+              });
+            }
+            const cachedCanonical = resolvedProjectByCanonicalKey.get(plan.effectiveCanonicalKey);
+            if (cachedCanonical) {
+              resolvedProjectByWorkspaceId.set(plan.workspace.workspaceId, cachedCanonical);
+              return cachedCanonical;
+            }
+            const validatedDir = validateSyncTargetProjectDirectory({
+              rawPath: plan.effectiveTargetPath,
+              scratchRootKeys,
+              legacySourceDirKey,
+            });
+            if (!validatedDir.ok) {
+              return yield* new LegacyImportExecutionError({
+                message: validatedDir.error,
+              });
+            }
+            if (validatedDir.canonicalPathKey !== plan.effectiveCanonicalKey) {
+              return yield* new LegacyImportPreviewDriftedError({
+                message: `项目「${plan.effectiveTitle}」的目标目录在预览后发生变化，请刷新预览后重试。`,
+              });
+            }
+            const cachedAfterProbe = resolvedProjectByCanonicalKey.get(
+              validatedDir.canonicalPathKey,
+            );
+            if (cachedAfterProbe) {
+              resolvedProjectByWorkspaceId.set(plan.workspace.workspaceId, cachedAfterProbe);
+              return cachedAfterProbe;
+            }
+            const concurrentExisting = yield* projectService
+              .getByWorkspaceRoot(validatedDir.realPath)
+              .pipe(
+                Effect.mapError(
+                  () =>
+                    new LegacyImportExecutionError({
+                      message: `检查项目「${plan.effectiveTitle}」目标目录状态失败，请稍后重试。`,
+                    }),
+                ),
+              );
+            if (Option.isSome(concurrentExisting)) {
+              return yield* new LegacyImportPreviewDriftedError({
+                message: `目标目录在预览后已被项目「${concurrentExisting.value.title}」占用，已取消写入，请刷新预览确认后再导入。`,
+              });
+            }
+            const projectId = yield* allocateFreshProjectId(validatedDir.canonicalPathKey);
+            const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+            const commandId = CommandId.make(
+              `legacy-import-proj:${projectId}:${sha256Hex(`${nowMs}:${plan.workspace.workspaceId}`).slice(0, 8)}`,
+            );
+            const created = yield* projectService
+              .create({
+                commandId,
+                projectId,
+                title: plan.effectiveTitle,
+                workspaceRoot: validatedDir.realPath,
+              })
+              .pipe(
+                Effect.mapError((error) =>
+                  error._tag === "ProjectConflictError"
+                    ? new LegacyImportPreviewDriftedError({
+                        message: `目标目录在预览后已被其他项目绑定，已取消写入，请刷新预览确认后再导入。`,
+                      })
+                    : new LegacyImportExecutionError({
+                        message: `无法为「${plan.effectiveTitle}」创建项目，请检查目标目录权限或是否与仓库配置冲突。`,
+                      }),
+                ),
+              );
+            if (yield* managedFolders.isScratchProject(created.id)) {
+              return yield* new LegacyImportExecutionError({
+                message: `项目「${plan.effectiveTitle}」的目标目录命中无项目工作区，已拒绝绑定。`,
+              });
+            }
+            const syncMode =
+              plan.overrideMode === "bind_path" ? "rebound" : "created_project";
+            const resolved: ResolvedTargetProject = {
+              projectId: created.id,
+              title: created.title,
+              workspaceRoot: created.workspaceRoot,
+              syncMode,
+              isScratch: false,
+            };
+            resolvedProjectByCanonicalKey.set(validatedDir.canonicalPathKey, resolved);
+            resolvedProjectByCanonicalKey.set(plan.effectiveCanonicalKey, resolved);
+            resolvedProjectByWorkspaceId.set(plan.workspace.workspaceId, resolved);
+            return resolved;
+          }
+
+          if (plan.effectiveMode === "managed_group") {
+            if (!plan.effectiveTargetPath || !plan.effectiveCanonicalKey) {
+              return yield* new LegacyImportExecutionError({
+                message: `无法计算项目「${plan.effectiveTitle}」的托管分组目录。`,
+              });
+            }
+            const cachedCanonical = resolvedProjectByCanonicalKey.get(plan.effectiveCanonicalKey);
+            if (cachedCanonical) {
+              resolvedProjectByWorkspaceId.set(plan.workspace.workspaceId, cachedCanonical);
+              return cachedCanonical;
+            }
+            const ensuredDir = ensureManagedImportedProjectDirectory({
+              baseDir: serverConfig.baseDir,
+              folderName: plan.managedFolderName,
+              scratchRootKeys,
+              legacySourceDirKey,
+            });
+            if (!ensuredDir.ok) {
+              return yield* new LegacyImportExecutionError({
+                message: ensuredDir.error,
+              });
+            }
+            const cleanupUnboundManagedDir = () =>
+              projectService.getByWorkspaceRoot(ensuredDir.realPath).pipe(
+                Effect.option,
+                Effect.tap((existing) =>
+                  Option.isSome(existing) && Option.isNone(existing.value)
+                    ? Effect.sync(() => ensuredDir.cleanup())
+                    : Effect.void,
+                ),
+                Effect.asVoid,
+              );
+            if (ensuredDir.canonicalPathKey !== plan.effectiveCanonicalKey) {
+              yield* cleanupUnboundManagedDir();
+              return yield* new LegacyImportPreviewDriftedError({
+                message: `托管分组「${plan.effectiveTitle}」的目录在预览后发生变化，请刷新预览后重试。`,
+              });
+            }
+            const concurrentExisting = yield* projectService
+              .getByWorkspaceRoot(ensuredDir.realPath)
+              .pipe(
+                Effect.mapError(
+                  () =>
+                    new LegacyImportExecutionError({
+                      message: `检查托管分组「${plan.effectiveTitle}」目录状态失败，请稍后重试。`,
+                    }),
+                ),
+              );
+            if (Option.isSome(concurrentExisting)) {
+              return yield* new LegacyImportPreviewDriftedError({
+                message: `托管分组目录在预览后已被项目「${concurrentExisting.value.title}」占用，已取消写入，请刷新预览确认后再导入。`,
+              });
+            }
+            const projectId = yield* allocateFreshProjectId(ensuredDir.canonicalPathKey);
+            const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+            const commandId = CommandId.make(
+              `legacy-import-managed:${projectId}:${sha256Hex(`${nowMs}:${plan.workspace.workspaceId}`).slice(0, 8)}`,
+            );
+            const created = yield* projectService
+              .create({
+                commandId,
+                projectId,
+                title: plan.effectiveTitle,
+                workspaceRoot: ensuredDir.realPath,
+              })
+              .pipe(
+                Effect.tapError((error) =>
+                  error._tag === "ProjectConflictError"
+                    ? Effect.void
+                    : cleanupUnboundManagedDir(),
+                ),
+                Effect.mapError((error) =>
+                  error._tag === "ProjectConflictError"
+                    ? new LegacyImportPreviewDriftedError({
+                        message: `托管分组目录在预览后已被其他项目占用，已取消写入，请刷新预览确认后再导入。`,
+                      })
+                    : new LegacyImportExecutionError({
+                        message: `无法创建托管分组项目「${plan.effectiveTitle}」，请检查存储目录权限。`,
+                      }),
+                ),
+              );
+            if (yield* managedFolders.isScratchProject(created.id)) {
+              yield* cleanupUnboundManagedDir();
+              return yield* new LegacyImportExecutionError({
+                message: `托管分组「${plan.effectiveTitle}」与无项目工作区冲突，已拒绝绑定。`,
+              });
+            }
+            const resolved: ResolvedTargetProject = {
+              projectId: created.id,
+              title: created.title,
+              workspaceRoot: created.workspaceRoot,
+              syncMode: "managed_group",
+              isScratch: false,
+            };
+            resolvedProjectByCanonicalKey.set(ensuredDir.canonicalPathKey, resolved);
+            resolvedProjectByCanonicalKey.set(plan.effectiveCanonicalKey, resolved);
+            resolvedProjectByWorkspaceId.set(plan.workspace.workspaceId, resolved);
+            return resolved;
+          }
+
+          return yield* new LegacyImportExecutionError({
+            message: `项目「${plan.effectiveTitle}」当前同步模式不支持创建项目。`,
+          });
+        });
+
+        return yield* resolveAndCache.pipe(
+          Effect.tapError((error) =>
+            Schema.is(LegacyImportPreviewDriftedError)(error)
+              ? Effect.void
+              : Effect.sync(() => {
+                  failedProjectByWorkspaceId.set(plan.workspace.workspaceId, error.message);
+                }),
+          ),
+        );
+      });
 
       const orderedConversations = sortSessionsParentsFirst(targetConversations);
       const { selection: modelSelection } = yield* resolveSafeModelSelection;
@@ -1862,6 +3234,7 @@ const make = Effect.gen(function* () {
       let imported = 0;
       let updated = 0;
       let importedAsCopy = 0;
+      let projectAssigned = 0;
       let skippedExisting = 0;
       let skippedEmpty = 0;
       let failed = 0;
@@ -1880,12 +3253,21 @@ const make = Effect.gen(function* () {
         attachmentsBlockedExternal += conv.attachmentStats.blockedExternal;
 
         const createdAttachmentPaths: string[] = [];
+        const workspacePlan =
+          conv.kind === "agent" && conv.metadata.workspaceId
+            ? plansByWorkspaceId.get(conv.metadata.workspaceId)
+            : undefined;
 
         const sessionOutcome = yield* Effect.gen(function* () {
-          const classified = yield* classifyConversation(conv, false);
+          const classified = yield* classifyConversation(conv, false, workspacePlan);
           const expectedPlan = expectedTargetPlanByKey.get(conv.sessionKey);
-          if (!sameSessionPreviewTargetPlan(expectedPlan, toSessionPreviewTargetPlan(classified))) {
-            return yield* new LegacyImportExecutionError({
+          if (
+            !sameSessionPreviewTargetPlan(
+              expectedPlan,
+              toSessionPreviewTargetPlan(classified, workspacePlan),
+            )
+          ) {
+            return yield* new LegacyImportPreviewDriftedError({
               message: "目标对话状态在写入前发生变化，已取消该会话写入，请刷新预览后重试。",
             });
           }
@@ -1927,6 +3309,42 @@ const make = Effect.gen(function* () {
             };
           }
           if (classified.action === "skip_existing" && classified.existingThreadId) {
+            if (
+              workspacePlan?.overrideApplied &&
+              workspacePlan.effectiveMode === "keep_scratch" &&
+              classified.ledgerRow !== undefined &&
+              classified.ledgerRow.project_sync_mode !== "user_kept_scratch"
+            ) {
+              const keepThreadId = classified.existingThreadId;
+              const keepLedgerKey = classified.ledgerRow.ledger_key;
+              const keepNowIso = DateTime.formatIso(yield* DateTime.now);
+              yield* threadCommandExecutor.withLock(
+                keepThreadId,
+                Effect.gen(function* () {
+                  const liveState = yield* inspectExistingThreadState(keepThreadId);
+                  if (!liveState.exists || liveState.deleted) {
+                    return;
+                  }
+                  const stillInScratch = yield* managedFolders.isScratchProject(
+                    liveState.thread.projectId,
+                  );
+                  if (!stillInScratch) {
+                    return;
+                  }
+                  yield* sql`
+                    UPDATE xtwork_legacy_import_threads
+                    SET
+                      source_workspace_id = COALESCE(${workspacePlan.workspace.workspaceId}, source_workspace_id),
+                      source_workspace_name = COALESCE(${workspacePlan.displayName}, source_workspace_name),
+                      source_workspace_root = COALESCE(${workspacePlan.workspace.originalRootPath ?? null}, source_workspace_root),
+                      target_project_id = ${liveState.thread.projectId},
+                      project_sync_mode = ${"user_kept_scratch"},
+                      updated_at = ${keepNowIso}
+                    WHERE ledger_key = ${keepLedgerKey}
+                  `;
+                }),
+              );
+            }
             if (conv.kind === "agent") {
               resolvedAgentThreadIds.set(conv.sourceSessionId, classified.existingThreadId);
               resolvedAgentRootIds.set(conv.sourceSessionId, classified.existingThreadId);
@@ -1950,6 +3368,228 @@ const make = Effect.gen(function* () {
             };
           }
 
+          if (
+            classified.action === "assign_project" &&
+            classified.existingThreadId !== undefined &&
+            classified.ledgerRow !== undefined &&
+            workspacePlan !== undefined
+          ) {
+            const targetThreadId = classified.existingThreadId;
+            const ledgerKey = classified.ledgerRow.ledger_key;
+            const expectedHash = classified.ledgerRow.content_hash;
+            const expectedThreadProjectId = expectedPlan?.existingThreadProjectId ?? null;
+            const expectedThreadRuntimeMode = expectedPlan?.existingThreadRuntimeMode ?? null;
+            const expectedThreadWorktreePath = expectedPlan?.existingThreadWorktreePath ?? null;
+
+            const preAssignState = yield* inspectExistingThreadState(targetThreadId);
+            if (!preAssignState.exists || preAssignState.deleted) {
+              return yield* new LegacyImportPreviewDriftedError({
+                message: "目标对话已被删除，已取消项目归属补全，请刷新预览。",
+              });
+            }
+            if (preAssignState.hasUnfinishedWork) {
+              return yield* new LegacyImportPreviewDriftedError({
+                message: "目标对话正在执行中或存在待处理请求，暂不调整其项目归属，请等待结束后刷新预览。",
+              });
+            }
+            if (
+              preAssignState.thread.runtimeMode !== IMPORTED_THREAD_SAFE_RUNTIME_MODE ||
+              (expectedThreadRuntimeMode !== null &&
+                preAssignState.thread.runtimeMode !== expectedThreadRuntimeMode) ||
+              preAssignState.thread.worktreePath !== null ||
+              preAssignState.thread.worktreePath !== expectedThreadWorktreePath ||
+              (expectedThreadProjectId !== null &&
+                preAssignState.thread.projectId !== expectedThreadProjectId) ||
+              !(yield* managedFolders.isScratchProject(preAssignState.thread.projectId))
+            ) {
+              return yield* new LegacyImportPreviewDriftedError({
+                message: "目标对话的权限模式、工作树或归属在预览后发生变化，已保留当前设置，请刷新预览。",
+              });
+            }
+
+            const assignedProject = yield* ensureWorkspaceTargetProject(workspacePlan);
+            const nowAt = yield* DateTime.now;
+            const nowIso = DateTime.formatIso(nowAt);
+
+            yield* threadCommandExecutor.withLock(
+              targetThreadId,
+              Effect.gen(function* () {
+                const reassignment = yield* eventSink.withProviderBatch(
+                  Effect.gen(function* () {
+                    const currentLedgerRows = yield* sql<{
+                      readonly content_hash: string;
+                      readonly status: string;
+                    }>`
+                      SELECT content_hash, status
+                      FROM xtwork_legacy_import_threads
+                      WHERE ledger_key = ${ledgerKey}
+                      LIMIT 1
+                    `;
+                    const currentLedger = currentLedgerRows[0];
+                    if (
+                      !currentLedger ||
+                      (currentLedger.status !== "completed" &&
+                        currentLedger.status !== "partial") ||
+                      currentLedger.content_hash !== expectedHash
+                    ) {
+                      return yield* new LegacyImportPreviewDriftedError({
+                        message:
+                          "目标对话导入记录在补全期间发生变化，已取消归属更新，请刷新预览后重试。",
+                      });
+                    }
+
+                    const liveState = yield* inspectExistingThreadState(targetThreadId);
+                    if (!liveState.exists || liveState.deleted) {
+                      return yield* new LegacyImportPreviewDriftedError({
+                        message: "目标对话已被删除，已取消项目归属补全，请刷新预览。",
+                      });
+                    }
+                    if (liveState.hasUnfinishedWork) {
+                      return yield* new LegacyImportPreviewDriftedError({
+                        message:
+                          "目标对话正在执行中或存在待处理请求，暂不调整其项目归属，请等待结束后刷新预览。",
+                      });
+                    }
+                    if (
+                      liveState.thread.runtimeMode !== IMPORTED_THREAD_SAFE_RUNTIME_MODE ||
+                      (expectedThreadRuntimeMode !== null &&
+                        liveState.thread.runtimeMode !== expectedThreadRuntimeMode) ||
+                      liveState.thread.worktreePath !== null ||
+                      liveState.thread.worktreePath !== expectedThreadWorktreePath
+                    ) {
+                      return yield* new LegacyImportPreviewDriftedError({
+                        message:
+                          "目标对话的权限模式或工作树在预览后发生变化，已保留当前设置，请刷新预览。",
+                      });
+                    }
+                    const stillInScratch = yield* managedFolders.isScratchProject(
+                      liveState.thread.projectId,
+                    );
+                    if (
+                      !stillInScratch ||
+                      (expectedThreadProjectId !== null &&
+                        liveState.thread.projectId !== expectedThreadProjectId)
+                    ) {
+                      return yield* new LegacyImportPreviewDriftedError({
+                        message: "目标对话归属在预览后发生变化，已保留当前归属，请刷新预览。",
+                      });
+                    }
+
+                    const prevProjectId = liveState.thread.projectId;
+                    const updatedThread: OrchestrationV2AppThread = {
+                      ...liveState.thread,
+                      projectId: assignedProject.projectId,
+                    };
+                    yield* eventSink.write({
+                      events: [
+                        {
+                          id: EventId.make(
+                            `${IMPORT_EVENT_PREFIX}:assign-project:${targetThreadId}:${assignedProject.projectId}:${sha256Hex(`${nowIso}:${ledgerKey}`).slice(0, 8)}`,
+                          ),
+                          type: "thread.metadata-updated",
+                          threadId: targetThreadId,
+                          providerInstanceId: liveState.thread.providerInstanceId,
+                          occurredAt: nowAt,
+                          payload: updatedThread,
+                        },
+                      ],
+                    });
+
+                    let persistedArtifacts: ReadonlyArray<ArtifactRecord> | undefined;
+                    if (artifactsService !== undefined) {
+                      persistedArtifacts = yield* artifactsService
+                        .persistThreadProjectReassignment({
+                          threadId: targetThreadId,
+                          fromProjectId: prevProjectId,
+                          toProjectId: assignedProject.projectId,
+                        })
+                        .pipe(
+                          Effect.mapError(
+                            () =>
+                              new LegacyImportExecutionError({
+                                message: "同步更新对话关联产物项目归属失败，请重试。",
+                              }),
+                          ),
+                        );
+                    } else {
+                      const artifactsTableRows = yield* sql<{ readonly name: string }>`
+                        SELECT name
+                        FROM sqlite_master
+                        WHERE type = ${"table"}
+                          AND name = ${"xtwork_artifacts"}
+                        LIMIT 1
+                      `;
+                      if (artifactsTableRows.length > 0) {
+                        const pendingArtifactRows = yield* sql<{ readonly artifact_id: string }>`
+                          SELECT artifact_id
+                          FROM xtwork_artifacts
+                          WHERE thread_id = ${targetThreadId}
+                            AND (project_id = ${prevProjectId} OR project_id IS NULL)
+                            AND deleted_at IS NULL
+                          LIMIT 1
+                        `;
+                        if (pendingArtifactRows.length > 0) {
+                          return yield* new LegacyImportExecutionError({
+                            message: "产物服务不可用，无法安全迁移对话关联产物归属，请稍后重试。",
+                          });
+                        }
+                      }
+                    }
+
+                    yield* sql`
+                      UPDATE xtwork_legacy_import_threads
+                      SET
+                        source_workspace_id = ${workspacePlan.workspace.workspaceId},
+                        source_workspace_name = ${workspacePlan.displayName},
+                        source_workspace_root = ${workspacePlan.workspace.originalRootPath ?? null},
+                        target_project_id = ${assignedProject.projectId},
+                        project_sync_mode = ${assignedProject.syncMode},
+                        updated_at = ${nowIso}
+                      WHERE ledger_key = ${ledgerKey}
+                    `;
+                    return { prevProjectId, persistedArtifacts };
+                  }),
+                );
+
+                if (artifactsService !== undefined) {
+                  yield* artifactsService.syncReassignedThreadProject({
+                    threadId: targetThreadId,
+                    fromProjectId: reassignment.prevProjectId,
+                    toProjectId: assignedProject.projectId,
+                    toWorkspaceRoot: assignedProject.workspaceRoot,
+                    persistedRecords: reassignment.persistedArtifacts,
+                  });
+                }
+              }),
+            );
+
+            recordSyncedProject(assignedProject);
+            if (conv.kind === "agent") {
+              resolvedAgentThreadIds.set(conv.sourceSessionId, targetThreadId);
+              resolvedAgentRootIds.set(conv.sourceSessionId, targetThreadId);
+            }
+
+            return {
+              sessionKey: conv.sessionKey,
+              kind: conv.kind,
+              sourceSessionId: conv.sourceSessionId,
+              title: conv.title,
+              status: "project_assigned" as const,
+              threadId: targetThreadId,
+              projectId: assignedProject.projectId,
+              projectTitle: assignedProject.title,
+              archived: conv.metadata.archived,
+              pinned: conv.metadata.pinned && !conv.metadata.archived,
+              messageCount: 0,
+              rawLineCount: conv.rawLineCount,
+              corruptedLineCount: conv.corruptedLineCount,
+              attachmentsImported: 0,
+              attachmentsMissing: conv.attachmentStats.missing,
+              attachmentsBlockedExternal: conv.attachmentStats.blockedExternal,
+              warnings: conv.warnings,
+            };
+          }
+
           const isUpdate =
             classified.action === "update" &&
             classified.existingThreadId !== undefined &&
@@ -1957,6 +3597,69 @@ const make = Effect.gen(function* () {
           const isCopy = classified.action === "import_as_copy";
           let targetThreadId: ThreadId;
           let ledgerKey: string;
+
+          let sessionTargetProject: ResolvedTargetProject;
+          if (isUpdate) {
+            targetThreadId = classified.existingThreadId!;
+            ledgerKey = classified.ledgerRow!.ledger_key;
+            const existingState = yield* inspectExistingThreadState(targetThreadId);
+            if (!existingState.exists || existingState.deleted) {
+              return yield* new LegacyImportPreviewDriftedError({
+                message: "目标对话在写入前已被删除，已取消原地追加，请刷新预览后重试。",
+              });
+            }
+            if (
+              existingState.hasRuns ||
+              existingState.hasUnfinishedWork ||
+              (expectedPlan?.existingThreadProjectId !== null &&
+                expectedPlan?.existingThreadProjectId !== undefined &&
+                existingState.thread.projectId !== expectedPlan.existingThreadProjectId) ||
+              (expectedPlan?.existingThreadRuntimeMode !== null &&
+                expectedPlan?.existingThreadRuntimeMode !== undefined &&
+                existingState.thread.runtimeMode !== expectedPlan.existingThreadRuntimeMode) ||
+              (expectedPlan !== undefined &&
+                existingState.thread.worktreePath !== expectedPlan.existingThreadWorktreePath)
+            ) {
+              return yield* new LegacyImportPreviewDriftedError({
+                message: "目标对话状态或归属在预览后发生变化，已取消原地追加，请刷新预览后重试。",
+              });
+            }
+            const existingProjectId = existingState.thread.projectId;
+            const existingIsScratch = yield* managedFolders.isScratchProject(existingProjectId);
+            const existingProjectInfo = existingIsScratch
+              ? undefined
+              : Option.getOrUndefined(
+                  yield* projectService
+                    .getById(existingProjectId)
+                    .pipe(Effect.orElseSucceed(() => Option.none())),
+                );
+            sessionTargetProject = {
+              projectId: existingProjectId,
+              title: existingIsScratch
+                ? "无项目工作区"
+                : (existingProjectInfo?.title ?? "无项目工作区"),
+              syncMode:
+                existingIsScratch && workspacePlan?.effectiveMode === "keep_scratch"
+                  ? "user_kept_scratch"
+                  : (classified.ledgerRow!.project_sync_mode ?? "scratch_default"),
+              isScratch: existingIsScratch,
+            };
+          } else {
+            if (workspacePlan && isNonScratchWorkspaceMode(workspacePlan.effectiveMode)) {
+              sessionTargetProject = yield* ensureWorkspaceTargetProject(workspacePlan);
+            } else {
+              const scratch = yield* ensureScratch;
+              sessionTargetProject = {
+                projectId: scratch.projectId,
+                title: scratch.title,
+                syncMode:
+                  workspacePlan?.effectiveMode === "keep_scratch"
+                    ? "user_kept_scratch"
+                    : "scratch_default",
+                isScratch: true,
+              };
+            }
+          }
 
           if (isUpdate) {
             targetThreadId = classified.existingThreadId!;
@@ -2062,6 +3765,12 @@ const make = Effect.gen(function* () {
           if (conv.metadata.starred) {
             tags.push("星标");
           }
+          if (sessionTargetProject.isScratch && conv.kind === "agent" && conv.metadata.workspaceName) {
+            const cleanWorkspaceTag = sanitizeLegacyProjectTagName(conv.metadata.workspaceName);
+            if (cleanWorkspaceTag) {
+              tags.push(`原项目:${cleanWorkspaceTag}`);
+            }
+          }
           const finalTitle = isCopy ? `${conv.title}（补充导入）` : conv.title;
 
           const allEvents: OrchestrationV2DomainEvent[] = [];
@@ -2070,7 +3779,7 @@ const make = Effect.gen(function* () {
               createdBy: "system",
               creationSource: "server",
               id: targetThreadId,
-              projectId: targetProjectId,
+              projectId: sessionTargetProject.projectId,
               title: finalTitle.trim() || "未命名对话",
               providerInstanceId: modelSelection.instanceId,
               modelSelection,
@@ -2156,8 +3865,16 @@ const make = Effect.gen(function* () {
 
           const nowIso = DateTime.formatIso(yield* DateTime.now);
           const ledgerStatus = sessionWarnings.length > 0 ? "partial" : "completed";
+          const sourceWorkspaceId = conv.metadata.workspaceId ?? null;
+          const sourceWorkspaceName =
+            workspacePlan?.displayName ?? conv.metadata.workspaceName ?? null;
+          const sourceWorkspaceRoot =
+            workspacePlan?.workspace.originalRootPath ??
+            conv.metadata.workspaceProjectRootPath ??
+            conv.metadata.workspaceProjectFilesRootPath ??
+            null;
 
-          yield* eventSink.withProviderBatch(
+          const commitBatch = eventSink.withProviderBatch(
             Effect.gen(function* () {
               if (isUpdate) {
                 const expectedHash = classified.ledgerRow?.content_hash ?? "";
@@ -2187,29 +3904,33 @@ const make = Effect.gen(function* () {
                   currentLedger.min_continuation_ordinal !== expectedMinOrdinal ||
                   currentLedger.updated_at !== nowIso
                 ) {
-                  return yield* new LegacyImportExecutionError({
+                  return yield* new LegacyImportPreviewDriftedError({
                     message: "目标对话导入记录在写入期间发生变化，已取消原地追加并回滚，请刷新预览后重试。",
                   });
                 }
-                const threadRows = yield* sql<{ readonly deleted_at: string | null }>`
-                  SELECT deleted_at
-                  FROM orchestration_v2_projection_threads
-                  WHERE thread_id = ${targetThreadId}
-                  LIMIT 1
-                `;
-                if (threadRows.length === 0 || threadRows[0]?.deleted_at !== null) {
-                  return yield* new LegacyImportExecutionError({
+                const liveUpdateState = yield* inspectExistingThreadState(targetThreadId);
+                if (!liveUpdateState.exists || liveUpdateState.deleted) {
+                  return yield* new LegacyImportPreviewDriftedError({
                     message: "目标对话在写入期间已被删除或变更，已取消原地追加并回滚，请刷新预览后重试。",
                   });
                 }
-                const runRows = yield* sql<{ readonly count: number }>`
-                  SELECT COUNT(*) AS count
-                  FROM orchestration_v2_projection_runs
-                  WHERE thread_id = ${targetThreadId}
-                `;
-                if ((runRows[0]?.count ?? 0) > 0) {
-                  return yield* new LegacyImportExecutionError({
-                    message: "目标对话在写入期间已有新续聊，已取消原地追加并回滚，请刷新预览后重新导入。",
+                if (liveUpdateState.hasRuns || liveUpdateState.hasUnfinishedWork) {
+                  return yield* new LegacyImportPreviewDriftedError({
+                    message: "目标对话在写入期间已有新续聊或活跃任务，已取消原地追加并回滚，请刷新预览后重新导入。",
+                  });
+                }
+                if (
+                  (expectedPlan?.existingThreadProjectId !== null &&
+                    expectedPlan?.existingThreadProjectId !== undefined &&
+                    liveUpdateState.thread.projectId !== expectedPlan.existingThreadProjectId) ||
+                  (expectedPlan?.existingThreadRuntimeMode !== null &&
+                    expectedPlan?.existingThreadRuntimeMode !== undefined &&
+                    liveUpdateState.thread.runtimeMode !== expectedPlan.existingThreadRuntimeMode) ||
+                  (expectedPlan !== undefined &&
+                    liveUpdateState.thread.worktreePath !== expectedPlan.existingThreadWorktreePath)
+                ) {
+                  return yield* new LegacyImportPreviewDriftedError({
+                    message: "目标对话归属或设置已在预览后变化，已取消原地追加并回滚，请刷新预览后重试。",
                   });
                 }
               } else {
@@ -2288,6 +4009,11 @@ const make = Effect.gen(function* () {
                   warnings_json,
                   entry_keys_json,
                   seen_hashes_json,
+                  source_workspace_id,
+                  source_workspace_name,
+                  source_workspace_root,
+                  target_project_id,
+                  project_sync_mode,
                   imported_at,
                   updated_at
                 )
@@ -2307,6 +4033,11 @@ const make = Effect.gen(function* () {
                   ${JSON.stringify(sessionWarnings)},
                   ${JSON.stringify(conv.entryFingerprints)},
                   ${JSON.stringify([...seenHashesSet])},
+                  ${sourceWorkspaceId},
+                  ${sourceWorkspaceName},
+                  ${sourceWorkspaceRoot},
+                  ${sessionTargetProject.projectId},
+                  ${sessionTargetProject.syncMode},
                   ${nowIso},
                   ${nowIso}
                 )
@@ -2321,10 +4052,24 @@ const make = Effect.gen(function* () {
                   warnings_json = excluded.warnings_json,
                   entry_keys_json = excluded.entry_keys_json,
                   seen_hashes_json = excluded.seen_hashes_json,
+                  source_workspace_id = COALESCE(excluded.source_workspace_id, source_workspace_id),
+                  source_workspace_name = COALESCE(excluded.source_workspace_name, source_workspace_name),
+                  source_workspace_root = COALESCE(excluded.source_workspace_root, source_workspace_root),
+                  target_project_id = COALESCE(target_project_id, excluded.target_project_id),
+                  project_sync_mode = CASE
+                    WHEN excluded.project_sync_mode = ${"user_kept_scratch"} THEN excluded.project_sync_mode
+                    ELSE COALESCE(project_sync_mode, excluded.project_sync_mode)
+                  END,
                   updated_at = excluded.updated_at
               `;
             }),
           );
+
+          yield* commitBatch;
+
+          if (!isUpdate) {
+            recordSyncedProject(sessionTargetProject);
+          }
 
           if (conv.kind === "agent") {
             resolvedAgentThreadIds.set(conv.sourceSessionId, targetThreadId);
@@ -2342,6 +4087,8 @@ const make = Effect.gen(function* () {
                 ? ("updated" as const)
                 : ("imported" as const),
             threadId: targetThreadId,
+            projectId: sessionTargetProject.projectId,
+            projectTitle: sessionTargetProject.title,
             archived: conv.metadata.archived,
             pinned: conv.metadata.pinned && !conv.metadata.archived,
             messageCount: newlyAddedMessages,
@@ -2365,6 +4112,9 @@ const make = Effect.gen(function* () {
               try {
                 unlinkSync(pathToClean);
               } catch {}
+            }
+            if (Schema.is(LegacyImportPreviewDriftedError)(error)) {
+              return Effect.fail(error);
             }
             const errMessage =
               Schema.is(LegacyImportExecutionError)(error) && error.message
@@ -2402,6 +4152,8 @@ const make = Effect.gen(function* () {
         } else if (sessionOutcome.status === "imported_as_copy") {
           importedAsCopy += 1;
           messagesImported += sessionOutcome.messageCount;
+        } else if (sessionOutcome.status === "project_assigned") {
+          projectAssigned += 1;
         } else if (sessionOutcome.status === "skipped_existing") {
           skippedExisting += 1;
         } else if (sessionOutcome.status === "skipped_empty") {
@@ -2412,17 +4164,31 @@ const make = Effect.gen(function* () {
         yield* Effect.yieldNow;
       }
 
+      const syncedProjects: ReadonlyArray<LegacySyncedProjectSummary> = Array.from(
+        syncedProjectMap.values(),
+      );
+      const primaryTarget = cachedScratchProject
+        ? cachedScratchProject
+        : syncedProjects[0]
+          ? { projectId: syncedProjects[0].projectId, title: syncedProjects[0].title }
+          : yield* ensureScratch.pipe(
+              Effect.orElseSucceed(() => ({ projectId: "", title: "无项目工作区" })),
+            );
+
       return {
         sourceDir: inspected.sourceDir,
         label: inspected.label,
-        targetProjectId,
-        targetProjectTitle,
+        targetProjectId: primaryTarget.projectId,
+        targetProjectTitle: primaryTarget.title,
+        syncedProjects,
         indexDiagnostics: inspected.indexDiagnostics,
         summary: {
           total: outcomes.length,
           imported,
           updated,
           importedAsCopy,
+          projectAssigned,
+          projectsSynced: syncedProjects.length,
           skippedExisting,
           skippedEmpty,
           failed,
@@ -2494,4 +4260,6 @@ const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(XtworkLegacyConversationImporter, make);
+export const layer = Layer.effect(XtworkLegacyConversationImporter, make).pipe(
+  Layer.provide(ThreadCommandExecutor.layer),
+);

@@ -547,4 +547,121 @@ describe("legacy import HTTP routes security and validation", () => {
       rmSync(tempRoot, { recursive: true, force: true });
     }
   });
+
+  it("strictly validates projectOverrides on preview and execute routes while preserving desktop auth boundaries", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-routes-proj-"));
+    const baseDir = join(tempRoot, "state");
+    const sourceDir = join(tempRoot, "legacy-backup");
+    const projDir = join(tempRoot, "bound-project");
+    mkdirSync(baseDir, { recursive: true });
+    mkdirSync(projDir, { recursive: true });
+    mkdirSync(join(sourceDir, "agent-sessions"), { recursive: true });
+    writeFileSync(
+      join(sourceDir, "agent-workspaces.json"),
+      JSON.stringify({
+        version: 2,
+        workspaces: [{ id: "ws-1", name: "产品设计", slug: "design", projectRootPath: join(tempRoot, "missing") }],
+      }),
+    );
+    writeFileSync(
+      join(sourceDir, "agent-sessions.json"),
+      JSON.stringify({
+        version: 1,
+        sessions: [{ id: "a1", title: "需求梳理", workspaceId: "ws-1", createdAt: 1700050000000 }],
+      }),
+    );
+    writeFileSync(
+      join(sourceDir, "agent-sessions", "a1.jsonl"),
+      `${JSON.stringify({ type: "user", _createdAt: 1700050001000, message: { content: "hello" } })}\n`,
+    );
+
+    const readOnlyDesktopHandler = makeWebHandler(baseDir, {
+      scopes: [AuthOrchestrationReadScope],
+      subject: "desktop-bootstrap",
+    });
+    const fullDesktopHandler = makeWebHandler(baseDir, {
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      subject: "desktop-bootstrap",
+    });
+    const headers = {
+      authorization: "Bearer desktop-token",
+      "content-type": "application/json",
+    };
+
+    try {
+      const post = (
+        target: ReturnType<typeof makeWebHandler>,
+        path: string,
+        body: unknown,
+      ) =>
+        target.handler(
+          new Request(`http://127.0.0.1${path}`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(body),
+          }),
+        );
+
+      const invalidEnumRes = await post(fullDesktopHandler, "/api/xtwork/legacy-import/preview", {
+        sourceDir,
+        projectOverrides: [{ workspaceId: "ws-1", mode: "trust_all" }],
+      });
+      assert.equal(invalidEnumRes.status, 400);
+      assert.equal(((await invalidEnumRes.json()) as { code?: string }).code, "invalid_project_target");
+
+      const nullByteRes = await post(fullDesktopHandler, "/api/xtwork/legacy-import/preview", {
+        sourceDir,
+        projectOverrides: [{ workspaceId: "ws-1", mode: "bind_path", customPath: `${projDir}\0bad` }],
+      });
+      assert.equal(nullByteRes.status, 400);
+      assert.equal(((await nullByteRes.json()) as { code?: string }).code, "invalid_project_target");
+
+      const oversizedOverrides = Array.from({ length: 201 }, (_, idx) => ({
+        workspaceId: `ws-${idx}`,
+        mode: "keep_scratch",
+      }));
+      const oversizedRes = await post(fullDesktopHandler, "/api/xtwork/legacy-import/preview", {
+        sourceDir,
+        projectOverrides: oversizedOverrides,
+      });
+      assert.equal(oversizedRes.status, 400);
+      assert.equal(((await oversizedRes.json()) as { code?: string }).code, "invalid_project_target");
+
+      const validOverrides = [{ workspaceId: "ws-1", mode: "bind_path", customPath: projDir }];
+      const previewRes = await post(fullDesktopHandler, "/api/xtwork/legacy-import/preview", {
+        sourceDir,
+        projectOverrides: validOverrides,
+      });
+      assert.equal(previewRes.status, 200);
+      const preview = (await previewRes.json()) as {
+        readonly previewFingerprint: string;
+        readonly workspaces: ReadonlyArray<{ readonly workspaceId: string; readonly effectiveMode: string }>;
+      };
+      assert.equal(preview.workspaces.length, 1);
+      assert.equal(preview.workspaces[0]?.effectiveMode, "create_bound");
+
+      const forbiddenExec = await post(readOnlyDesktopHandler, "/api/xtwork/legacy-import/execute", {
+        sourceDir,
+        projectOverrides: validOverrides,
+        expectedPreviewFingerprint: preview.previewFingerprint,
+      });
+      assert.equal(forbiddenExec.status, 403);
+
+      const execRes = await post(fullDesktopHandler, "/api/xtwork/legacy-import/execute", {
+        sourceDir,
+        projectOverrides: validOverrides,
+        expectedPreviewFingerprint: preview.previewFingerprint,
+      });
+      assert.equal(execRes.status, 200);
+      const execJson = (await execRes.json()) as {
+        readonly summary: { readonly imported: number; readonly projectsSynced: number };
+      };
+      assert.equal(execJson.summary.imported, 1);
+      assert.equal(execJson.summary.projectsSynced, 1);
+    } finally {
+      await readOnlyDesktopHandler.dispose();
+      await fullDesktopHandler.dispose();
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
 });
