@@ -205,6 +205,7 @@ export interface MakeSkillsServiceOptions {
   readonly homeDir?: string;
   readonly externalLauncher?: ExternalLauncher["Service"];
   readonly reconcileActiveSkills?: typeof reconcileActiveSkillsDir;
+  readonly writeSkillsConfig?: typeof writeSkillsConfig;
 }
 
 function normalizeNonEmpty(value: unknown): string | undefined {
@@ -328,6 +329,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
 
   const externalLauncher = options?.externalLauncher ?? Option.getOrUndefined(launcherOpt);
   const reconcileActiveSkillsFn = options?.reconcileActiveSkills ?? reconcileActiveSkillsDir;
+  const writeSkillsConfigFn = options?.writeSkillsConfig ?? writeSkillsConfig;
   const configPath = join(personalDir, SKILLS_CONFIG_FILENAME);
   const suggestionsPath = join(personalDir, SKILLS_SUGGESTIONS_FILENAME);
 
@@ -481,7 +483,7 @@ export const makeSkillsService = Effect.fnUntraced(function* (
   const previewImport = Effect.fnUntraced(function* (input: SkillImportSourceRequest) {
     yield* ensureCatalogLoaded();
     return yield* Effect.tryPromise({
-      try: () => previewSkillImport(input, catalogState.snapshot.skills),
+      try: () => previewSkillImport(input, catalogState.snapshot.skills, { personalDir }),
       catch: (error) => mapCatalogError(error, "预览技能导入失败。"),
     });
   });
@@ -490,34 +492,50 @@ export const makeSkillsService = Effect.fnUntraced(function* (
     const outcome = yield* catalogLock.withPermits(1)(
       Effect.gen(function* () {
         yield* loadInitialCatalogUnsafe();
+        const preExistingDisabled = new Set(currentConfig.disabledSkillIds);
+        const beforeWriteDisabledSkill = async (skillId: string): Promise<void> => {
+          if (currentConfig.disabledSkillIds.includes(skillId)) {
+            return;
+          }
+          try {
+            const nextConfig = await writeSkillsConfigFn(configPath, {
+              ...currentConfig,
+              disabledSkillIds: [...currentConfig.disabledSkillIds, skillId],
+            });
+            currentConfig = nextConfig;
+          } catch (error) {
+            const detail = error instanceof Error && error.message.length > 0 ? `：${error.message}` : "";
+            throw new SkillImportError(
+              "IO_ERROR",
+              `保存旧版技能禁用状态失败，已取消写入目标目录${detail}`,
+              500,
+            );
+          }
+        };
+        const rollbackDisabledSkill = async (skillId: string): Promise<void> => {
+          if (preExistingDisabled.has(skillId) || !currentConfig.disabledSkillIds.includes(skillId)) {
+            return;
+          }
+          const nextConfig = await writeSkillsConfigFn(configPath, {
+            ...currentConfig,
+            disabledSkillIds: currentConfig.disabledSkillIds.filter((id) => id !== skillId),
+          });
+          currentConfig = nextConfig;
+        };
+
         const execution = yield* Effect.tryPromise({
           try: () =>
             executeSkillImport(input, {
               personalDir,
               existingSkills: catalogState.snapshot.skills,
+              beforeWriteDisabledSkill,
+              rollbackDisabledSkill,
             }),
           catch: (error) => mapCatalogError(error, "执行技能导入失败。"),
         });
 
-        let configForReconcile = currentConfig;
-        if (execution.newlyDisabledSkillIds.length > 0) {
-          const disabledSet = new Set(currentConfig.disabledSkillIds);
-          for (const skillId of execution.newlyDisabledSkillIds) {
-            disabledSet.add(skillId);
-          }
-          configForReconcile = yield* Effect.tryPromise({
-            try: () =>
-              writeSkillsConfig(configPath, {
-                ...currentConfig,
-                disabledSkillIds: [...disabledSet],
-              }),
-            catch: (error) => mapCatalogError(error, "保存旧版技能禁用状态失败。"),
-          });
-          currentConfig = configForReconcile;
-        }
-
         const nextState = execution.importedAny
-          ? yield* scanAndReconcileUnsafe(configForReconcile)
+          ? yield* scanAndReconcileUnsafe(currentConfig)
           : catalogState;
 
         return {

@@ -82,6 +82,7 @@ import {
 } from "./legacyConversationParser.ts";
 import {
   ensureManagedImportedProjectDirectory,
+  isRealPathStrictlyInside,
   isRecord,
   isWindowsDevicePath,
   normalizeLegacyProjectPath,
@@ -1043,18 +1044,56 @@ function sortSessionsParentsFirst(
   return ordered;
 }
 
+function resolveContainedSubdirSync(
+  baseDir: string,
+  relativeSegments: readonly string[],
+): string | null {
+  let realBase: string;
+  try {
+    const baseInfo = lstatSync(baseDir);
+    if (baseInfo.isSymbolicLink() || !baseInfo.isDirectory()) return null;
+    realBase = realpathSync(baseDir);
+  } catch {
+    return null;
+  }
+
+  let current = realBase;
+  for (const seg of relativeSegments) {
+    if (seg.length === 0 || seg === "." || seg === ".." || seg.includes("/") || seg.includes("\\")) {
+      return null;
+    }
+    current = join(current, seg);
+    let info;
+    try {
+      info = lstatSync(current);
+    } catch {
+      return null;
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      return null;
+    }
+  }
+
+  let realTarget: string;
+  try {
+    realTarget = realpathSync(current);
+  } catch {
+    return null;
+  }
+  if (!isRealPathStrictlyInside(realBase, realTarget)) {
+    return null;
+  }
+  return realTarget;
+}
+
 function countRegularFilesSafely(
-  rootDir: string,
+  workspaceDir: string,
+  relativeSegments: readonly string[],
   maxDepth = 5,
   maxEntries = 5000,
 ): { readonly fileCount: number; readonly totalBytes: number; readonly hasMemoryMd: boolean } {
-  let rootLstat;
-  try {
-    rootLstat = lstatSync(rootDir);
-  } catch {
-    return { fileCount: 0, totalBytes: 0, hasMemoryMd: false };
-  }
-  if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+  const safeRoot = resolveContainedSubdirSync(workspaceDir, relativeSegments);
+  if (safeRoot === null) {
     return { fileCount: 0, totalBytes: 0, hasMemoryMd: false };
   }
   let fileCount = 0;
@@ -1062,7 +1101,7 @@ function countRegularFilesSafely(
   let hasMemoryMd = false;
   let visited = 0;
 
-  const walk = (dir: string, depth: number) => {
+  const walk = (dir: string, depth: number, ancestors: ReadonlySet<string>) => {
     if (depth > maxDepth || visited >= maxEntries) return;
     let entries;
     try {
@@ -1085,7 +1124,18 @@ function countRegularFilesSafely(
       }
       if (info.isSymbolicLink()) continue;
       if (info.isDirectory()) {
-        walk(fullPath, depth + 1);
+        let childReal: string;
+        try {
+          childReal = realpathSync(fullPath);
+        } catch {
+          continue;
+        }
+        if (!isRealPathStrictlyInside(safeRoot, childReal) || ancestors.has(childReal)) {
+          continue;
+        }
+        const nextAncestors = new Set(ancestors);
+        nextAncestors.add(childReal);
+        walk(childReal, depth + 1, nextAncestors);
       } else if (info.isFile()) {
         fileCount += 1;
         totalBytes += info.size;
@@ -1096,7 +1146,7 @@ function countRegularFilesSafely(
     }
   };
 
-  walk(rootDir, 0);
+  walk(safeRoot, 0, new Set([safeRoot]));
   return { fileCount, totalBytes, hasMemoryMd };
 }
 
@@ -1164,7 +1214,15 @@ function inspectLegacyWorkspaceAssetsSync(realSourceDir: string): {
       if (wsLstat.isSymbolicLink() || !wsLstat.isDirectory()) continue;
       const wsName = nameBySlug.get(entry.name) ?? entry.name;
 
-      const filesStats = countRegularFilesSafely(join(wsDir, "workspace-files"));
+      let realWsDir: string;
+      try {
+        realWsDir = realpathSync(wsDir);
+      } catch {
+        continue;
+      }
+      if (!isRealPathStrictlyInside(realSourceDir, realWsDir)) continue;
+
+      const filesStats = countRegularFilesSafely(realWsDir, ["workspace-files"]);
       if (filesStats.fileCount > 0) {
         workspaceFilesTotalCount += filesStats.fileCount;
         workspaceFilesTotalBytes += filesStats.totalBytes;
@@ -1177,8 +1235,8 @@ function inspectLegacyWorkspaceAssetsSync(realSourceDir: string): {
         });
       }
 
-      const directMemory = countRegularFilesSafely(join(wsDir, "memory"));
-      const claudeMemory = countRegularFilesSafely(join(wsDir, ".claude", "memory"));
+      const directMemory = countRegularFilesSafely(realWsDir, ["memory"]);
+      const claudeMemory = countRegularFilesSafely(realWsDir, [".claude", "memory"]);
       const memFiles = directMemory.fileCount + claudeMemory.fileCount;
       if (memFiles > 0) {
         memoryTotalFiles += memFiles;
@@ -1271,12 +1329,13 @@ function buildAttachmentVerificationSummary(
         countsByReason[issue.reason] += 1;
         const list = itemsByReason.get(issue.reason) ?? [];
         if (list.length < MAX_ITEMS_PER_REASON) {
+          const safeFilename = sanitizeAttachmentDisplayName(issue.filename, "attachment");
           list.push({
             sessionKey: conv.sessionKey,
             sessionTitle: conv.title,
-            filename: sanitizeAttachmentDisplayName(issue.filename, "attachment"),
+            filename: safeFilename,
             reason: issue.reason,
-            detail: issue.detail,
+            detail: buildSafeAttachmentVerificationDetail(safeFilename, issue.reason),
           });
           itemsByReason.set(issue.reason, list);
         }
@@ -1326,6 +1385,28 @@ function sanitizeAttachmentDisplayName(rawName: string, fallback: string): strin
     .trim()
     .slice(0, 120);
   return base.length > 0 ? base : fallback;
+}
+
+function buildSafeAttachmentVerificationDetail(
+  safeFilename: string,
+  reason: LegacyAttachmentVerificationReason,
+): string {
+  switch (reason) {
+    case "blocked_external":
+      return `附件「${safeFilename}」路径位于允许目录之外，已按安全策略跳过。`;
+    case "symlink_blocked":
+      return `附件「${safeFilename}」指向符号链接，已按安全策略跳过。`;
+    case "missing":
+      return `附件「${safeFilename}」在旧版目录中缺失，正文已保留。`;
+    case "oversized":
+      return `附件「${safeFilename}」超过大小上限，未复制，正文已保留。`;
+    case "empty":
+      return `附件「${safeFilename}」为空文件（0 字节），未复制，正文已保留。`;
+    case "remote_unloaded":
+      return `附件「${safeFilename}」为远程链接，未自动加载，已保留消息正文。`;
+    case "unreadable":
+      return `附件「${safeFilename}」读取校验失败，正文已保留。`;
+  }
 }
 
 function readSingleVerifiedAttachmentBytes(

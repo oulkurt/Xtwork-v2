@@ -39,11 +39,13 @@ import {
   type SkillSummary,
 } from "@t3tools/shared/xtworkSkills";
 import {
+  SKILL_GROUP_DEPTH,
   allocateFreshPersonalSlug,
   buildStableSkillId,
   findSkillManifestFilename,
   isPathStrictlyInsideDir,
   readJsonFileSafe,
+  scanSkillDirectory,
 } from "./skillsCatalog.ts";
 
 export const IMPORT_SCAN_MAX_DEPTH = 5;
@@ -112,10 +114,21 @@ export interface SkillImportExecutionOutcome {
   readonly importedAny: boolean;
 }
 
+interface ResolvedImportTarget {
+  readonly action: SkillImportCandidateAction;
+  readonly relativeDir: string;
+  readonly targetDir?: string | undefined;
+  readonly targetSkillId?: string | undefined;
+  readonly targetRealDir?: string | undefined;
+  readonly allowOverwrite: boolean;
+  readonly error?: string | undefined;
+}
+
 interface InternalSkillCandidate {
   readonly publicCandidate: SkillImportCandidate;
   readonly normalizedMarkdown: string;
   readonly sourceDir: string;
+  readonly resolvedTarget: ResolvedImportTarget;
 }
 
 interface InternalPreviewOutcome {
@@ -141,10 +154,39 @@ function sha256Hex(value: string | Uint8Array): string {
 }
 
 function normalizePathForCompare(target: string): string {
-  const resolved = resolve(target);
+  const resolved = resolve(target).replaceAll("\\", "/");
+  const stripped = resolved.length > 1 ? resolved.replace(/\/+$/, "") : resolved;
   return process.platform === "win32" || process.platform === "darwin"
-    ? resolved.replace(/[\\/]+$/, "").toLowerCase()
-    : resolved.replace(/\/+$/, "");
+    ? stripped.toLowerCase()
+    : stripped;
+}
+
+function isSameOrAncestorPath(ancestor: string, descendant: string): boolean {
+  const normAncestor = normalizePathForCompare(ancestor);
+  const normDescendant = normalizePathForCompare(descendant);
+  if (normAncestor === normDescendant) return true;
+  const prefix = normAncestor.endsWith("/") ? normAncestor : `${normAncestor}/`;
+  return normDescendant.startsWith(prefix);
+}
+
+function arePathsOverlapping(pathA: string, pathB: string): boolean {
+  return isSameOrAncestorPath(pathA, pathB) || isSameOrAncestorPath(pathB, pathA);
+}
+
+function formatFsError(error: unknown): string {
+  if (error instanceof Error && error.message.length > 0) {
+    return error.message;
+  }
+  return "文件系统访问失败";
+}
+
+function stripArchiveExtension(rawName: string): string {
+  const base = basename(rawName.replaceAll("\\", "/")).trim();
+  const stripped = base.replace(/\.(?:zip|skill)$/i, "").trim();
+  if (stripped.length === 0 || stripped === "." || stripped === "..") {
+    return "untitled-skill";
+  }
+  return stripped;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -219,6 +261,86 @@ async function assertNoSymlinkInHierarchy(resolvedPath: string): Promise<void> {
   }
 }
 
+async function assertSafePersonalOutputDir(personalDir: string): Promise<string> {
+  if (typeof personalDir !== "string" || personalDir.trim().length === 0) {
+    throw new SkillImportError("INVALID_REQUEST", "个人技能目录路径无效。", 400);
+  }
+  const resolvedPersonalDir = resolve(personalDir);
+  const parsed = parsePath(resolvedPersonalDir);
+  const root = parsed.root;
+  const remainder = resolvedPersonalDir.slice(root.length);
+  const segments = remainder.split(/[\\/]+/).filter((segment) => segment.length > 0);
+
+  let current = root;
+  let missingFromIndex = -1;
+  for (let index = 0; index < segments.length; index += 1) {
+    current = join(current, segments[index]!);
+    let info;
+    try {
+      info = await lstat(current);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+        missingFromIndex = index;
+        break;
+      }
+      throw new SkillImportError("IO_ERROR", "无法校验个人技能目录路径。", 400);
+    }
+    const isLast = index === segments.length - 1;
+    if (info.isSymbolicLink()) {
+      if (!isLast && isDarwinSystemRootAlias(current)) {
+        continue;
+      }
+      throw new SkillImportError(
+        "SYMLINK_BLOCKED",
+        "个人技能目录或其父目录为符号链接，出于安全限制已拒绝写入。",
+        400,
+      );
+    }
+    if (!info.isDirectory()) {
+      throw new SkillImportError(
+        "SYMLINK_BLOCKED",
+        "个人技能目录路径包含非目录项，已拒绝写入。",
+        400,
+      );
+    }
+  }
+
+  if (missingFromIndex !== -1) {
+    let createPath = root;
+    for (let i = 0; i < missingFromIndex; i += 1) {
+      createPath = join(createPath, segments[i]!);
+    }
+    for (let i = missingFromIndex; i < segments.length; i += 1) {
+      createPath = join(createPath, segments[i]!);
+      try {
+        await mkdir(createPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | null)?.code !== "EEXIST") {
+          throw err;
+        }
+      }
+      const createdInfo = await lstat(createPath);
+      if (createdInfo.isSymbolicLink() || !createdInfo.isDirectory()) {
+        throw new SkillImportError(
+          "SYMLINK_BLOCKED",
+          "个人技能目录或其父目录为符号链接，出于安全限制已拒绝写入。",
+          400,
+        );
+      }
+    }
+  }
+
+  const finalInfo = await lstat(resolvedPersonalDir);
+  if (finalInfo.isSymbolicLink() || !finalInfo.isDirectory()) {
+    throw new SkillImportError(
+      "SYMLINK_BLOCKED",
+      "个人技能目录为符号链接或非目录，已拒绝写入。",
+      400,
+    );
+  }
+  return await realpath(resolvedPersonalDir);
+}
+
 export async function assertSafeLocalSourcePath(
   rawPath: string,
   expectedKind: "directory" | "file",
@@ -226,41 +348,40 @@ export async function assertSafeLocalSourcePath(
   if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
     throw new SkillImportError("INVALID_REQUEST", "源路径不能为空。", 400);
   }
-  const trimmed = rawPath.trim();
-  if (trimmed.includes("\0")) {
+  if (rawPath.includes("\0")) {
     throw new SkillImportError("PATH_TRAVERSAL", "源路径包含非法空字符。", 400);
   }
-  if (isUncOrDevicePath(trimmed)) {
+  if (isUncOrDevicePath(rawPath)) {
     throw new SkillImportError(
       "UNC_OR_DEVICE_BLOCKED",
       "不支持从 UNC 网络共享路径或 Windows 设备路径直接导入，请先复制到本机目录。",
       400,
     );
   }
-  if (hasNtfsAlternateDataStream(trimmed)) {
+  if (hasNtfsAlternateDataStream(rawPath)) {
     throw new SkillImportError(
       "UNC_OR_DEVICE_BLOCKED",
       "不支持包含 NTFS 备用数据流（:）的路径。",
       400,
     );
   }
-  if (hasUnsafeWindowsSegments(trimmed)) {
+  if (hasUnsafeWindowsSegments(rawPath)) {
     throw new SkillImportError(
       "PATH_TRAVERSAL",
       "源路径包含非法片段、上级目录跳转或 Windows 保留设备名。",
       400,
     );
   }
-  if (!isAbsolute(trimmed)) {
+  if (/^\s/.test(rawPath) || !isAbsolute(rawPath)) {
     throw new SkillImportError("PATH_TRAVERSAL", "导入源路径必须为绝对路径。", 400);
   }
 
-  const resolved = resolve(trimmed);
+  const resolved = resolve(rawPath);
   let targetLstat;
   try {
     targetLstat = await lstat(resolved);
   } catch {
-    throw new SkillImportError("IO_ERROR", `找不到指定路径：${trimmed}`, 400);
+    throw new SkillImportError("IO_ERROR", `找不到指定路径：${rawPath}`, 400);
   }
   if (targetLstat.isSymbolicLink()) {
     throw new SkillImportError(
@@ -506,10 +627,23 @@ function findZipEocdOffset(buffer: Buffer): number {
   return -1;
 }
 
+interface ParsedZipArchiveEntry {
+  readonly safeRelPath: string;
+  readonly isDirectory: boolean;
+  readonly compressionMethod: number;
+  readonly compressedSize: number;
+  readonly uncompressedSize: number;
+  readonly localHeaderOffset: number;
+}
+
 export async function extractArchiveToPrivateTempDir(
   archiveName: string,
   rawBytes: Uint8Array,
-): Promise<{ readonly tempDir: string; readonly scanRoot: string }> {
+): Promise<{
+  readonly tempDir: string;
+  readonly scanRoot: string;
+  readonly rootFallbackName: string;
+}> {
   const ext = extname(archiveName).toLowerCase();
   if (!ALLOWED_ARCHIVE_EXTENSIONS.has(ext)) {
     throw new SkillImportError(
@@ -570,96 +704,193 @@ export async function extractArchiveToPrivateTempDir(
     throw new SkillImportError("INVALID_ARCHIVE", "压缩包目录索引越界或已损坏。", 400);
   }
 
+  const parsedEntries: ParsedZipArchiveEntry[] = [];
+  const seenPaths = new Map<
+    string,
+    { readonly originalPath: string; readonly kind: "dir" | "file"; readonly explicit: boolean }
+  >();
+
+  let cursor = cdOffset;
+  for (let entryIndex = 0; entryIndex < totalEntries; entryIndex += 1) {
+    if (cursor + 46 > cdOffset + cdSize) {
+      throw new SkillImportError("INVALID_ARCHIVE", "压缩包目录表提前结束。", 400);
+    }
+    if (buffer.readUInt32LE(cursor) !== CD_SIGNATURE) {
+      throw new SkillImportError("INVALID_ARCHIVE", "压缩包目录表签名无效。", 400);
+    }
+
+    const versionMadeBy = buffer.readUInt16LE(cursor + 4);
+    const flags = buffer.readUInt16LE(cursor + 8);
+    const compressionMethod = buffer.readUInt16LE(cursor + 10);
+    const compressedSize = buffer.readUInt32LE(cursor + 20);
+    const uncompressedSize = buffer.readUInt32LE(cursor + 24);
+    const fileNameLength = buffer.readUInt16LE(cursor + 28);
+    const extraLength = buffer.readUInt16LE(cursor + 30);
+    const commentLength = buffer.readUInt16LE(cursor + 32);
+    const externalAttr = buffer.readUInt32LE(cursor + 38);
+    const localHeaderOffset = buffer.readUInt32LE(cursor + 42);
+
+    const headerEnd = cursor + 46 + fileNameLength + extraLength + commentLength;
+    if (headerEnd > cdOffset + cdSize) {
+      throw new SkillImportError("INVALID_ARCHIVE", "压缩包条目元信息越界。", 400);
+    }
+
+    if ((flags & 0x1) !== 0) {
+      throw new SkillImportError("INVALID_ARCHIVE", "不支持导入加密压缩包。", 400);
+    }
+
+    const rawNameBytes = buffer.subarray(cursor + 46, cursor + 46 + fileNameLength);
+    const rawEntryName = decodeZipFilename(rawNameBytes, (flags & 0x800) !== 0);
+    cursor = headerEnd;
+
+    const hostOs = versionMadeBy >> 8;
+    const unixMode = (externalAttr >>> 16) & 0o170000;
+    if (unixMode === 0o120000) {
+      throw new SkillImportError(
+        "ZIP_SYMLINK_BLOCKED",
+        `压缩包包含符号链接条目，已拒绝：${rawEntryName}`,
+        400,
+      );
+    }
+    if (
+      hostOs === 3 &&
+      unixMode !== 0 &&
+      unixMode !== 0o100000 &&
+      unixMode !== 0o040000
+    ) {
+      throw new SkillImportError(
+        "ZIP_SYMLINK_BLOCKED",
+        `压缩包包含非普通文件/目录特殊条目，已拒绝：${rawEntryName}`,
+        400,
+      );
+    }
+
+    const safeRelPath = validateZipEntryPath(rawEntryName);
+    if (safeRelPath === null) {
+      continue;
+    }
+
+    const isDirectory =
+      rawEntryName.endsWith("/") || rawEntryName.endsWith("\\") || unixMode === 0o040000;
+    const segments = safeRelPath.split("/");
+    for (let segIdx = 0; segIdx < segments.length - 1; segIdx += 1) {
+      const origPrefix = segments.slice(0, segIdx + 1).join("/");
+      const lowerPrefix = origPrefix.toLowerCase();
+      const existing = seenPaths.get(lowerPrefix);
+      if (existing !== undefined) {
+        if (existing.kind === "file") {
+          throw new SkillImportError(
+            "INVALID_ARCHIVE",
+            `压缩包内存在同名文件与目录冲突：「${existing.originalPath}」与「${origPrefix}」，已拒绝该压缩包。`,
+            400,
+          );
+        }
+        if (existing.originalPath !== origPrefix) {
+          throw new SkillImportError(
+            "INVALID_ARCHIVE",
+            `压缩包内存在大小写路径冲突：「${existing.originalPath}」与「${origPrefix}」，已拒绝该压缩包。`,
+            400,
+          );
+        }
+      } else {
+        seenPaths.set(lowerPrefix, { originalPath: origPrefix, kind: "dir", explicit: false });
+      }
+    }
+
+    const lowerFullPath = safeRelPath.toLowerCase();
+    const existingEntry = seenPaths.get(lowerFullPath);
+    if (isDirectory) {
+      if (existingEntry !== undefined) {
+        if (existingEntry.kind === "file") {
+          throw new SkillImportError(
+            "INVALID_ARCHIVE",
+            `压缩包内存在同名文件与目录冲突：「${existingEntry.originalPath}」与「${safeRelPath}」，已拒绝该压缩包。`,
+            400,
+          );
+        }
+        if (existingEntry.originalPath !== safeRelPath) {
+          throw new SkillImportError(
+            "INVALID_ARCHIVE",
+            `压缩包内存在大小写路径冲突：「${existingEntry.originalPath}」与「${safeRelPath}」，已拒绝该压缩包。`,
+            400,
+          );
+        }
+        if (existingEntry.explicit) {
+          throw new SkillImportError(
+            "INVALID_ARCHIVE",
+            `压缩包内存在重复目录条目：「${safeRelPath}」，已拒绝该压缩包。`,
+            400,
+          );
+        }
+      }
+      seenPaths.set(lowerFullPath, { originalPath: safeRelPath, kind: "dir", explicit: true });
+    } else {
+      if (existingEntry !== undefined) {
+        if (existingEntry.kind === "dir") {
+          throw new SkillImportError(
+            "INVALID_ARCHIVE",
+            `压缩包内存在同名文件与目录冲突：「${existingEntry.originalPath}」与「${safeRelPath}」，已拒绝该压缩包。`,
+            400,
+          );
+        }
+        if (existingEntry.originalPath !== safeRelPath) {
+          throw new SkillImportError(
+            "INVALID_ARCHIVE",
+            `压缩包内存在大小写路径冲突：「${existingEntry.originalPath}」与「${safeRelPath}」，已拒绝该压缩包。`,
+            400,
+          );
+        }
+        throw new SkillImportError(
+          "INVALID_ARCHIVE",
+          `压缩包内存在重复文件条目：「${safeRelPath}」，已拒绝该压缩包。`,
+          400,
+        );
+      }
+      seenPaths.set(lowerFullPath, { originalPath: safeRelPath, kind: "file", explicit: true });
+    }
+
+    parsedEntries.push({
+      safeRelPath,
+      isDirectory,
+      compressionMethod,
+      compressedSize,
+      uncompressedSize,
+      localHeaderOffset,
+    });
+  }
+
   const tempDir = await mkdtemp(join(tmpdir(), "xtwork-skill-import-"));
-  await chmod(tempDir, 0o700).catch(() => undefined);
-  const realTempDir = await realpath(tempDir);
+  let realTempDir: string | undefined;
+  let succeeded = false;
 
   try {
-    let cursor = cdOffset;
+    await chmod(tempDir, 0o700);
+    realTempDir = await realpath(tempDir);
     let totalUncompressed = 0;
 
-    for (let entryIndex = 0; entryIndex < totalEntries; entryIndex += 1) {
-      if (cursor + 46 > cdOffset + cdSize) {
-        throw new SkillImportError("INVALID_ARCHIVE", "压缩包目录表提前结束。", 400);
-      }
-      if (buffer.readUInt32LE(cursor) !== CD_SIGNATURE) {
-        throw new SkillImportError("INVALID_ARCHIVE", "压缩包目录表签名无效。", 400);
-      }
-
-      const versionMadeBy = buffer.readUInt16LE(cursor + 4);
-      const flags = buffer.readUInt16LE(cursor + 8);
-      const compressionMethod = buffer.readUInt16LE(cursor + 10);
-      const compressedSize = buffer.readUInt32LE(cursor + 20);
-      const uncompressedSize = buffer.readUInt32LE(cursor + 24);
-      const fileNameLength = buffer.readUInt16LE(cursor + 28);
-      const extraLength = buffer.readUInt16LE(cursor + 30);
-      const commentLength = buffer.readUInt16LE(cursor + 32);
-      const externalAttr = buffer.readUInt32LE(cursor + 38);
-      const localHeaderOffset = buffer.readUInt32LE(cursor + 42);
-
-      const headerEnd = cursor + 46 + fileNameLength + extraLength + commentLength;
-      if (headerEnd > cdOffset + cdSize) {
-        throw new SkillImportError("INVALID_ARCHIVE", "压缩包条目元信息越界。", 400);
-      }
-
-      if ((flags & 0x1) !== 0) {
-        throw new SkillImportError("INVALID_ARCHIVE", "不支持导入加密压缩包。", 400);
-      }
-
-      const rawNameBytes = buffer.subarray(cursor + 46, cursor + 46 + fileNameLength);
-      const rawEntryName = decodeZipFilename(rawNameBytes, (flags & 0x800) !== 0);
-      cursor = headerEnd;
-
-      const hostOs = versionMadeBy >> 8;
-      const unixMode = (externalAttr >>> 16) & 0o170000;
-      if (unixMode === 0o120000) {
-        throw new SkillImportError(
-          "ZIP_SYMLINK_BLOCKED",
-          `压缩包包含符号链接条目，已拒绝：${rawEntryName}`,
-          400,
-        );
-      }
-      if (
-        hostOs === 3 &&
-        unixMode !== 0 &&
-        unixMode !== 0o100000 &&
-        unixMode !== 0o040000
-      ) {
-        throw new SkillImportError(
-          "ZIP_SYMLINK_BLOCKED",
-          `压缩包包含非普通文件/目录特殊条目，已拒绝：${rawEntryName}`,
-          400,
-        );
-      }
-
-      const safeRelPath = validateZipEntryPath(rawEntryName);
-      if (safeRelPath === null) {
-        continue;
-      }
-
-      const isDirectory = rawEntryName.endsWith("/") || rawEntryName.endsWith("\\") || unixMode === 0o040000;
-      const destPath = resolve(realTempDir, safeRelPath);
+    for (const entry of parsedEntries) {
+      const destPath = resolve(realTempDir, entry.safeRelPath);
       if (!isPathStrictlyInsideDir(realTempDir, destPath)) {
         throw new SkillImportError(
           "ZIP_SLIP_BLOCKED",
-          `压缩包条目越界：${rawEntryName}`,
+          `压缩包条目越界：${entry.safeRelPath}`,
           400,
         );
       }
 
-      if (isDirectory) {
+      if (entry.isDirectory) {
         await mkdir(destPath, { recursive: true });
         continue;
       }
 
-      if (uncompressedSize > MAX_ARCHIVE_ENTRY_BYTES) {
+      if (entry.uncompressedSize > MAX_ARCHIVE_ENTRY_BYTES) {
         throw new SkillImportError(
           "ZIP_BOMB_LIMIT",
-          `压缩包内文件「${safeRelPath}」超过单条 20 MB 上限，已拦截。`,
+          `压缩包内文件「${entry.safeRelPath}」超过单条 20 MB 上限，已拦截。`,
           400,
         );
       }
-      if (totalUncompressed + uncompressedSize > MAX_ARCHIVE_TOTAL_UNCOMPRESSED_BYTES) {
+      if (totalUncompressed + entry.uncompressedSize > MAX_ARCHIVE_TOTAL_UNCOMPRESSED_BYTES) {
         throw new SkillImportError(
           "ZIP_BOMB_LIMIT",
           "压缩包解压总体积超过 150 MB 上限，已拦截。",
@@ -667,41 +898,41 @@ export async function extractArchiveToPrivateTempDir(
         );
       }
       if (
-        compressionMethod === 8 &&
-        compressedSize > 0 &&
-        uncompressedSize > 1024 &&
-        uncompressedSize / compressedSize > MAX_ARCHIVE_EXPANSION_RATIO
+        entry.compressionMethod === 8 &&
+        entry.compressedSize > 0 &&
+        entry.uncompressedSize > 1024 &&
+        entry.uncompressedSize / entry.compressedSize > MAX_ARCHIVE_EXPANSION_RATIO
       ) {
         throw new SkillImportError(
           "ZIP_BOMB_LIMIT",
-          `压缩包条目「${safeRelPath}」膨胀比超过 100 倍上限，已拦截。`,
+          `压缩包条目「${entry.safeRelPath}」膨胀比超过 100 倍上限，已拦截。`,
           400,
         );
       }
 
-      if (localHeaderOffset + 30 > cdOffset) {
+      if (entry.localHeaderOffset + 30 > cdOffset) {
         throw new SkillImportError("INVALID_ARCHIVE", "压缩包本地文件头偏移越界。", 400);
       }
-      if (buffer.readUInt32LE(localHeaderOffset) !== LFH_SIGNATURE) {
+      if (buffer.readUInt32LE(entry.localHeaderOffset) !== LFH_SIGNATURE) {
         throw new SkillImportError("INVALID_ARCHIVE", "压缩包本地文件头签名无效。", 400);
       }
 
-      const lfhNameLen = buffer.readUInt16LE(localHeaderOffset + 26);
-      const lfhExtraLen = buffer.readUInt16LE(localHeaderOffset + 28);
-      const dataStart = localHeaderOffset + 30 + lfhNameLen + lfhExtraLen;
-      const dataEnd = dataStart + compressedSize;
+      const lfhNameLen = buffer.readUInt16LE(entry.localHeaderOffset + 26);
+      const lfhExtraLen = buffer.readUInt16LE(entry.localHeaderOffset + 28);
+      const dataStart = entry.localHeaderOffset + 30 + lfhNameLen + lfhExtraLen;
+      const dataEnd = dataStart + entry.compressedSize;
       if (dataEnd > cdOffset) {
         throw new SkillImportError("INVALID_ARCHIVE", "压缩包数据段越界。", 400);
       }
 
       const compressedSlice = buffer.subarray(dataStart, dataEnd);
       let fileData: Buffer;
-      if (compressionMethod === 0) {
+      if (entry.compressionMethod === 0) {
         if (compressedSlice.byteLength > MAX_ARCHIVE_ENTRY_BYTES) {
           throw new SkillImportError("ZIP_BOMB_LIMIT", "压缩包单文件体积超限。", 400);
         }
         fileData = compressedSlice;
-      } else if (compressionMethod === 8) {
+      } else if (entry.compressionMethod === 8) {
         const remaining = MAX_ARCHIVE_TOTAL_UNCOMPRESSED_BYTES - totalUncompressed;
         fileData = await inflateEntryBounded(
           compressedSlice,
@@ -711,7 +942,7 @@ export async function extractArchiveToPrivateTempDir(
       } else {
         throw new SkillImportError(
           "INVALID_ARCHIVE",
-          `不支持的压缩方式（method=${compressionMethod}）。`,
+          `不支持的压缩方式（method=${entry.compressionMethod}）。`,
           400,
         );
       }
@@ -738,19 +969,23 @@ export async function extractArchiveToPrivateTempDir(
 
     const rootManifest = await findSkillManifestFilename(realTempDir);
     let scanRoot = realTempDir;
+    let rootFallbackName = stripArchiveExtension(archiveName);
     if (rootManifest === null) {
       const topEntries = (await readdir(realTempDir, { withFileTypes: true })).filter(
         (entry) => entry.name !== "__MACOSX" && entry.name !== ".DS_Store",
       );
       if (topEntries.length === 1 && topEntries[0]!.isDirectory()) {
         scanRoot = join(realTempDir, topEntries[0]!.name);
+        rootFallbackName = topEntries[0]!.name;
       }
     }
 
-    return { tempDir: realTempDir, scanRoot };
-  } catch (error) {
-    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
-    throw error;
+    succeeded = true;
+    return { tempDir: realTempDir, scanRoot, rootFallbackName };
+  } finally {
+    if (!succeeded) {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 }
 
@@ -802,7 +1037,16 @@ async function countSafeCompanionFiles(
   const fingerprintParts: string[] = [];
 
   const walk = async (currentDir: string, relDir: string, ancestors: ReadonlySet<string>): Promise<void> => {
-    const entries = await readdir(currentDir, { withFileTypes: true }).catch(() => []);
+    let entries;
+    try {
+      entries = await readdir(currentDir, { withFileTypes: true });
+    } catch (error) {
+      throw new SkillImportError(
+        "IO_ERROR",
+        `无法读取附属目录「${relDir || "."}」：${formatFsError(error)}`,
+        400,
+      );
+    }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       if (relDir.length === 0 && entry.name.toLowerCase() === manifestFilename.toLowerCase()) {
@@ -813,8 +1057,16 @@ async function countSafeCompanionFiles(
 
       const fullPath = join(currentDir, entry.name);
       const nextRel = relDir.length > 0 ? `${relDir}/${entry.name}` : entry.name;
-      const entryInfo = await lstat(fullPath).catch(() => null);
-      if (entryInfo === null) continue;
+      let entryInfo;
+      try {
+        entryInfo = await lstat(fullPath);
+      } catch (error) {
+        throw new SkillImportError(
+          "IO_ERROR",
+          `无法读取附属项信息「${nextRel}」：${formatFsError(error)}`,
+          400,
+        );
+      }
 
       if (entryInfo.isSymbolicLink()) {
         skippedSymlinks += 1;
@@ -822,13 +1074,22 @@ async function countSafeCompanionFiles(
       }
 
       if (entryInfo.isDirectory()) {
-        const childReal = await realpath(fullPath).catch(() => null);
-        if (
-          childReal === null ||
-          !isPathStrictlyInsideDir(realRoot, childReal) ||
-          ancestors.has(childReal)
-        ) {
-          continue;
+        let childReal: string;
+        try {
+          childReal = await realpath(fullPath);
+        } catch (error) {
+          throw new SkillImportError(
+            "IO_ERROR",
+            `无法解析附属目录真实路径「${nextRel}」：${formatFsError(error)}`,
+            400,
+          );
+        }
+        if (!isPathStrictlyInsideDir(realRoot, childReal) || ancestors.has(childReal)) {
+          throw new SkillImportError(
+            "SYMLINK_BLOCKED",
+            `附属目录「${nextRel}」超出源目录边界或存在循环引用，已拒绝导入。`,
+            400,
+          );
         }
         const nextAncestors = new Set(ancestors);
         nextAncestors.add(childReal);
@@ -837,11 +1098,34 @@ async function countSafeCompanionFiles(
       }
 
       if (entryInfo.isFile()) {
+        if (entryInfo.nlink > 1) {
+          throw new SkillImportError(
+            "SYMLINK_BLOCKED",
+            `附属文件「${nextRel}」为硬链接，出于安全限制已拒绝导入。`,
+            400,
+          );
+        }
+        let fileBytes: Buffer;
+        try {
+          fileBytes = await readFile(fullPath);
+        } catch (error) {
+          throw new SkillImportError(
+            "IO_ERROR",
+            `无法读取附属文件「${nextRel}」：${formatFsError(error)}`,
+            400,
+          );
+        }
         count += 1;
-        const fileBytes = await readFile(fullPath).catch(() => null);
-        const digest = fileBytes !== null ? sha256Hex(fileBytes).slice(0, 16) : "unreadable";
+        const digest = sha256Hex(fileBytes).slice(0, 16);
         fingerprintParts.push(`${nextRel}:${entryInfo.size}:${digest}`);
+        continue;
       }
+
+      throw new SkillImportError(
+        "SYMLINK_BLOCKED",
+        `附属项「${nextRel}」不是常规文件或目录，已拒绝导入。`,
+        400,
+      );
     }
   };
 
@@ -852,7 +1136,9 @@ async function countSafeCompanionFiles(
 interface DiscoveredImportDir {
   readonly dirPath: string;
   readonly displayPath: string;
+  readonly fallbackName: string;
   readonly manifestFilename: string;
+  readonly manifestError?: string;
   readonly originKind: SkillImportOriginKind;
   readonly workspaceName?: string;
   readonly workspaceSlug?: string;
@@ -864,6 +1150,7 @@ export async function scanImportDirectory(
   options?: {
     readonly maxDepth?: number;
     readonly displayPrefix?: string;
+    readonly rootFallbackName?: string;
     readonly originKind?: SkillImportOriginKind;
     readonly workspaceName?: string;
     readonly workspaceSlug?: string;
@@ -883,20 +1170,55 @@ export async function scanImportDirectory(
     return dirPath;
   };
 
+  const resolveFallbackName = (dirPath: string): string => {
+    if (
+      options?.rootFallbackName !== undefined &&
+      normalizePathForCompare(dirPath) === normalizePathForCompare(realRoot)
+    ) {
+      return options.rootFallbackName;
+    }
+    return basename(dirPath);
+  };
+
   const walk = async (
     currentDir: string,
     depth: number,
     ancestors: ReadonlySet<string>,
   ): Promise<void> => {
-    const manifestFilename = await findSkillManifestFilename(currentDir);
+    let entries;
+    try {
+      entries = await readdir(currentDir, { withFileTypes: true });
+    } catch (error) {
+      throw new SkillImportError(
+        "IO_ERROR",
+        `无法读取扫描目录「${buildDisplayPath(currentDir)}」：${formatFsError(error)}`,
+        400,
+      );
+    }
+
+    let manifestFilename: string | null = null;
+    for (const entry of entries) {
+      if (entry.name === "SKILL.md") {
+        manifestFilename = entry.name;
+        break;
+      }
+      if (manifestFilename === null && entry.name.toLowerCase() === "skill.md") {
+        manifestFilename = entry.name;
+      }
+    }
+
     if (manifestFilename !== null) {
       const manifestPath = join(currentDir, manifestFilename);
-      const manifestLstat = await lstat(manifestPath).catch(() => null);
-      if (manifestLstat !== null && !manifestLstat.isSymbolicLink() && manifestLstat.isFile()) {
+      let manifestLstat;
+      try {
+        manifestLstat = await lstat(manifestPath);
+      } catch (error) {
         results.push({
           dirPath: currentDir,
           displayPath: buildDisplayPath(currentDir),
+          fallbackName: resolveFallbackName(currentDir),
           manifestFilename,
+          manifestError: `无法读取 ${manifestFilename} 元信息：${formatFsError(error)}`,
           originKind,
           ...(options?.workspaceName !== undefined ? { workspaceName: options.workspaceName } : {}),
           ...(options?.workspaceSlug !== undefined ? { workspaceSlug: options.workspaceSlug } : {}),
@@ -906,11 +1228,71 @@ export async function scanImportDirectory(
         });
         return;
       }
+      if (manifestLstat.isSymbolicLink()) {
+        results.push({
+          dirPath: currentDir,
+          displayPath: buildDisplayPath(currentDir),
+          fallbackName: resolveFallbackName(currentDir),
+          manifestFilename,
+          manifestError: `${manifestFilename} 为符号链接，出于安全限制已拒绝导入。`,
+          originKind,
+          ...(options?.workspaceName !== undefined ? { workspaceName: options.workspaceName } : {}),
+          ...(options?.workspaceSlug !== undefined ? { workspaceSlug: options.workspaceSlug } : {}),
+          ...(options?.originalEnabled !== undefined
+            ? { originalEnabled: options.originalEnabled }
+            : {}),
+        });
+        return;
+      }
+      if (!manifestLstat.isFile()) {
+        results.push({
+          dirPath: currentDir,
+          displayPath: buildDisplayPath(currentDir),
+          fallbackName: resolveFallbackName(currentDir),
+          manifestFilename,
+          manifestError: `${manifestFilename} 不是常规文件，无法导入。`,
+          originKind,
+          ...(options?.workspaceName !== undefined ? { workspaceName: options.workspaceName } : {}),
+          ...(options?.workspaceSlug !== undefined ? { workspaceSlug: options.workspaceSlug } : {}),
+          ...(options?.originalEnabled !== undefined
+            ? { originalEnabled: options.originalEnabled }
+            : {}),
+        });
+        return;
+      }
+      if (manifestLstat.nlink > 1) {
+        results.push({
+          dirPath: currentDir,
+          displayPath: buildDisplayPath(currentDir),
+          fallbackName: resolveFallbackName(currentDir),
+          manifestFilename,
+          manifestError: `${manifestFilename} 为硬链接文件，出于安全限制已拒绝导入。`,
+          originKind,
+          ...(options?.workspaceName !== undefined ? { workspaceName: options.workspaceName } : {}),
+          ...(options?.workspaceSlug !== undefined ? { workspaceSlug: options.workspaceSlug } : {}),
+          ...(options?.originalEnabled !== undefined
+            ? { originalEnabled: options.originalEnabled }
+            : {}),
+        });
+        return;
+      }
+      results.push({
+        dirPath: currentDir,
+        displayPath: buildDisplayPath(currentDir),
+        fallbackName: resolveFallbackName(currentDir),
+        manifestFilename,
+        originKind,
+        ...(options?.workspaceName !== undefined ? { workspaceName: options.workspaceName } : {}),
+        ...(options?.workspaceSlug !== undefined ? { workspaceSlug: options.workspaceSlug } : {}),
+        ...(options?.originalEnabled !== undefined
+          ? { originalEnabled: options.originalEnabled }
+          : {}),
+      });
+      return;
     }
 
     if (depth >= maxDepth) return;
 
-    const entries = await readdir(currentDir, { withFileTypes: true }).catch(() => []);
     entries.sort((a, b) => a.name.localeCompare(b.name));
 
     for (const entry of entries) {
@@ -918,8 +1300,17 @@ export async function scanImportDirectory(
       if (isWindowsReservedSkillSegment(entry.name)) continue;
 
       const childPath = join(currentDir, entry.name);
-      const childLstat = await lstat(childPath).catch(() => null);
-      if (childLstat === null || childLstat.isSymbolicLink() || !childLstat.isDirectory()) {
+      let childLstat;
+      try {
+        childLstat = await lstat(childPath);
+      } catch (error) {
+        throw new SkillImportError(
+          "IO_ERROR",
+          `无法读取子目录「${buildDisplayPath(childPath)}」：${formatFsError(error)}`,
+          400,
+        );
+      }
+      if (childLstat.isSymbolicLink() || !childLstat.isDirectory()) {
         continue;
       }
       const childReal = await realpath(childPath).catch(() => null);
@@ -1054,26 +1445,263 @@ export async function quickCountLegacySkills(rawSourceDir: string): Promise<{
   }
 }
 
-function findPersonalConflict(
-  existingSkills: readonly SkillSummary[],
-  targetSlug: string,
-  name: string,
-): SkillImportConflictInfo | undefined {
-  const lowerSlug = targetSlug.toLowerCase();
-  const lowerName = name.trim().toLowerCase();
-  for (const skill of existingSkills) {
-    if (skill.source !== "personal") continue;
-    const skillSlug = basename(skill.path).toLowerCase();
-    if (skillSlug === lowerSlug || skill.name.trim().toLowerCase() === lowerName) {
+interface PersonalSkillOnDisk {
+  readonly id: string;
+  readonly name: string;
+  readonly relativeDir: string;
+  readonly dirPath: string;
+  readonly realDirPath: string;
+  readonly diskDigest: string;
+}
+
+interface InspectedPersonalDirState {
+  readonly status: "ready" | "missing" | "symlink_blocked";
+  readonly realPersonalDir?: string | undefined;
+  readonly personalSkills: readonly PersonalSkillOnDisk[];
+  readonly existingTopEntriesLower: ReadonlySet<string>;
+  readonly personalStateDigest: string;
+}
+
+async function computeDirectoryDiskDigest(dirPath: string): Promise<string> {
+  let rootLstat;
+  try {
+    rootLstat = await lstat(dirPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+      return "missing";
+    }
+    return `err:${formatFsError(error)}`;
+  }
+  if (rootLstat.isSymbolicLink()) {
+    return "symlink";
+  }
+  if (!rootLstat.isDirectory()) {
+    return `non-dir:${rootLstat.mode}`;
+  }
+  const realRoot = await realpath(dirPath);
+  const parts: string[] = [`root:${normalizePathForCompare(realRoot)}`];
+
+  const walk = async (
+    currentDir: string,
+    relDir: string,
+    ancestors: ReadonlySet<string>,
+  ): Promise<void> => {
+    const entries = await readdir(currentDir, { withFileTypes: true }).catch(() => []);
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (
+        entry.name === ".DS_Store" ||
+        entry.name.startsWith(".import-staging-") ||
+        entry.name.startsWith(".import-backup-")
+      ) {
+        continue;
+      }
+      const fullPath = join(currentDir, entry.name);
+      const nextRel = relDir.length > 0 ? `${relDir}/${entry.name}` : entry.name;
+      const info = await lstat(fullPath).catch(() => null);
+      if (info === null) {
+        parts.push(`missing:${nextRel}`);
+        continue;
+      }
+      if (info.isSymbolicLink()) {
+        parts.push(`link:${nextRel}`);
+        continue;
+      }
+      if (info.isDirectory()) {
+        const childReal = await realpath(fullPath).catch(() => null);
+        if (
+          childReal === null ||
+          !isPathStrictlyInsideDir(realRoot, childReal) ||
+          ancestors.has(childReal)
+        ) {
+          parts.push(`dir-blocked:${nextRel}`);
+          continue;
+        }
+        parts.push(`dir:${nextRel}`);
+        const nextAncestors = new Set(ancestors);
+        nextAncestors.add(childReal);
+        await walk(fullPath, nextRel, nextAncestors);
+        continue;
+      }
+      if (info.isFile()) {
+        const bytes = await readFile(fullPath).catch(() => null);
+        const digest = bytes !== null ? sha256Hex(bytes).slice(0, 16) : "unreadable";
+        parts.push(`file:${nextRel}:${info.size}:${digest}`);
+      }
+    }
+  };
+
+  await walk(realRoot, "", new Set([realRoot]));
+  return sha256Hex(JSON.stringify(parts)).slice(0, 24);
+}
+
+async function inspectPersonalDirOnDisk(personalDir: string): Promise<InspectedPersonalDirState> {
+  const resolvedPersonalDir = resolve(personalDir);
+  const parsed = parsePath(resolvedPersonalDir);
+  const root = parsed.root;
+  const remainder = resolvedPersonalDir.slice(root.length);
+  const segments = remainder.split(/[\\/]+/).filter((segment) => segment.length > 0);
+
+  let current = root;
+  for (let index = 0; index < segments.length; index += 1) {
+    current = join(current, segments[index]!);
+    let info;
+    try {
+      info = await lstat(current);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+        return {
+          status: "missing",
+          personalSkills: [],
+          existingTopEntriesLower: new Set(),
+          personalStateDigest: "missing",
+        };
+      }
       return {
-        skillId: skill.id,
-        name: skill.name,
-        source: skill.source,
-        slug: basename(skill.path),
+        status: "symlink_blocked",
+        personalSkills: [],
+        existingTopEntriesLower: new Set(),
+        personalStateDigest: "unreadable",
+      };
+    }
+    const isLast = index === segments.length - 1;
+    if (info.isSymbolicLink()) {
+      if (!isLast && isDarwinSystemRootAlias(current)) {
+        continue;
+      }
+      return {
+        status: "symlink_blocked",
+        personalSkills: [],
+        existingTopEntriesLower: new Set(),
+        personalStateDigest: "symlink_blocked",
+      };
+    }
+    if (!info.isDirectory()) {
+      return {
+        status: "symlink_blocked",
+        personalSkills: [],
+        existingTopEntriesLower: new Set(),
+        personalStateDigest: "non_directory",
       };
     }
   }
-  return undefined;
+
+  const realPersonalDir = await realpath(resolvedPersonalDir);
+  const scanOutcome = await scanSkillDirectory(realPersonalDir, SKILL_GROUP_DEPTH);
+  const personalSkills: PersonalSkillOnDisk[] = [];
+  for (const candidate of scanOutcome.candidates) {
+    const relativeDir = relative(realPersonalDir, candidate.dirPath).replaceAll("\\", "/");
+    if (relativeDir.length === 0 || relativeDir.startsWith("..") || isAbsolute(relativeDir)) {
+      continue;
+    }
+    const realDirPath = await realpath(candidate.dirPath).catch(() => candidate.dirPath);
+    const diskDigest = await computeDirectoryDiskDigest(candidate.dirPath);
+    personalSkills.push({
+      id: buildStableSkillId("personal", candidate.dirPath, realPersonalDir),
+      name: candidate.parsed.name,
+      relativeDir,
+      dirPath: candidate.dirPath,
+      realDirPath,
+      diskDigest,
+    });
+  }
+
+  const existingTopEntriesLower = new Set<string>();
+  const topEntryDigests: string[] = [];
+  const topEntries = await readdir(realPersonalDir, { withFileTypes: true }).catch(() => []);
+  topEntries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of topEntries) {
+    if (
+      entry.name === ".DS_Store" ||
+      entry.name === "config.json" ||
+      entry.name === "suggestions.json" ||
+      entry.name.startsWith(".import-staging-") ||
+      entry.name.startsWith(".import-backup-")
+    ) {
+      continue;
+    }
+    const entryPath = join(realPersonalDir, entry.name);
+    const entryStat = await lstat(entryPath).catch(() => null);
+    if (entryStat === null) continue;
+    existingTopEntriesLower.add(entry.name.toLowerCase());
+    if (entryStat.isSymbolicLink()) {
+      topEntryDigests.push(`link:${entry.name}`);
+    } else if (entryStat.isDirectory()) {
+      const digest = await computeDirectoryDiskDigest(entryPath);
+      topEntryDigests.push(`dir:${entry.name}:${digest}`);
+    } else {
+      topEntryDigests.push(`file:${entry.name}:${entryStat.size}`);
+    }
+  }
+
+  const personalStateDigest = sha256Hex(
+    JSON.stringify({
+      skills: personalSkills
+        .map((skill) => [
+          skill.id,
+          skill.name,
+          skill.relativeDir,
+          normalizePathForCompare(skill.realDirPath),
+          skill.diskDigest,
+        ])
+        .sort((a, b) => a[0]!.localeCompare(b[0]!)),
+      topEntries: topEntryDigests,
+    }),
+  ).slice(0, 24);
+
+  return {
+    status: "ready",
+    realPersonalDir,
+    personalSkills,
+    existingTopEntriesLower,
+    personalStateDigest,
+  };
+}
+
+function buildFallbackPersonalSkills(
+  existingSkills: readonly SkillSummary[],
+): readonly PersonalSkillOnDisk[] {
+  return existingSkills
+    .filter((skill) => skill.source === "personal")
+    .map((skill) => {
+      const relativeDir = skill.id.startsWith("personal:")
+        ? skill.id.slice("personal:".length)
+        : basename(skill.path);
+      return {
+        id: skill.id,
+        name: skill.name,
+        relativeDir,
+        dirPath: skill.path,
+        realDirPath: skill.path,
+        diskDigest: sha256Hex(`${skill.id}|${skill.name}|${skill.updatedAt}`).slice(0, 16),
+      };
+    });
+}
+
+function isGroupParentRelativeDir(
+  relativeDir: string,
+  personalSkills: readonly PersonalSkillOnDisk[],
+): boolean {
+  const normalized = relativeDir.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+  if (normalized.length === 0) return false;
+  const prefix = `${normalized}/`;
+  return personalSkills.some((skill) =>
+    skill.relativeDir.replaceAll("\\", "/").toLowerCase().startsWith(prefix),
+  );
+}
+
+function findMatchingPersonalSkills(
+  personalSkills: readonly PersonalSkillOnDisk[],
+  targetSlug: string,
+  name: string,
+): readonly PersonalSkillOnDisk[] {
+  const lowerSlug = targetSlug.toLowerCase();
+  const lowerName = name.trim().toLowerCase();
+  return personalSkills.filter(
+    (skill) =>
+      skill.relativeDir.replaceAll("\\", "/").toLowerCase() === lowerSlug ||
+      skill.name.trim().toLowerCase() === lowerName,
+  );
 }
 
 function findBundledMatch(
@@ -1107,14 +1735,24 @@ function allocatePreviewRenameSlug(
   return `${baseSlug.slice(0, 54)}-copy`;
 }
 
+export interface PreviewSkillImportOptions {
+  readonly personalDir?: string | undefined;
+}
+
 async function buildInternalImportPreview(
   request: SkillImportSourceRequest,
   existingSkills: readonly SkillSummary[],
+  options?: PreviewSkillImportOptions,
 ): Promise<InternalPreviewOutcome> {
   const conflictPolicy: SkillImportConflictPolicy = request.conflictPolicy ?? "skip";
   const preserveLegacyDisabledState = request.preserveLegacyDisabledState !== false;
   const cleanupDirs: string[] = [];
   const discovered: DiscoveredImportDir[] = [];
+  const failedArchiveEntries: Array<{
+    readonly displayPath: string;
+    readonly name: string;
+    readonly error: string;
+  }> = [];
   const topWarnings: string[] = [];
 
   try {
@@ -1140,38 +1778,75 @@ async function buildInternalImportPreview(
     } else if (request.sourceKind === "archive") {
       const archivePaths = request.archivePaths ?? [];
       const uploadedArchives = request.archives ?? [];
-      if (archivePaths.length === 0 && uploadedArchives.length === 0) {
+      const totalArchives = archivePaths.length + uploadedArchives.length;
+      if (totalArchives === 0) {
         throw new SkillImportError("INVALID_REQUEST", "请至少选择一个 .zip 或 .skill 文件。", 400);
       }
       for (const archivePath of archivePaths) {
-        const safeFile = await assertSafeLocalSourcePath(archivePath, "file");
-        const info = await stat(safeFile);
-        if (info.size > MAX_ARCHIVE_COMPRESSED_BYTES) {
-          throw new SkillImportError(
-            "ZIP_BOMB_LIMIT",
-            `压缩包「${basename(safeFile)}」超过 50 MB 大小上限。`,
-            413,
+        const displayName = basename(archivePath.replaceAll("\\", "/")) || archivePath;
+        try {
+          const safeFile = await assertSafeLocalSourcePath(archivePath, "file");
+          const info = await stat(safeFile);
+          if (info.size > MAX_ARCHIVE_COMPRESSED_BYTES) {
+            throw new SkillImportError(
+              "ZIP_BOMB_LIMIT",
+              `压缩包「${basename(safeFile)}」超过 50 MB 大小上限。`,
+              413,
+            );
+          }
+          const bytes = await readFile(safeFile);
+          const extracted = await extractArchiveToPrivateTempDir(basename(safeFile), bytes);
+          cleanupDirs.push(extracted.tempDir);
+          discovered.push(
+            ...(await scanImportDirectory(extracted.scanRoot, {
+              displayPrefix: basename(safeFile),
+              rootFallbackName: extracted.rootFallbackName,
+              originKind: "archive",
+            })),
           );
+        } catch (error) {
+          if (totalArchives === 1) {
+            throw error;
+          }
+          const message =
+            error instanceof Error && error.message.length > 0
+              ? error.message
+              : "压缩包校验或解压失败。";
+          topWarnings.push(`${displayName}：${message}`);
+          failedArchiveEntries.push({
+            displayPath: displayName,
+            name: stripArchiveExtension(displayName),
+            error: message,
+          });
         }
-        const bytes = await readFile(safeFile);
-        const extracted = await extractArchiveToPrivateTempDir(basename(safeFile), bytes);
-        cleanupDirs.push(extracted.tempDir);
-        discovered.push(
-          ...(await scanImportDirectory(extracted.scanRoot, {
-            displayPrefix: basename(safeFile),
-            originKind: "archive",
-          })),
-        );
       }
       for (const uploaded of uploadedArchives) {
-        const extracted = await extractArchiveToPrivateTempDir(uploaded.name, uploaded.bytes);
-        cleanupDirs.push(extracted.tempDir);
-        discovered.push(
-          ...(await scanImportDirectory(extracted.scanRoot, {
-            displayPrefix: uploaded.name,
-            originKind: "archive",
-          })),
-        );
+        const displayName = basename(uploaded.name.replaceAll("\\", "/")) || uploaded.name;
+        try {
+          const extracted = await extractArchiveToPrivateTempDir(uploaded.name, uploaded.bytes);
+          cleanupDirs.push(extracted.tempDir);
+          discovered.push(
+            ...(await scanImportDirectory(extracted.scanRoot, {
+              displayPrefix: uploaded.name,
+              rootFallbackName: extracted.rootFallbackName,
+              originKind: "archive",
+            })),
+          );
+        } catch (error) {
+          if (totalArchives === 1) {
+            throw error;
+          }
+          const message =
+            error instanceof Error && error.message.length > 0
+              ? error.message
+              : "压缩包校验或解压失败。";
+          topWarnings.push(`${displayName}：${message}`);
+          failedArchiveEntries.push({
+            displayPath: displayName,
+            name: stripArchiveExtension(displayName),
+            error: message,
+          });
+        }
       }
     } else if (request.sourceKind === "legacy") {
       if (!request.legacySourceDir) {
@@ -1182,23 +1857,39 @@ async function buildInternalImportPreview(
       throw new SkillImportError("INVALID_REQUEST", "不支持的技能导入来源类型。", 400);
     }
 
-    const usedSlugsLower = new Set<string>();
-    for (const skill of existingSkills) {
-      if (skill.source === "personal") {
-        usedSlugsLower.add(basename(skill.path).toLowerCase());
+    const inspectedPersonal =
+      options?.personalDir !== undefined
+        ? await inspectPersonalDirOnDisk(options.personalDir)
+        : undefined;
+    const personalSkills =
+      inspectedPersonal !== undefined
+        ? inspectedPersonal.personalSkills
+        : buildFallbackPersonalSkills(existingSkills);
+    const effectivePersonalBaseDir =
+      inspectedPersonal?.realPersonalDir ??
+      (options?.personalDir !== undefined ? resolve(options.personalDir) : undefined);
+
+    const usedRelativeDirsLower = new Set<string>();
+    for (const skill of personalSkills) {
+      const normalizedRel = skill.relativeDir.replaceAll("\\", "/").toLowerCase();
+      usedRelativeDirsLower.add(normalizedRel);
+      const firstSeg = normalizedRel.split("/")[0];
+      if (firstSeg) {
+        usedRelativeDirsLower.add(firstSeg);
+      }
+    }
+    if (inspectedPersonal !== undefined) {
+      for (const topDir of inspectedPersonal.existingTopEntriesLower) {
+        usedRelativeDirsLower.add(topDir);
       }
     }
 
+    const batchRelativeDirByLowerName = new Map<string, string>();
     const seenCandidateIds = new Set<string>();
     const internalCandidates: InternalSkillCandidate[] = [];
 
-    for (const item of discovered) {
-      const manifestPath = join(item.dirPath, item.manifestFilename);
-      const rawBytes = await readFile(manifestPath).catch(() => null);
-      const fallbackName = basename(item.dirPath);
-      const baseCandidateId = sha256Hex(
-        `${item.originKind}|${item.workspaceSlug ?? ""}|${item.displayPath}|${item.manifestFilename}`,
-      ).slice(0, 16);
+    const nextCandidateId = (seed: string): string => {
+      const baseCandidateId = sha256Hex(seed).slice(0, 16);
       let candidateId = baseCandidateId;
       let dedup = 2;
       while (seenCandidateIds.has(candidateId)) {
@@ -1206,15 +1897,166 @@ async function buildInternalImportPreview(
         dedup += 1;
       }
       seenCandidateIds.add(candidateId);
+      return candidateId;
+    };
 
+    for (const failedArchive of failedArchiveEntries) {
+      const candidateId = nextCandidateId(`archive-error|${failedArchive.displayPath}`);
+      const fallbackSlug = deriveStableSkillSlug(failedArchive.name, candidateId);
+      internalCandidates.push({
+        sourceDir: "",
+        normalizedMarkdown: "",
+        resolvedTarget: {
+          action: "invalid",
+          relativeDir: fallbackSlug,
+          allowOverwrite: false,
+          error: failedArchive.error,
+        },
+        publicCandidate: {
+          candidateId,
+          name: failedArchive.name,
+          description: "",
+          targetSlug: fallbackSlug,
+          sourcePath: failedArchive.displayPath,
+          sourceDisplayPath: failedArchive.displayPath,
+          sourceFileName: "",
+          originKind: "archive",
+          companionFileCount: 0,
+          encoding: "utf-8",
+          status: "invalid",
+          defaultSelected: false,
+          plannedAction: "invalid",
+          plannedSlug: fallbackSlug,
+          repairs: [],
+          warnings: [],
+          error: failedArchive.error,
+          contentFingerprint: sha256Hex(`archive-error:${failedArchive.displayPath}:${failedArchive.error}`).slice(
+            0,
+            24,
+          ),
+        },
+      });
+    }
+
+    for (const item of discovered) {
+      const manifestPath = join(item.dirPath, item.manifestFilename);
+      const fallbackName = item.fallbackName;
+      const candidateId = nextCandidateId(
+        `${item.originKind}|${item.workspaceSlug ?? ""}|${item.displayPath}|${item.manifestFilename}`,
+      );
       const sourceMetaFromFile = await readLegacySourceMetadata(item.dirPath);
-      const companions = await countSafeCompanionFiles(item.dirPath, item.manifestFilename);
 
+      if (item.manifestError !== undefined) {
+        const fallbackSlug = deriveStableSkillSlug(fallbackName, candidateId);
+        internalCandidates.push({
+          sourceDir: item.dirPath,
+          normalizedMarkdown: "",
+          resolvedTarget: {
+            action: "invalid",
+            relativeDir: fallbackSlug,
+            allowOverwrite: false,
+            error: item.manifestError,
+          },
+          publicCandidate: {
+            candidateId,
+            name: fallbackName,
+            description: "",
+            targetSlug: fallbackSlug,
+            sourcePath: item.dirPath,
+            sourceDisplayPath: item.displayPath,
+            sourceFileName: item.manifestFilename,
+            originKind: item.originKind,
+            ...(item.workspaceName !== undefined ? { workspaceName: item.workspaceName } : {}),
+            ...(item.workspaceSlug !== undefined ? { workspaceSlug: item.workspaceSlug } : {}),
+            ...(item.originalEnabled !== undefined
+              ? { originalEnabled: item.originalEnabled }
+              : {}),
+            companionFileCount: 0,
+            encoding: "utf-8",
+            status: "invalid",
+            defaultSelected: false,
+            plannedAction: "invalid",
+            plannedSlug: fallbackSlug,
+            repairs: [],
+            warnings: [],
+            error: item.manifestError,
+            ...(sourceMetaFromFile !== undefined ? { sourceMeta: sourceMetaFromFile } : {}),
+            contentFingerprint: sha256Hex(`manifest-error:${item.displayPath}:${item.manifestError}`).slice(
+              0,
+              24,
+            ),
+          },
+        });
+        continue;
+      }
+
+      let companions: {
+        readonly count: number;
+        readonly fingerprintParts: readonly string[];
+        readonly skippedSymlinks: number;
+      };
+      try {
+        companions = await countSafeCompanionFiles(item.dirPath, item.manifestFilename);
+      } catch (error) {
+        const fallbackSlug = deriveStableSkillSlug(fallbackName, candidateId);
+        const companionError =
+          error instanceof Error && error.message.length > 0
+            ? error.message
+            : "读取技能附属文件失败。";
+        internalCandidates.push({
+          sourceDir: item.dirPath,
+          normalizedMarkdown: "",
+          resolvedTarget: {
+            action: "invalid",
+            relativeDir: fallbackSlug,
+            allowOverwrite: false,
+            error: companionError,
+          },
+          publicCandidate: {
+            candidateId,
+            name: fallbackName,
+            description: "",
+            targetSlug: fallbackSlug,
+            sourcePath: item.dirPath,
+            sourceDisplayPath: item.displayPath,
+            sourceFileName: item.manifestFilename,
+            originKind: item.originKind,
+            ...(item.workspaceName !== undefined ? { workspaceName: item.workspaceName } : {}),
+            ...(item.workspaceSlug !== undefined ? { workspaceSlug: item.workspaceSlug } : {}),
+            ...(item.originalEnabled !== undefined
+              ? { originalEnabled: item.originalEnabled }
+              : {}),
+            companionFileCount: 0,
+            encoding: "utf-8",
+            status: "invalid",
+            defaultSelected: false,
+            plannedAction: "invalid",
+            plannedSlug: fallbackSlug,
+            repairs: [],
+            warnings: [],
+            error: companionError,
+            ...(sourceMetaFromFile !== undefined ? { sourceMeta: sourceMetaFromFile } : {}),
+            contentFingerprint: sha256Hex(`companion-error:${item.displayPath}:${companionError}`).slice(
+              0,
+              24,
+            ),
+          },
+        });
+        continue;
+      }
+
+      const rawBytes = await readFile(manifestPath).catch(() => null);
       if (rawBytes === null) {
         const fallbackSlug = deriveStableSkillSlug(fallbackName, candidateId);
         internalCandidates.push({
           sourceDir: item.dirPath,
           normalizedMarkdown: "",
+          resolvedTarget: {
+            action: "invalid",
+            relativeDir: fallbackSlug,
+            allowOverwrite: false,
+            error: "无法读取 SKILL.md 文件。",
+          },
           publicCandidate: {
             candidateId,
             name: fallbackName,
@@ -1251,6 +2093,12 @@ async function buildInternalImportPreview(
         internalCandidates.push({
           sourceDir: item.dirPath,
           normalizedMarkdown: "",
+          resolvedTarget: {
+            action: "invalid",
+            relativeDir: fallbackSlug,
+            allowOverwrite: false,
+            error: decoded.error,
+          },
           publicCandidate: {
             candidateId,
             name: fallbackName,
@@ -1287,6 +2135,12 @@ async function buildInternalImportPreview(
         internalCandidates.push({
           sourceDir: item.dirPath,
           normalizedMarkdown: "",
+          resolvedTarget: {
+            action: "invalid",
+            relativeDir: fallbackSlug,
+            allowOverwrite: false,
+            error: parsed.error,
+          },
           publicCandidate: {
             candidateId,
             name: fallbackName,
@@ -1340,7 +2194,17 @@ async function buildInternalImportPreview(
       }
 
       const targetSlug = deriveStableSkillSlug(parsed.name, fallbackName);
-      const personalConflict = findPersonalConflict(existingSkills, targetSlug, parsed.name);
+      const matchingExisting = findMatchingPersonalSkills(personalSkills, targetSlug, parsed.name);
+      const primaryConflictSkill = matchingExisting[0];
+      const personalConflict: SkillImportConflictInfo | undefined =
+        primaryConflictSkill !== undefined
+          ? {
+              skillId: primaryConflictSkill.id,
+              name: primaryConflictSkill.name,
+              source: "personal",
+              slug: primaryConflictSkill.relativeDir,
+            }
+          : undefined;
       const bundledMatch = findBundledMatch(existingSkills, parsed.name, targetSlug);
 
       let defaultSelected = true;
@@ -1361,41 +2225,182 @@ async function buildInternalImportPreview(
 
       let plannedAction: SkillImportCandidateAction = "import";
       let plannedSlug = targetSlug;
+      let targetError: string | undefined;
+      let resolvedTarget: ResolvedImportTarget;
+      const lowerName = parsed.name.trim().toLowerCase();
+      const targetDirForRelative = (relDir: string): string | undefined =>
+        effectivePersonalBaseDir !== undefined
+          ? resolve(effectivePersonalBaseDir, relDir)
+          : undefined;
 
-      if (personalConflict !== undefined) {
+      if (matchingExisting.length > 1) {
         if (conflictPolicy === "skip") {
           plannedAction = "skip";
-          plannedSlug = personalConflict.slug;
+          plannedSlug = primaryConflictSkill!.relativeDir;
           defaultSelected = false;
+          resolvedTarget = {
+            action: "skip",
+            relativeDir: primaryConflictSkill!.relativeDir,
+            targetDir: primaryConflictSkill!.dirPath,
+            targetSkillId: primaryConflictSkill!.id,
+            targetRealDir: primaryConflictSkill!.realDirPath,
+            allowOverwrite: false,
+          };
         } else if (conflictPolicy === "overwrite") {
-          plannedAction = "overwrite";
-          plannedSlug = personalConflict.slug;
+          const targetsDesc = matchingExisting.map((skill) => skill.relativeDir).join("、");
+          targetError = `存在多个冲突的个人技能目标（${targetsDesc}），存在歧义，已拒绝覆盖以避免误删无关技能。请先手动处理冲突或改用「另存副本」。`;
+          plannedAction = "invalid";
+          plannedSlug = targetSlug;
+          defaultSelected = false;
+          resolvedTarget = {
+            action: "invalid",
+            relativeDir: targetSlug,
+            allowOverwrite: false,
+            error: targetError,
+          };
         } else {
           plannedAction = "rename";
-          plannedSlug = allocatePreviewRenameSlug(targetSlug, usedSlugsLower);
-          usedSlugsLower.add(plannedSlug.toLowerCase());
+          plannedSlug = allocatePreviewRenameSlug(targetSlug, usedRelativeDirsLower);
+          usedRelativeDirsLower.add(plannedSlug.toLowerCase());
+          resolvedTarget = {
+            action: "rename",
+            relativeDir: plannedSlug,
+            targetDir: targetDirForRelative(plannedSlug),
+            allowOverwrite: false,
+          };
         }
-      } else if (usedSlugsLower.has(targetSlug.toLowerCase())) {
+      } else if (matchingExisting.length === 1) {
+        const matched = matchingExisting[0]!;
         if (conflictPolicy === "skip") {
           plannedAction = "skip";
+          plannedSlug = matched.relativeDir;
+          defaultSelected = false;
+          resolvedTarget = {
+            action: "skip",
+            relativeDir: matched.relativeDir,
+            targetDir: matched.dirPath,
+            targetSkillId: matched.id,
+            targetRealDir: matched.realDirPath,
+            allowOverwrite: false,
+          };
+        } else if (conflictPolicy === "overwrite") {
+          if (isGroupParentRelativeDir(matched.relativeDir, personalSkills)) {
+            targetError = `目标目录「${matched.relativeDir}」包含其他子技能，禁止覆盖以避免误删无关技能。`;
+            plannedAction = "invalid";
+            plannedSlug = matched.relativeDir;
+            defaultSelected = false;
+            resolvedTarget = {
+              action: "invalid",
+              relativeDir: matched.relativeDir,
+              targetDir: matched.dirPath,
+              targetSkillId: matched.id,
+              targetRealDir: matched.realDirPath,
+              allowOverwrite: false,
+              error: targetError,
+            };
+          } else {
+            plannedAction = "overwrite";
+            plannedSlug = matched.relativeDir;
+            usedRelativeDirsLower.add(matched.relativeDir.toLowerCase());
+            resolvedTarget = {
+              action: "overwrite",
+              relativeDir: matched.relativeDir,
+              targetDir: matched.dirPath,
+              targetSkillId: matched.id,
+              targetRealDir: matched.realDirPath,
+              allowOverwrite: true,
+            };
+          }
+        } else {
+          plannedAction = "rename";
+          plannedSlug = allocatePreviewRenameSlug(targetSlug, usedRelativeDirsLower);
+          usedRelativeDirsLower.add(plannedSlug.toLowerCase());
+          resolvedTarget = {
+            action: "rename",
+            relativeDir: plannedSlug,
+            targetDir: targetDirForRelative(plannedSlug),
+            allowOverwrite: false,
+          };
+        }
+      } else if (isGroupParentRelativeDir(targetSlug, personalSkills)) {
+        if (conflictPolicy === "rename") {
+          plannedAction = "rename";
+          plannedSlug = allocatePreviewRenameSlug(targetSlug, usedRelativeDirsLower);
+          usedRelativeDirsLower.add(plannedSlug.toLowerCase());
+          resolvedTarget = {
+            action: "rename",
+            relativeDir: plannedSlug,
+            targetDir: targetDirForRelative(plannedSlug),
+            allowOverwrite: false,
+          };
+        } else {
+          targetError = `目标目录「${targetSlug}」为包含其他子技能的分组父目录，禁止写入或覆盖以避免误删无关技能。请改用「另存副本」或调整目录结构。`;
+          plannedAction = "invalid";
+          plannedSlug = targetSlug;
+          defaultSelected = false;
+          resolvedTarget = {
+            action: "invalid",
+            relativeDir: targetSlug,
+            targetDir: targetDirForRelative(targetSlug),
+            allowOverwrite: false,
+            error: targetError,
+          };
+        }
+      } else if (
+        usedRelativeDirsLower.has(targetSlug.toLowerCase()) ||
+        batchRelativeDirByLowerName.has(lowerName)
+      ) {
+        const batchTargetRelDir = batchRelativeDirByLowerName.get(lowerName) ?? targetSlug;
+        if (conflictPolicy === "skip") {
+          plannedAction = "skip";
+          plannedSlug = batchTargetRelDir;
           defaultSelected = false;
           warnings.push("本次待导入列表中存在同名或同目录项，按策略跳过重复项");
+          resolvedTarget = {
+            action: "skip",
+            relativeDir: batchTargetRelDir,
+            targetDir: targetDirForRelative(batchTargetRelDir),
+            allowOverwrite: false,
+          };
         } else if (conflictPolicy === "overwrite") {
           plannedAction = "overwrite";
-          plannedSlug = targetSlug;
+          plannedSlug = batchTargetRelDir;
+          resolvedTarget = {
+            action: "overwrite",
+            relativeDir: batchTargetRelDir,
+            targetDir: targetDirForRelative(batchTargetRelDir),
+            allowOverwrite: true,
+          };
         } else {
           plannedAction = "rename";
-          plannedSlug = allocatePreviewRenameSlug(targetSlug, usedSlugsLower);
-          usedSlugsLower.add(plannedSlug.toLowerCase());
+          plannedSlug = allocatePreviewRenameSlug(targetSlug, usedRelativeDirsLower);
+          usedRelativeDirsLower.add(plannedSlug.toLowerCase());
+          resolvedTarget = {
+            action: "rename",
+            relativeDir: plannedSlug,
+            targetDir: targetDirForRelative(plannedSlug),
+            allowOverwrite: false,
+          };
         }
       } else {
-        usedSlugsLower.add(targetSlug.toLowerCase());
+        usedRelativeDirsLower.add(targetSlug.toLowerCase());
+        batchRelativeDirByLowerName.set(lowerName, targetSlug);
+        resolvedTarget = {
+          action: "import",
+          relativeDir: targetSlug,
+          targetDir: targetDirForRelative(targetSlug),
+          allowOverwrite: false,
+        };
       }
 
       const status =
-        parsed.needsNormalization || decoded.encoding !== "utf-8" || item.manifestFilename !== "SKILL.md"
-          ? "needs_repair"
-          : "ready";
+        targetError !== undefined
+          ? "invalid"
+          : parsed.needsNormalization ||
+              decoded.encoding !== "utf-8" ||
+              item.manifestFilename !== "SKILL.md"
+            ? "needs_repair"
+            : "ready";
 
       const contentFingerprint = sha256Hex(
         JSON.stringify([
@@ -1409,6 +2414,7 @@ async function buildInternalImportPreview(
       internalCandidates.push({
         sourceDir: item.dirPath,
         normalizedMarkdown: parsed.normalizedMarkdown,
+        resolvedTarget,
         publicCandidate: {
           candidateId,
           name: parsed.name,
@@ -1430,21 +2436,74 @@ async function buildInternalImportPreview(
           plannedSlug,
           repairs: parsed.repairs,
           warnings,
+          ...(targetError !== undefined ? { error: targetError } : {}),
           ...(mergedMeta !== undefined ? { sourceMeta: mergedMeta } : {}),
           contentFingerprint,
         },
       });
     }
 
+    if (effectivePersonalBaseDir !== undefined) {
+      const overlapIndices = new Set<number>();
+      for (let i = 0; i < internalCandidates.length; i += 1) {
+        const entryA = internalCandidates[i]!;
+        if (
+          entryA.resolvedTarget.action !== "import" &&
+          entryA.resolvedTarget.action !== "overwrite" &&
+          entryA.resolvedTarget.action !== "rename"
+        ) {
+          continue;
+        }
+        const targetDirA =
+          entryA.resolvedTarget.targetDir ??
+          resolve(effectivePersonalBaseDir, entryA.resolvedTarget.relativeDir);
+        if (entryA.sourceDir.length > 0 && arePathsOverlapping(entryA.sourceDir, targetDirA)) {
+          overlapIndices.add(i);
+        }
+        for (let j = 0; j < internalCandidates.length; j += 1) {
+          if (i === j) continue;
+          const entryB = internalCandidates[j]!;
+          if (entryB.sourceDir.length === 0) continue;
+          if (arePathsOverlapping(targetDirA, entryB.sourceDir)) {
+            overlapIndices.add(i);
+            overlapIndices.add(j);
+          }
+        }
+      }
+
+      const overlapMessage = "导入来源目录与目标目录存在路径重叠，已禁止写入以保护源目录。";
+      for (const idx of overlapIndices) {
+        const prev = internalCandidates[idx]!;
+        internalCandidates[idx] = {
+          ...prev,
+          resolvedTarget: {
+            ...prev.resolvedTarget,
+            action: "invalid",
+            allowOverwrite: false,
+            error: overlapMessage,
+          },
+          publicCandidate: {
+            ...prev.publicCandidate,
+            status: "invalid",
+            defaultSelected: false,
+            plannedAction: "invalid",
+            error: overlapMessage,
+          },
+        };
+      }
+    }
+
     const candidates = internalCandidates.map((entry) => entry.publicCandidate);
-    const personalStateDigest = sha256Hex(
-      JSON.stringify(
-        existingSkills
-          .filter((skill) => skill.source === "personal")
-          .map((skill) => [skill.id, skill.name, basename(skill.path), skill.updatedAt])
-          .sort((a, b) => a[0]!.localeCompare(b[0]!)),
-      ),
-    ).slice(0, 16);
+    const personalStateDigest =
+      inspectedPersonal !== undefined
+        ? inspectedPersonal.personalStateDigest
+        : sha256Hex(
+            JSON.stringify(
+              personalSkills
+                .map((skill) => [skill.id, skill.name, skill.relativeDir, skill.diskDigest])
+                .sort((a, b) => a[0]!.localeCompare(b[0]!)),
+            ),
+          ).slice(0, 24);
 
     const previewFingerprint = sha256Hex(
       JSON.stringify({
@@ -1452,12 +2511,15 @@ async function buildInternalImportPreview(
         conflictPolicy,
         preserveLegacyDisabledState,
         personalStateDigest,
-        candidates: candidates.map((c) => [
-          c.candidateId,
-          c.contentFingerprint,
-          c.targetSlug,
-          c.plannedAction,
-          c.plannedSlug,
+        candidates: internalCandidates.map((entry) => [
+          entry.publicCandidate.candidateId,
+          entry.publicCandidate.contentFingerprint,
+          entry.publicCandidate.targetSlug,
+          entry.publicCandidate.plannedAction,
+          entry.publicCandidate.plannedSlug,
+          entry.resolvedTarget.relativeDir,
+          entry.resolvedTarget.targetSkillId ?? "",
+          entry.resolvedTarget.error ?? "",
         ]),
       }),
     ).slice(0, 32);
@@ -1495,8 +2557,9 @@ async function buildInternalImportPreview(
 export async function previewSkillImport(
   request: SkillImportSourceRequest,
   existingSkills: readonly SkillSummary[],
+  options?: PreviewSkillImportOptions,
 ): Promise<SkillImportPreviewResult> {
-  const outcome = await buildInternalImportPreview(request, existingSkills);
+  const outcome = await buildInternalImportPreview(request, existingSkills, options);
   try {
     return outcome.preview;
   } finally {
@@ -1519,7 +2582,16 @@ async function copySafeCompanionFilesToStaging(
     relDir: string,
     ancestors: ReadonlySet<string>,
   ): Promise<void> => {
-    const entries = await readdir(currentSrcDir, { withFileTypes: true }).catch(() => []);
+    let entries;
+    try {
+      entries = await readdir(currentSrcDir, { withFileTypes: true });
+    } catch (error) {
+      throw new SkillImportError(
+        "IO_ERROR",
+        `复制附属目录「${relDir || "."}」失败：${formatFsError(error)}`,
+        400,
+      );
+    }
     entries.sort((a, b) => a.name.localeCompare(b.name));
 
     for (const entry of entries) {
@@ -1533,22 +2605,40 @@ async function copySafeCompanionFilesToStaging(
       const nextRel = relDir.length > 0 ? join(relDir, entry.name) : entry.name;
       const dstPath = resolve(realStagingRoot, nextRel);
       if (!isPathStrictlyInsideDir(realStagingRoot, dstPath)) {
-        continue;
+        throw new SkillImportError("PATH_TRAVERSAL", `附属文件路径越界：${nextRel}`, 400);
       }
 
-      const srcLstat = await lstat(srcPath).catch(() => null);
-      if (srcLstat === null || srcLstat.isSymbolicLink()) {
+      let srcLstat;
+      try {
+        srcLstat = await lstat(srcPath);
+      } catch (error) {
+        throw new SkillImportError(
+          "IO_ERROR",
+          `读取附属项「${nextRel}」失败：${formatFsError(error)}`,
+          400,
+        );
+      }
+      if (srcLstat.isSymbolicLink()) {
         continue;
       }
 
       if (srcLstat.isDirectory()) {
-        const childReal = await realpath(srcPath).catch(() => null);
-        if (
-          childReal === null ||
-          !isPathStrictlyInsideDir(realSourceRoot, childReal) ||
-          ancestors.has(childReal)
-        ) {
-          continue;
+        let childReal: string;
+        try {
+          childReal = await realpath(srcPath);
+        } catch (error) {
+          throw new SkillImportError(
+            "IO_ERROR",
+            `解析附属目录「${nextRel}」失败：${formatFsError(error)}`,
+            400,
+          );
+        }
+        if (!isPathStrictlyInsideDir(realSourceRoot, childReal) || ancestors.has(childReal)) {
+          throw new SkillImportError(
+            "SYMLINK_BLOCKED",
+            `附属目录「${nextRel}」超出源目录边界或存在循环引用，已拒绝复制。`,
+            400,
+          );
         }
         await mkdir(dstPath, { recursive: true });
         const nextAncestors = new Set(ancestors);
@@ -1558,27 +2648,101 @@ async function copySafeCompanionFilesToStaging(
       }
 
       if (srcLstat.isFile()) {
+        if (srcLstat.nlink > 1) {
+          throw new SkillImportError(
+            "SYMLINK_BLOCKED",
+            `附属文件「${nextRel}」为硬链接，出于安全限制已拒绝复制。`,
+            400,
+          );
+        }
         await mkdir(dirname(dstPath), { recursive: true });
         await copyFile(srcPath, dstPath, constants.COPYFILE_EXCL);
-        await chmod(dstPath, srcLstat.mode & 0o666).catch(() => undefined);
+        await chmod(dstPath, srcLstat.mode & 0o666);
+        continue;
       }
+
+      throw new SkillImportError(
+        "SYMLINK_BLOCKED",
+        `附属项「${nextRel}」不是常规文件或目录，已拒绝复制。`,
+        400,
+      );
     }
   };
 
   await walk(realSourceRoot, "", new Set([realSourceRoot]));
 }
 
+async function hasNestedSkillManifestOnDisk(
+  targetDir: string,
+  depth = 0,
+  ancestors?: ReadonlySet<string>,
+): Promise<boolean> {
+  if (depth >= SKILL_GROUP_DEPTH) return false;
+  const realCurrent = await realpath(targetDir).catch(() => null);
+  if (realCurrent === null) return false;
+  const seen = ancestors ?? new Set([realCurrent]);
+  const entries = await readdir(targetDir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+    const childPath = join(targetDir, entry.name);
+    const childLstat = await lstat(childPath).catch(() => null);
+    if (childLstat === null || childLstat.isSymbolicLink() || !childLstat.isDirectory()) {
+      continue;
+    }
+    const childReal = await realpath(childPath).catch(() => null);
+    if (childReal === null || seen.has(childReal)) continue;
+    const childManifest = await findSkillManifestFilename(childPath);
+    if (childManifest !== null) {
+      return true;
+    }
+    const nextSeen = new Set(seen);
+    nextSeen.add(childReal);
+    if (await hasNestedSkillManifestOnDisk(childPath, depth + 1, nextSeen)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseSafeTargetRelativeSegments(
+  relativeDir: string,
+  allowNested: boolean,
+): readonly string[] {
+  const normalized = relativeDir.replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+  const segments = normalized.split("/").filter((segment) => segment.length > 0);
+  if (segments.length === 0 || segments.length > SKILL_GROUP_DEPTH) {
+    throw new SkillImportError("PATH_TRAVERSAL", `非法的技能目标目录：${relativeDir}`, 400);
+  }
+  if (!allowNested && segments.length > 1) {
+    throw new SkillImportError("PATH_TRAVERSAL", `非法的技能目录名：${relativeDir}`, 400);
+  }
+  for (const seg of segments) {
+    if (
+      seg === "." ||
+      seg === ".." ||
+      seg.includes("\0") ||
+      seg.includes(":") ||
+      isWindowsReservedSkillSegment(seg)
+    ) {
+      throw new SkillImportError("PATH_TRAVERSAL", `非法的技能目录段：${relativeDir}`, 400);
+    }
+  }
+  if (!allowNested && !isValidSkillSlug(segments[0]!)) {
+    throw new SkillImportError("PATH_TRAVERSAL", `非法的技能目录名：${relativeDir}`, 400);
+  }
+  return segments;
+}
+
 async function writeImportedSkillAtomic(input: {
   readonly personalDir: string;
-  readonly slug: string;
+  readonly relativeDir: string;
   readonly content: string;
   readonly sourceDir: string;
   readonly sourceManifestFilename: string;
   readonly allowOverwrite: boolean;
+  readonly expectedTargetRealDir?: string | undefined;
 }): Promise<{ readonly id: string; readonly slug: string; readonly dirPath: string }> {
-  if (!isValidSkillSlug(input.slug)) {
-    throw new SkillImportError("PATH_TRAVERSAL", `非法的技能目录名：${input.slug}`, 400);
-  }
+  const segments = parseSafeTargetRelativeSegments(input.relativeDir, input.allowOverwrite);
   const verifiedParsed = parseSkillFrontmatter(input.content);
   if (!verifiedParsed.ok) {
     throw new SkillImportError(
@@ -1588,12 +2752,37 @@ async function writeImportedSkillAtomic(input: {
     );
   }
 
-  const resolvedPersonalDir = resolve(input.personalDir);
-  await mkdir(resolvedPersonalDir, { recursive: true });
-  const realPersonalDir = await realpath(resolvedPersonalDir);
-  const targetDir = resolve(realPersonalDir, input.slug);
+  const realPersonalDir = await assertSafePersonalOutputDir(input.personalDir);
+  let parentCursor = realPersonalDir;
+  for (let index = 0; index < segments.length - 1; index += 1) {
+    parentCursor = join(parentCursor, segments[index]!);
+    let parentInfo;
+    try {
+      parentInfo = await lstat(parentCursor);
+    } catch {
+      throw new SkillImportError("PATH_TRAVERSAL", "目标分组父目录不存在或不可访问。", 400);
+    }
+    if (parentInfo.isSymbolicLink() || !parentInfo.isDirectory()) {
+      throw new SkillImportError("SYMLINK_BLOCKED", "禁止写入符号链接分组目录。", 400);
+    }
+    const parentReal = await realpath(parentCursor);
+    if (!isPathStrictlyInsideDir(realPersonalDir, parentReal)) {
+      throw new SkillImportError("PATH_TRAVERSAL", "目标分组目录真实路径越界。", 400);
+    }
+  }
+
+  const targetDir = resolve(realPersonalDir, ...segments);
   if (!isPathStrictlyInsideDir(realPersonalDir, targetDir)) {
     throw new SkillImportError("PATH_TRAVERSAL", "技能目标路径越界。", 400);
+  }
+
+  const realSourceDir = await realpath(input.sourceDir);
+  if (arePathsOverlapping(realSourceDir, targetDir)) {
+    throw new SkillImportError(
+      "SECURITY_BLOCKED",
+      "导入来源目录与目标目录存在路径重叠，已禁止写入以保护源目录。",
+      400,
+    );
   }
 
   const existingStat = await lstat(targetDir).catch((err: NodeJS.ErrnoException) => {
@@ -1608,14 +2797,42 @@ async function writeImportedSkillAtomic(input: {
     if (!isPathStrictlyInsideDir(realPersonalDir, realExisting)) {
       throw new SkillImportError("PATH_TRAVERSAL", "目标目录真实路径越界。", 400);
     }
+    if (
+      input.expectedTargetRealDir !== undefined &&
+      normalizePathForCompare(realExisting) !== normalizePathForCompare(input.expectedTargetRealDir)
+    ) {
+      throw new SkillImportError(
+        "PREVIEW_DRIFTED",
+        "目标目录身份已发生变化，请刷新预览后再执行导入。",
+        409,
+      );
+    }
+    if (await hasNestedSkillManifestOnDisk(targetDir)) {
+      throw new SkillImportError(
+        "SECURITY_BLOCKED",
+        `目标目录「${segments.join("/")}」包含其他子技能目录，禁止覆盖以避免误删无关技能。`,
+        400,
+      );
+    }
     if (!input.allowOverwrite) {
-      throw new SkillImportError("IO_ERROR", `目标目录「${input.slug}」已存在。`, 409);
+      throw new SkillImportError("IO_ERROR", `目标目录「${segments.join("/")}」已存在。`, 409);
     }
   }
 
+  const parentDir = dirname(targetDir);
   const token = randomBytes(6).toString("hex");
-  const stagingDir = join(realPersonalDir, `.import-staging-${process.pid}-${token}`);
-  const backupDir = join(realPersonalDir, `.import-backup-${process.pid}-${token}`);
+  const stagingDir = join(parentDir, `.import-staging-${process.pid}-${token}`);
+  const backupDir = join(parentDir, `.import-backup-${process.pid}-${token}`);
+  if (
+    arePathsOverlapping(realSourceDir, stagingDir) ||
+    arePathsOverlapping(realSourceDir, backupDir)
+  ) {
+    throw new SkillImportError(
+      "SECURITY_BLOCKED",
+      "导入来源目录与暂存目录存在路径重叠，已禁止写入以保护源目录。",
+      400,
+    );
+  }
 
   await mkdir(stagingDir, { mode: 0o700 });
   let movedExistingToBackup = false;
@@ -1645,8 +2862,8 @@ async function writeImportedSkillAtomic(input: {
     }
 
     return {
-      id: buildStableSkillId("personal", targetDir, resolvedPersonalDir),
-      slug: input.slug,
+      id: buildStableSkillId("personal", targetDir, realPersonalDir),
+      slug: segments.join("/"),
       dirPath: targetDir,
     };
   } catch (error) {
@@ -1674,19 +2891,25 @@ function allocateRenamedSkillName(
   return `${trimmed}-copy`;
 }
 
+export interface ExecuteSkillImportOptions {
+  readonly personalDir: string;
+  readonly existingSkills: readonly SkillSummary[];
+  readonly beforeWriteDisabledSkill?: (skillId: string) => Promise<void>;
+  readonly rollbackDisabledSkill?: (skillId: string) => Promise<void>;
+}
+
 export async function executeSkillImport(
   input: SkillImportExecuteInput,
-  options: {
-    readonly personalDir: string;
-    readonly existingSkills: readonly SkillSummary[];
-  },
+  options: ExecuteSkillImportOptions,
 ): Promise<SkillImportExecutionOutcome> {
   const expectedFp = input.expectedPreviewFingerprint?.trim();
   if (!expectedFp) {
     throw new SkillImportError("INVALID_REQUEST", "请先预览后再执行技能导入。", 400);
   }
 
-  const outcome = await buildInternalImportPreview(input, options.existingSkills);
+  const outcome = await buildInternalImportPreview(input, options.existingSkills, {
+    personalDir: options.personalDir,
+  });
   try {
     if (outcome.preview.previewFingerprint !== expectedFp) {
       throw new SkillImportError(
@@ -1695,6 +2918,8 @@ export async function executeSkillImport(
         409,
       );
     }
+
+    const realPersonalDir = await assertSafePersonalOutputDir(options.personalDir);
 
     const selectedSet =
       input.selectedCandidateIds !== undefined
@@ -1707,18 +2932,38 @@ export async function executeSkillImport(
 
     const conflictPolicy = outcome.preview.conflictPolicy;
     const preserveLegacyDisabledState = outcome.preview.preserveLegacyDisabledState;
+    const livePersonal = await inspectPersonalDirOnDisk(realPersonalDir);
     const occupiedLowerNames = new Set(
-      options.existingSkills
-        .filter((skill) => skill.source === "personal")
-        .map((skill) => skill.name.trim().toLowerCase()),
+      livePersonal.personalSkills.map((skill) => skill.name.trim().toLowerCase()),
     );
-    const personalByLowerName = new Map<string, string>();
-    const personalByLowerSlug = new Map<string, string>();
-    for (const skill of options.existingSkills) {
-      if (skill.source !== "personal") continue;
-      const slug = basename(skill.path);
-      personalByLowerName.set(skill.name.trim().toLowerCase(), slug);
-      personalByLowerSlug.set(slug.toLowerCase(), slug);
+    const usedBatchRelativeDirsLower = new Set<string>(livePersonal.existingTopEntriesLower);
+    for (const skill of livePersonal.personalSkills) {
+      usedBatchRelativeDirsLower.add(skill.relativeDir.toLowerCase());
+    }
+
+    const selectedEntries = outcome.internalCandidates.filter((entry) =>
+      selectedSet.has(entry.publicCandidate.candidateId),
+    );
+    const preCommitOverlapIds = new Set<string>();
+    for (let i = 0; i < selectedEntries.length; i += 1) {
+      const entryA = selectedEntries[i]!;
+      const actionA = entryA.resolvedTarget.action;
+      if (actionA !== "import" && actionA !== "overwrite" && actionA !== "rename") {
+        continue;
+      }
+      const targetDirA = resolve(realPersonalDir, entryA.resolvedTarget.relativeDir);
+      if (entryA.sourceDir.length > 0 && arePathsOverlapping(entryA.sourceDir, targetDirA)) {
+        preCommitOverlapIds.add(entryA.publicCandidate.candidateId);
+      }
+      for (let j = 0; j < selectedEntries.length; j += 1) {
+        if (i === j) continue;
+        const entryB = selectedEntries[j]!;
+        if (entryB.sourceDir.length === 0) continue;
+        if (arePathsOverlapping(targetDirA, entryB.sourceDir)) {
+          preCommitOverlapIds.add(entryA.publicCandidate.candidateId);
+          preCommitOverlapIds.add(entryB.publicCandidate.candidateId);
+        }
+      }
     }
 
     const reports: SkillImportItemReport[] = [];
@@ -1729,20 +2974,46 @@ export async function executeSkillImport(
     let skippedCount = 0;
     let failedCount = 0;
 
-    for (const entry of outcome.internalCandidates) {
+    for (const entry of selectedEntries) {
       const candidate = entry.publicCandidate;
-      if (!selectedSet.has(candidate.candidateId)) {
-        continue;
-      }
 
-      if (candidate.status === "invalid") {
+      if (preCommitOverlapIds.has(candidate.candidateId)) {
         failedCount += 1;
         reports.push({
           candidateId: candidate.candidateId,
           name: candidate.name,
           sourcePath: candidate.sourceDisplayPath,
           status: "failed",
-          reason: candidate.error ?? "技能文件格式无效，无法导入。",
+          reason: "导入来源目录与目标目录存在路径重叠，已禁止写入以保护源目录。",
+          warnings: candidate.warnings,
+          ...(candidate.sourceMeta !== undefined ? { sourceMeta: candidate.sourceMeta } : {}),
+        });
+        continue;
+      }
+
+      if (candidate.status === "invalid" || entry.resolvedTarget.action === "invalid") {
+        failedCount += 1;
+        reports.push({
+          candidateId: candidate.candidateId,
+          name: candidate.name,
+          sourcePath: candidate.sourceDisplayPath,
+          status: "failed",
+          reason: entry.resolvedTarget.error ?? candidate.error ?? "技能文件格式无效，无法导入。",
+          warnings: candidate.warnings,
+          ...(candidate.sourceMeta !== undefined ? { sourceMeta: candidate.sourceMeta } : {}),
+        });
+        continue;
+      }
+
+      if (entry.resolvedTarget.action === "skip") {
+        skippedCount += 1;
+        reports.push({
+          candidateId: candidate.candidateId,
+          name: candidate.name,
+          slug: entry.resolvedTarget.relativeDir,
+          sourcePath: candidate.sourceDisplayPath,
+          status: "skipped",
+          reason: "个人技能目录中已存在同名技能，已按策略跳过。",
           warnings: candidate.warnings,
           ...(candidate.sourceMeta !== undefined ? { sourceMeta: candidate.sourceMeta } : {}),
         });
@@ -1750,63 +3021,79 @@ export async function executeSkillImport(
       }
 
       try {
-        const lowerName = candidate.name.trim().toLowerCase();
-        const existingSlug =
-          personalByLowerSlug.get(candidate.targetSlug.toLowerCase()) ??
-          personalByLowerName.get(lowerName);
-
-        let finalSlug = candidate.targetSlug;
+        let finalRelativeDir = entry.resolvedTarget.relativeDir;
         let finalContent = entry.normalizedMarkdown;
         let finalName = candidate.name;
-        let allowOverwrite = false;
-        let outcomeStatus: "imported" | "overwritten" | "renamed" = "imported";
+        let allowOverwrite = entry.resolvedTarget.allowOverwrite;
+        let outcomeStatus: "imported" | "overwritten" | "renamed" =
+          entry.resolvedTarget.action === "overwrite"
+            ? "overwritten"
+            : entry.resolvedTarget.action === "rename"
+              ? "renamed"
+              : "imported";
 
-        if (existingSlug !== undefined) {
-          if (conflictPolicy === "skip") {
-            skippedCount += 1;
-            reports.push({
-              candidateId: candidate.candidateId,
-              name: candidate.name,
-              slug: existingSlug,
-              sourcePath: candidate.sourceDisplayPath,
-              status: "skipped",
-              reason: "个人技能目录中已存在同名技能，已按策略跳过。",
-              warnings: candidate.warnings,
-              ...(candidate.sourceMeta !== undefined ? { sourceMeta: candidate.sourceMeta } : {}),
-            });
-            continue;
+        if (entry.resolvedTarget.action === "rename") {
+          const plannedCandidatePath = resolve(realPersonalDir, finalRelativeDir);
+          const plannedExists =
+            usedBatchRelativeDirsLower.has(finalRelativeDir.toLowerCase()) ||
+            (await lstat(plannedCandidatePath).then(() => true).catch(() => false));
+          if (plannedExists) {
+            finalRelativeDir = await allocateFreshPersonalSlug(
+              realPersonalDir,
+              candidate.targetSlug,
+            );
           }
-          if (conflictPolicy === "overwrite") {
-            finalSlug = existingSlug;
-            allowOverwrite = true;
-            outcomeStatus = "overwritten";
-          } else {
-            finalSlug = await allocateFreshPersonalSlug(options.personalDir, candidate.targetSlug);
-            finalName = allocateRenamedSkillName(candidate.name, occupiedLowerNames);
-            const rewritten = rewriteSkillFrontmatterName(finalContent, finalName);
-            if (rewritten === null) {
-              throw new SkillImportError("INVALID_REQUEST", "无法为副本更新技能名称。", 400);
-            }
-            finalContent = rewritten;
-            outcomeStatus = "renamed";
+          finalName = allocateRenamedSkillName(candidate.name, occupiedLowerNames);
+          const rewritten = rewriteSkillFrontmatterName(finalContent, finalName);
+          if (rewritten === null) {
+            throw new SkillImportError("INVALID_REQUEST", "无法为副本更新技能名称。", 400);
+          }
+          finalContent = rewritten;
+          allowOverwrite = false;
+        } else if (entry.resolvedTarget.action === "overwrite") {
+          const plannedTargetPath = resolve(realPersonalDir, finalRelativeDir);
+          const existsOnDisk = await lstat(plannedTargetPath)
+            .then(() => true)
+            .catch(() => false);
+          if (!existsOnDisk && entry.resolvedTarget.targetSkillId === undefined) {
+            outcomeStatus = "imported";
           }
         }
 
-        const written = await writeImportedSkillAtomic({
-          personalDir: options.personalDir,
-          slug: finalSlug,
-          content: finalContent,
-          sourceDir: entry.sourceDir,
-          sourceManifestFilename: candidate.sourceFileName,
-          allowOverwrite,
-        });
+        const plannedTargetDir = resolve(realPersonalDir, finalRelativeDir);
+        const plannedSkillId = buildStableSkillId("personal", plannedTargetDir, realPersonalDir);
+        const shouldPreserveDisabled =
+          preserveLegacyDisabledState && candidate.originalEnabled === false;
 
-        personalByLowerSlug.set(written.slug.toLowerCase(), written.slug);
-        personalByLowerName.set(finalName.trim().toLowerCase(), written.slug);
+        let disabledHookCommitted = false;
+        if (shouldPreserveDisabled && options.beforeWriteDisabledSkill !== undefined) {
+          await options.beforeWriteDisabledSkill(plannedSkillId);
+          disabledHookCommitted = true;
+        }
+
+        let written: { readonly id: string; readonly slug: string; readonly dirPath: string };
+        try {
+          written = await writeImportedSkillAtomic({
+            personalDir: options.personalDir,
+            relativeDir: finalRelativeDir,
+            content: finalContent,
+            sourceDir: entry.sourceDir,
+            sourceManifestFilename: candidate.sourceFileName,
+            allowOverwrite,
+            expectedTargetRealDir: entry.resolvedTarget.targetRealDir,
+          });
+        } catch (writeError) {
+          if (disabledHookCommitted && options.rollbackDisabledSkill !== undefined) {
+            await options.rollbackDisabledSkill(plannedSkillId).catch(() => undefined);
+          }
+          throw writeError;
+        }
+
+        usedBatchRelativeDirsLower.add(written.slug.toLowerCase());
         occupiedLowerNames.add(finalName.trim().toLowerCase());
 
         let preservedDisabled = false;
-        if (preserveLegacyDisabledState && candidate.originalEnabled === false) {
+        if (shouldPreserveDisabled) {
           newlyDisabledSkillIds.push(written.id);
           preservedDisabled = true;
         }

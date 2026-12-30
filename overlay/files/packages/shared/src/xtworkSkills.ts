@@ -1250,7 +1250,12 @@ export function parseSkillFrontmatterLenient(
       repairs.push("aliased_title_to_name");
       structuralRepair = true;
     } else {
-      name = extractFirstHeading(body) || fallbackName?.trim() || "untitled-skill";
+      const cleanedFallback = fallbackName?.trim();
+      const safeFallback =
+        cleanedFallback && cleanedFallback !== "." && cleanedFallback !== ".."
+          ? cleanedFallback
+          : undefined;
+      name = extractFirstHeading(body) || safeFallback || "untitled-skill";
       repairs.push("missing_name");
       structuralRepair = true;
     }

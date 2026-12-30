@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off extendsNativeError:off
 import { createHash, randomBytes } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import {
   chmod,
   copyFile,
@@ -467,8 +467,16 @@ export function buildStableSkillId(
   rootDir: string,
 ): string {
   if (source === "bundled" || source === "personal") {
-    const rel = relative(resolve(rootDir), resolve(dirPath)).replaceAll("\\", "/");
-    const identifier = rel.length > 0 && !rel.startsWith("..") ? rel : basename(dirPath);
+    const resolvedRoot = resolve(rootDir);
+    const resolvedDir = resolve(dirPath);
+    let rel = relative(resolvedRoot, resolvedDir).replaceAll("\\", "/");
+    if (rel.length === 0 || rel.startsWith("..") || isAbsolute(rel)) {
+      try {
+        rel = relative(realpathSync(resolvedRoot), realpathSync(resolvedDir)).replaceAll("\\", "/");
+      } catch {}
+    }
+    const identifier =
+      rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel) ? rel : basename(dirPath);
     return `${source}:${identifier}`;
   }
   return `${source}:${sha256Hex(resolve(dirPath)).slice(0, 16)}`;

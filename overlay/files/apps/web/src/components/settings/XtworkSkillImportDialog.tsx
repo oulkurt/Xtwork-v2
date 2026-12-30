@@ -85,6 +85,144 @@ function reportItemPriority(item: SkillImportItemReport): number {
   return 3;
 }
 
+type AsyncImportOutcome<T> =
+  | { readonly ok: true; readonly data: T }
+  | { readonly ok: false; readonly error: string; readonly drifted: boolean };
+
+type RetryImportOutcome =
+  | {
+      readonly ok: true;
+      readonly freshPreview: SkillImportPreviewResult;
+      readonly report: SkillImportReport;
+    }
+  | {
+      readonly ok: false;
+      readonly freshPreview?: SkillImportPreviewResult;
+      readonly error: string;
+      readonly drifted: boolean;
+    };
+
+async function fetchSkillImportPreviewSafe(
+  request: SkillImportPreviewInput,
+  signal: AbortSignal,
+): Promise<AsyncImportOutcome<SkillImportPreviewResult>> {
+  try {
+    const data = await previewSkillsImport(request, signal);
+    return { ok: true, data };
+  } catch (cause) {
+    return {
+      ok: false,
+      error: getSkillsErrorMessage(cause, "扫描导入源失败，请重试。"),
+      drifted: false,
+    };
+  }
+}
+
+async function readArchiveFilesSafe(
+  files: readonly File[],
+): Promise<AsyncImportOutcome<Awaited<ReturnType<typeof readSkillArchiveFilesForImport>>>> {
+  try {
+    const data = await readSkillArchiveFilesForImport(files);
+    return { ok: true, data };
+  } catch (cause) {
+    return {
+      ok: false,
+      error: getSkillsErrorMessage(cause, "读取归档文件失败。"),
+      drifted: false,
+    };
+  }
+}
+
+async function executeSkillImportSafe(input: {
+  readonly sourceRequest: SkillImportPreviewInput;
+  readonly conflictPolicy: SkillImportConflictPolicy;
+  readonly expectedPreviewFingerprint: string;
+  readonly selectedCandidateIds: readonly string[];
+}): Promise<AsyncImportOutcome<SkillImportReport>> {
+  try {
+    const data = await executeSkillsImport({
+      ...input.sourceRequest,
+      conflictPolicy: input.conflictPolicy,
+      expectedPreviewFingerprint: input.expectedPreviewFingerprint,
+      selectedCandidateIds: input.selectedCandidateIds,
+    });
+    return { ok: true, data };
+  } catch (cause) {
+    return {
+      ok: false,
+      error: getSkillsErrorMessage(cause, "导入技能失败，请重试。"),
+      drifted: isSkillImportDriftedError(cause),
+    };
+  }
+}
+
+function matchRetryCandidateIds(
+  freshPreview: SkillImportPreviewResult,
+  failedItems: readonly SkillImportItemReport[],
+): readonly string[] {
+  const byId = new Map(freshPreview.candidates.map((candidate) => [candidate.candidateId, candidate]));
+  const bySourcePath = new Map(
+    freshPreview.candidates.map((candidate) => [candidate.sourceDisplayPath, candidate]),
+  );
+  const matched: string[] = [];
+  const seen = new Set<string>();
+  for (const item of failedItems) {
+    const candidate = byId.get(item.candidateId) ?? bySourcePath.get(item.sourcePath);
+    if (candidate && candidate.status !== "invalid" && !seen.has(candidate.candidateId)) {
+      seen.add(candidate.candidateId);
+      matched.push(candidate.candidateId);
+    }
+  }
+  return matched;
+}
+
+async function retryFailedSkillsImportSafe(input: {
+  readonly sourceRequest: SkillImportPreviewInput;
+  readonly conflictPolicy: SkillImportConflictPolicy;
+  readonly failedItems: readonly SkillImportItemReport[];
+}): Promise<RetryImportOutcome> {
+  let freshPreview: SkillImportPreviewResult;
+  try {
+    freshPreview = await previewSkillsImport({
+      ...input.sourceRequest,
+      conflictPolicy: input.conflictPolicy,
+    });
+  } catch (cause) {
+    return {
+      ok: false,
+      error: getSkillsErrorMessage(cause, "刷新预览失败，请重试。"),
+      drifted: false,
+    };
+  }
+
+  const retryIds = matchRetryCandidateIds(freshPreview, input.failedItems);
+  if (retryIds.length === 0) {
+    return {
+      ok: false,
+      freshPreview,
+      error: "未能匹配到可重试的失败项，请刷新预览确认。",
+      drifted: false,
+    };
+  }
+
+  try {
+    const report = await executeSkillsImport({
+      ...input.sourceRequest,
+      conflictPolicy: input.conflictPolicy,
+      expectedPreviewFingerprint: freshPreview.previewFingerprint,
+      selectedCandidateIds: retryIds,
+    });
+    return { ok: true, freshPreview, report };
+  } catch (cause) {
+    return {
+      ok: false,
+      freshPreview,
+      error: getSkillsErrorMessage(cause, "导入技能失败，请重试。"),
+      drifted: isSkillImportDriftedError(cause),
+    };
+  }
+}
+
 export interface XtworkSkillImportDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
@@ -166,31 +304,25 @@ export function XtworkSkillImportDialog({
       setDrifted(false);
       setReport(null);
 
-      try {
-        const result = await previewSkillsImport(requestWithPolicy, controller.signal);
-        if (!mountedRef.current || seq !== previewSeqRef.current || controller.signal.aborted) {
-          return;
-        }
-        setPreview(result);
+      const outcome = await fetchSkillImportPreviewSafe(requestWithPolicy, controller.signal);
+      if (!mountedRef.current || seq !== previewSeqRef.current || controller.signal.aborted) {
+        return;
+      }
+      if (outcome.ok) {
+        setPreview(outcome.data);
         setSelectedIds(
           new Set(
-            result.candidates
+            outcome.data.candidates
               .filter((candidate) => candidate.defaultSelected)
               .map((candidate) => candidate.candidateId),
           ),
         );
-      } catch (cause) {
-        if (!mountedRef.current || seq !== previewSeqRef.current || controller.signal.aborted) {
-          return;
-        }
+      } else {
         setPreview(null);
         setSelectedIds(new Set());
-        setPreviewError(getSkillsErrorMessage(cause, "扫描导入源失败，请重试。"));
-      } finally {
-        if (mountedRef.current && seq === previewSeqRef.current && !controller.signal.aborted) {
-          setPreviewLoading(false);
-        }
+        setPreviewError(outcome.error);
       }
+      setPreviewLoading(false);
     },
     [],
   );
@@ -200,15 +332,14 @@ export function XtworkSkillImportDialog({
       if (files.length === 0 || importing) return;
       setPreviewLoading(true);
       setPreviewError(null);
-      try {
-        const archives = await readSkillArchiveFilesForImport(files);
-        if (!mountedRef.current) return;
-        await runPreview({ sourceKind: "archive", archives }, conflictPolicy);
-      } catch (cause) {
-        if (!mountedRef.current) return;
+      const outcome = await readArchiveFilesSafe(files);
+      if (!mountedRef.current) return;
+      if (!outcome.ok) {
         setPreviewLoading(false);
-        setPreviewError(getSkillsErrorMessage(cause, "读取归档文件失败。"));
+        setPreviewError(outcome.error);
+        return;
       }
+      await runPreview({ sourceKind: "archive", archives: outcome.data }, conflictPolicy);
     },
     [conflictPolicy, importing, runPreview],
   );
@@ -302,47 +433,70 @@ export function XtworkSkillImportDialog({
     });
   };
 
-  const handleExecuteImport = async (overrideIds?: readonly string[]) => {
+  const failedReportItems = useMemo(
+    () => (report?.items ?? []).filter((item) => item.status === "failed"),
+    [report],
+  );
+
+  const handleExecuteImport = async () => {
     if (!sourceRequest || !preview || importing || previewLoading) return;
-    const ids = overrideIds ?? [...selectedIds];
+    const ids = [...selectedIds];
     if (ids.length === 0) return;
 
     setImporting(true);
     setImportError(null);
     setDrifted(false);
 
-    try {
-      const result = await executeSkillsImport({
-        ...sourceRequest,
-        conflictPolicy,
-        expectedPreviewFingerprint: preview.previewFingerprint,
-        selectedCandidateIds: ids,
-      });
-      if (!mountedRef.current) return;
-      setReport(result);
-      if (result.snapshot) {
-        onImportCompleted?.(result.snapshot);
+    const outcome = await executeSkillImportSafe({
+      sourceRequest,
+      conflictPolicy,
+      expectedPreviewFingerprint: preview.previewFingerprint,
+      selectedCandidateIds: ids,
+    });
+    if (!mountedRef.current) return;
+    if (outcome.ok) {
+      setReport(outcome.data);
+      if (outcome.data.snapshot) {
+        onImportCompleted?.(outcome.data.snapshot);
       }
-    } catch (cause) {
-      if (!mountedRef.current) return;
-      if (isSkillImportDriftedError(cause)) {
+    } else {
+      if (outcome.drifted) {
         setDrifted(true);
       }
-      setImportError(getSkillsErrorMessage(cause, "导入技能失败，请重试。"));
-    } finally {
-      if (mountedRef.current) {
-        setImporting(false);
-      }
+      setImportError(outcome.error);
     }
+    setImporting(false);
   };
 
-  const failedReportIds = useMemo(
-    () =>
-      (report?.items ?? [])
-        .filter((item) => item.status === "failed")
-        .map((item) => item.candidateId),
-    [report],
-  );
+  const handleRetryFailed = async () => {
+    if (!sourceRequest || importing || previewLoading || failedReportItems.length === 0) return;
+
+    setImporting(true);
+    setImportError(null);
+    setDrifted(false);
+
+    const outcome = await retryFailedSkillsImportSafe({
+      sourceRequest,
+      conflictPolicy,
+      failedItems: failedReportItems,
+    });
+    if (!mountedRef.current) return;
+    if (outcome.freshPreview) {
+      setPreview(outcome.freshPreview);
+    }
+    if (outcome.ok) {
+      setReport(outcome.report);
+      if (outcome.report.snapshot) {
+        onImportCompleted?.(outcome.report.snapshot);
+      }
+    } else {
+      if (outcome.drifted) {
+        setDrifted(true);
+      }
+      setImportError(outcome.error);
+    }
+    setImporting(false);
+  };
 
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -736,27 +890,27 @@ export function XtworkSkillImportDialog({
                 render={
                   <Button
                     type="button"
-                    variant={failedReportIds.length > 0 ? "outline" : "default"}
+                    variant={failedReportItems.length > 0 ? "outline" : "default"}
                     disabled={importing}
                   >
                     完成
                   </Button>
                 }
               />
-              {failedReportIds.length > 0 ? (
+              {failedReportItems.length > 0 ? (
                 <Button
                   type="button"
                   variant="default"
                   disabled={importing}
                   data-testid="skill-import-retry-failed"
-                  onClick={() => void handleExecuteImport(failedReportIds)}
+                  onClick={() => void handleRetryFailed()}
                 >
                   {importing ? (
                     <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
                   ) : (
                     <RefreshCwIcon className="size-3.5" />
                   )}
-                  重试失败项（{failedReportIds.length}）
+                  重试失败项（{failedReportItems.length}）
                 </Button>
               ) : null}
             </>

@@ -195,5 +195,8 @@ it("previews picked directory, switches conflict policy, handles partial failure
 
   await userEvent.click(screen.getByTestId("skill-import-retry-failed"));
   await expect.element(screen.getByText("已建副本")).toBeVisible();
+  expect(previewBodies).toHaveLength(3);
+  expect(executeBodies[0]?.expectedPreviewFingerprint).toBe("fp-2");
+  expect(executeBodies[1]?.expectedPreviewFingerprint).toBe("fp-3");
   expect(executeBodies[1]?.selectedCandidateIds).toEqual(["cand-conflict"]);
 });

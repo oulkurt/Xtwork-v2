@@ -591,6 +591,54 @@ it.layer(NodeServices.layer)("skillsRoutes", (it) => {
         });
         expect(diagUnauth.status).toBe(401);
 
+        const diagRemoteViewer = yield* invokeRoute(service, {
+          method: "GET",
+          path: "/api/xtwork/skills/diagnostics",
+          token: "remote",
+          subject: "remote-viewer",
+          scopes: [AuthOrchestrationReadScope],
+        });
+        expect(diagRemoteViewer.status).toBe(403);
+
+        const diagDesktopReadOnly = yield* invokeRoute(service, {
+          method: "GET",
+          path: "/api/xtwork/skills/diagnostics",
+          token: "desktop-ro",
+          subject: "desktop-bootstrap",
+          scopes: [AuthOrchestrationReadScope],
+        });
+        expect(diagDesktopReadOnly.status).toBe(403);
+
+        const listRemoteViewer = yield* invokeRoute(service, {
+          method: "GET",
+          path: "/api/xtwork/skills",
+          token: "remote",
+          subject: "remote-viewer",
+          scopes: [AuthOrchestrationReadScope],
+        });
+        expect(listRemoteViewer.status).toBe(200);
+        expect(listRemoteViewer.body.diagnostics).toBeUndefined();
+        expect(JSON.stringify(listRemoteViewer.body)).not.toContain("invalid-one");
+
+        const listDesktopReadOnly = yield* invokeRoute(service, {
+          method: "GET",
+          path: "/api/xtwork/skills",
+          token: "desktop-ro",
+          subject: "desktop-bootstrap",
+          scopes: [AuthOrchestrationReadScope],
+        });
+        expect(listDesktopReadOnly.status).toBe(200);
+        expect(listDesktopReadOnly.body.diagnostics).toBeUndefined();
+        expect(JSON.stringify(listDesktopReadOnly.body)).not.toContain("invalid-one");
+
+        const listDesktopOperator = yield* invokeRoute(service, {
+          method: "GET",
+          path: "/api/xtwork/skills",
+          token: "desktop",
+        });
+        expect(listDesktopOperator.status).toBe(200);
+        expect(listDesktopOperator.body.diagnostics).toBeDefined();
+
         const diagOk = yield* invokeRoute(service, {
           method: "GET",
           path: "/api/xtwork/skills/diagnostics",
@@ -695,6 +743,19 @@ it.layer(NodeServices.layer)("skillsRoutes", (it) => {
         const afterSnapshot = yield* service.getSnapshot();
         const pausedSkill = afterSnapshot.skills.find((s) => s.id === "personal:paused-b");
         expect(pausedSkill?.enabled).toBe(false);
+
+        const demoDir = join(root, "demo");
+        writeSkill(demoDir, "demo-skill", "Demo");
+        const trailingSpaceRes = yield* invokeRoute(service, {
+          method: "POST",
+          path: "/api/xtwork/skills/import/preview",
+          token: "desktop",
+          body: {
+            sourceKind: "directory",
+            directoryPath: `${demoDir} `,
+          },
+        });
+        expect(trailingSpaceRes.status).toBe(400);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

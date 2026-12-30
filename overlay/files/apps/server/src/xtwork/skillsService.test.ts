@@ -929,4 +929,90 @@ it.layer(NodeServices.layer)("XtworkSkills service", (it) => {
       }
     }),
   );
+
+  it.effect("does not write legacy disabled skill to disk when persisting config.json fails and detects live disk target edits with 409", () =>
+    Effect.gen(function* () {
+      const root = mkdtempSync(join(tmpdir(), "xtwork-skills-p1-3-p1-5-"));
+      try {
+        const baseDir = join(root, "base");
+        const homeDir = join(root, "home");
+        const legacyDir = join(root, "legacy");
+        mkdirSync(baseDir, { recursive: true });
+        mkdirSync(homeDir, { recursive: true });
+        mkdirSync(join(legacyDir, "agent-workspaces", "ws-1", "skills-inactive", "paused"), {
+          recursive: true,
+        });
+        writeFileSync(
+          join(legacyDir, "agent-workspaces", "ws-1", "skills-inactive", "paused", "SKILL.md"),
+          "---\nname: paused\ndescription: Disabled in v1\n---\n\nPaused.\n",
+        );
+
+        const failingService = yield* makeSkillsService({
+          baseDir,
+          homeDir,
+          writeSkillsConfig: async () => {
+            throw new Error("disk full on config.json");
+          },
+        }).pipe(Effect.provide(NodeServices.layer));
+
+        const legacyPreview = yield* failingService.previewImport({
+          sourceKind: "legacy",
+          legacySourceDir: legacyDir,
+          conflictPolicy: "skip",
+          preserveLegacyDisabledState: true,
+        });
+        const legacyReport = yield* failingService.executeImport({
+          sourceKind: "legacy",
+          legacySourceDir: legacyDir,
+          conflictPolicy: "skip",
+          preserveLegacyDisabledState: true,
+          expectedPreviewFingerprint: legacyPreview.previewFingerprint,
+        });
+        expect(legacyReport.summary.failed).toBe(1);
+        expect(legacyReport.summary.imported).toBe(0);
+        expect(existsSync(join(baseDir, "skills", "paused"))).toBe(false);
+
+        const restartedService = yield* makeSkillsService({ baseDir, homeDir }).pipe(
+          Effect.provide(NodeServices.layer),
+        );
+        const restartedSnap = yield* restartedService.getSnapshot();
+        const pausedAfterRestart = restartedSnap.skills.find((s) => s.name === "paused");
+        expect(pausedAfterRestart).toBeUndefined();
+        const activeEntries = existsSync(restartedService.activeSkillsDir)
+          ? readdirSync(restartedService.activeSkillsDir)
+          : [];
+        expect(activeEntries.some((entry) => entry.includes("paused"))).toBe(false);
+
+        const liveSkillDir = join(baseDir, "skills", "live-doc");
+        writeSkill(liveSkillDir, "live-doc", "Initial V1", "Initial V1 body.\n");
+        yield* restartedService.refresh("test");
+
+        const srcDir = join(root, "src-live");
+        writeSkill(srcDir, "live-doc", "Import version", "Imported body.\n");
+        const overwritePreview = yield* restartedService.previewImport({
+          sourceKind: "directory",
+          directoryPath: srcDir,
+          conflictPolicy: "overwrite",
+        });
+
+        writeSkill(liveSkillDir, "live-doc", "Edited V2 on disk", "Unsaved editor V2 body.\n");
+
+        const driftError = yield* Effect.flip(
+          restartedService.executeImport({
+            sourceKind: "directory",
+            directoryPath: srcDir,
+            conflictPolicy: "overwrite",
+            expectedPreviewFingerprint: overwritePreview.previewFingerprint,
+          }),
+        );
+        expect(driftError.status).toBe(409);
+        expect(driftError.code).toBe("PREVIEW_DRIFTED");
+        expect(readFileSync(join(liveSkillDir, "SKILL.md"), "utf8")).toContain(
+          "Unsaved editor V2 body.",
+        );
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }),
+  );
 });

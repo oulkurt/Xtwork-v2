@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -804,6 +804,86 @@ describe("legacy import HTTP routes security and validation", () => {
       assert.equal(previewJson.legacyAssetsSummary?.notMigratedAssets.automationCount, 1);
       assert.equal(previewJson.legacyAssetsSummary?.notMigratedAssets.mcpServerCount, 1);
       assert.isTrue(previewJson.notMigratedNotes.some((note) => note.includes("workspace-files/")));
+    } finally {
+      await handler.dispose();
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("redacts Windows attachment paths in verification detail and ignores symlinked .claude memory directories", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "xtwork-legacy-p2-1-p2-2-"));
+    const baseDir = join(tempRoot, "base");
+    const sourceDir = join(tempRoot, "legacy");
+    const outsideDir = join(tempRoot, "outside-claude");
+    mkdirSync(join(outsideDir, "memory"), { recursive: true });
+    writeFileSync(join(outsideDir, "memory", "MEMORY.md"), "# External secret memory\n");
+    writeFileSync(join(outsideDir, "memory", "extra.md"), "Secret note");
+
+    mkdirSync(join(sourceDir, "conversations"), { recursive: true });
+    mkdirSync(join(sourceDir, "agent-workspaces", "ws-link"), { recursive: true });
+    symlinkSync(outsideDir, join(sourceDir, "agent-workspaces", "ws-link", ".claude"), "dir");
+
+    writeFileSync(
+      join(sourceDir, "conversations.json"),
+      JSON.stringify({
+        conversations: [{ id: "c-win", title: "Windows 路径脱敏", createdAt: 1700060000000 }],
+      }),
+    );
+    writeFileSync(
+      join(sourceDir, "conversations", "c-win.jsonl"),
+      `${JSON.stringify({
+        id: "m-win",
+        role: "user",
+        content: "检查附件",
+        createdAt: 1700060001000,
+        attachments: [
+          {
+            id: "a-win",
+            filename: "C:\\Users\\Alice\\Private\\secret-report.pdf",
+            localPath: "C:\\Users\\Alice\\Private\\secret-report.pdf",
+          },
+        ],
+      })}\n`,
+    );
+
+    const handler = makeWebHandler(baseDir, {
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      subject: "desktop-bootstrap",
+    });
+    const headers = {
+      authorization: "Bearer desktop-token",
+      "content-type": "application/json",
+    };
+
+    try {
+      const previewRes = await handler.handler(
+        new Request("http://127.0.0.1/api/xtwork/legacy-import/preview", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ sourceDir }),
+        }),
+      );
+      assert.equal(previewRes.status, 200);
+      const previewJson = (await previewRes.json()) as {
+        readonly attachmentVerification?: {
+          readonly blockedExternal: number;
+          readonly groups: ReadonlyArray<{
+            readonly items: ReadonlyArray<{ readonly filename: string; readonly detail: string }>;
+          }>;
+        };
+        readonly legacyAssetsSummary?: {
+          readonly memoryTotalFiles: number;
+        };
+      };
+
+      assert.equal(previewJson.attachmentVerification?.blockedExternal, 1);
+      const item = previewJson.attachmentVerification?.groups[0]?.items[0];
+      assert.equal(item?.filename, "secret-report.pdf");
+      assert.isTrue(item?.detail.includes("secret-report.pdf"));
+      assert.isFalse(item?.detail.includes("C:\\"));
+      assert.isFalse(item?.detail.includes("Alice"));
+      assert.isFalse(JSON.stringify(previewJson.attachmentVerification).includes("C:\\\\Users"));
+      assert.equal(previewJson.legacyAssetsSummary?.memoryTotalFiles, 0);
     } finally {
       await handler.dispose();
       rmSync(tempRoot, { recursive: true, force: true });

@@ -1,6 +1,7 @@
 import { useRouter } from "@tanstack/react-router";
 import type {
   SkillImportConflictPolicy,
+  SkillImportItemReport,
   SkillImportPreviewResult,
   SkillImportReport,
 } from "@t3tools/shared/xtworkSkills";
@@ -286,6 +287,147 @@ export interface XtworkLegacyImportSectionProps {
   readonly onOpenArchived?: () => void;
 }
 
+type LegacySkillAsyncOutcome<T> =
+  | { readonly ok: true; readonly data: T }
+  | { readonly ok: false; readonly error: string; readonly drifted: boolean };
+
+type LegacySkillRetryOutcome =
+  | {
+      readonly ok: true;
+      readonly freshPreview: SkillImportPreviewResult;
+      readonly report: SkillImportReport;
+    }
+  | {
+      readonly ok: false;
+      readonly freshPreview?: SkillImportPreviewResult;
+      readonly error: string;
+      readonly drifted: boolean;
+    };
+
+async function fetchLegacySkillPreviewSafe(input: {
+  readonly sourceDir: string;
+  readonly conflictPolicy: SkillImportConflictPolicy;
+  readonly preserveLegacyDisabledState: boolean;
+  readonly signal: AbortSignal;
+}): Promise<LegacySkillAsyncOutcome<SkillImportPreviewResult>> {
+  try {
+    const data = await previewSkillsImport(
+      {
+        sourceKind: "legacy",
+        legacySourceDir: input.sourceDir,
+        conflictPolicy: input.conflictPolicy,
+        preserveLegacyDisabledState: input.preserveLegacyDisabledState,
+      },
+      input.signal,
+    );
+    return { ok: true, data };
+  } catch (error) {
+    return {
+      ok: false,
+      error: getSkillsErrorMessage(error, "扫描旧版技能失败，请重试。"),
+      drifted: false,
+    };
+  }
+}
+
+async function executeLegacySkillSyncSafe(input: {
+  readonly sourceDir: string;
+  readonly conflictPolicy: SkillImportConflictPolicy;
+  readonly preserveLegacyDisabledState: boolean;
+  readonly expectedPreviewFingerprint: string;
+  readonly selectedCandidateIds: readonly string[];
+}): Promise<LegacySkillAsyncOutcome<SkillImportReport>> {
+  try {
+    const data = await executeSkillsImport({
+      sourceKind: "legacy",
+      legacySourceDir: input.sourceDir,
+      conflictPolicy: input.conflictPolicy,
+      preserveLegacyDisabledState: input.preserveLegacyDisabledState,
+      expectedPreviewFingerprint: input.expectedPreviewFingerprint,
+      selectedCandidateIds: input.selectedCandidateIds,
+    });
+    return { ok: true, data };
+  } catch (error) {
+    return {
+      ok: false,
+      error: getSkillsErrorMessage(error, "同步旧版技能失败，请重试。"),
+      drifted: isSkillImportDriftedError(error),
+    };
+  }
+}
+
+function matchLegacyRetrySkillIds(
+  freshPreview: SkillImportPreviewResult,
+  failedItems: readonly SkillImportItemReport[],
+): readonly string[] {
+  const byId = new Map(freshPreview.candidates.map((candidate) => [candidate.candidateId, candidate]));
+  const bySourcePath = new Map(
+    freshPreview.candidates.map((candidate) => [candidate.sourceDisplayPath, candidate]),
+  );
+  const matched: string[] = [];
+  const seen = new Set<string>();
+  for (const item of failedItems) {
+    const candidate = byId.get(item.candidateId) ?? bySourcePath.get(item.sourcePath);
+    if (candidate && candidate.status !== "invalid" && !seen.has(candidate.candidateId)) {
+      seen.add(candidate.candidateId);
+      matched.push(candidate.candidateId);
+    }
+  }
+  return matched;
+}
+
+async function retryFailedLegacySkillSyncSafe(input: {
+  readonly sourceDir: string;
+  readonly conflictPolicy: SkillImportConflictPolicy;
+  readonly preserveLegacyDisabledState: boolean;
+  readonly failedItems: readonly SkillImportItemReport[];
+}): Promise<LegacySkillRetryOutcome> {
+  let freshPreview: SkillImportPreviewResult;
+  try {
+    freshPreview = await previewSkillsImport({
+      sourceKind: "legacy",
+      legacySourceDir: input.sourceDir,
+      conflictPolicy: input.conflictPolicy,
+      preserveLegacyDisabledState: input.preserveLegacyDisabledState,
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      error: getSkillsErrorMessage(error, "刷新旧版技能预览失败，请重试。"),
+      drifted: false,
+    };
+  }
+
+  const retryIds = matchLegacyRetrySkillIds(freshPreview, input.failedItems);
+  if (retryIds.length === 0) {
+    return {
+      ok: false,
+      freshPreview,
+      error: "未能匹配到可重试的失败项，请刷新预览确认。",
+      drifted: false,
+    };
+  }
+
+  try {
+    const report = await executeSkillsImport({
+      sourceKind: "legacy",
+      legacySourceDir: input.sourceDir,
+      conflictPolicy: input.conflictPolicy,
+      preserveLegacyDisabledState: input.preserveLegacyDisabledState,
+      expectedPreviewFingerprint: freshPreview.previewFingerprint,
+      selectedCandidateIds: retryIds,
+    });
+    return { ok: true, freshPreview, report };
+  } catch (error) {
+    return {
+      ok: false,
+      freshPreview,
+      error: getSkillsErrorMessage(error, "同步旧版技能失败，请重试。"),
+      drifted: isSkillImportDriftedError(error),
+    };
+  }
+}
+
 export function XtworkLegacyImportSection({
   sectionId = "legacy-import",
   title = "从旧版小瞳 Work 导入",
@@ -496,35 +638,28 @@ export function XtworkLegacyImportSection({
       setSkillImportError(null);
       setSkillDrifted(false);
 
-      try {
-        const result = await previewSkillsImport(
-          {
-            sourceKind: "legacy",
-            legacySourceDir: source.sourceDir,
-            conflictPolicy: nextPolicy,
-            preserveLegacyDisabledState: nextPreserveDisabled,
-          },
-          controller.signal,
-        );
-        if (seq !== skillPreviewSeqRef.current || controller.signal.aborted) return;
-        setSkillPreview(result);
+      const outcome = await fetchLegacySkillPreviewSafe({
+        sourceDir: source.sourceDir,
+        conflictPolicy: nextPolicy,
+        preserveLegacyDisabledState: nextPreserveDisabled,
+        signal: controller.signal,
+      });
+      if (seq !== skillPreviewSeqRef.current || controller.signal.aborted) return;
+      if (outcome.ok) {
+        setSkillPreview(outcome.data);
         setSelectedSkillIds(
           new Set(
-            result.candidates
+            outcome.data.candidates
               .filter((candidate) => candidate.defaultSelected)
               .map((candidate) => candidate.candidateId),
           ),
         );
-      } catch (error) {
-        if (seq !== skillPreviewSeqRef.current || controller.signal.aborted) return;
+      } else {
         setSkillPreview(null);
         setSelectedSkillIds(new Set());
-        setSkillPreviewError(getSkillsErrorMessage(error, "扫描旧版技能失败，请重试。"));
-      } finally {
-        if (seq === skillPreviewSeqRef.current && !controller.signal.aborted) {
-          setSkillPreviewLoading(false);
-        }
+        setSkillPreviewError(outcome.error);
       }
+      setSkillPreviewLoading(false);
     },
     [],
   );
@@ -557,33 +692,60 @@ export function XtworkLegacyImportSection({
     void runSkillPreview(activeSource, skillPolicy, checked);
   };
 
-  const handleExecuteSkillSync = async (overrideIds?: readonly string[]) => {
+  const handleExecuteSkillSync = async () => {
     if (!activeSource || !skillPreview || skillImporting || skillPreviewLoading) return;
-    const ids = overrideIds ?? [...selectedSkillIds];
+    const ids = [...selectedSkillIds];
     if (ids.length === 0) return;
 
     setSkillImporting(true);
     setSkillImportError(null);
     setSkillDrifted(false);
 
-    try {
-      const result = await executeSkillsImport({
-        sourceKind: "legacy",
-        legacySourceDir: activeSource.sourceDir,
-        conflictPolicy: skillPolicy,
-        preserveLegacyDisabledState: skillPreserveDisabled,
-        expectedPreviewFingerprint: skillPreview.previewFingerprint,
-        selectedCandidateIds: ids,
-      });
-      setSkillReport(result);
-    } catch (error) {
-      if (isSkillImportDriftedError(error)) {
+    const outcome = await executeLegacySkillSyncSafe({
+      sourceDir: activeSource.sourceDir,
+      conflictPolicy: skillPolicy,
+      preserveLegacyDisabledState: skillPreserveDisabled,
+      expectedPreviewFingerprint: skillPreview.previewFingerprint,
+      selectedCandidateIds: ids,
+    });
+    if (outcome.ok) {
+      setSkillReport(outcome.data);
+    } else {
+      if (outcome.drifted) {
         setSkillDrifted(true);
       }
-      setSkillImportError(getSkillsErrorMessage(error, "同步旧版技能失败，请重试。"));
-    } finally {
-      setSkillImporting(false);
+      setSkillImportError(outcome.error);
     }
+    setSkillImporting(false);
+  };
+
+  const handleRetryFailedSkills = async () => {
+    if (!activeSource || skillImporting || skillPreviewLoading || failedSkillItems.length === 0) {
+      return;
+    }
+
+    setSkillImporting(true);
+    setSkillImportError(null);
+    setSkillDrifted(false);
+
+    const outcome = await retryFailedLegacySkillSyncSafe({
+      sourceDir: activeSource.sourceDir,
+      conflictPolicy: skillPolicy,
+      preserveLegacyDisabledState: skillPreserveDisabled,
+      failedItems: failedSkillItems,
+    });
+    if (outcome.freshPreview) {
+      setSkillPreview(outcome.freshPreview);
+    }
+    if (outcome.ok) {
+      setSkillReport(outcome.report);
+    } else {
+      if (outcome.drifted) {
+        setSkillDrifted(true);
+      }
+      setSkillImportError(outcome.error);
+    }
+    setSkillImporting(false);
   };
 
   const navigateToSettingsPath = (to: "/settings/skills" | "/settings/plugins") => {
@@ -981,13 +1143,7 @@ export function XtworkLegacyImportSection({
     selectableSkillCandidates.length > 0 &&
     selectableSkillCandidates.every((candidate) => selectedSkillIds.has(candidate.candidateId));
 
-  const failedSkillIds = useMemo(
-    () =>
-      (skillReport?.items ?? [])
-        .filter((item) => item.status === "failed")
-        .map((item) => item.candidateId),
-    [skillReport],
-  );
+  const failedSkillItems = (skillReport?.items ?? []).filter((item) => item.status === "failed");
 
   const detectedSkillTotal =
     skillPreview?.summary.total ??
@@ -2505,26 +2661,26 @@ export function XtworkLegacyImportSection({
                   <DialogClose
                     render={
                       <Button
-                        variant={failedSkillIds.length > 0 ? "outline" : "default"}
+                        variant={failedSkillItems.length > 0 ? "outline" : "default"}
                         disabled={skillImporting}
                       >
                         完成
                       </Button>
                     }
                   />
-                  {failedSkillIds.length > 0 ? (
+                  {failedSkillItems.length > 0 ? (
                     <Button
                       variant="default"
                       disabled={skillImporting}
                       data-testid="legacy-skills-retry-failed"
-                      onClick={() => void handleExecuteSkillSync(failedSkillIds)}
+                      onClick={() => void handleRetryFailedSkills()}
                     >
                       {skillImporting ? (
                         <Loader2Icon className="size-3.5 motion-safe:animate-spin" />
                       ) : (
                         <RefreshCwIcon className="size-3.5" />
                       )}
-                      重试失败项（{failedSkillIds.length}）
+                      重试失败项（{failedSkillItems.length}）
                     </Button>
                   ) : (
                     <Button

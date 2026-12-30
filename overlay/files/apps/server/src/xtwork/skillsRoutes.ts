@@ -7,6 +7,7 @@ import {
   type ExternalSkillFolderKey,
   type SkillImportConflictPolicy,
   type SkillImportSourceKind,
+  type SkillsCatalogSnapshot,
   type XtworkSkillExtractionConfig,
 } from "@t3tools/shared/xtworkSkills";
 import * as ByteSize from "effect/ByteSize";
@@ -154,6 +155,7 @@ function parseStringArrayField(
   raw: unknown,
   fieldName: string,
   maxItems: number,
+  preserveRaw = false,
 ):
   | { readonly ok: true; readonly value: readonly string[] | undefined }
   | { readonly ok: false; readonly message: string } {
@@ -169,7 +171,7 @@ function parseStringArrayField(
     if (typeof item !== "string" || item.trim().length === 0) {
       return { ok: false, message: `${fieldName} 包含无效字符串项。` };
     }
-    out.push(item.trim());
+    out.push(preserveRaw ? item : item.trim());
   }
   return { ok: true, value: out };
 }
@@ -209,18 +211,23 @@ function parseImportSourceRequest(
 
   const directoryPath =
     typeof body.directoryPath === "string" && body.directoryPath.trim().length > 0
-      ? body.directoryPath.trim()
+      ? body.directoryPath
       : undefined;
   const legacySourceDir =
     typeof body.legacySourceDir === "string" && body.legacySourceDir.trim().length > 0
-      ? body.legacySourceDir.trim()
+      ? body.legacySourceDir
       : undefined;
 
-  const directoryPathsParsed = parseStringArrayField(body.directoryPaths, "directoryPaths", 200);
+  const directoryPathsParsed = parseStringArrayField(
+    body.directoryPaths,
+    "directoryPaths",
+    200,
+    true,
+  );
   if (!directoryPathsParsed.ok) {
     return { ok: false, status: 400, message: directoryPathsParsed.message };
   }
-  const archivePathsParsed = parseStringArrayField(body.archivePaths, "archivePaths", 50);
+  const archivePathsParsed = parseStringArrayField(body.archivePaths, "archivePaths", 50, true);
   if (!archivePathsParsed.ok) {
     return { ok: false, status: 400, message: archivePathsParsed.message };
   }
@@ -294,6 +301,17 @@ const errorResponse = (error: string, status: number, code?: string) =>
 
 const serviceErrorResponse = (error: SkillsServiceError) =>
   errorResponse(error.message, error.status, error.code);
+
+function redactSnapshotForCaller(
+  snapshot: SkillsCatalogSnapshot,
+  includeDiagnostics: boolean,
+): SkillsCatalogSnapshot {
+  if (includeDiagnostics) {
+    return snapshot;
+  }
+  const { diagnostics: _omitted, ...rest } = snapshot;
+  return rest;
+}
 
 function parseConfigPatch(
   body: Record<string, unknown>,
@@ -434,7 +452,7 @@ export const serveSkillsWithOptions = Effect.fnUntraced(function* (
   if (method === "GET") {
     if (suffix === "") {
       const snapshot = yield* service.getSnapshot();
-      return jsonResponse(snapshot);
+      return jsonResponse(redactSnapshotForCaller(snapshot, isLocalDesktopOperator));
     }
 
     if (suffix === "events") {
@@ -442,6 +460,9 @@ export const serveSkillsWithOptions = Effect.fnUntraced(function* (
     }
 
     if (suffix === "diagnostics") {
+      if (!isLocalDesktopOperator) {
+        return errorResponse("当前会话没有技能诊断访问权限。", 403);
+      }
       const diagnostics = yield* service.getDiagnostics();
       return jsonResponse({ diagnostics });
     }

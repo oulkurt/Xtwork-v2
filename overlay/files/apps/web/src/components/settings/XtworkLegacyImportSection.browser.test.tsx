@@ -1487,6 +1487,7 @@ it("supports 3-tab wizard keyboard navigation, legacy skill sync with disabled-s
     pickFolder: vi.fn(async () => null),
   });
 
+  let skillPreviewCalls = 0;
   const skillExecutePayloads: Array<Record<string, unknown>> = [];
 
   vi.stubGlobal(
@@ -1633,9 +1634,10 @@ it("supports 3-tab wizard keyboard navigation, legacy skill sync with disabled-s
       }
 
       if (url === "/api/xtwork/skills/import/preview") {
+        skillPreviewCalls += 1;
         return Response.json({
           sourceKind: "legacy",
-          previewFingerprint: "skill-fp-1",
+          previewFingerprint: `skill-fp-${skillPreviewCalls}`,
           conflictPolicy: body.conflictPolicy ?? "skip",
           preserveLegacyDisabledState: body.preserveLegacyDisabledState !== false,
           warnings: [],
@@ -1698,27 +1700,51 @@ it("supports 3-tab wizard keyboard navigation, legacy skill sync with disabled-s
 
       if (url === "/api/xtwork/skills/import/execute") {
         skillExecutePayloads.push(body);
+        if (skillExecutePayloads.length === 1) {
+          return Response.json({
+            previewFingerprint: String(body.expectedPreviewFingerprint),
+            conflictPolicy: "skip",
+            summary: {
+              total: 2,
+              imported: 1,
+              overwritten: 0,
+              renamed: 0,
+              skipped: 0,
+              failed: 1,
+            },
+            items: [
+              {
+                candidateId: "s-active",
+                name: "代码审查",
+                slug: "skill-aaaaaaaa",
+                skillId: "personal:skill-aaaaaaaa",
+                sourcePath: "agent-workspaces/proj-a/skills/code-review",
+                status: "imported",
+                warnings: [],
+              },
+              {
+                candidateId: "s-inactive",
+                name: "legacy-paused",
+                sourcePath: "agent-workspaces/proj-a/skills-inactive/legacy-paused",
+                status: "failed",
+                reason: "临时写入冲突，请重试。",
+                warnings: [],
+              },
+            ],
+          });
+        }
         return Response.json({
-          previewFingerprint: "skill-fp-1",
+          previewFingerprint: String(body.expectedPreviewFingerprint),
           conflictPolicy: "skip",
           summary: {
-            total: 2,
-            imported: 2,
+            total: 1,
+            imported: 1,
             overwritten: 0,
             renamed: 0,
             skipped: 0,
             failed: 0,
           },
           items: [
-            {
-              candidateId: "s-active",
-              name: "代码审查",
-              slug: "skill-aaaaaaaa",
-              skillId: "personal:skill-aaaaaaaa",
-              sourcePath: "agent-workspaces/proj-a/skills/code-review",
-              status: "imported",
-              warnings: [],
-            },
             {
               candidateId: "s-inactive",
               name: "legacy-paused",
@@ -1755,9 +1781,15 @@ it("supports 3-tab wizard keyboard navigation, legacy skill sync with disabled-s
   await userEvent.click(screen.getByTestId("legacy-skills-sync-confirm"));
 
   await expect.element(screen.getByTestId("legacy-skills-report")).toBeVisible();
+  await expect.element(screen.getByTestId("legacy-skills-retry-failed")).toBeVisible();
+  await userEvent.click(screen.getByTestId("legacy-skills-retry-failed"));
   await expect.element(screen.getByText("已保留禁用")).toBeVisible();
-  expect(skillExecutePayloads).toHaveLength(1);
+  expect(skillPreviewCalls).toBe(2);
+  expect(skillExecutePayloads).toHaveLength(2);
   expect(skillExecutePayloads[0]?.preserveLegacyDisabledState).toBe(true);
+  expect(skillExecutePayloads[0]?.expectedPreviewFingerprint).toBe("skill-fp-1");
+  expect(skillExecutePayloads[1]?.expectedPreviewFingerprint).toBe("skill-fp-2");
+  expect(skillExecutePayloads[1]?.selectedCandidateIds).toEqual(["s-inactive"]);
 
   await userEvent.click(screen.getByTestId("legacy-wizard-tab-files"));
   await expect.element(screen.getByTestId("legacy-wizard-panel-files")).toBeVisible();
