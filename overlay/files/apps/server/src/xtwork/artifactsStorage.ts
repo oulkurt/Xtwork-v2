@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 
 import type { ArtifactStorageConfig } from "@t3tools/shared/xtworkArtifacts";
@@ -458,12 +459,13 @@ export function buildArtifactFolderPath(
   baseRoot: string,
   options: {
     readonly title: string;
-    readonly artifactId: string;
+    readonly artifactId?: string;
     readonly now?: Date | undefined;
     readonly platform?: string | undefined;
   },
 ): string {
   const slug = buildScratchThreadSlug(options.title) || "artifact";
-  const folderName = `${formatDatePart(options.now ?? new Date())}-${slug}-${shortArtifactIdPart(options.artifactId)}`;
+  const suffix = options.artifactId === undefined ? randomUUID() : shortArtifactIdPart(options.artifactId);
+  const folderName = `${formatDatePart(options.now ?? new Date())}-${slug}-${suffix}`;
   return joinPathForPlatform(options.platform ?? process.platform, baseRoot, folderName);
 }

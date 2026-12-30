@@ -1,23 +1,28 @@
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
 } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { OPEN_ARTIFACTS_BUILTIN_TYPES } from "@t3tools/shared/xtworkArtifacts";
 import type { ArtifactRecord } from "@t3tools/shared/xtworkArtifacts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
-import { HttpServerRequest } from "effect/http";
+import { HttpBody, HttpClient, HttpRouter, HttpServerRequest } from "effect/http";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
+import { packRuntime, stopDaemon } from "../vendor/open-artifacts/harness-kit.mjs";
 import { startFakeDaemon } from "../vendor/open-artifacts/testing.mjs";
 import { makeService, type ArtifactsService } from "./artifactsService.ts";
-import { serveArtifacts } from "./artifactsRoutes.ts";
+import { route, serveArtifacts, XtworkArtifacts } from "./artifactsRoutes.ts";
 
 const testLayer = NodeServices.layer;
 
@@ -436,6 +441,112 @@ it.layer(testLayer)("artifactsRoutes", (it) => {
       }
       expect(openCalls.length).toBe(openCountBeforeInvalid);
     }).pipe(Effect.scoped),
+  );
+
+  it.effect("rejects failed publishes even when the error mentions an existing artifact", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-failed-" });
+      const { service } = yield* bootService(workspace, {
+        onToolCall: () => ({
+          isError: true,
+          content: [{ type: "text", text: "Already the artifact open-artifacts://artifact/art_old." }],
+        }),
+      });
+      const post = (action: string, body: Record<string, unknown>) => invokeRoute(service, {
+        method: "POST",
+        path: `/api/xtwork/artifacts/${action}`,
+        token: "desktop",
+        body: { threadId: "failed", workspace, ...body },
+      });
+      const template = yield* post("create-from-template", { templateId: "builtin-docs-report" });
+      expect(template.status).toBe(502);
+      const wrap = yield* post("wrap", { text: "Report", explicitArtifactRequest: true });
+      expect(wrap.status).toBe(502);
+      expect(wrap.body?.code).toBe("ARTIFACTS_WRAP_PUBLISH_FAILED");
+      expect(yield* service.listArtifacts()).toEqual([]);
+      const exempt = yield* post("wrap", { text: "ok" });
+      expect(exempt.status).toBe(200);
+      expect(exempt.body?.artifact).toBeNull();
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("returns the indexed artifacts over HTTP with the packed 0.40.4 daemon", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const sql = yield* SqlClient.SqlClient;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "xtwork-art-packed-" });
+      const home = path.join(dir, "home");
+      const workspace = path.join(dir, "workspace");
+      yield* fs.makeDirectory(workspace);
+      const runtime = packRuntime({
+        from: path.resolve(import.meta.dirname, "../../../../../../open-artifacts-kit/node_modules/@openartifactsai/cli"),
+        to: path.join(dir, "runtime"),
+        types: OPEN_ARTIFACTS_BUILTIN_TYPES,
+      });
+      expect(runtime.version).toBe("0.40.4");
+      yield* Effect.addFinalizer(() => Effect.promise(() => stopDaemon({ home })));
+      const service = yield* Effect.acquireRelease(
+        makeService({ stateDir: dir, homeDir: home, runtimeDir: runtime.dir, sql }),
+        (service) => service.dispose(),
+      );
+      yield* service.updateSettings({ customRootDir: path.join(workspace, "artifacts") });
+      const server = yield* Layer.build(
+        HttpRouter.serve(route, { disableListenLog: true, disableLogger: true }).pipe(
+          Layer.provide(Layer.succeed(XtworkArtifacts, service)),
+          Layer.provide(makeFakeAuth("desktop-bootstrap", [AuthOrchestrationOperateScope])),
+          Layer.provideMerge(NodeHttpServer.layerTest),
+        ),
+      );
+      const client = Context.get(server, HttpClient.HttpClient);
+      const post = Effect.fnUntraced(function* (action: string, body: Record<string, unknown>) {
+        const response = yield* client.post(`/api/xtwork/artifacts/${action}`, {
+          headers: { authorization: "Bearer desktop" },
+          body: HttpBody.jsonUnsafe({ threadId: "packed", workspace, ...body }),
+        });
+        const payload: unknown = yield* response.json;
+        return { status: response.status, body: payload as { artifact: ArtifactRecord } };
+      });
+      const template = { templateId: "builtin-slides-deck", title: "Quarterly" };
+      const results = yield* Effect.all([
+        post("create-from-template", template),
+        post("create-from-template", template),
+        post("wrap", { text: "# Report\n\nWrapped text", explicitArtifactRequest: true, runId: "run-wrap" }),
+      ], { concurrency: "unbounded" });
+      const deck = { status: 200, body: { artifact: { artifactType: "slides", title: "Quarterly" } } };
+      expect(results).toMatchObject([
+        deck,
+        deck,
+        { status: 200, body: { artifact: { artifactType: "docs", sourceMode: "auto_wrapped", runId: "run-wrap" } } },
+      ]);
+      const artifacts = results.map((result) => result.body.artifact);
+      expect(new Set(artifacts.map((artifact) => artifact.artifactId)).size).toBe(3);
+      const rows = yield* sql`SELECT artifact_id, artifact_url, artifact_type, title, thread_id, run_id,
+        source_mode, root_path FROM xtwork_artifacts WHERE deleted_at IS NULL`;
+      expect(rows).toHaveLength(artifacts.length);
+      for (const artifact of artifacts) {
+        expect(artifact.artifactId).toMatch(/^art_[A-Za-z0-9_-]+$/u);
+        expect(artifact.artifactUrl).toBe(`open-artifacts://artifact/${artifact.artifactId}`);
+        expect(rows).toContainEqual({
+          artifact_id: artifact.artifactId,
+          artifact_url: artifact.artifactUrl,
+          artifact_type: artifact.artifactType,
+          title: artifact.title,
+          thread_id: "packed",
+          run_id: artifact.runId ?? null,
+          source_mode: artifact.sourceMode,
+          root_path: artifact.rootPath,
+        });
+        expect(yield* fs.exists(artifact.rootPath)).toBe(true);
+      }
+      const wrapped = results[2].body.artifact;
+      const exported = yield* service.callTool("Artifact", {
+        action: "call", url: wrapped.artifactUrl, name: "export", args: { format: "markdown" },
+      }, { threadId: "packed", workspace });
+      expect(exported.structuredContent?.markdown).toContain("Wrapped text");
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" })), Effect.scoped),
+    30_000,
   );
 
   it.effect("wraps structured markdown output into a managed artifact", () =>
