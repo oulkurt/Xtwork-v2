@@ -25,6 +25,7 @@ import {
   type NavigatorThreadCardsResponse,
 } from "./leaderTypes";
 import { NavigatorBotAvatar } from "./NavigatorBotAvatar";
+import { ProactiveThreadPanel } from "./ProactiveThreadPanel";
 
 export interface LeaderThreadCardsProps {
   readonly threadId: string;
@@ -127,7 +128,16 @@ export function LeaderThreadCards({ threadId, environmentId, onOpenThread }: Lea
     setCollapsed(false);
   }, [hasActiveMention]);
 
-  if (!isPrimaryDesktop || (mentions.length === 0 && memoryReceipts.length === 0 && !loadError)) return null;
+  if (!isPrimaryDesktop) return null;
+
+  const proactivePanel = threadId ? (
+    <ProactiveThreadPanel
+      threadId={threadId}
+      environmentId={environmentId}
+      {...(onOpenThread ? { onOpenThread } : {})}
+    />
+  ) : null;
+  const hasLeaderCards = mentions.length > 0 || memoryReceipts.length > 0 || Boolean(loadError);
 
   const openTargetThread = (targetThreadId: string) => {
     if (onOpenThread) {
@@ -146,6 +156,9 @@ export function LeaderThreadCards({ threadId, environmentId, onOpenThread }: Lea
   const totalCount = mentions.length + memoryReceipts.length;
 
   return (
+    <>
+      {proactivePanel}
+      {hasLeaderCards ? (
     <div
       data-testid="leader-thread-cards"
       className="xtwork-panel-enter-bottom mx-auto mb-1.5 w-full max-w-[var(--chat-column-max-width,48rem)] px-3 sm:px-5"
@@ -390,5 +403,7 @@ export function LeaderThreadCards({ threadId, environmentId, onOpenThread }: Lea
         ) : null}
       </div>
     </div>
+      ) : null}
+    </>
   );
 }

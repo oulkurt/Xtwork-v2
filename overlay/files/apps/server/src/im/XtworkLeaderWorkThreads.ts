@@ -49,7 +49,18 @@ import {
   type TaskRow,
   type WorkspaceMode,
 } from "./XtworkLeaderTaskQueue.ts";
-import { isApprovalRuntimeRequestKind } from "./XtworkLeaderTaskProjection.ts";
+import { isProactiveBlockingRequestKind } from "./XtworkProactiveNavigator.ts";
+
+function isBlockingRuntimeRequestForCaller(
+  kind: unknown,
+  callerKind: ContinueTaskCaller["kind"],
+): boolean {
+  if (!isProactiveBlockingRequestKind(kind)) return false;
+  if (callerKind === "desktop") {
+    return typeof kind !== "string" || kind.trim() !== "user_input";
+  }
+  return true;
+}
 
 export const MAX_DISPATCH_ITEMS = 10;
 export const MAX_DELIVERABLES = 20;
@@ -1405,7 +1416,9 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
           if (snapRes._tag === "Success") {
             preProjection = snapRes.success.projection;
             hasPendingApproval = preProjection.runtimeRequests.some(
-              (req) => req.status === "pending" && isApprovalRuntimeRequestKind(req.kind),
+              (req) =>
+                req.status === "pending" &&
+                isBlockingRuntimeRequestForCaller(req.kind, input.caller.kind),
             );
           }
         }
@@ -1420,7 +1433,9 @@ export const makeLeaderWorkThreads = Effect.fnUntraced(function* (deps: {
             });
           }
           hasPendingApproval = recordsRes.success.runtimeRequests.some(
-            (req) => req.status === "pending" && isApprovalRuntimeRequestKind(req.kind),
+            (req) =>
+              req.status === "pending" &&
+              isBlockingRuntimeRequestForCaller(req.kind, input.caller.kind),
           );
         }
         if (hasPendingApproval) {

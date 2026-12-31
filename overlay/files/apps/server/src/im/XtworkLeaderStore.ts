@@ -10,6 +10,7 @@ import {
   LEADER_ARCHIVED_ERROR,
   LEADER_PAUSED_ERROR,
   PRIMARY_LEADER_REQUIRED_ERROR,
+  desktopContext,
   imError,
   isImThread,
   normalizeExecutionContext,
@@ -19,6 +20,12 @@ import {
   type TurnExecutionContext,
 } from "./XtworkImSecurity.ts";
 import { validateLeaderId } from "./XtworkImMemory.ts";
+import {
+  PROACTIVE_INTERPRET_POLICY_DIGEST,
+  normalizeNavigatorAutonomyMode,
+  parseNavigatorAutonomyMode,
+  type NavigatorAutonomyMode,
+} from "./XtworkProactiveNavigator.ts";
 
 export type LeaderStatus = "active" | "paused" | "archived";
 
@@ -39,6 +46,7 @@ export interface LeaderRecord {
   readonly awarenessScope: AwarenessScope;
   readonly ownerDmDesktopGrants: readonly string[];
   readonly imPolicy: ImDelegationPolicy;
+  readonly autonomyMode: NavigatorAutonomyMode;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -87,6 +95,7 @@ type LeaderRow = {
   readonly awarenessScopeJson: string;
   readonly ownerDmGrantsJson: string;
   readonly imPolicyJson?: string | null;
+  readonly autonomyMode?: string | null;
   readonly createdAt: number;
   readonly updatedAt: number;
 };
@@ -200,6 +209,7 @@ function rowToLeader(row: LeaderRow): LeaderRecord {
     awarenessScope: parseAwarenessScope(row.awarenessScopeJson),
     ownerDmDesktopGrants: parseGrants(row.ownerDmGrantsJson),
     imPolicy: parseImPolicy(row.imPolicyJson),
+    autonomyMode: normalizeNavigatorAutonomyMode(row.autonomyMode),
     createdAt: Number(row.createdAt),
     updatedAt: Number(row.updatedAt),
   };
@@ -267,6 +277,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
         awareness_scope_json TEXT NOT NULL DEFAULT '{"kind":"all_local","projectIds":[]}',
         owner_dm_grants_json TEXT NOT NULL DEFAULT '[]',
         im_policy_json TEXT NOT NULL DEFAULT '{"ownerDm":{"delegationMode":"always_ask","progressReportMode":"completion_and_blocked","allowedProjectIds":[]},"group":{"delegationMode":"always_ask","progressReportMode":"completion_and_blocked","allowedProjectIds":[]}}',
+        autonomy_mode TEXT NOT NULL DEFAULT 'assist' CHECK(autonomy_mode IN ('observe','assist')),
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       )`;
@@ -288,6 +299,9 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
       }
       if (!leaderCols.some((c) => c.name === "default_project_id")) {
         yield* sql`ALTER TABLE xtwork_leaders ADD COLUMN default_project_id TEXT`;
+      }
+      if (!leaderCols.some((c) => c.name === "autonomy_mode")) {
+        yield* sql`ALTER TABLE xtwork_leaders ADD COLUMN autonomy_mode TEXT NOT NULL DEFAULT 'assist'`;
       }
 
       yield* sql`CREATE TABLE IF NOT EXISTS xtwork_leader_settings (
@@ -482,6 +496,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
         default_project_id AS "defaultProjectId",
         awareness_scope_json AS "awarenessScopeJson", owner_dm_grants_json AS "ownerDmGrantsJson",
         im_policy_json AS "imPolicyJson",
+        autonomy_mode AS "autonomyMode",
         created_at AS "createdAt", updated_at AS "updatedAt"
       FROM xtwork_leaders WHERE id = ${id}
     `.pipe(Effect.map(([row]) => (row ? rowToLeader(row) : undefined)));
@@ -501,10 +516,10 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     yield* sql.withTransaction(
       Effect.gen(function* () {
         yield* sql`INSERT OR IGNORE INTO xtwork_leaders (
-          id, name, avatar, role, status, pinned_thread_id, default_project_id, awareness_scope_json, owner_dm_grants_json, im_policy_json, created_at, updated_at
+          id, name, avatar, role, status, pinned_thread_id, default_project_id, awareness_scope_json, owner_dm_grants_json, im_policy_json, autonomy_mode, created_at, updated_at
         ) VALUES (
           ${DEFAULT_LEADER_ID}, ${"小瞳"}, ${"瞳"}, ${""}, ${"active"}, ${null}, ${null},
-          ${JSON.stringify(DEFAULT_AWARENESS_SCOPE)}, ${"[]"}, ${defaultImPolicyJson}, ${now}, ${now}
+          ${JSON.stringify(DEFAULT_AWARENESS_SCOPE)}, ${"[]"}, ${defaultImPolicyJson}, ${"assist"}, ${now}, ${now}
         )`;
         yield* sql`INSERT INTO xtwork_leader_settings(id, primary_leader_id)
           VALUES (1, ${DEFAULT_LEADER_ID})
@@ -527,6 +542,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
       default_project_id AS "defaultProjectId",
       awareness_scope_json AS "awarenessScopeJson", owner_dm_grants_json AS "ownerDmGrantsJson",
       im_policy_json AS "imPolicyJson",
+      autonomy_mode AS "autonomyMode",
       created_at AS "createdAt", updated_at AS "updatedAt"
     FROM xtwork_leaders
   `;
@@ -597,6 +613,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     readonly defaultProjectId?: string | null;
     readonly awarenessScope?: AwarenessScope;
     readonly imPolicy?: unknown;
+    readonly autonomyMode?: NavigatorAutonomyMode;
   }) {
     const cleanRequestId = input.clientRequestId.trim();
     if (!cleanRequestId) {
@@ -605,6 +622,14 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     const trimmedName = input.name.trim();
     if (!trimmedName) {
       return yield* new ImError({ message: "请填写总主管名称。", code: "INVALID_LEADER_NAME" });
+    }
+    const autonomyMode =
+      input.autonomyMode === undefined ? "assist" : parseNavigatorAutonomyMode(input.autonomyMode);
+    if (autonomyMode === null) {
+      return yield* new ImError({
+        message: "不支持的自治模式，仅支持 observe 或 assist。",
+        code: "INVALID_AUTONOMY_MODE",
+      });
     }
     const sanitizedAvatar = input.avatar !== undefined ? sanitizeLeaderAvatar(input.avatar) : "";
     const avatar = sanitizedAvatar || sanitizeLeaderAvatar(Array.from(trimmedName)[0] || "瞳");
@@ -652,10 +677,10 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
           const now = Date.now();
           yield* sql`INSERT INTO xtwork_leaders (
             id, name, avatar, role, status, pinned_thread_id, default_project_id,
-            awareness_scope_json, owner_dm_grants_json, im_policy_json, created_at, updated_at
+            awareness_scope_json, owner_dm_grants_json, im_policy_json, autonomy_mode, created_at, updated_at
           ) VALUES (
             ${targetId}, ${trimmedName}, ${avatar}, ${role}, ${"active"}, ${null}, ${defaultProjectId},
-            ${JSON.stringify(scope)}, ${"[]"}, ${JSON.stringify(imPolicy)}, ${now}, ${now}
+            ${JSON.stringify(scope)}, ${"[]"}, ${JSON.stringify(imPolicy)}, ${autonomyMode}, ${now}, ${now}
           )`;
           yield* sql`INSERT INTO xtwork_leader_settings (id, primary_leader_id, primary_request_id)
             VALUES (1, ${targetId}, ${cleanRequestId})
@@ -720,6 +745,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
         default_project_id AS "defaultProjectId",
         awareness_scope_json AS "awarenessScopeJson", owner_dm_grants_json AS "ownerDmGrantsJson",
         im_policy_json AS "imPolicyJson",
+        autonomy_mode AS "autonomyMode",
         created_at AS "createdAt", updated_at AS "updatedAt"
       FROM xtwork_leaders
       WHERE pinned_thread_id = ${threadId} AND status != 'archived'
@@ -741,6 +767,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
         default_project_id AS "defaultProjectId",
         awareness_scope_json AS "awarenessScopeJson", owner_dm_grants_json AS "ownerDmGrantsJson",
         im_policy_json AS "imPolicyJson",
+        autonomy_mode AS "autonomyMode",
         created_at AS "createdAt", updated_at AS "updatedAt"
       FROM xtwork_leaders
       WHERE status != 'archived'
@@ -763,7 +790,16 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     readonly defaultProjectId?: string | null;
     readonly awarenessScope?: AwarenessScope;
     readonly imPolicy?: unknown;
+    readonly autonomyMode?: NavigatorAutonomyMode;
   }) {
+    const autonomyMode =
+      input.autonomyMode === undefined ? "assist" : parseNavigatorAutonomyMode(input.autonomyMode);
+    if (autonomyMode === null) {
+      return yield* new ImError({
+        message: "不支持的自治模式，仅支持 observe 或 assist。",
+        code: "INVALID_AUTONOMY_MODE",
+      });
+    }
     const id = validateLeaderId(input.id ?? `leader-${randomUUID().slice(0, 8)}`);
     const name = input.name.trim() || "新领航员";
     const sanitizedAvatar = input.avatar !== undefined ? sanitizeLeaderAvatar(input.avatar) : "";
@@ -790,10 +826,10 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
           }
         }
         yield* sql`INSERT INTO xtwork_leaders (
-          id, name, avatar, role, status, pinned_thread_id, default_project_id, awareness_scope_json, owner_dm_grants_json, im_policy_json, created_at, updated_at
+          id, name, avatar, role, status, pinned_thread_id, default_project_id, awareness_scope_json, owner_dm_grants_json, im_policy_json, autonomy_mode, created_at, updated_at
         ) VALUES (
           ${id}, ${name}, ${avatar}, ${role}, ${"active"}, ${pinnedThreadId}, ${defaultProjectId},
-          ${JSON.stringify(scope)}, ${"[]"}, ${JSON.stringify(imPolicy)}, ${now}, ${now}
+          ${JSON.stringify(scope)}, ${"[]"}, ${JSON.stringify(imPolicy)}, ${autonomyMode}, ${now}, ${now}
         )`;
       }),
     );
@@ -816,8 +852,18 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
       readonly awarenessScope: AwarenessScope;
       readonly ownerDmDesktopGrants: readonly string[];
       readonly imPolicy: ImDelegationPolicy;
+      readonly autonomyMode: NavigatorAutonomyMode;
     }>,
   ) {
+    const updateAutonomyMode = patch.autonomyMode !== undefined ? 1 : 0;
+    const nextAutonomyMode =
+      patch.autonomyMode === undefined ? "assist" : parseNavigatorAutonomyMode(patch.autonomyMode);
+    if (nextAutonomyMode === null) {
+      return yield* new ImError({
+        message: "不支持的自治模式，仅支持 observe 或 assist。",
+        code: "INVALID_AUTONOMY_MODE",
+      });
+    }
     const trimmedName = patch.name !== undefined ? patch.name.trim() : "";
     const updateName = trimmedName.length > 0 ? 1 : 0;
     const trimmedAvatar = patch.avatar !== undefined ? patch.avatar.trim() : "";
@@ -860,6 +906,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
         awareness_scope_json = CASE WHEN ${updateScope} = 1 THEN ${JSON.stringify(patch.awarenessScope ?? DEFAULT_AWARENESS_SCOPE)} ELSE awareness_scope_json END,
         owner_dm_grants_json = CASE WHEN ${updateGrants} = 1 THEN ${JSON.stringify(patch.ownerDmDesktopGrants ?? [])} ELSE owner_dm_grants_json END,
         im_policy_json = CASE WHEN ${updateImPolicy} = 1 THEN ${sanitizedImPolicyJson} ELSE im_policy_json END,
+        autonomy_mode = CASE WHEN ${updateAutonomyMode} = 1 THEN ${nextAutonomyMode} ELSE autonomy_mode END,
         updated_at = ${now}
       WHERE id = ${id} AND status != 'archived'
       RETURNING id, name, avatar, role, status, pause_generation AS "pauseGeneration",
@@ -868,6 +915,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
         default_project_id AS "defaultProjectId",
         awareness_scope_json AS "awarenessScopeJson", owner_dm_grants_json AS "ownerDmGrantsJson",
         im_policy_json AS "imPolicyJson",
+        autonomy_mode AS "autonomyMode",
         created_at AS "createdAt", updated_at AS "updatedAt"
     `;
     const updated = row ? rowToLeader(row) : undefined;
@@ -1158,7 +1206,13 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     return activeLease !== undefined;
   });
 
-  const archiveLeader = Effect.fnUntraced(function* (id: string, rebindToLeaderId?: string) {
+  const archiveLeader = Effect.fnUntraced(function* (
+    id: string,
+    rebindToLeaderId?: string,
+    options?: {
+      readonly onArchivedInTxn?: (leaderId: string) => Effect.Effect<void, ImError>;
+    },
+  ) {
     if (id === DEFAULT_LEADER_ID) {
       return yield* imError("默认领航员不可归档。");
     }
@@ -1245,9 +1299,13 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
             default_project_id AS "defaultProjectId",
             awareness_scope_json AS "awarenessScopeJson", owner_dm_grants_json AS "ownerDmGrantsJson",
             im_policy_json AS "imPolicyJson",
+            autonomy_mode AS "autonomyMode",
             created_at AS "createdAt", updated_at AS "updatedAt"
         `;
         const archivedLeader = row ? rowToLeader(row) : undefined;
+        if (archivedLeader && options?.onArchivedInTxn) {
+          yield* options.onArchivedInTxn(archivedLeader.id);
+        }
         return archivedLeader ? { leader: archivedLeader, reboundBindings } : undefined;
       }),
     );
@@ -1416,6 +1474,42 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
         };
     protectedThreads.set(input.threadId, normalized);
     latestPolicyByThread.set(input.threadId, record);
+    policyByCommandId.set(record.commandId, record);
+    if (record.runId) {
+      policyByRunId.set(record.runId, record);
+    }
+    return record;
+  });
+
+  const recordProactiveInterpretRunPolicy = Effect.fnUntraced(function* (input: {
+    readonly commandId: string;
+    readonly threadId: string;
+    readonly runId?: string | null;
+  }) {
+    const now = Date.now();
+    const policyId = `pol-${randomUUID().slice(0, 12)}`;
+    const context: TurnExecutionContext = Object.freeze({
+      ...desktopContext,
+      policyDigest: PROACTIVE_INTERPRET_POLICY_DIGEST,
+    });
+    const policyJson = JSON.stringify(context);
+    yield* sql`INSERT INTO xtwork_run_policies (
+      policy_id, run_id, command_id, thread_id, policy_digest, policy_json, pause_generation, created_at
+    ) VALUES (
+      ${policyId}, ${input.runId ?? null}, ${input.commandId}, ${input.threadId}, ${PROACTIVE_INTERPRET_POLICY_DIGEST}, ${policyJson}, ${null}, ${now}
+    ) ON CONFLICT(command_id) DO UPDATE SET
+      run_id = COALESCE(excluded.run_id, xtwork_run_policies.run_id),
+      policy_digest = excluded.policy_digest,
+      policy_json = excluded.policy_json`;
+    const record: PersistedRunPolicy = {
+      policyId,
+      runId: input.runId ?? null,
+      commandId: input.commandId,
+      threadId: input.threadId,
+      policyDigest: PROACTIVE_INTERPRET_POLICY_DIGEST,
+      context,
+      createdAt: now,
+    };
     policyByCommandId.set(record.commandId, record);
     if (record.runId) {
       policyByRunId.set(record.runId, record);
@@ -1615,6 +1709,24 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
   ): ProviderPolicyState => {
     const isProtected = isProtectedThreadSync(threadId);
     if (!isProtected) {
+      if (runId) {
+        const exact = policyByRunId.get(runId);
+        if (
+          exact &&
+          exact.threadId === threadId &&
+          exact.policyDigest === PROACTIVE_INTERPRET_POLICY_DIGEST
+        ) {
+          const policyChanged = resumingNativeThreadId
+            ? nativePolicyDigestByKey.get(nativePolicyKey(threadId, resumingNativeThreadId)) !== exact.policyDigest
+            : false;
+          return {
+            protected: false,
+            policyDigest: exact.policyDigest,
+            failClosed: false,
+            policyChanged,
+          };
+        }
+      }
       return { protected: false, policyDigest: null, failClosed: false, policyChanged: false };
     }
     if (!runId) {
@@ -1675,6 +1787,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     listActiveBindingsWithLeaderState,
     listBoundPlatforms,
     persistPolicyBeforeLaunch,
+    recordProactiveInterpretRunPolicy,
     registerLegacyProtectedThread,
     bindRunPolicySql,
     publishBoundRunPolicySync,

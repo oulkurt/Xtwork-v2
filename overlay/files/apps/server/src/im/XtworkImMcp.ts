@@ -31,6 +31,10 @@ import {
 } from "./XtworkImSecurity.ts";
 import { buildScopedAwareness } from "./XtworkLeaderAwareness.ts";
 import { isProtectedXtworkThread, resolveXtworkNavigatorCallerRole, XtworkIm, type XtworkMcpCallerSnapshot } from "./XtworkImService.ts";
+import {
+  PROACTIVE_INTERPRET_POLICY_DIGEST,
+  inspectXtworkThreadWritePolicy,
+} from "./XtworkThreadPolicySnapshot.ts";
 import type { LeaderMemoryStore } from "./XtworkLeaderMemoryStore.ts";
 import {
   normalizeTaskStatus,
@@ -220,6 +224,7 @@ export type NavigatorMcpCallerRole =
   | "read_only_work_thread"
   | "specialist_navigator"
   | "legacy_task_thread"
+  | "proactive_interpret"
   | "ordinary"
   | "protected"
   | "external";
@@ -308,7 +313,47 @@ const TASK_UPDATE_KEYS = new Set([
   "addTags",
 ]);
 
+function isProactiveInterpretCaller(input: {
+  readonly callerRole?: NavigatorMcpCallerRole | undefined;
+  readonly threadId?: string | undefined;
+  readonly runId?: string | null | undefined;
+  readonly providerSessionId?: string | undefined;
+  readonly client?: unknown;
+  readonly policyDigest?: string | null | undefined;
+  readonly leaders?: Partial<Pick<NonNullable<XtworkIm["Service"]["leaders"]>, "resolveProviderPolicySync">> | undefined;
+}): boolean {
+  if (input.callerRole === "proactive_interpret") return true;
+  if (input.policyDigest === PROACTIVE_INTERPRET_POLICY_DIGEST) return true;
+  if (input.threadId) {
+    if (
+      typeof input.leaders?.resolveProviderPolicySync === "function" &&
+      input.leaders.resolveProviderPolicySync(input.threadId, input.runId).policyDigest ===
+        PROACTIVE_INTERPRET_POLICY_DIGEST
+    ) {
+      return true;
+    }
+    const writePolicy = inspectXtworkThreadWritePolicy(input.threadId, input.runId);
+    if (writePolicy.policyDigest === PROACTIVE_INTERPRET_POLICY_DIGEST) {
+      return true;
+    }
+    if (input.client === undefined) {
+      const resolvedRole = resolveXtworkNavigatorCallerRole({
+        thread: {
+          threadId: input.threadId,
+          ...(input.runId !== undefined && input.runId !== null ? { runId: input.runId } : {}),
+          providerSessionId: input.providerSessionId || "proactive-interpret-check",
+        },
+      });
+      if (resolvedRole === "proactive_interpret") return true;
+    }
+  }
+  return false;
+}
+
 function roleAllowsTool(role: NavigatorMcpCallerRole, tool: string, listing: boolean): boolean {
+  if (role === "proactive_interpret") {
+    return false;
+  }
   if (role === "protected") {
     return (
       (Object.hasOwn(schemas, tool) && (!listing || tool !== "im__native_policy")) ||
@@ -364,7 +409,9 @@ export const imToolAllowed = (
   isNavigatorThread?: boolean,
   callerRole?: NavigatorMcpCallerRole,
 ) =>
-  tool.startsWith("team__")
+  callerRole === "proactive_interpret"
+    ? false
+    : tool.startsWith("team__")
     ? isTeamTool(tool) && !!threadId && !isProtected &&
       !isImThread(threadId) && !isTeamThreadId(threadId) &&
       callerRole !== "protected" && callerRole !== "external" &&
@@ -379,14 +426,29 @@ export const imToolAllowed = (
         : !tool.startsWith("im__") && (!isNavigatorTool(tool) || isNavigatorThread === true);
 
 export const runTeamTool = Effect.fnUntraced(function* (
-  scope: (XtworkMcpCallerSnapshot & { readonly protected?: boolean }) | undefined,
+  scope: (XtworkMcpCallerSnapshot & {
+    readonly protected?: boolean;
+    readonly callerRole?: NavigatorMcpCallerRole | undefined;
+  }) | undefined,
   name: TeamToolName,
   args: BridgePayload,
 ) {
   const threadId = scope?.thread?.threadId;
+  const callerRole = scope?.callerRole ?? resolveXtworkNavigatorCallerRole(scope);
+  if (
+    isProactiveInterpretCaller({
+      callerRole,
+      threadId,
+      runId: scope?.thread?.runId,
+      providerSessionId: scope?.thread?.providerSessionId,
+      client: scope?.client,
+    })
+  ) {
+    return yield* imError("Forbidden: Proactive interpret turns cannot invoke tools.");
+  }
   if (
     !scope?.thread?.providerSessionId?.trim() || scope.protected || scope.client !== undefined || scope.imExecution !== undefined ||
-    !imToolAllowed(threadId, name, false, isProtectedXtworkThread(threadId), false, resolveXtworkNavigatorCallerRole(scope))
+    !imToolAllowed(threadId, name, false, isProtectedXtworkThread(threadId), false, callerRole)
   ) {
     return yield* imError("Forbidden: Team tools require an unprotected local desktop conversation.");
   }
@@ -457,10 +519,24 @@ export const runNavigatorTaskTool = Effect.fnUntraced(function* (
     readonly client?: unknown;
     readonly execution?: ImExecution | undefined;
     readonly requireProviderSession?: boolean | undefined;
+    readonly callerRole?: NavigatorMcpCallerRole | undefined;
   },
   name: NavigatorTaskToolName,
   args: BridgePayload,
 ) {
+  if (
+    isProactiveInterpretCaller({
+      callerRole: caller.callerRole,
+      threadId: caller.threadId ?? caller.execution?.threadId,
+      runId: caller.runId ?? caller.execution?.turnId,
+      providerSessionId: caller.providerSessionId,
+      client: caller.client,
+      policyDigest: caller.execution?.context.policyDigest,
+      leaders: service.leaders,
+    })
+  ) {
+    return yield* imError("主动解读只读回合不可调用领航员任务工具。");
+  }
   if (caller.client !== undefined) {
     return yield* imError("外部或远程 MCP 客户端不可调用领航员本机任务工具。");
   }
@@ -844,11 +920,26 @@ export const runNavigatorMemoryTool = Effect.fnUntraced(function* (
   service: Pick<XtworkIm["Service"], "leaders" | "leaderMemories" | "taskQueue">,
   caller: {
     readonly threadId?: string | undefined;
+    readonly runId?: string | undefined;
+    readonly providerSessionId?: string | undefined;
     readonly execution?: ImExecution | undefined;
+    readonly callerRole?: NavigatorMcpCallerRole | undefined;
   },
   name: NavigatorMemoryToolName,
   args: BridgePayload,
 ) {
+  if (
+    isProactiveInterpretCaller({
+      callerRole: caller.callerRole,
+      threadId: caller.threadId ?? caller.execution?.threadId,
+      runId: caller.runId ?? caller.execution?.turnId,
+      providerSessionId: caller.providerSessionId,
+      policyDigest: caller.execution?.context.policyDigest,
+      leaders: service.leaders,
+    })
+  ) {
+    return yield* imError("主动解读只读回合不可调用领航员记忆工具。");
+  }
   if (!service.leaders || !service.leaderMemories) {
     return yield* imError("领航员记忆服务暂不可用。");
   }
@@ -978,7 +1069,25 @@ export const runNavigatorMemoryTool = Effect.fnUntraced(function* (
   return deleted;
 });
 
-export async function runImTool(service: ToolService, execution: ImExecution, name: ToolName, args: BridgePayload, signal: AbortSignal) {
+export async function runImTool(
+  service: ToolService,
+  execution: ImExecution,
+  name: ToolName,
+  args: BridgePayload,
+  signal: AbortSignal,
+  callerRole?: NavigatorMcpCallerRole,
+) {
+  if (
+    isProactiveInterpretCaller({
+      callerRole,
+      threadId: execution.threadId,
+      runId: execution.turnId,
+      policyDigest: execution.context.policyDigest,
+      leaders: service.leaders,
+    })
+  ) {
+    throw new Error("Forbidden: Proactive interpret turns cannot invoke IM tools.");
+  }
   const { context, turnId, inbound } = execution;
   const leaderId = context.leaderId ?? DEFAULT_LEADER_ID;
   const approve = (
@@ -1270,8 +1379,9 @@ export const layer = Layer.effectDiscard(Effect.gen(function* () {
           const scope = Option.getOrUndefined(yield* Effect.serviceOption(McpInvocationContext));
           const execution = scope?.imExecution;
           if (!execution) return yield* imError("This tool requires an active IM turn.");
+          const callerRole = resolveXtworkNavigatorCallerRole(scope);
           return yield* Effect.tryPromise({
-            try: (signal) => runImTool(services, execution, name, isRecord(input) ? input : {}, signal),
+            try: (signal) => runImTool(services, execution, name, isRecord(input) ? input : {}, signal, callerRole),
             catch: imError,
           });
         }, Effect.match({
@@ -1304,7 +1414,10 @@ export const layer = Layer.effectDiscard(Effect.gen(function* () {
             services,
             {
               threadId: scope?.thread?.threadId,
+              runId: scope?.thread?.runId,
+              providerSessionId: scope?.thread?.providerSessionId,
               execution: scope?.imExecution,
+              callerRole: resolveXtworkNavigatorCallerRole(scope),
             },
             name,
             isRecord(input) ? input : {},
@@ -1344,6 +1457,7 @@ export const layer = Layer.effectDiscard(Effect.gen(function* () {
               client: scope?.client,
               execution: scope?.imExecution,
               requireProviderSession: true,
+              callerRole: resolveXtworkNavigatorCallerRole(scope),
             },
             name,
             isRecord(input) ? input : {},

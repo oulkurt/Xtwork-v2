@@ -1,12 +1,37 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off globalDateInEffect:off globalJsonInEffect:off effectTryWithoutCatch:off globalErrorInEffectCatch:off globalErrorInEffectFailure:off effectFnOpportunity:off deterministicKeys:off matchBooleanToIsSuccess:off
 import * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { isRecord } from "./XtworkImBridgeHost.ts";
 
 export const DEFAULT_LEADER_ID = "leader-default";
+
+export function sha256DigestHex(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+export function randomNonceBytesHex(bytes = 12): string {
+  return randomBytes(bytes).toString("hex");
+}
+
+export function timingSafeHexStringEqual(expectedHex: string, actualHex: string): boolean {
+  const a = Buffer.from(expectedHex, "utf8");
+  const b = Buffer.from(actualHex, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+export function resolveCanonicalExistingPathSync(raw: string | null | undefined): string | null {
+  if (!raw || raw.trim().length === 0) return null;
+  try {
+    return realpathSync(raw.trim());
+  } catch {
+    return null;
+  }
+}
 export const LEADER_PAUSED_ERROR = "LEADER_PAUSED";
 export const LEADER_ARCHIVED_ERROR = "LEADER_ARCHIVED";
 export const PRIMARY_LEADER_REQUIRED_ERROR = "PRIMARY_LEADER_REQUIRED";
