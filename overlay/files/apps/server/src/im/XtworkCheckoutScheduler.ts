@@ -424,16 +424,102 @@ export const makeCheckoutScheduler = Effect.fnUntraced(function* (
         const leaseCols = yield* sql<{ readonly name: string }>`
           PRAGMA table_info(xtwork_leader_run_leases)
         `;
-        if (!leaseCols.some((c) => c.name === "lease_kind")) {
+        const initialDdlRows = yield* sql<{ readonly ddl: string | null }>`
+          SELECT sql AS ddl
+          FROM sqlite_master
+          WHERE type = 'table' AND name = 'xtwork_leader_run_leases'
+          LIMIT 1
+        `;
+        const initialDdl = initialDdlRows[0]?.ddl ?? "";
+        const hasLeaseKindCol = leaseCols.some((c) => c.name === "lease_kind");
+        const needsTableRebuild =
+          !hasLeaseKindCol ||
+          !initialDdl.toUpperCase().includes("AUTOINCREMENT") ||
+          !initialDdl.includes("lease_kind = 'proactive_auto'");
+        if (needsTableRebuild) {
+          yield* sql`DROP TABLE IF EXISTS xtwork_leader_run_leases_v2`;
           yield* sql`
-            ALTER TABLE xtwork_leader_run_leases
-            ADD COLUMN lease_kind TEXT NOT NULL DEFAULT 'user' CHECK(lease_kind IN ('user','work_thread','proactive_auto'))
+            CREATE TABLE xtwork_leader_run_leases_v2 (
+              ticket INTEGER PRIMARY KEY AUTOINCREMENT,
+              thread_id TEXT NOT NULL,
+              run_id TEXT NOT NULL,
+              task_id TEXT REFERENCES xtwork_leader_tasks(id),
+              checkout_key TEXT NOT NULL,
+              workspace_mode TEXT NOT NULL CHECK(workspace_mode IN ('read','write')),
+              state TEXT NOT NULL CHECK(state IN ('waiting','held','stopping')),
+              slot INTEGER CHECK(slot BETWEEN 1 AND 3),
+              admitted_at INTEGER,
+              stop_reason TEXT CHECK(stop_reason IN ('timeout','user')),
+              lease_kind TEXT NOT NULL DEFAULT 'user' CHECK(lease_kind IN ('user','work_thread','proactive_auto')),
+              UNIQUE(thread_id, run_id),
+              CHECK((slot IS NOT NULL) = ((task_id IS NOT NULL OR lease_kind = 'proactive_auto') AND state != 'waiting'))
+            )
           `;
-          yield* sql`
-            UPDATE xtwork_leader_run_leases
-            SET lease_kind = 'work_thread'
-            WHERE task_id IS NOT NULL AND lease_kind = 'user'
+          if (hasLeaseKindCol) {
+            yield* sql`
+              INSERT INTO xtwork_leader_run_leases_v2 (
+                ticket, thread_id, run_id, task_id, checkout_key, workspace_mode, state, slot, admitted_at, stop_reason, lease_kind
+              )
+              SELECT
+                ticket,
+                thread_id,
+                run_id,
+                task_id,
+                checkout_key,
+                workspace_mode,
+                state,
+                slot,
+                admitted_at,
+                stop_reason,
+                CASE
+                  WHEN lease_kind IN ('user','work_thread','proactive_auto') THEN lease_kind
+                  WHEN task_id IS NOT NULL THEN 'work_thread'
+                  ELSE 'user'
+                END
+              FROM xtwork_leader_run_leases
+              ORDER BY ticket ASC
+            `;
+          } else {
+            yield* sql`
+              INSERT INTO xtwork_leader_run_leases_v2 (
+                ticket, thread_id, run_id, task_id, checkout_key, workspace_mode, state, slot, admitted_at, stop_reason, lease_kind
+              )
+              SELECT
+                ticket,
+                thread_id,
+                run_id,
+                task_id,
+                checkout_key,
+                workspace_mode,
+                state,
+                slot,
+                admitted_at,
+                stop_reason,
+                CASE WHEN task_id IS NOT NULL THEN 'work_thread' ELSE 'user' END
+              FROM xtwork_leader_run_leases
+              ORDER BY ticket ASC
+            `;
+          }
+          const maxRows = yield* sql<{ readonly maxTicket: number }>`
+            SELECT COALESCE(MAX(ticket), 0) AS "maxTicket" FROM xtwork_leader_run_leases_v2
           `;
+          const maxTicket = Number(maxRows[0]?.maxTicket ?? 0);
+          yield* sql`DROP TABLE xtwork_leader_run_leases`;
+          yield* sql`ALTER TABLE xtwork_leader_run_leases_v2 RENAME TO xtwork_leader_run_leases`;
+          if (maxTicket > 0) {
+            const seqUpdated = yield* sql<{ readonly name: string }>`
+              UPDATE sqlite_sequence
+              SET seq = CASE WHEN seq < ${maxTicket} THEN ${maxTicket} ELSE seq END
+              WHERE name = 'xtwork_leader_run_leases'
+              RETURNING name
+            `;
+            if (seqUpdated.length === 0) {
+              yield* sql`
+                INSERT INTO sqlite_sequence (name, seq)
+                VALUES ('xtwork_leader_run_leases', ${maxTicket})
+              `;
+            }
+          }
         }
         yield* sql`
           CREATE UNIQUE INDEX IF NOT EXISTS ux_leader_slot

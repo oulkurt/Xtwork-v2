@@ -10,6 +10,7 @@ import {
   LEADER_ARCHIVED_ERROR,
   LEADER_PAUSED_ERROR,
   PRIMARY_LEADER_REQUIRED_ERROR,
+  desktopContext,
   imError,
   isImThread,
   normalizeExecutionContext,
@@ -20,6 +21,7 @@ import {
 } from "./XtworkImSecurity.ts";
 import { validateLeaderId } from "./XtworkImMemory.ts";
 import {
+  PROACTIVE_INTERPRET_POLICY_DIGEST,
   normalizeNavigatorAutonomyMode,
   parseNavigatorAutonomyMode,
   type NavigatorAutonomyMode,
@@ -1204,7 +1206,13 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     return activeLease !== undefined;
   });
 
-  const archiveLeader = Effect.fnUntraced(function* (id: string, rebindToLeaderId?: string) {
+  const archiveLeader = Effect.fnUntraced(function* (
+    id: string,
+    rebindToLeaderId?: string,
+    options?: {
+      readonly onArchivedInTxn?: (leaderId: string) => Effect.Effect<void, ImError>;
+    },
+  ) {
     if (id === DEFAULT_LEADER_ID) {
       return yield* imError("默认领航员不可归档。");
     }
@@ -1295,6 +1303,9 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
             created_at AS "createdAt", updated_at AS "updatedAt"
         `;
         const archivedLeader = row ? rowToLeader(row) : undefined;
+        if (archivedLeader && options?.onArchivedInTxn) {
+          yield* options.onArchivedInTxn(archivedLeader.id);
+        }
         return archivedLeader ? { leader: archivedLeader, reboundBindings } : undefined;
       }),
     );
@@ -1463,6 +1474,42 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
         };
     protectedThreads.set(input.threadId, normalized);
     latestPolicyByThread.set(input.threadId, record);
+    policyByCommandId.set(record.commandId, record);
+    if (record.runId) {
+      policyByRunId.set(record.runId, record);
+    }
+    return record;
+  });
+
+  const recordProactiveInterpretRunPolicy = Effect.fnUntraced(function* (input: {
+    readonly commandId: string;
+    readonly threadId: string;
+    readonly runId?: string | null;
+  }) {
+    const now = Date.now();
+    const policyId = `pol-${randomUUID().slice(0, 12)}`;
+    const context: TurnExecutionContext = Object.freeze({
+      ...desktopContext,
+      policyDigest: PROACTIVE_INTERPRET_POLICY_DIGEST,
+    });
+    const policyJson = JSON.stringify(context);
+    yield* sql`INSERT INTO xtwork_run_policies (
+      policy_id, run_id, command_id, thread_id, policy_digest, policy_json, pause_generation, created_at
+    ) VALUES (
+      ${policyId}, ${input.runId ?? null}, ${input.commandId}, ${input.threadId}, ${PROACTIVE_INTERPRET_POLICY_DIGEST}, ${policyJson}, ${null}, ${now}
+    ) ON CONFLICT(command_id) DO UPDATE SET
+      run_id = COALESCE(excluded.run_id, xtwork_run_policies.run_id),
+      policy_digest = excluded.policy_digest,
+      policy_json = excluded.policy_json`;
+    const record: PersistedRunPolicy = {
+      policyId,
+      runId: input.runId ?? null,
+      commandId: input.commandId,
+      threadId: input.threadId,
+      policyDigest: PROACTIVE_INTERPRET_POLICY_DIGEST,
+      context,
+      createdAt: now,
+    };
     policyByCommandId.set(record.commandId, record);
     if (record.runId) {
       policyByRunId.set(record.runId, record);
@@ -1662,6 +1709,24 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
   ): ProviderPolicyState => {
     const isProtected = isProtectedThreadSync(threadId);
     if (!isProtected) {
+      if (runId) {
+        const exact = policyByRunId.get(runId);
+        if (
+          exact &&
+          exact.threadId === threadId &&
+          exact.policyDigest === PROACTIVE_INTERPRET_POLICY_DIGEST
+        ) {
+          const policyChanged = resumingNativeThreadId
+            ? nativePolicyDigestByKey.get(nativePolicyKey(threadId, resumingNativeThreadId)) !== exact.policyDigest
+            : false;
+          return {
+            protected: false,
+            policyDigest: exact.policyDigest,
+            failClosed: false,
+            policyChanged,
+          };
+        }
+      }
       return { protected: false, policyDigest: null, failClosed: false, policyChanged: false };
     }
     if (!runId) {
@@ -1722,6 +1787,7 @@ export const makeLeaderStore = Effect.fnUntraced(function* () {
     listActiveBindingsWithLeaderState,
     listBoundPlatforms,
     persistPolicyBeforeLaunch,
+    recordProactiveInterpretRunPolicy,
     registerLegacyProtectedThread,
     bindRunPolicySql,
     publishBoundRunPolicySync,

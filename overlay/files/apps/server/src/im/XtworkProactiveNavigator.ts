@@ -1,10 +1,16 @@
-// @effect-diagnostics globalDate:off globalDateInEffect:off globalErrorInEffectFailure:off nodeBuiltinImport:off globalJsonInEffect:off effectFnOpportunity:off globalRandomInEffect:off catchToOrElseSucceed:off unnecessaryFailYieldableError:off instanceOfSchema:off anyUnknownInErrorContext:off
-import { createHash, timingSafeEqual } from "node:crypto";
-import { realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { CommandId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
-import { ImError } from "./XtworkImSecurity.ts";
+import { CommandReceiptStoreV2 } from "../orchestration-v2/CommandReceiptStore.ts";
+import {
+  ImError,
+  randomNonceBytesHex,
+  resolveCanonicalExistingPathSync,
+  sha256DigestHex,
+  timingSafeHexStringEqual,
+} from "./XtworkImSecurity.ts";
 
 export const PROACTIVE_INTERPRET_POLICY_DIGEST = "xtwork:proactive:interpret:readonly";
 export const PROACTIVE_INTERPRET_MESSAGE_PREFIX = "xtwork-proactive-interpret:";
@@ -105,9 +111,12 @@ export type PassEvidenceRejectionReason =
   | "nonzero_exit_code"
   | "missing_evidence_ref"
   | "missing_workspace_root"
+  | "unresolvable_workspace_root"
+  | "unresolvable_evidence_workspace_root"
   | "workspace_root_mismatch"
   | "missing_snapshot_version"
   | "snapshot_version_mismatch"
+  | "workspace_snapshot_mutated"
   | "missing_check_config_version"
   | "check_config_version_mismatch";
 
@@ -146,6 +155,8 @@ export interface ProactiveJobRecord {
   readonly stopVersion: number;
   readonly projectId: string | null;
   readonly workspaceRoot: string | null;
+  readonly workspaceCanonicalRoot?: string | null;
+  readonly workspaceRootResolved?: boolean;
   readonly workspaceSnapshotVersion: string | null;
   readonly scope: Record<string, unknown>;
   readonly producerId: string;
@@ -320,6 +331,8 @@ export interface ProactiveThreadEvent {
   readonly autonomyMode?: NavigatorAutonomyMode;
 }
 
+export type ProactiveEffectFailure = ImError;
+
 export interface ProactiveCommandReceiptLookup {
   readonly getByCommandId: (commandId: string) => Effect.Effect<
     | {
@@ -328,7 +341,7 @@ export interface ProactiveCommandReceiptLookup {
         readonly resultSequence?: number | null;
       }
     | null,
-    unknown
+    ProactiveEffectFailure
   >;
 }
 
@@ -338,7 +351,7 @@ export interface ProactiveReceiptWriter {
     readonly text: string;
     readonly commandId: string;
     readonly messageId: string;
-  }) => Effect.Effect<{ readonly accepted: boolean; readonly messageId?: string }, unknown>;
+  }) => Effect.Effect<{ readonly accepted: boolean; readonly messageId?: string }, ProactiveEffectFailure>;
 }
 
 export interface ProactiveInterpretDispatcher {
@@ -353,20 +366,42 @@ export interface ProactiveInterpretDispatcher {
       readonly status: "orchestrator_accepted" | "provider_verified" | "outcome_unknown" | "unsent";
       readonly error?: string;
     },
-    unknown
+    ProactiveEffectFailure
   >;
 }
 
+export interface ProactiveInterpretAuthorizationResult {
+  readonly sourceAuthorized: boolean;
+  readonly targetAuthorized: boolean;
+  readonly workspaceAuthorized: boolean;
+  readonly audienceAuthorized: boolean;
+  readonly pendingBlockers?: readonly string[];
+  readonly provableTightening?: {
+    readonly noTools: boolean;
+    readonly noWrites: boolean;
+    readonly noOutbound: boolean;
+    readonly policyDigest?: string | null;
+  };
+}
+
 export interface ProactiveNavigatorDeps {
-  readonly now?: () => number;
-  readonly commandReceipts?: ProactiveCommandReceiptLookup;
-  readonly receiptWriter?: ProactiveReceiptWriter;
-  readonly interpretDispatcher?: ProactiveInterpretDispatcher;
-  readonly hasActiveNativeContinuation?: (input: {
-    readonly sourceThreadId: string;
-    readonly jobId: string;
-    readonly initiatingTurnId: string | null;
-  }) => Effect.Effect<boolean, never>;
+  readonly now?: (() => number) | undefined;
+  readonly commandReceipts?: ProactiveCommandReceiptLookup | undefined;
+  readonly receiptWriter?: ProactiveReceiptWriter | undefined;
+  readonly interpretDispatcher?: ProactiveInterpretDispatcher | undefined;
+  readonly hasActiveNativeContinuation?:
+    | ((input: {
+        readonly sourceThreadId: string;
+        readonly jobId: string;
+        readonly initiatingTurnId: string | null;
+      }) => Effect.Effect<boolean, never>)
+    | undefined;
+  readonly verifyInterpretAuthorization?:
+    | ((input: {
+        readonly job: ProactiveJobRecord;
+        readonly autonomyMode: NavigatorAutonomyMode;
+      }) => Effect.Effect<ProactiveInterpretAuthorizationResult, ProactiveEffectFailure>)
+    | undefined;
 }
 
 export const APPROVAL_REQUEST_KINDS = new Set<string>([
@@ -466,7 +501,7 @@ export function evaluateProactiveActionCapability(
       return { allowed: false, reason: `blocked_by_${classifyRuntimeBlockerKind(ctx.pendingBlockers[0])}` };
     }
     if (ctx.budgetAvailable === false) {
-      return { allowed: false, reason: "causal_budget_exhausted" };
+      return { allowed: false, reason: "causal_root_budget_exhausted" };
     }
     const tightening = ctx.provableTightening;
     if (
@@ -485,7 +520,36 @@ export function evaluateProactiveActionCapability(
 }
 
 export function sha256Hex(value: string): string {
-  return createHash("sha256").update(value).digest("hex");
+  return sha256DigestHex(value);
+}
+
+function encodeJson(value: unknown): string {
+  return JSON.stringify(value);
+}
+
+function randomNonceHex(): string {
+  return randomNonceBytesHex(12);
+}
+
+function defaultNowMs(): number {
+  return DateTime.toEpochMillis(DateTime.nowUnsafe());
+}
+
+function isImErrorValue(cause: unknown): cause is ImError {
+  return (
+    typeof cause === "object" &&
+    cause !== null &&
+    "_tag" in cause &&
+    (cause as { readonly _tag: unknown })._tag === "ImError"
+  );
+}
+
+function formatCauseMessage(cause: unknown): string {
+  if (typeof cause === "object" && cause !== null && "message" in cause) {
+    const msg = (cause as { readonly message?: unknown }).message;
+    if (typeof msg === "string" && msg.length > 0) return msg;
+  }
+  return String(cause);
 }
 
 function stableJson(value: unknown): string {
@@ -504,20 +568,11 @@ export function hashStructuredPayload(value: unknown): string {
 }
 
 function timingSafeHexEqual(expectedHex: string, actualHex: string): boolean {
-  const a = Buffer.from(expectedHex, "utf8");
-  const b = Buffer.from(actualHex, "utf8");
-  if (a.length !== b.length) return false;
-  return timingSafeEqual(a, b);
+  return timingSafeHexStringEqual(expectedHex, actualHex);
 }
 
-function normalizeWorkspacePath(raw: string | null | undefined): string | null {
-  if (!raw || raw.trim().length === 0) return null;
-  const trimmed = raw.trim();
-  try {
-    return realpathSync(trimmed);
-  } catch {
-    return resolve(trimmed);
-  }
+function strictCanonicalWorkspacePath(raw: string | null | undefined): string | null {
+  return resolveCanonicalExistingPathSync(raw);
 }
 
 function normalizeOptionalToken(raw: string | null | undefined): string | null {
@@ -527,8 +582,12 @@ function normalizeOptionalToken(raw: string | null | undefined): string | null {
 }
 
 export function validateVerifiedPassEvidence(
-  job: Pick<ProactiveJobRecord, "workspaceRoot" | "workspaceSnapshotVersion" | "scope">,
+  job: Pick<
+    ProactiveJobRecord,
+    "workspaceRoot" | "workspaceCanonicalRoot" | "workspaceRootResolved" | "workspaceSnapshotVersion" | "scope"
+  > & { readonly staleReason?: string | null },
   evidence: VerifiedPassEvidence | null | undefined,
+  options?: { readonly currentWorkspaceSnapshotVersion?: string | null },
 ): PassEvidenceValidationResult {
   if (!evidence || typeof evidence !== "object") {
     return { valid: false, reason: "missing_evidence" };
@@ -542,13 +601,28 @@ export function validateVerifiedPassEvidence(
   if (typeof evidence.evidenceRef !== "string" || evidence.evidenceRef.trim().length === 0) {
     return { valid: false, reason: "missing_evidence_ref" };
   }
-  const expectedWorkspace = normalizeWorkspacePath(job.workspaceRoot);
-  if (expectedWorkspace !== null) {
-    const actualWorkspace = normalizeWorkspacePath(
+  if (job.staleReason === "workspace_mutated") {
+    return { valid: false, reason: "workspace_snapshot_mutated" };
+  }
+  const rawExpectedWorkspace = normalizeOptionalToken(job.workspaceRoot);
+  if (rawExpectedWorkspace !== null) {
+    if (job.workspaceRootResolved === false) {
+      return { valid: false, reason: "unresolvable_workspace_root" };
+    }
+    const frozenCanonical = normalizeOptionalToken(job.workspaceCanonicalRoot);
+    const expectedWorkspace = frozenCanonical ?? strictCanonicalWorkspacePath(rawExpectedWorkspace);
+    if (expectedWorkspace === null) {
+      return { valid: false, reason: "unresolvable_workspace_root" };
+    }
+    const rawEvidenceWorkspace = normalizeOptionalToken(
       typeof evidence.workspaceRoot === "string" ? evidence.workspaceRoot : null,
     );
-    if (actualWorkspace === null) {
+    if (rawEvidenceWorkspace === null) {
       return { valid: false, reason: "missing_workspace_root" };
+    }
+    const actualWorkspace = strictCanonicalWorkspacePath(rawEvidenceWorkspace);
+    if (actualWorkspace === null) {
+      return { valid: false, reason: "unresolvable_evidence_workspace_root" };
     }
     if (actualWorkspace !== expectedWorkspace) {
       return { valid: false, reason: "workspace_root_mismatch" };
@@ -564,6 +638,10 @@ export function validateVerifiedPassEvidence(
     }
     if (actualSnapshot !== expectedSnapshot) {
       return { valid: false, reason: "snapshot_version_mismatch" };
+    }
+    const currentSnapshot = normalizeOptionalToken(options?.currentWorkspaceSnapshotVersion);
+    if (currentSnapshot !== null && currentSnapshot !== expectedSnapshot) {
+      return { valid: false, reason: "workspace_snapshot_mutated" };
     }
   }
   const expectedCheckConfigVersion = normalizeOptionalToken(
@@ -583,6 +661,17 @@ export function validateVerifiedPassEvidence(
   return { valid: true, reason: null };
 }
 
+export function normalizeJobPassState(job: ProactiveJobRecord): ProactiveJobRecord {
+  if (job.resultStatus !== "passed") return job;
+  const check = validateVerifiedPassEvidence(job, job.verifiedPassEvidence);
+  if (check.valid) return job;
+  return {
+    ...job,
+    resultStatus: "unknown",
+    verifiedPassEvidence: null,
+  };
+}
+
 export function sanitizeUntrustedReportText(raw: string | null | undefined, maxChars = 600): string {
   if (!raw) return "";
   const stripped = raw
@@ -597,30 +686,32 @@ export function sanitizeUntrustedReportText(raw: string | null | undefined, maxC
 export function buildUntrustedInterpretPrompt(input: {
   readonly job: ProactiveJobRecord;
 }): string {
+  const normalizedJob = normalizeJobPassState(input.job);
+  const verifiedPass =
+    normalizedJob.resultStatus === "passed" &&
+    validateVerifiedPassEvidence(normalizedJob, normalizedJob.verifiedPassEvidence).valid;
   const safePayload = {
-    jobId: input.job.jobId,
-    title: sanitizeUntrustedReportText(input.job.title, 160),
-    resultVersion: input.job.resultVersion,
-    resultStatus: input.job.resultStatus,
-    verifiedPass:
-      input.job.resultStatus === "passed" &&
-      validateVerifiedPassEvidence(input.job, input.job.verifiedPassEvidence).valid,
-    summary: sanitizeUntrustedReportText(input.job.summary, 400),
-    failedItems: input.job.failedItems.slice(0, 8).map((item) => ({
+    jobId: normalizedJob.jobId,
+    title: sanitizeUntrustedReportText(normalizedJob.title, 160),
+    resultVersion: normalizedJob.resultVersion,
+    resultStatus: verifiedPass ? "passed" : normalizedJob.resultStatus === "passed" ? "unknown" : normalizedJob.resultStatus,
+    verifiedPass,
+    summary: sanitizeUntrustedReportText(normalizedJob.summary, 400),
+    failedItems: normalizedJob.failedItems.slice(0, 8).map((item) => ({
       label: sanitizeUntrustedReportText(item.label, 140),
       detail: sanitizeUntrustedReportText(item.detail, 240),
       evidenceRef: sanitizeUntrustedReportText(item.evidenceRef, 160),
     })),
-    evidenceEntries: input.job.evidenceEntries.slice(0, 6).map((entry) => ({
+    evidenceEntries: normalizedJob.evidenceEntries.slice(0, 6).map((entry) => ({
       label: sanitizeUntrustedReportText(entry.label, 120),
       ref: sanitizeUntrustedReportText(entry.ref, 180),
       kind: sanitizeUntrustedReportText(entry.kind, 40),
     })),
-    nextAction: input.job.nextAction
+    nextAction: normalizedJob.nextAction
       ? {
-          label: sanitizeUntrustedReportText(input.job.nextAction.label, 120),
-          actionKind: input.job.nextAction.actionKind,
-          detail: sanitizeUntrustedReportText(input.job.nextAction.detail, 200),
+          label: sanitizeUntrustedReportText(normalizedJob.nextAction.label, 120),
+          actionKind: normalizedJob.nextAction.actionKind,
+          detail: sanitizeUntrustedReportText(normalizedJob.nextAction.detail, 200),
         }
       : null,
   };
@@ -633,14 +724,15 @@ export function buildUntrustedInterpretPrompt(input: {
 }
 
 export function formatDeterministicJobReceiptText(job: ProactiveJobRecord): string {
-  const prefix = job.staleReason ? `[历史结果 v${job.resultVersion}] ` : "";
+  const normalizedJob = normalizeJobPassState(job);
+  const prefix = normalizedJob.staleReason ? `[历史结果 v${normalizedJob.resultVersion}] ` : "";
   if (
-    job.resultStatus === "passed" &&
-    job.verifiedPassEvidence &&
-    validateVerifiedPassEvidence(job, job.verifiedPassEvidence).valid
+    normalizedJob.resultStatus === "passed" &&
+    normalizedJob.verifiedPassEvidence &&
+    validateVerifiedPassEvidence(normalizedJob, normalizedJob.verifiedPassEvidence).valid
   ) {
-    const ref = job.verifiedPassEvidence.evidenceRef;
-    return `${prefix}「${job.title}」检查已通过（回执：${ref}）。`;
+    const ref = normalizedJob.verifiedPassEvidence.evidenceRef;
+    return `${prefix}「${normalizedJob.title}」检查已通过（回执：${ref}）。`;
   }
   if (job.resultStatus === "failed") {
     const items =
@@ -752,6 +844,23 @@ export class OrderedPrefixWindow {
     }
   }
 
+  peekCommittedAfter(seqs: number | readonly number[]): number {
+    const list = typeof seqs === "number" ? [seqs] : seqs;
+    const simulated = new Map(this.pending);
+    for (const seq of list) {
+      if (seq > this.committedSeq) {
+        simulated.set(seq, true);
+      }
+    }
+    let nextCommitted = this.committedSeq;
+    const ordered = Array.from(simulated.keys()).sort((a, b) => a - b);
+    for (const candidate of ordered) {
+      if (simulated.get(candidate) !== true) break;
+      nextCommitted = Math.max(nextCommitted, candidate);
+    }
+    return nextCommitted;
+  }
+
   markCommitted(seq: number): number {
     if (seq <= this.committedSeq) return this.committedSeq;
     this.pending.set(seq, true);
@@ -797,6 +906,10 @@ function mapJobRow(row: Record<string, unknown>): ProactiveJobRecord {
     stopVersion: Number(row.stop_version ?? 0),
     projectId: row.project_id == null ? null : String(row.project_id),
     workspaceRoot: row.workspace_root == null ? null : String(row.workspace_root),
+    workspaceCanonicalRoot:
+      row.workspace_canonical_root == null ? null : String(row.workspace_canonical_root),
+    workspaceRootResolved:
+      row.workspace_root_resolved == null ? true : Number(row.workspace_root_resolved) === 1,
     workspaceSnapshotVersion:
       row.workspace_snapshot_version == null ? null : String(row.workspace_snapshot_version),
     scope: parseJsonSafe<Record<string, unknown>>(
@@ -841,6 +954,10 @@ function mapJobRow(row: Record<string, unknown>): ProactiveJobRecord {
     updatedAt: Number(row.updated_at),
     completedAt: row.completed_at == null ? null : Number(row.completed_at),
   };
+}
+
+function mapVerifiedJobRow(row: Record<string, unknown>): ProactiveJobRecord {
+  return normalizeJobPassState(mapJobRow(row));
 }
 
 function mapTodoRow(row: Record<string, unknown>): ProactivePendingTodoRecord {
@@ -944,6 +1061,8 @@ export interface RegisterSingleThreadJobInput {
 
 export interface RecordSingleThreadJobCompletionInput {
   readonly jobId: string;
+  readonly expectedSourceThreadId?: string;
+  readonly expectedEnvironmentId?: string;
   readonly producerId: string;
   readonly completionCredential: string;
   readonly resultVersion: number;
@@ -1072,6 +1191,40 @@ export interface ProactiveNavigatorService {
     readonly jobId: string;
     readonly ref: string;
   }) => Effect.Effect<ProactiveJobRecord | null, ImError>;
+  readonly markThreadNativeContinuationOwned: (input: {
+    readonly sourceThreadId: string;
+    readonly environmentId?: string;
+    readonly ref: string;
+  }) => Effect.Effect<number, ImError>;
+  readonly runControlledSingleThreadCheck: (input: {
+    readonly jobId?: string;
+    readonly environmentId?: string;
+    readonly sourceThreadId: string;
+    readonly initiatingMessageId: string;
+    readonly initiatingTurnId?: string | null;
+    readonly causalRootId?: string;
+    readonly projectId?: string | null;
+    readonly workspaceRoot?: string | null;
+    readonly workspaceSnapshotVersion?: string | null;
+    readonly scope: Record<string, unknown>;
+    readonly producerId: string;
+    readonly title: string;
+    readonly deadlineAt: number;
+    readonly autonomyMode?: NavigatorAutonomyMode;
+    readonly needsInterpretation?: boolean;
+    readonly execute: () => Effect.Effect<
+      {
+        readonly resultStatus: ProactiveJobResultStatus;
+        readonly verifiedPassEvidence?: VerifiedPassEvidence | null;
+        readonly failedItems?: readonly JobFailedItem[];
+        readonly evidenceEntries?: readonly JobEvidenceEntry[];
+        readonly nextAction?: JobNextAction | null;
+        readonly summary?: string | null;
+        readonly currentWorkspaceSnapshotVersion?: string | null;
+      },
+      ProactiveEffectFailure
+    >;
+  }) => Effect.Effect<RecordSingleThreadJobCompletionResult, ImError>;
   readonly markThreadWorkspaceMutated: (input: {
     readonly sourceThreadId: string;
     readonly workspaceSnapshotVersion: string;
@@ -1087,7 +1240,12 @@ export interface ProactiveNavigatorService {
   readonly listSingleThreadJobs: (
     sourceThreadId: string,
     environmentId?: string,
+    options?: { readonly limit?: number; readonly offset?: number },
   ) => Effect.Effect<readonly ProactiveJobRecord[], ImError>;
+  readonly countSingleThreadJobs: (
+    sourceThreadId: string,
+    environmentId?: string,
+  ) => Effect.Effect<number, ImError>;
   readonly initializeConsumerCursor: (input: {
     readonly consumerId: string;
     readonly latestSeq: number;
@@ -1104,6 +1262,17 @@ export interface ProactiveNavigatorService {
     readonly fact: Record<string, unknown>;
     readonly committedPrefixSeq: number;
   }) => Effect.Effect<{ readonly inserted: boolean; readonly committedSeq: number }, ImError>;
+  readonly commitConsumerFactsInTxn: (input: {
+    readonly consumerId: string;
+    readonly facts: readonly {
+      readonly seq: number;
+      readonly sourceKey: string;
+      readonly entityType: string;
+      readonly entityId: string;
+      readonly fact: Record<string, unknown>;
+    }[];
+    readonly committedPrefixSeq: number;
+  }) => Effect.Effect<{ readonly insertedCount: number; readonly committedSeq: number }, ImError>;
   readonly markConsumerDegraded: (input: {
     readonly consumerId: string;
     readonly reason: string;
@@ -1119,17 +1288,33 @@ export interface ProactiveNavigatorService {
   readonly upsertPendingTodo: (
     input: UpsertPendingTodoInput,
   ) => Effect.Effect<ProactivePendingTodoRecord, ImError>;
+  readonly upsertPendingTodoInTxn: (
+    input: UpsertPendingTodoInput,
+  ) => Effect.Effect<ProactivePendingTodoRecord, ImError>;
   readonly resolvePendingTodo: (input: {
     readonly todoKey: string;
     readonly status: "resolved" | "expired" | "cancelled" | "revoked";
     readonly expectedStateVersion?: number;
     readonly expectedRequestId?: string;
   }) => Effect.Effect<{ readonly updated: boolean; readonly reason: string | null }, ImError>;
+  readonly resolvePendingTodoInTxn: (input: {
+    readonly todoKey: string;
+    readonly status: "resolved" | "expired" | "cancelled" | "revoked";
+    readonly expectedStateVersion?: number;
+    readonly expectedRequestId?: string;
+  }) => Effect.Effect<{
+    readonly updated: boolean;
+    readonly reason: string | null;
+    readonly todo: ProactivePendingTodoRecord | null;
+  }, ImError>;
   readonly acknowledgePendingTodo: (input: {
     readonly todoKey: string;
     readonly expectedStateVersion?: number;
   }) => Effect.Effect<ProactivePendingTodoRecord, ImError>;
   readonly revokeTodosForLeader: (
+    leaderId: string,
+  ) => Effect.Effect<number, ImError>;
+  readonly revokeTodosForLeaderInTxn: (
     leaderId: string,
   ) => Effect.Effect<number, ImError>;
   readonly listPendingTodos: (filter?: {
@@ -1143,6 +1328,9 @@ export interface ProactiveNavigatorService {
   readonly claimDeliveryBatch: (
     input: ClaimDeliveryBatchInput,
   ) => Effect.Effect<ClaimDeliveryBatchResult, ImError>;
+  readonly getDeliveryBatch: (
+    batchId: string,
+  ) => Effect.Effect<ProactiveDeliveryBatchRecord | null, ImError>;
   readonly markBatchState: (input: {
     readonly batchId: string;
     readonly expectedClaimGeneration: number;
@@ -1180,12 +1368,14 @@ export interface ProactiveNavigatorService {
   ) => () => void;
 }
 
-export const makeProactiveNavigator = (
+export const makeProactiveNavigator = Effect.fnUntraced(function* (
   deps: ProactiveNavigatorDeps = {},
-): Effect.Effect<ProactiveNavigatorService, ImError, SqlClient.SqlClient> =>
-  Effect.gen(function* () {
+): Effect.fn.Return<ProactiveNavigatorService, ImError, SqlClient.SqlClient> {
     const sql = yield* SqlClient.SqlClient;
-    const now = deps.now ?? (() => Date.now());
+    const serviceCommandReceipts = Option.getOrUndefined(
+      yield* Effect.serviceOption(CommandReceiptStoreV2),
+    );
+    const now = deps.now ?? defaultNowMs;
     const listenersByThread = new Map<string, Set<(event: ProactiveThreadEvent) => void>>();
 
     const emitThreadEvent = (event: ProactiveThreadEvent) => {
@@ -1203,8 +1393,54 @@ export const makeProactiveNavigator = (
     const failSql = (code: string, cause: unknown) =>
       new ImError({
         code,
-        message: cause instanceof Error ? cause.message : String(cause),
+        message: formatCauseMessage(cause),
       });
+
+    const tableExists = (tableName: string) =>
+      sql<{ readonly name: string }>`
+        SELECT name FROM sqlite_master WHERE type = 'table' AND name = ${tableName} LIMIT 1
+      `.pipe(
+        Effect.map((rows) => rows.length > 0),
+        Effect.orElseSucceed(() => false),
+      );
+
+    const lookupCommandReceipt = Effect.fnUntraced(function* (commandId: string) {
+      if (deps.commandReceipts) {
+        return yield* deps.commandReceipts
+          .getByCommandId(commandId)
+          .pipe(Effect.orElseSucceed(() => null));
+      }
+      if (serviceCommandReceipts) {
+        const found = yield* serviceCommandReceipts
+          .getByCommandId(CommandId.make(commandId))
+          .pipe(Effect.orElseSucceed(() => Option.none()));
+        if (Option.isSome(found)) {
+          return {
+            status: found.value.status,
+            threadId: String(found.value.threadId),
+            resultSequence: Number(found.value.resultSequence),
+          };
+        }
+      }
+      const hasTable = yield* tableExists("orchestration_command_receipts");
+      if (!hasTable) return null;
+      const rows = yield* sql<Record<string, unknown>>`
+        SELECT aggregate_id AS "threadId", status, result_sequence AS "resultSequence"
+        FROM orchestration_command_receipts
+        WHERE command_id = ${commandId}
+          AND aggregate_kind = 'thread'
+        LIMIT 1
+      `.pipe(Effect.orElseSucceed(() => [] as readonly Record<string, unknown>[]));
+      const row = rows[0];
+      if (!row) return null;
+      const status = String(row.status);
+      if (status !== "accepted" && status !== "rejected") return null;
+      return {
+        status: status as "accepted" | "rejected",
+        threadId: String(row.threadId),
+        resultSequence: row.resultSequence == null ? null : Number(row.resultSequence),
+      };
+    });
 
     yield* sql
       .withTransaction(
@@ -1280,6 +1516,8 @@ export const makeProactiveNavigator = (
               stop_version INTEGER NOT NULL DEFAULT 0,
               project_id TEXT,
               workspace_root TEXT,
+              workspace_canonical_root TEXT,
+              workspace_root_resolved INTEGER NOT NULL DEFAULT 1,
               workspace_snapshot_version TEXT,
               scope_json TEXT NOT NULL DEFAULT '{}',
               producer_id TEXT NOT NULL,
@@ -1309,6 +1547,21 @@ export const makeProactiveNavigator = (
               completed_at INTEGER
             )
           `;
+          const jobCols = yield* sql<{ readonly name: string }>`
+            PRAGMA table_info(xtwork_proactive_jobs)
+          `;
+          if (!jobCols.some((c) => c.name === "workspace_canonical_root")) {
+            yield* sql`
+              ALTER TABLE xtwork_proactive_jobs
+              ADD COLUMN workspace_canonical_root TEXT
+            `;
+          }
+          if (!jobCols.some((c) => c.name === "workspace_root_resolved")) {
+            yield* sql`
+              ALTER TABLE xtwork_proactive_jobs
+              ADD COLUMN workspace_root_resolved INTEGER NOT NULL DEFAULT 1
+            `;
+          }
           yield* sql`
             CREATE INDEX IF NOT EXISTS ix_proactive_jobs_thread
             ON xtwork_proactive_jobs(environment_id, source_thread_id, updated_at DESC)
@@ -1440,12 +1693,11 @@ export const makeProactiveNavigator = (
       )
       .pipe(Effect.mapError((cause) => failSql("PROACTIVE_SCHEMA_INIT_FAILED", cause)));
 
-    const ensureCausalChainInTxn = (
+    const ensureCausalChainInTxn = Effect.fnUntraced(function* (
       sourceThreadId: string,
       environmentId: string,
       explicitRootId?: string,
-    ) =>
-      Effect.gen(function* () {
+    ) {
         const rows = yield* sql<Record<string, unknown>>`
           SELECT * FROM xtwork_proactive_causal_chains
           WHERE environment_id = ${environmentId} AND source_thread_id = ${sourceThreadId}
@@ -1486,16 +1738,13 @@ export const makeProactiveNavigator = (
         Effect.mapError((cause) => failSql("PROACTIVE_SETTINGS_READ_FAILED", cause)),
       );
 
-    const setDefaultAutonomyMode = (mode: NavigatorAutonomyMode) =>
-      Effect.gen(function* () {
+    const setDefaultAutonomyMode = Effect.fnUntraced(function* (mode: NavigatorAutonomyMode) {
         const parsed = parseNavigatorAutonomyMode(mode);
         if (!parsed) {
-          return yield* Effect.fail(
-            new ImError({
-              code: "INVALID_AUTONOMY_MODE",
-              message: `Unsupported autonomy mode: ${String(mode)}`,
-            }),
-          );
+          return yield* new ImError({
+            code: "INVALID_AUTONOMY_MODE",
+            message: `Unsupported autonomy mode: ${String(mode)}`,
+          });
         }
         yield* sql`
           INSERT INTO xtwork_proactive_settings (id, default_autonomy_mode, updated_at)
@@ -1515,12 +1764,11 @@ export const makeProactiveNavigator = (
         .withTransaction(ensureCausalChainInTxn(sourceThreadId, environmentId))
         .pipe(Effect.mapError((cause) => failSql("PROACTIVE_CHAIN_READ_FAILED", cause)));
 
-    const recordDirectHumanInput = (input: {
+    const recordDirectHumanInput = Effect.fnUntraced(function* (input: {
       readonly environmentId?: string;
       readonly sourceThreadId: string;
       readonly candidate: DirectHumanInputCandidate;
-    }) =>
-      Effect.gen(function* () {
+    }) {
         const env = input.environmentId?.trim() || DEFAULT_PROACTIVE_ENVIRONMENT_ID;
         const qualified = isQualifiedDirectHumanInput(input.candidate);
         const result = yield* sql
@@ -1599,12 +1847,11 @@ export const makeProactiveNavigator = (
         return result;
       });
 
-    const recordCausalStop = (input: {
+    const recordCausalStop = Effect.fnUntraced(function* (input: {
       readonly environmentId?: string;
       readonly sourceThreadId: string;
       readonly causalRootId?: string;
-    }) =>
-      Effect.gen(function* () {
+    }) {
         const env = input.environmentId?.trim() || DEFAULT_PROACTIVE_ENVIRONMENT_ID;
         const result = yield* sql
           .withTransaction(
@@ -1715,7 +1962,7 @@ export const makeProactiveNavigator = (
             }
             const ts = now();
             const reservationId = `br-${sha256Hex(
-              `${input.causalRootId}:${input.generation}:${input.stopVersion}:${input.kind}:${ts}:${Math.random()}`,
+              `${input.causalRootId}:${input.generation}:${input.stopVersion}:${input.kind}:${ts}:${randomNonceHex()}`,
             ).slice(0, 24)}`;
             yield* sql`
               INSERT INTO xtwork_proactive_budget_reservations (
@@ -1842,23 +2089,25 @@ export const makeProactiveNavigator = (
         )
         .pipe(Effect.mapError((cause) => failSql("PROACTIVE_BUDGET_SETTLE_FAILED", cause)));
 
-    const registerSingleThreadJob = (input: RegisterSingleThreadJobInput) =>
-      Effect.gen(function* () {
+    const registerSingleThreadJob = Effect.fnUntraced(function* (input: RegisterSingleThreadJobInput) {
         const sourceThreadId = input.sourceThreadId.trim();
         const initiatingMessageId = input.initiatingMessageId.trim();
         const producerId = input.producerId.trim();
         const title = input.title.trim();
         if (!sourceThreadId || !initiatingMessageId || !producerId || !title || !input.completionCredential) {
-          return yield* Effect.fail(
-            new ImError({
-              code: "INVALID_JOB_REGISTRATION",
-              message: "Job registration requires sourceThreadId, initiatingMessageId, producerId, title, and completionCredential.",
-            }),
-          );
+          return yield* new ImError({
+            code: "INVALID_JOB_REGISTRATION",
+            message: "Job registration requires sourceThreadId, initiatingMessageId, producerId, title, and completionCredential.",
+          });
         }
         const env = input.environmentId?.trim() || DEFAULT_PROACTIVE_ENVIRONMENT_ID;
-        const normalizedWorkspace = normalizeWorkspacePath(input.workspaceRoot);
+        const rawWorkspace = normalizeOptionalToken(input.workspaceRoot);
+        const canonicalWorkspace = rawWorkspace !== null ? strictCanonicalWorkspacePath(rawWorkspace) : null;
+        const workspaceRootResolved = rawWorkspace === null || canonicalWorkspace !== null;
+        const normalizedWorkspace = canonicalWorkspace ?? rawWorkspace;
         const normalizedSnapshotVersion = normalizeOptionalToken(input.workspaceSnapshotVersion);
+        const normalizedScope = input.scope ?? {};
+        const scopeHash = hashStructuredPayload(normalizedScope);
         const credentialHash = sha256Hex(input.completionCredential);
         const ts = now();
         const jobId =
@@ -1877,7 +2126,30 @@ export const makeProactiveNavigator = (
                 SELECT * FROM xtwork_proactive_jobs WHERE job_id = ${jobId}
               `;
               if (existingRows[0]) {
-                return mapJobRow(existingRows[0]);
+                const existing = mapVerifiedJobRow(existingRows[0]);
+                const existingCredHash = String(existingRows[0].completion_credential_hash ?? "");
+                const existingWorkspaceIdentity = existing.workspaceCanonicalRoot ?? existing.workspaceRoot;
+                const incomingWorkspaceIdentity = canonicalWorkspace ?? rawWorkspace;
+                const matches =
+                  existing.environmentId === env &&
+                  existing.sourceThreadId === sourceThreadId &&
+                  existing.producerId === producerId &&
+                  existing.initiatingMessageId === initiatingMessageId &&
+                  existing.initiatingTurnId === (input.initiatingTurnId ?? null) &&
+                  existing.projectId === (input.projectId ?? null) &&
+                  existingWorkspaceIdentity === incomingWorkspaceIdentity &&
+                  existing.workspaceRootResolved === workspaceRootResolved &&
+                  existing.workspaceSnapshotVersion === normalizedSnapshotVersion &&
+                  hashStructuredPayload(existing.scope) === scopeHash &&
+                  existing.title === title &&
+                  timingSafeHexEqual(existingCredHash, credentialHash);
+                if (!matches) {
+                  return yield* new ImError({
+                    code: "JOB_ID_CONFLICT",
+                    message: `Job ${jobId} is already registered with different parameters.`,
+                  });
+                }
+                return existing;
               }
               yield* sql`
                 INSERT INTO xtwork_proactive_jobs (
@@ -1891,6 +2163,8 @@ export const makeProactiveNavigator = (
                   stop_version,
                   project_id,
                   workspace_root,
+                  workspace_canonical_root,
+                  workspace_root_resolved,
                   workspace_snapshot_version,
                   scope_json,
                   producer_id,
@@ -1930,8 +2204,10 @@ export const makeProactiveNavigator = (
                   ${chain.stopVersion},
                   ${input.projectId ?? null},
                   ${normalizedWorkspace},
+                  ${canonicalWorkspace},
+                  ${workspaceRootResolved ? 1 : 0},
                   ${normalizedSnapshotVersion},
-                  ${JSON.stringify(input.scope ?? {})},
+                  ${encodeJson(normalizedScope)},
                   ${producerId},
                   ${credentialHash},
                   ${title},
@@ -1962,10 +2238,14 @@ export const makeProactiveNavigator = (
               const inserted = yield* sql<Record<string, unknown>>`
                 SELECT * FROM xtwork_proactive_jobs WHERE job_id = ${jobId}
               `;
-              return mapJobRow(inserted[0]!);
+              return mapVerifiedJobRow(inserted[0]!);
             }),
           )
-          .pipe(Effect.mapError((cause) => failSql("PROACTIVE_JOB_REGISTER_FAILED", cause)));
+          .pipe(
+            Effect.mapError((cause) =>
+              isImErrorValue(cause) ? cause : failSql("PROACTIVE_JOB_REGISTER_FAILED", cause),
+            ),
+          );
 
         emitThreadEvent({
           type: "job_updated",
@@ -1976,8 +2256,7 @@ export const makeProactiveNavigator = (
         return job;
       });
 
-    const upsertPendingTodoInTxn = (input: UpsertPendingTodoInput) =>
-      Effect.gen(function* () {
+    const upsertPendingTodoInTxn = Effect.fnUntraced(function* (input: UpsertPendingTodoInput) {
         const env = input.environmentId?.trim() || DEFAULT_PROACTIVE_ENVIRONMENT_ID;
         const todoKey =
           input.todoKey?.trim() ||
@@ -2102,17 +2381,14 @@ export const makeProactiveNavigator = (
         return mapTodoRow(rows[0]!);
       });
 
-    const recordSingleThreadJobCompletion = (
+    const recordSingleThreadJobCompletion = Effect.fnUntraced(function* (
       input: RecordSingleThreadJobCompletionInput,
-    ): Effect.Effect<RecordSingleThreadJobCompletionResult, ImError> =>
-      Effect.gen(function* () {
+    ): Effect.fn.Return<RecordSingleThreadJobCompletionResult, ImError> {
         if (!Number.isInteger(input.resultVersion) || input.resultVersion <= 0) {
-          return yield* Effect.fail(
-            new ImError({
-              code: "INVALID_RESULT_VERSION",
-              message: "resultVersion must be a positive integer.",
-            }),
-          );
+          return yield* new ImError({
+            code: "INVALID_RESULT_VERSION",
+            message: "resultVersion must be a positive integer.",
+          });
         }
 
         const txnOutcome = yield* sql
@@ -2123,38 +2399,87 @@ export const makeProactiveNavigator = (
               `;
               const rawJob = jobRows[0];
               if (!rawJob) {
-                return yield* Effect.fail(
-                  new ImError({
-                    code: "UNREGISTERED_JOB",
-                    message: `Job ${input.jobId} is not registered.`,
-                  }),
-                );
+                return yield* new ImError({
+                  code: "UNREGISTERED_JOB",
+                  message: `Job ${input.jobId} is not registered.`,
+                });
               }
-              const currentJob = mapJobRow(rawJob);
+              const currentJob = mapVerifiedJobRow(rawJob);
+              if (
+                input.expectedSourceThreadId !== undefined &&
+                currentJob.sourceThreadId !== input.expectedSourceThreadId
+              ) {
+                return yield* new ImError({
+                  code: "JOB_THREAD_MISMATCH",
+                  message: "Job does not belong to the specified thread.",
+                });
+              }
+              if (
+                input.expectedEnvironmentId !== undefined &&
+                currentJob.environmentId !== input.expectedEnvironmentId
+              ) {
+                return yield* new ImError({
+                  code: "JOB_THREAD_MISMATCH",
+                  message: "Job does not belong to the specified environment.",
+                });
+              }
               if (currentJob.producerId !== input.producerId) {
-                return yield* Effect.fail(
-                  new ImError({
-                    code: "INVALID_PRODUCER",
-                    message: "Completion producer does not match registered job producer.",
-                  }),
-                );
+                return yield* new ImError({
+                  code: "INVALID_PRODUCER",
+                  message: "Completion producer does not match registered job producer.",
+                });
               }
               const expectedHash = String(rawJob.completion_credential_hash);
               const providedHash = sha256Hex(input.completionCredential);
               if (!timingSafeHexEqual(expectedHash, providedHash)) {
-                return yield* Effect.fail(
-                  new ImError({
-                    code: "INVALID_COMPLETION_CREDENTIAL",
-                    message: "Completion credential verification failed.",
-                  }),
-                );
+                return yield* new ImError({
+                  code: "INVALID_COMPLETION_CREDENTIAL",
+                  message: "Completion credential verification failed.",
+                });
+              }
+
+              const ts = now();
+              const chain = yield* ensureCausalChainInTxn(
+                currentJob.sourceThreadId,
+                currentJob.environmentId,
+                currentJob.causalRootId,
+              );
+
+              let staleReason = currentJob.staleReason;
+              const normalizedCurrentSnapshot = normalizeOptionalToken(
+                input.currentWorkspaceSnapshotVersion,
+              );
+              const snapshotMutated =
+                currentJob.workspaceSnapshotVersion !== null &&
+                normalizedCurrentSnapshot !== null &&
+                normalizedCurrentSnapshot !== currentJob.workspaceSnapshotVersion;
+              if (!staleReason) {
+                if (currentJob.revokedAt !== null) {
+                  staleReason = "revoked";
+                } else if (chain.stopVersion > currentJob.stopVersion) {
+                  staleReason = "stopped_by_user";
+                } else if (chain.currentGeneration > currentJob.generation) {
+                  staleReason = "superseded_by_human_input";
+                } else if (ts > currentJob.deadlineAt) {
+                  staleReason = "deadline_expired";
+                } else if (snapshotMutated) {
+                  staleReason = "workspace_mutated";
+                }
               }
 
               const passValidation =
                 input.resultStatus === "passed"
-                  ? validateVerifiedPassEvidence(currentJob, input.verifiedPassEvidence)
+                  ? validateVerifiedPassEvidence(
+                      { ...currentJob, staleReason },
+                      input.verifiedPassEvidence,
+                      { currentWorkspaceSnapshotVersion: normalizedCurrentSnapshot },
+                    )
                   : ({ valid: false, reason: null } as const);
-              const hasVerifiedPass = input.resultStatus === "passed" && passValidation.valid;
+              const hasVerifiedPass =
+                input.resultStatus === "passed" &&
+                !snapshotMutated &&
+                staleReason !== "workspace_mutated" &&
+                passValidation.valid;
 
               const effectiveResultStatus: ProactiveJobResultStatus =
                 input.resultStatus === "passed" && !hasVerifiedPass
@@ -2190,45 +2515,17 @@ export const makeProactiveNavigator = (
               if (existingVersionRows[0]) {
                 const storedHash = String(existingVersionRows[0].payload_hash);
                 if (storedHash !== payloadHash) {
-                  return yield* Effect.fail(
-                    new ImError({
-                      code: "PAYLOAD_COLLISION",
-                      message: `Job ${input.jobId} result_version ${input.resultVersion} already exists with different payload.`,
-                    }),
-                  );
+                  return yield* new ImError({
+                    code: "PAYLOAD_COLLISION",
+                    message: `Job ${input.jobId} result_version ${input.resultVersion} already exists with different payload.`,
+                  });
                 }
                 return {
                   job: currentJob,
                   deduplicated: true,
                   staleReason: currentJob.staleReason,
+                  emittedTodos: [] as ProactivePendingTodoRecord[],
                 };
-              }
-
-              const ts = now();
-              const chain = yield* ensureCausalChainInTxn(
-                currentJob.sourceThreadId,
-                currentJob.environmentId,
-                currentJob.causalRootId,
-              );
-
-              let staleReason = currentJob.staleReason;
-              if (!staleReason) {
-                if (currentJob.revokedAt !== null) {
-                  staleReason = "revoked";
-                } else if (chain.stopVersion > currentJob.stopVersion) {
-                  staleReason = "stopped_by_user";
-                } else if (chain.currentGeneration > currentJob.generation) {
-                  staleReason = "superseded_by_human_input";
-                } else if (ts > currentJob.deadlineAt) {
-                  staleReason = "deadline_expired";
-                } else if (
-                  currentJob.workspaceSnapshotVersion !== null &&
-                  input.currentWorkspaceSnapshotVersion !== undefined &&
-                  input.currentWorkspaceSnapshotVersion !== null &&
-                  input.currentWorkspaceSnapshotVersion !== currentJob.workspaceSnapshotVersion
-                ) {
-                  staleReason = "workspace_mutated";
-                }
               }
 
               const nextJobStatus: ProactiveJobStatus = staleReason
@@ -2255,7 +2552,7 @@ export const makeProactiveNavigator = (
                   ${input.resultVersion},
                   ${payloadHash},
                   ${effectiveResultStatus},
-                  ${JSON.stringify(canonicalPayload)},
+                  ${encodeJson(canonicalPayload)},
                   ${ts}
                 )
               `;
@@ -2271,63 +2568,124 @@ export const makeProactiveNavigator = (
                     ? "skipped"
                     : currentJob.interpretState;
 
-              if (input.resultVersion >= currentJob.resultVersion) {
+              const emittedTodos: ProactivePendingTodoRecord[] = [];
+              const isCurrentVersion = input.resultVersion >= currentJob.resultVersion;
+              if (isCurrentVersion) {
                 yield* sql`
                   UPDATE xtwork_proactive_jobs
                   SET status = ${nextJobStatus},
                       result_version = ${input.resultVersion},
                       result_status = ${effectiveResultStatus},
-                      verified_pass_evidence_json = ${hasVerifiedPass ? JSON.stringify(input.verifiedPassEvidence) : null},
-                      failed_items_json = ${JSON.stringify(failedItems)},
-                      evidence_entries_json = ${JSON.stringify(evidenceEntries)},
-                      next_action_json = ${nextAction ? JSON.stringify(nextAction) : null},
+                      verified_pass_evidence_json = ${hasVerifiedPass ? encodeJson(input.verifiedPassEvidence) : null},
+                      failed_items_json = ${encodeJson(failedItems)},
+                      evidence_entries_json = ${encodeJson(evidenceEntries)},
+                      next_action_json = ${nextAction ? encodeJson(nextAction) : null},
                       summary = ${summary},
                       receipt_message_id = ${receiptMessageId},
                       interpret_requested = ${input.needsInterpretation === true ? 1 : 0},
                       interpret_state = ${nextInterpretState},
                       stale_reason = ${staleReason},
                       updated_at = ${ts},
-                      completed_at = COALESCE(completed_at, ${ts})
+                      completed_at = ${ts}
                   WHERE job_id = ${input.jobId}
                 `;
-              }
 
-              if (effectiveResultStatus === "failed" && !staleReason) {
-                const detail =
-                  failedItems.length > 0
-                    ? failedItems.map((item) => item.label).join("；")
-                    : (summary ?? "检查未通过");
-                yield* upsertPendingTodoInTxn({
+                const jobFailedTodoPrefix = makeFactTodoKey({
                   environmentId: currentJob.environmentId,
-                  sourceThreadId: currentJob.sourceThreadId,
-                  targetThreadId: currentJob.sourceThreadId,
                   factKind: "job_failed",
-                  factId: `${currentJob.jobId}:v${input.resultVersion}`,
-                  priority: "P0",
-                  status: "pending",
-                  title: `${currentJob.title} 失败`,
-                  detail,
-                  evidenceRef: evidenceEntries[0]?.ref ?? null,
-                  nextStep: nextAction?.label ?? null,
-                  audience: "desktop_owner",
+                  sourceThreadId: currentJob.sourceThreadId,
+                  factId: `${currentJob.jobId}:v`,
                 });
+                const currentFailedTodoKey = makeFactTodoKey({
+                  environmentId: currentJob.environmentId,
+                  factKind: "job_failed",
+                  sourceThreadId: currentJob.sourceThreadId,
+                  factId: `${currentJob.jobId}:v${input.resultVersion}`,
+                });
+
+                if (effectiveResultStatus === "failed" && !staleReason) {
+                  const supersededRows = yield* sql<Record<string, unknown>>`
+                    UPDATE xtwork_proactive_pending_todos
+                    SET status = 'resolved',
+                        state_version = state_version + 1,
+                        updated_at = ${ts},
+                        resolved_at = ${ts}
+                    WHERE environment_id = ${currentJob.environmentId}
+                      AND source_thread_id = ${currentJob.sourceThreadId}
+                      AND fact_kind = 'job_failed'
+                      AND status = 'pending'
+                      AND todo_key LIKE ${`${jobFailedTodoPrefix}%`}
+                      AND todo_key != ${currentFailedTodoKey}
+                    RETURNING *
+                  `;
+                  for (const row of supersededRows) {
+                    emittedTodos.push(mapTodoRow(row));
+                  }
+                  const detail =
+                    failedItems.length > 0
+                      ? failedItems.map((item) => item.label).join("；")
+                      : (summary ?? "检查未通过");
+                  const createdTodo = yield* upsertPendingTodoInTxn({
+                    todoKey: currentFailedTodoKey,
+                    environmentId: currentJob.environmentId,
+                    sourceThreadId: currentJob.sourceThreadId,
+                    targetThreadId: currentJob.sourceThreadId,
+                    factKind: "job_failed",
+                    factId: `${currentJob.jobId}:v${input.resultVersion}`,
+                    priority: "P0",
+                    status: "pending",
+                    title: `${currentJob.title} 失败`,
+                    detail,
+                    evidenceRef: evidenceEntries[0]?.ref ?? null,
+                    nextStep: nextAction?.label ?? null,
+                    audience: "desktop_owner",
+                  });
+                  emittedTodos.push(createdTodo);
+                } else {
+                  const resolvedRows = yield* sql<Record<string, unknown>>`
+                    UPDATE xtwork_proactive_pending_todos
+                    SET status = 'resolved',
+                        state_version = state_version + 1,
+                        updated_at = ${ts},
+                        resolved_at = ${ts}
+                    WHERE environment_id = ${currentJob.environmentId}
+                      AND source_thread_id = ${currentJob.sourceThreadId}
+                      AND fact_kind = 'job_failed'
+                      AND status = 'pending'
+                      AND todo_key LIKE ${`${jobFailedTodoPrefix}%`}
+                    RETURNING *
+                  `;
+                  for (const row of resolvedRows) {
+                    emittedTodos.push(mapTodoRow(row));
+                  }
+                }
               }
 
               const updatedRows = yield* sql<Record<string, unknown>>`
                 SELECT * FROM xtwork_proactive_jobs WHERE job_id = ${input.jobId}
               `;
               return {
-                job: mapJobRow(updatedRows[0]!),
+                job: mapVerifiedJobRow(updatedRows[0]!),
                 deduplicated: false,
                 staleReason,
+                emittedTodos,
               };
             }),
           )
           .pipe(
             Effect.mapError((cause) =>
-              cause instanceof ImError ? cause : failSql("PROACTIVE_JOB_COMPLETE_FAILED", cause),
+              isImErrorValue(cause) ? cause : failSql("PROACTIVE_JOB_COMPLETE_FAILED", cause),
             ),
           );
+
+        for (const todo of txnOutcome.emittedTodos) {
+          emitThreadEvent({
+            type: "todo_updated",
+            threadId: todo.targetThreadId ?? todo.sourceThreadId,
+            timestamp: now(),
+            todo,
+          });
+        }
 
         let finalJob = txnOutcome.job;
         const receiptText = formatDeterministicJobReceiptText(finalJob);
@@ -2361,7 +2719,7 @@ export const makeProactiveNavigator = (
             const refreshed = yield* sql<Record<string, unknown>>`
               SELECT * FROM xtwork_proactive_jobs WHERE job_id = ${finalJob.jobId}
             `.pipe(Effect.orElseSucceed(() => []));
-            if (refreshed[0]) finalJob = mapJobRow(refreshed[0]);
+            if (refreshed[0]) finalJob = mapVerifiedJobRow(refreshed[0]);
           }
         }
 
@@ -2388,18 +2746,62 @@ export const makeProactiveNavigator = (
           }
 
           const effectiveMode = input.autonomyMode ?? (yield* getDefaultAutonomyMode());
+          const authCheck = deps.verifyInterpretAuthorization
+            ? yield* deps
+                .verifyInterpretAuthorization({
+                  job: finalJob,
+                  autonomyMode: effectiveMode,
+                })
+                .pipe(
+                  Effect.orElseSucceed((): ProactiveInterpretAuthorizationResult => ({
+                    sourceAuthorized: false,
+                    targetAuthorized: false,
+                    workspaceAuthorized: false,
+                    audienceAuthorized: false,
+                    pendingBlockers: ["unknown"],
+                  })),
+                )
+            : {
+                sourceAuthorized: finalJob.revokedAt === null && finalJob.staleReason === null,
+                targetAuthorized: finalJob.sourceThreadId.trim().length > 0 && finalJob.revokedAt === null,
+                workspaceAuthorized:
+                  finalJob.workspaceRoot === null || finalJob.workspaceRootResolved !== false,
+                audienceAuthorized: finalJob.revokedAt === null,
+                pendingBlockers: [] as readonly string[],
+              };
+
+          const chainCheck = yield* getCausalChain(
+            finalJob.sourceThreadId,
+            finalJob.environmentId,
+          ).pipe(Effect.orElseSucceed(() => null));
+          const budgetAvailable =
+            chainCheck !== null &&
+            chainCheck.currentGeneration === finalJob.generation &&
+            chainCheck.stopVersion === finalJob.stopVersion &&
+            chainCheck.totalUsed + chainCheck.totalReserved < MAX_CAUSAL_ROOT_TOTAL_BUDGET &&
+            chainCheck.singleThreadUsed + chainCheck.singleThreadReserved < MAX_SINGLE_THREAD_BUDGET;
+
+          const mergedPendingBlockers = [
+            ...(input.pendingBlockers ?? []),
+            ...(authCheck.pendingBlockers ?? []),
+          ];
+          const resolvedTightening = input.provableTightening ?? authCheck.provableTightening;
           const cap = evaluateProactiveActionCapability({
             autonomyMode: effectiveMode,
             action: "interpret_summary",
-            sourceAuthorized: true,
-            targetAuthorized: true,
-            workspaceAuthorized: true,
-            audienceAuthorized: true,
+            sourceAuthorized: authCheck.sourceAuthorized,
+            targetAuthorized: authCheck.targetAuthorized,
+            workspaceAuthorized: authCheck.workspaceAuthorized,
+            audienceAuthorized: authCheck.audienceAuthorized,
             callerRole: "proactive_interpret",
-            pendingBlockers: input.pendingBlockers ?? [],
-            ...(input.provableTightening !== undefined ? { provableTightening: input.provableTightening } : {}),
-            budgetAvailable: true,
-            staleOrStopped: finalJob.staleReason !== null,
+            pendingBlockers: mergedPendingBlockers,
+            ...(resolvedTightening !== undefined ? { provableTightening: resolvedTightening } : {}),
+            budgetAvailable,
+            staleOrStopped:
+              finalJob.staleReason !== null ||
+              (chainCheck !== null &&
+                (chainCheck.stopVersion > finalJob.stopVersion ||
+                  chainCheck.currentGeneration > finalJob.generation)),
             nativeContinuationOwned: nativeOwned,
           });
 
@@ -2470,12 +2872,13 @@ export const makeProactiveNavigator = (
                   policyDigest: PROACTIVE_INTERPRET_POLICY_DIGEST,
                 })
                 .pipe(
-                  Effect.catch((err) =>
-                    Effect.succeed({
-                      status: "outcome_unknown" as const,
-                      error: err instanceof Error ? err.message : String(err),
-                    }),
-                  ),
+                  Effect.orElseSucceed((): {
+                    readonly status: "orchestrator_accepted" | "provider_verified" | "outcome_unknown" | "unsent";
+                    readonly error?: string;
+                  } => ({
+                    status: "outcome_unknown",
+                    error: "interpret_dispatch_failed",
+                  })),
                 );
               if (dispatchRes.status === "unsent") {
                 yield* settleCausalBudget({
@@ -2521,7 +2924,7 @@ export const makeProactiveNavigator = (
           const refreshedAfterInterpret = yield* sql<Record<string, unknown>>`
             SELECT * FROM xtwork_proactive_jobs WHERE job_id = ${finalJob.jobId}
           `.pipe(Effect.orElseSucceed(() => []));
-          if (refreshedAfterInterpret[0]) finalJob = mapJobRow(refreshedAfterInterpret[0]);
+          if (refreshedAfterInterpret[0]) finalJob = mapVerifiedJobRow(refreshedAfterInterpret[0]);
         } else if (!input.needsInterpretation) {
           interpretationSkippedReason = "default_zero_extra_llm_call";
         }
@@ -2566,10 +2969,127 @@ export const makeProactiveNavigator = (
             const rows = yield* sql<Record<string, unknown>>`
               SELECT * FROM xtwork_proactive_jobs WHERE job_id = ${input.jobId}
             `;
-            return rows[0] ? mapJobRow(rows[0]) : null;
+            return rows[0] ? mapVerifiedJobRow(rows[0]) : null;
           }),
         )
         .pipe(Effect.mapError((cause) => failSql("PROACTIVE_NATIVE_OWN_FAILED", cause)));
+
+    const markThreadNativeContinuationOwned = (input: {
+      readonly sourceThreadId: string;
+      readonly environmentId?: string;
+      readonly ref: string;
+    }) =>
+      sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const env = input.environmentId?.trim() || DEFAULT_PROACTIVE_ENVIRONMENT_ID;
+            const rows = yield* sql<{ job_id: string }>`
+              UPDATE xtwork_proactive_jobs
+              SET native_continuation_owned = 1,
+                  native_continuation_ref = ${input.ref},
+                  interpret_state = CASE
+                    WHEN interpret_state IN ('none', 'claimed') THEN 'skipped'
+                    ELSE interpret_state
+                  END,
+                  updated_at = ${now()}
+              WHERE environment_id = ${env}
+                AND source_thread_id = ${input.sourceThreadId}
+                AND native_continuation_owned = 0
+                AND status IN ('registered', 'running', 'succeeded', 'failed')
+              RETURNING job_id
+            `;
+            return rows.length;
+          }),
+        )
+        .pipe(Effect.mapError((cause) => failSql("PROACTIVE_NATIVE_OWN_FAILED", cause)));
+
+    const runControlledSingleThreadCheck = Effect.fnUntraced(function* (input: {
+      readonly jobId?: string;
+      readonly environmentId?: string;
+      readonly sourceThreadId: string;
+      readonly initiatingMessageId: string;
+      readonly initiatingTurnId?: string | null;
+      readonly causalRootId?: string;
+      readonly projectId?: string | null;
+      readonly workspaceRoot?: string | null;
+      readonly workspaceSnapshotVersion?: string | null;
+      readonly scope: Record<string, unknown>;
+      readonly producerId: string;
+      readonly title: string;
+      readonly deadlineAt: number;
+      readonly autonomyMode?: NavigatorAutonomyMode;
+      readonly needsInterpretation?: boolean;
+      readonly execute: () => Effect.Effect<
+        {
+          readonly resultStatus: ProactiveJobResultStatus;
+          readonly verifiedPassEvidence?: VerifiedPassEvidence | null;
+          readonly failedItems?: readonly JobFailedItem[];
+          readonly evidenceEntries?: readonly JobEvidenceEntry[];
+          readonly nextAction?: JobNextAction | null;
+          readonly summary?: string | null;
+          readonly currentWorkspaceSnapshotVersion?: string | null;
+        },
+        ProactiveEffectFailure
+      >;
+    }) {
+      const completionCredential = `chk-${randomNonceHex()}-${randomNonceHex()}`;
+      const registered = yield* registerSingleThreadJob({
+        ...(input.jobId !== undefined ? { jobId: input.jobId } : {}),
+        ...(input.environmentId !== undefined ? { environmentId: input.environmentId } : {}),
+        sourceThreadId: input.sourceThreadId,
+        initiatingMessageId: input.initiatingMessageId,
+        ...(input.initiatingTurnId !== undefined ? { initiatingTurnId: input.initiatingTurnId } : {}),
+        ...(input.causalRootId !== undefined ? { causalRootId: input.causalRootId } : {}),
+        ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+        ...(input.workspaceRoot !== undefined ? { workspaceRoot: input.workspaceRoot } : {}),
+        ...(input.workspaceSnapshotVersion !== undefined
+          ? { workspaceSnapshotVersion: input.workspaceSnapshotVersion }
+          : {}),
+        scope: input.scope,
+        producerId: input.producerId,
+        completionCredential,
+        title: input.title,
+        deadlineAt: input.deadlineAt,
+      });
+      const outcome: {
+        readonly resultStatus: ProactiveJobResultStatus;
+        readonly verifiedPassEvidence?: VerifiedPassEvidence | null;
+        readonly failedItems?: readonly JobFailedItem[];
+        readonly evidenceEntries?: readonly JobEvidenceEntry[];
+        readonly nextAction?: JobNextAction | null;
+        readonly summary?: string | null;
+        readonly currentWorkspaceSnapshotVersion?: string | null;
+      } = yield* input.execute().pipe(
+        Effect.orElseSucceed(() => ({
+          resultStatus: "failed" as const,
+          failedItems: [{ label: "检查执行异常", detail: "受控检查执行失败，请查看运行日志。" }],
+          summary: "受控检查执行失败。",
+        })),
+      );
+      return yield* recordSingleThreadJobCompletion({
+        jobId: registered.jobId,
+        expectedSourceThreadId: registered.sourceThreadId,
+        expectedEnvironmentId: registered.environmentId,
+        producerId: input.producerId,
+        completionCredential,
+        resultVersion: registered.resultVersion + 1,
+        resultStatus: outcome.resultStatus,
+        ...(outcome.verifiedPassEvidence !== undefined
+          ? { verifiedPassEvidence: outcome.verifiedPassEvidence }
+          : {}),
+        ...(outcome.failedItems !== undefined ? { failedItems: outcome.failedItems } : {}),
+        ...(outcome.evidenceEntries !== undefined ? { evidenceEntries: outcome.evidenceEntries } : {}),
+        ...(outcome.nextAction !== undefined ? { nextAction: outcome.nextAction } : {}),
+        ...(outcome.summary !== undefined ? { summary: outcome.summary } : {}),
+        ...(outcome.currentWorkspaceSnapshotVersion !== undefined
+          ? { currentWorkspaceSnapshotVersion: outcome.currentWorkspaceSnapshotVersion }
+          : {}),
+        ...(input.autonomyMode !== undefined ? { autonomyMode: input.autonomyMode } : {}),
+        ...(input.needsInterpretation !== undefined
+          ? { needsInterpretation: input.needsInterpretation }
+          : {}),
+      });
+    });
 
     const markThreadWorkspaceMutated = (input: {
       readonly sourceThreadId: string;
@@ -2629,21 +3149,37 @@ export const makeProactiveNavigator = (
       sql<Record<string, unknown>>`
         SELECT * FROM xtwork_proactive_jobs WHERE job_id = ${jobId}
       `.pipe(
-        Effect.map((rows) => (rows[0] ? mapJobRow(rows[0]) : null)),
+        Effect.map((rows) => (rows[0] ? mapVerifiedJobRow(rows[0]) : null)),
         Effect.mapError((cause) => failSql("PROACTIVE_JOB_GET_FAILED", cause)),
       );
 
     const listSingleThreadJobs = (
       sourceThreadId: string,
       environmentId = DEFAULT_PROACTIVE_ENVIRONMENT_ID,
-    ) =>
-      sql<Record<string, unknown>>`
+      options?: { readonly limit?: number; readonly offset?: number },
+    ) => {
+      const limit = Math.max(1, Math.min(200, Math.floor(options?.limit ?? 50)));
+      const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+      return sql<Record<string, unknown>>`
         SELECT * FROM xtwork_proactive_jobs
         WHERE environment_id = ${environmentId} AND source_thread_id = ${sourceThreadId}
-        ORDER BY created_at DESC
-        LIMIT 50
+        ORDER BY COALESCE(completed_at, updated_at, created_at) DESC, updated_at DESC, created_at DESC, job_id DESC
+        LIMIT ${limit} OFFSET ${offset}
       `.pipe(
-        Effect.map((rows) => rows.map(mapJobRow)),
+        Effect.map((rows) => rows.map(mapVerifiedJobRow)),
+        Effect.mapError((cause) => failSql("PROACTIVE_JOB_LIST_FAILED", cause)),
+      );
+    };
+
+    const countSingleThreadJobs = (
+      sourceThreadId: string,
+      environmentId = DEFAULT_PROACTIVE_ENVIRONMENT_ID,
+    ) =>
+      sql<{ readonly total: number }>`
+        SELECT COUNT(*) AS total FROM xtwork_proactive_jobs
+        WHERE environment_id = ${environmentId} AND source_thread_id = ${sourceThreadId}
+      `.pipe(
+        Effect.map((rows) => Number(rows[0]?.total ?? 0)),
         Effect.mapError((cause) => failSql("PROACTIVE_JOB_LIST_FAILED", cause)),
       );
 
@@ -2751,6 +3287,92 @@ export const makeProactiveNavigator = (
         )
         .pipe(Effect.mapError((cause) => failSql("PROACTIVE_CURSOR_INIT_FAILED", cause)));
 
+    const commitConsumerFactsInTxn = Effect.fnUntraced(
+      function* (input: {
+        readonly consumerId: string;
+        readonly facts: readonly {
+          readonly seq: number;
+          readonly sourceKey: string;
+          readonly entityType: string;
+          readonly entityId: string;
+          readonly fact: Record<string, unknown>;
+        }[];
+        readonly committedPrefixSeq: number;
+      }) {
+        const ts = now();
+        const existingCursor = yield* sql<Record<string, unknown>>`
+          SELECT committed_seq, status, degraded_reason, gap_to_seq
+          FROM xtwork_proactive_consumer_cursors
+          WHERE consumer_id = ${input.consumerId}
+        `;
+        if (!existingCursor[0]) {
+          yield* sql`
+            INSERT INTO xtwork_proactive_consumer_cursors (
+              consumer_id, committed_seq, high_water_seq, status, degraded_reason, gap_from_seq, gap_to_seq, updated_at
+            )
+            VALUES (${input.consumerId}, 0, 0, 'healthy', NULL, NULL, NULL, ${ts})
+          `;
+        }
+        let insertedCount = 0;
+        for (const item of input.facts) {
+          const insertedRows = yield* sql<{ source_key: string }>`
+            INSERT OR IGNORE INTO xtwork_proactive_cursor_facts (
+              consumer_id, source_key, seq, entity_type, entity_id, fact_json, created_at
+            )
+            VALUES (
+              ${input.consumerId},
+              ${item.sourceKey},
+              ${item.seq},
+              ${item.entityType},
+              ${item.entityId},
+              ${encodeJson(item.fact)},
+              ${ts}
+            )
+            RETURNING source_key
+          `;
+          if (insertedRows.length > 0) insertedCount += 1;
+        }
+        const prevCommitted = existingCursor[0] ? Number(existingCursor[0].committed_seq ?? 0) : 0;
+        const nextCommitted = Math.max(prevCommitted, Math.floor(input.committedPrefixSeq));
+        const prevStatus = existingCursor[0] ? String(existingCursor[0].status ?? "healthy") : "healthy";
+        const prevReason =
+          existingCursor[0]?.degraded_reason == null ? null : String(existingCursor[0].degraded_reason);
+        const prevGapTo =
+          existingCursor[0]?.gap_to_seq == null ? null : Number(existingCursor[0].gap_to_seq);
+        const recoverableDegraded =
+          prevStatus === "degraded" &&
+          prevReason !== null &&
+          (prevReason.startsWith("sync_failed:") ||
+            prevReason.startsWith("fact_commit_failed:") ||
+            prevReason.startsWith("event_stream_error:")) &&
+          (prevGapTo === null || nextCommitted >= prevGapTo);
+        if (recoverableDegraded) {
+          yield* sql`
+            UPDATE xtwork_proactive_consumer_cursors
+            SET committed_seq = ${nextCommitted},
+                status = 'healthy',
+                degraded_reason = NULL,
+                gap_from_seq = NULL,
+                gap_to_seq = NULL,
+                updated_at = ${ts}
+            WHERE consumer_id = ${input.consumerId}
+          `;
+        } else {
+          yield* sql`
+            UPDATE xtwork_proactive_consumer_cursors
+            SET committed_seq = ${nextCommitted},
+                updated_at = ${ts}
+            WHERE consumer_id = ${input.consumerId}
+          `;
+        }
+        return {
+          insertedCount,
+          committedSeq: nextCommitted,
+        };
+      },
+      Effect.mapError((cause) => failSql("PROACTIVE_CURSOR_COMMIT_FAILED", cause)),
+    );
+
     const commitConsumerFact = (input: {
       readonly consumerId: string;
       readonly seq: number;
@@ -2762,50 +3384,29 @@ export const makeProactiveNavigator = (
     }) =>
       sql
         .withTransaction(
-          Effect.gen(function* () {
-            const ts = now();
-            const existingCursor = yield* sql<Record<string, unknown>>`
-              SELECT committed_seq FROM xtwork_proactive_consumer_cursors
-              WHERE consumer_id = ${input.consumerId}
-            `;
-            if (!existingCursor[0]) {
-              yield* sql`
-                INSERT INTO xtwork_proactive_consumer_cursors (
-                  consumer_id, committed_seq, high_water_seq, status, degraded_reason, gap_from_seq, gap_to_seq, updated_at
-                )
-                VALUES (${input.consumerId}, 0, 0, 'healthy', NULL, NULL, NULL, ${ts})
-              `;
-            }
-            const insertedRows = yield* sql<{ source_key: string }>`
-              INSERT OR IGNORE INTO xtwork_proactive_cursor_facts (
-                consumer_id, source_key, seq, entity_type, entity_id, fact_json, created_at
-              )
-              VALUES (
-                ${input.consumerId},
-                ${input.sourceKey},
-                ${input.seq},
-                ${input.entityType},
-                ${input.entityId},
-                ${JSON.stringify(input.fact)},
-                ${ts}
-              )
-              RETURNING source_key
-            `;
-            const prevCommitted = existingCursor[0] ? Number(existingCursor[0].committed_seq ?? 0) : 0;
-            const nextCommitted = Math.max(prevCommitted, Math.floor(input.committedPrefixSeq));
-            yield* sql`
-              UPDATE xtwork_proactive_consumer_cursors
-              SET committed_seq = ${nextCommitted},
-                  updated_at = ${ts}
-              WHERE consumer_id = ${input.consumerId}
-            `;
-            return {
-              inserted: insertedRows.length > 0,
-              committedSeq: nextCommitted,
-            };
+          commitConsumerFactsInTxn({
+            consumerId: input.consumerId,
+            facts: [
+              {
+                seq: input.seq,
+                sourceKey: input.sourceKey,
+                entityType: input.entityType,
+                entityId: input.entityId,
+                fact: input.fact,
+              },
+            ],
+            committedPrefixSeq: input.committedPrefixSeq,
           }),
         )
-        .pipe(Effect.mapError((cause) => failSql("PROACTIVE_CURSOR_COMMIT_FAILED", cause)));
+        .pipe(
+          Effect.map((res) => ({
+            inserted: res.insertedCount > 0,
+            committedSeq: res.committedSeq,
+          })),
+          Effect.mapError((cause) =>
+            isImErrorValue(cause) ? cause : failSql("PROACTIVE_CURSOR_COMMIT_FAILED", cause),
+          ),
+        );
 
     const markConsumerDegraded = (input: {
       readonly consumerId: string;
@@ -2864,194 +3465,222 @@ export const makeProactiveNavigator = (
         Effect.mapError((cause) => failSql("PROACTIVE_CURSOR_FACTS_READ_FAILED", cause)),
       );
 
-    const upsertPendingTodo = (input: UpsertPendingTodoInput) =>
-      Effect.gen(function* () {
-        const todo = yield* sql
-          .withTransaction(upsertPendingTodoInTxn(input))
-          .pipe(Effect.mapError((cause) => failSql("PROACTIVE_TODO_UPSERT_FAILED", cause)));
-        emitThreadEvent({
-          type: "todo_updated",
-          threadId: todo.targetThreadId ?? todo.sourceThreadId,
-          timestamp: now(),
-          todo,
-        });
-        return todo;
-      });
+    const upsertPendingTodoPublicInTxn = (input: UpsertPendingTodoInput) =>
+      upsertPendingTodoInTxn(input).pipe(
+        Effect.mapError((cause) =>
+          isImErrorValue(cause) ? cause : failSql("PROACTIVE_TODO_UPSERT_FAILED", cause),
+        ),
+      );
 
-    const resolvePendingTodo = (input: {
+    const upsertPendingTodo = Effect.fnUntraced(function* (input: UpsertPendingTodoInput) {
+      const todo = yield* sql
+        .withTransaction(upsertPendingTodoInTxn(input))
+        .pipe(Effect.mapError((cause) => failSql("PROACTIVE_TODO_UPSERT_FAILED", cause)));
+      emitThreadEvent({
+        type: "todo_updated",
+        threadId: todo.targetThreadId ?? todo.sourceThreadId,
+        timestamp: now(),
+        todo,
+      });
+      return todo;
+    });
+
+    const resolvePendingTodoInTxn = Effect.fnUntraced(
+      function* (input: {
+        readonly todoKey: string;
+        readonly status: "resolved" | "expired" | "cancelled" | "revoked";
+        readonly expectedStateVersion?: number;
+        readonly expectedRequestId?: string;
+      }) {
+        const rows = yield* sql<Record<string, unknown>>`
+          SELECT * FROM xtwork_proactive_pending_todos WHERE todo_key = ${input.todoKey}
+        `;
+        if (!rows[0]) {
+          return { updated: false, reason: "todo_not_found", todo: null as ProactivePendingTodoRecord | null };
+        }
+        const current = mapTodoRow(rows[0]);
+        if (
+          input.expectedRequestId !== undefined &&
+          current.requestId !== input.expectedRequestId
+        ) {
+          return { updated: false, reason: "request_id_mismatch", todo: current };
+        }
+        if (
+          input.expectedStateVersion !== undefined &&
+          current.stateVersion !== input.expectedStateVersion
+        ) {
+          return { updated: false, reason: "state_version_mismatch", todo: current };
+        }
+        const ts = now();
+        yield* sql`
+          UPDATE xtwork_proactive_pending_todos
+          SET status = ${input.status},
+              state_version = state_version + 1,
+              updated_at = ${ts},
+              resolved_at = ${ts}
+          WHERE todo_key = ${input.todoKey}
+        `;
+        const updatedRows = yield* sql<Record<string, unknown>>`
+          SELECT * FROM xtwork_proactive_pending_todos WHERE todo_key = ${input.todoKey}
+        `;
+        return { updated: true, reason: null, todo: mapTodoRow(updatedRows[0]!) };
+      },
+      Effect.mapError((cause) => failSql("PROACTIVE_TODO_RESOLVE_FAILED", cause)),
+    );
+
+    const resolvePendingTodo = Effect.fnUntraced(function* (input: {
       readonly todoKey: string;
       readonly status: "resolved" | "expired" | "cancelled" | "revoked";
       readonly expectedStateVersion?: number;
       readonly expectedRequestId?: string;
-    }) =>
-      Effect.gen(function* () {
-        const result = yield* sql
-          .withTransaction(
-            Effect.gen(function* () {
-              const rows = yield* sql<Record<string, unknown>>`
-                SELECT * FROM xtwork_proactive_pending_todos WHERE todo_key = ${input.todoKey}
-              `;
-              if (!rows[0]) {
-                return { updated: false, reason: "todo_not_found", todo: null as ProactivePendingTodoRecord | null };
-              }
-              const current = mapTodoRow(rows[0]);
-              if (
-                input.expectedRequestId !== undefined &&
-                current.requestId !== input.expectedRequestId
-              ) {
-                return { updated: false, reason: "request_id_mismatch", todo: current };
-              }
-              if (
-                input.expectedStateVersion !== undefined &&
-                current.stateVersion !== input.expectedStateVersion
-              ) {
-                return { updated: false, reason: "state_version_mismatch", todo: current };
-              }
-              const ts = now();
-              yield* sql`
-                UPDATE xtwork_proactive_pending_todos
-                SET status = ${input.status},
-                    state_version = state_version + 1,
-                    updated_at = ${ts},
-                    resolved_at = ${ts}
-                WHERE todo_key = ${input.todoKey}
-              `;
-              const updatedRows = yield* sql<Record<string, unknown>>`
-                SELECT * FROM xtwork_proactive_pending_todos WHERE todo_key = ${input.todoKey}
-              `;
-              return { updated: true, reason: null, todo: mapTodoRow(updatedRows[0]!) };
-            }),
-          )
-          .pipe(Effect.mapError((cause) => failSql("PROACTIVE_TODO_RESOLVE_FAILED", cause)));
+    }) {
+      const result = yield* sql
+        .withTransaction(resolvePendingTodoInTxn(input))
+        .pipe(
+          Effect.mapError((cause) =>
+            isImErrorValue(cause) ? cause : failSql("PROACTIVE_TODO_RESOLVE_FAILED", cause),
+          ),
+        );
 
-        if (result.updated && result.todo) {
-          emitThreadEvent({
-            type: "todo_updated",
-            threadId: result.todo.targetThreadId ?? result.todo.sourceThreadId,
-            timestamp: now(),
-            todo: result.todo,
-          });
-        }
-        return { updated: result.updated, reason: result.reason };
-      });
-
-    const acknowledgePendingTodo = (input: {
-      readonly todoKey: string;
-      readonly expectedStateVersion?: number;
-    }) =>
-      Effect.gen(function* () {
-        const todo = yield* sql
-          .withTransaction(
-            Effect.gen(function* () {
-              const rows = yield* sql<Record<string, unknown>>`
-                SELECT * FROM xtwork_proactive_pending_todos WHERE todo_key = ${input.todoKey}
-              `;
-              if (!rows[0]) {
-                return yield* Effect.fail(
-                  new ImError({ code: "TODO_NOT_FOUND", message: "Pending todo not found." }),
-                );
-              }
-              const current = mapTodoRow(rows[0]);
-              if (
-                current.factKind === "approval" ||
-                current.factKind === "user_input" ||
-                current.factKind === "auth_refresh" ||
-                current.factKind === "dynamic_tool_call" ||
-                current.factKind === "unknown_blocker"
-              ) {
-                return yield* Effect.fail(
-                  new ImError({
-                    code: "APPROVAL_CANNOT_BE_ACKNOWLEDGED",
-                    message: "Native approvals and interactive blockers cannot be answered by acknowledging a reminder.",
-                  }),
-                );
-              }
-              if (
-                input.expectedStateVersion !== undefined &&
-                current.stateVersion !== input.expectedStateVersion
-              ) {
-                return yield* Effect.fail(
-                  new ImError({
-                    code: "TODO_STALE_VERSION",
-                    message: "Pending todo state version has changed.",
-                  }),
-                );
-              }
-              const ts = now();
-              yield* sql`
-                UPDATE xtwork_proactive_pending_todos
-                SET status = 'acknowledged',
-                    state_version = state_version + 1,
-                    updated_at = ${ts},
-                    resolved_at = ${ts}
-                WHERE todo_key = ${input.todoKey}
-              `;
-              const updatedRows = yield* sql<Record<string, unknown>>`
-                SELECT * FROM xtwork_proactive_pending_todos WHERE todo_key = ${input.todoKey}
-              `;
-              return mapTodoRow(updatedRows[0]!);
-            }),
-          )
-          .pipe(
-            Effect.mapError((cause) =>
-              cause instanceof ImError ? cause : failSql("PROACTIVE_TODO_ACK_FAILED", cause),
-            ),
-          );
+      if (result.updated && result.todo) {
         emitThreadEvent({
           type: "todo_updated",
-          threadId: todo.targetThreadId ?? todo.sourceThreadId,
+          threadId: result.todo.targetThreadId ?? result.todo.sourceThreadId,
           timestamp: now(),
-          todo,
+          todo: result.todo,
         });
-        return todo;
-      });
+      }
+      return { updated: result.updated, reason: result.reason };
+    });
 
-    const revokeTodosForLeader = (leaderId: string) =>
-      sql
+    const acknowledgePendingTodo = Effect.fnUntraced(function* (input: {
+      readonly todoKey: string;
+      readonly expectedStateVersion?: number;
+    }) {
+      const todo = yield* sql
         .withTransaction(
           Effect.gen(function* () {
+            const rows = yield* sql<Record<string, unknown>>`
+              SELECT * FROM xtwork_proactive_pending_todos WHERE todo_key = ${input.todoKey}
+            `;
+            if (!rows[0]) {
+              return yield* new ImError({ code: "TODO_NOT_FOUND", message: "Pending todo not found." });
+            }
+            const current = mapTodoRow(rows[0]);
+            if (
+              current.factKind === "approval" ||
+              current.factKind === "user_input" ||
+              current.factKind === "auth_refresh" ||
+              current.factKind === "dynamic_tool_call" ||
+              current.factKind === "unknown_blocker"
+            ) {
+              return yield* new ImError({
+                code: "APPROVAL_CANNOT_BE_ACKNOWLEDGED",
+                message: "Native approvals and interactive blockers cannot be answered by acknowledging a reminder.",
+              });
+            }
+            if (
+              input.expectedStateVersion !== undefined &&
+              current.stateVersion !== input.expectedStateVersion
+            ) {
+              return yield* new ImError({
+                code: "TODO_STALE_VERSION",
+                message: "Pending todo state version has changed.",
+              });
+            }
             const ts = now();
-            const rows = yield* sql<{ todo_key: string }>`
+            yield* sql`
               UPDATE xtwork_proactive_pending_todos
-              SET status = 'revoked',
+              SET status = 'acknowledged',
                   state_version = state_version + 1,
                   updated_at = ${ts},
                   resolved_at = ${ts}
-              WHERE target_leader_id = ${leaderId}
-                AND status = 'pending'
-              RETURNING todo_key
+              WHERE todo_key = ${input.todoKey}
             `;
-            return rows.length;
+            const updatedRows = yield* sql<Record<string, unknown>>`
+              SELECT * FROM xtwork_proactive_pending_todos WHERE todo_key = ${input.todoKey}
+            `;
+            return mapTodoRow(updatedRows[0]!);
           }),
         )
-        .pipe(Effect.mapError((cause) => failSql("PROACTIVE_TODO_REVOKE_FAILED", cause)));
+        .pipe(
+          Effect.mapError((cause) =>
+            isImErrorValue(cause) ? cause : failSql("PROACTIVE_TODO_ACK_FAILED", cause),
+          ),
+        );
+      emitThreadEvent({
+        type: "todo_updated",
+        threadId: todo.targetThreadId ?? todo.sourceThreadId,
+        timestamp: now(),
+        todo,
+      });
+      return todo;
+    });
 
-    const listPendingTodos = (filter?: {
+    const revokeTodosForLeaderInTxn = Effect.fnUntraced(function* (leaderId: string) {
+      const ts = now();
+      const rows = yield* sql<{ todo_key: string }>`
+        UPDATE xtwork_proactive_pending_todos
+        SET status = 'revoked',
+            state_version = state_version + 1,
+            updated_at = ${ts},
+            resolved_at = ${ts}
+        WHERE target_leader_id = ${leaderId}
+          AND status = 'pending'
+        RETURNING todo_key
+      `.pipe(Effect.mapError((cause) => failSql("PROACTIVE_TODO_REVOKE_FAILED", cause)));
+      return rows.length;
+    });
+
+    const revokeTodosForLeader = (leaderId: string) =>
+      sql
+        .withTransaction(revokeTodosForLeaderInTxn(leaderId))
+        .pipe(
+          Effect.mapError((cause) =>
+            isImErrorValue(cause) ? cause : failSql("PROACTIVE_TODO_REVOKE_FAILED", cause),
+          ),
+        );
+
+    const listPendingTodos = Effect.fnUntraced(function* (filter?: {
       readonly environmentId?: string;
       readonly sourceThreadId?: string;
       readonly targetLeaderId?: string;
       readonly targetThreadId?: string;
       readonly audience?: string;
       readonly includeResolved?: boolean;
-    }) =>
-      Effect.gen(function* () {
-        const rows = yield* sql<Record<string, unknown>>`
-          SELECT * FROM xtwork_proactive_pending_todos
-          ORDER BY
-            CASE priority WHEN 'P0' THEN 0 ELSE 1 END ASC,
-            created_at ASC,
-            todo_key ASC
-        `.pipe(Effect.mapError((cause) => failSql("PROACTIVE_TODO_LIST_FAILED", cause)));
-        return rows.map(mapTodoRow).filter((todo) => {
-          if (filter?.environmentId && todo.environmentId !== filter.environmentId) return false;
-          if (filter?.sourceThreadId && todo.sourceThreadId !== filter.sourceThreadId) return false;
-          if (filter?.targetLeaderId && todo.targetLeaderId !== filter.targetLeaderId) return false;
-          if (filter?.targetThreadId && todo.targetThreadId !== filter.targetThreadId) return false;
-          if (filter?.audience && todo.audience !== filter.audience) return false;
-          if (!filter?.includeResolved && todo.status !== "pending") return false;
-          return true;
-        });
+    }) {
+      const hasLeadersTable = yield* tableExists("xtwork_leaders");
+      const rows = hasLeadersTable
+        ? yield* sql<Record<string, unknown>>`
+            SELECT t.* FROM xtwork_proactive_pending_todos AS t
+            WHERE t.target_leader_id IS NULL
+              OR NOT EXISTS (
+                SELECT 1 FROM xtwork_leaders AS l
+                WHERE l.id = t.target_leader_id
+                  AND l.status = 'archived'
+              )
+            ORDER BY
+              CASE t.priority WHEN 'P0' THEN 0 ELSE 1 END ASC,
+              t.created_at ASC,
+              t.todo_key ASC
+          `.pipe(Effect.mapError((cause) => failSql("PROACTIVE_TODO_LIST_FAILED", cause)))
+        : yield* sql<Record<string, unknown>>`
+            SELECT * FROM xtwork_proactive_pending_todos
+            ORDER BY
+              CASE priority WHEN 'P0' THEN 0 ELSE 1 END ASC,
+              created_at ASC,
+              todo_key ASC
+          `.pipe(Effect.mapError((cause) => failSql("PROACTIVE_TODO_LIST_FAILED", cause)));
+      return rows.map(mapTodoRow).filter((todo) => {
+        if (filter?.environmentId && todo.environmentId !== filter.environmentId) return false;
+        if (filter?.sourceThreadId && todo.sourceThreadId !== filter.sourceThreadId) return false;
+        if (filter?.targetLeaderId && todo.targetLeaderId !== filter.targetLeaderId) return false;
+        if (filter?.targetThreadId && todo.targetThreadId !== filter.targetThreadId) return false;
+        if (filter?.audience && todo.audience !== filter.audience) return false;
+        if (!filter?.includeResolved && todo.status !== "pending") return false;
+        return true;
       });
+    });
 
     const claimDeliveryBatch = (
       input: ClaimDeliveryBatchInput,
@@ -3081,19 +3710,17 @@ export const makeProactiveNavigator = (
                 const state = String(existing[0].delivery_state);
                 if (state !== "invalidated") {
                   if (String(existing[0].payload_hash) !== member.payloadHash) {
-                    return yield* Effect.fail(
-                      new ImError({
-                        code: "DELIVERY_PAYLOAD_COLLISION",
-                        message: `Fact ${member.factId}@v${member.factVersion} already claimed with different payload.`,
-                      }),
-                    );
+                    return yield* new ImError({
+                      code: "DELIVERY_PAYLOAD_COLLISION",
+                      message: `Fact ${member.factId}@v${member.factVersion} already claimed with different payload.`,
+                    });
                   }
                   skipped.push(member);
                   continue;
                 }
               }
 
-              const memberSize = JSON.stringify(member).length;
+              const memberSize = encodeJson(member).length;
               if (
                 claimed.length >= maxMembers ||
                 (claimed.length > 0 && charBudget + memberSize > maxPayloadChars)
@@ -3118,7 +3745,7 @@ export const makeProactiveNavigator = (
                 ? a.factVersion - b.factVersion
                 : a.factId.localeCompare(b.factId),
             );
-            const payloadJson = JSON.stringify({
+            const payloadJson = encodeJson({
               environmentId: env,
               targetThreadId: input.targetThreadId,
               audience: input.audience,
@@ -3143,12 +3770,10 @@ export const makeProactiveNavigator = (
                 String(existingCommand[0].target_thread_id) !== input.targetThreadId ||
                 String(existingCommand[0].payload_hash) !== payloadHash
               ) {
-                return yield* Effect.fail(
-                  new ImError({
-                    code: "COMMAND_PAYLOAD_COLLISION",
-                    message: `Command ${commandId} collides with a different thread or payload.`,
-                  }),
-                );
+                return yield* new ImError({
+                  code: "COMMAND_PAYLOAD_COLLISION",
+                  message: `Command ${commandId} collides with a different thread or payload.`,
+                });
               }
               const existingState = String(existingCommand[0].delivery_state);
               if (existingState !== "invalidated") {
@@ -3200,7 +3825,7 @@ export const makeProactiveNavigator = (
                 ${messageId},
                 ${payloadHash},
                 ${payloadJson},
-                ${JSON.stringify(orderedMembers)},
+                ${encodeJson(orderedMembers)},
                 ${ts},
                 ${ts}
               )
@@ -3261,7 +3886,7 @@ export const makeProactiveNavigator = (
         )
         .pipe(
           Effect.mapError((cause) =>
-            cause instanceof ImError ? cause : failSql("PROACTIVE_BATCH_CLAIM_FAILED", cause),
+            isImErrorValue(cause) ? cause : failSql("PROACTIVE_BATCH_CLAIM_FAILED", cause),
           ),
         );
 
@@ -3316,67 +3941,146 @@ export const makeProactiveNavigator = (
         )
         .pipe(Effect.mapError((cause) => failSql("PROACTIVE_BATCH_STATE_FAILED", cause)));
 
-    const reconcileUnknownDeliveryBatches = () =>
-      Effect.gen(function* () {
-        const rows = yield* sql<Record<string, unknown>>`
-          SELECT * FROM xtwork_proactive_delivery_batches
-          WHERE delivery_state IN ('claimed', 'outcome_unknown')
-          ORDER BY created_at ASC
-        `.pipe(Effect.mapError((cause) => failSql("PROACTIVE_BATCH_RECONCILE_READ_FAILED", cause)));
+    const getDeliveryBatch = (batchId: string) =>
+      sql<Record<string, unknown>>`
+        SELECT * FROM xtwork_proactive_delivery_batches WHERE batch_id = ${batchId}
+      `.pipe(
+        Effect.map((rows) => (rows[0] ? mapBatchRow(rows[0]) : null)),
+        Effect.mapError((cause) => failSql("PROACTIVE_BATCH_LIST_FAILED", cause)),
+      );
 
-        let confirmed = 0;
-        let invalidated = 0;
-        let stillUnknown = 0;
+    const reconcileUnknownDeliveryBatches = Effect.fnUntraced(function* () {
+      const rows = yield* sql<Record<string, unknown>>`
+        SELECT * FROM xtwork_proactive_delivery_batches
+        WHERE delivery_state IN ('claimed', 'outcome_unknown')
+        ORDER BY created_at ASC
+      `.pipe(Effect.mapError((cause) => failSql("PROACTIVE_BATCH_RECONCILE_READ_FAILED", cause)));
 
-        for (const row of rows) {
-          const batch = mapBatchRow(row);
-          if (!deps.commandReceipts) {
-            if (batch.deliveryState === "claimed") {
-              yield* markBatchState({
-                batchId: batch.batchId,
-                expectedClaimGeneration: batch.claimGeneration,
-                nextState: "outcome_unknown",
-              });
-            }
-            stillUnknown += 1;
-            continue;
-          }
-          const receipt = yield* deps.commandReceipts
-            .getByCommandId(batch.commandId)
-            .pipe(Effect.catch(() => Effect.succeed(null)));
-          if (receipt && receipt.status === "accepted" && receipt.threadId === batch.targetThreadId) {
-            yield* markBatchState({
-              batchId: batch.batchId,
-              expectedClaimGeneration: batch.claimGeneration,
-              nextState: "orchestrator_accepted",
-            });
+      const hasReportsTable = yield* tableExists("xtwork_leader_task_reports");
+      let confirmed = 0;
+      let invalidated = 0;
+      let stillUnknown = 0;
+
+      for (const row of rows) {
+        const batch = mapBatchRow(row);
+        const receipt = yield* lookupCommandReceipt(batch.commandId);
+        if (receipt && receipt.status === "accepted" && receipt.threadId === batch.targetThreadId) {
+          const settled = yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                const ts = now();
+                const updatedBatch = yield* sql<{ batch_id: string }>`
+                  UPDATE xtwork_proactive_delivery_batches
+                  SET delivery_state = 'orchestrator_accepted',
+                      updated_at = ${ts}
+                  WHERE batch_id = ${batch.batchId}
+                    AND command_id = ${batch.commandId}
+                    AND target_thread_id = ${batch.targetThreadId}
+                    AND claim_generation = ${batch.claimGeneration}
+                    AND delivery_state IN ('claimed', 'outcome_unknown')
+                  RETURNING batch_id
+                `;
+                if (updatedBatch.length === 0) return false;
+                for (const member of batch.members) {
+                  yield* sql`
+                    UPDATE xtwork_proactive_fact_deliveries
+                    SET delivery_state = 'orchestrator_accepted',
+                        updated_at = ${ts}
+                    WHERE batch_id = ${batch.batchId}
+                      AND claim_generation = ${batch.claimGeneration}
+                      AND fact_id = ${member.factId}
+                      AND fact_version = ${member.factVersion}
+                      AND audience = ${batch.audience}
+                  `;
+                  if (hasReportsTable && member.taskId && member.runId && member.reportKind) {
+                    yield* sql`
+                      UPDATE xtwork_leader_task_reports
+                      SET delivered_at = ${ts},
+                          last_error = NULL
+                      WHERE task_id = ${member.taskId}
+                        AND run_id = ${member.runId}
+                        AND report_kind = ${member.reportKind}
+                        AND payload_version = ${member.factVersion}
+                        AND delivered_at IS NULL
+                        AND superseded_at IS NULL
+                    `;
+                  }
+                }
+                const resRows = yield* sql<{ reservation_id: string; generation: number; status: string }>`
+                  SELECT reservation_id, generation, status
+                  FROM xtwork_proactive_budget_reservations
+                  WHERE command_id = ${batch.commandId}
+                    AND status IN ('reserved', 'outcome_unknown')
+                `;
+                for (const resRow of resRows) {
+                  if (resRow.status === "reserved") {
+                    yield* settleCausalBudget({
+                      reservationId: resRow.reservation_id,
+                      expectedGeneration: Number(resRow.generation),
+                      outcome: "settled_used",
+                    });
+                  } else {
+                    yield* sql`
+                      UPDATE xtwork_proactive_budget_reservations
+                      SET status = 'settled_used',
+                          updated_at = ${ts}
+                      WHERE reservation_id = ${resRow.reservation_id}
+                        AND status = 'outcome_unknown'
+                    `;
+                  }
+                }
+                return true;
+              }),
+            )
+            .pipe(Effect.mapError((cause) => failSql("PROACTIVE_BATCH_STATE_FAILED", cause)));
+          if (settled) {
             confirmed += 1;
-          } else if (receipt && receipt.status === "rejected") {
-            yield* markBatchState({
-              batchId: batch.batchId,
-              expectedClaimGeneration: batch.claimGeneration,
-              nextState: "invalidated",
-            });
+          } else {
+            stillUnknown += 1;
+          }
+        } else if (receipt && receipt.status === "rejected") {
+          const updated = yield* markBatchState({
+            batchId: batch.batchId,
+            expectedClaimGeneration: batch.claimGeneration,
+            nextState: "invalidated",
+          });
+          if (updated) {
+            const resRows = yield* sql<{ reservation_id: string; generation: number }>`
+              SELECT reservation_id, generation
+              FROM xtwork_proactive_budget_reservations
+              WHERE command_id = ${batch.commandId}
+                AND status = 'reserved'
+            `.pipe(Effect.orElseSucceed(() => [] as readonly { reservation_id: string; generation: number }[]));
+            for (const resRow of resRows) {
+              yield* settleCausalBudget({
+                reservationId: resRow.reservation_id,
+                expectedGeneration: Number(resRow.generation),
+                outcome: "released_unsent",
+              }).pipe(Effect.ignore);
+            }
             invalidated += 1;
           } else {
-            if (batch.deliveryState === "claimed") {
-              yield* markBatchState({
-                batchId: batch.batchId,
-                expectedClaimGeneration: batch.claimGeneration,
-                nextState: "outcome_unknown",
-              });
-            }
             stillUnknown += 1;
           }
+        } else {
+          if (batch.deliveryState === "claimed") {
+            yield* markBatchState({
+              batchId: batch.batchId,
+              expectedClaimGeneration: batch.claimGeneration,
+              nextState: "outcome_unknown",
+            });
+          }
+          stillUnknown += 1;
         }
+      }
 
-        return {
-          checked: rows.length,
-          confirmed,
-          invalidated,
-          stillUnknown,
-        };
-      });
+      return {
+        checked: rows.length,
+        confirmed,
+        invalidated,
+        stillUnknown,
+      };
+    });
 
     const listDeliveryBatches = (filter?: {
       readonly targetThreadId?: string;
@@ -3433,7 +4137,7 @@ export const makeProactiveNavigator = (
                   ${eventAt},
                   ${eventAt},
                   ${dueAt},
-                  ${JSON.stringify(seenKeys)},
+                  ${encodeJson(seenKeys)},
                   ${now()}
                 )
               `;
@@ -3481,7 +4185,7 @@ export const makeProactiveNavigator = (
               UPDATE xtwork_proactive_coalesce_windows
               SET last_new_valid_event_at = ${clampedLast},
                   due_at = ${nextDueAt},
-                  seen_event_keys_json = ${JSON.stringify(nextSeen)},
+                  seen_event_keys_json = ${encodeJson(nextSeen)},
                   updated_at = ${ts}
               WHERE bucket_key = ${input.bucketKey}
             `;
@@ -3556,21 +4260,29 @@ export const makeProactiveNavigator = (
       registerSingleThreadJob,
       recordSingleThreadJobCompletion,
       markNativeContinuationOwned,
+      markThreadNativeContinuationOwned,
+      runControlledSingleThreadCheck,
       markThreadWorkspaceMutated,
       revokeSingleThreadJob,
       getSingleThreadJob,
       listSingleThreadJobs,
+      countSingleThreadJobs,
       initializeConsumerCursor,
       commitConsumerFact,
+      commitConsumerFactsInTxn,
       markConsumerDegraded,
       getConsumerCursor,
       listConsumerFacts,
       upsertPendingTodo,
+      upsertPendingTodoInTxn: upsertPendingTodoPublicInTxn,
       resolvePendingTodo,
+      resolvePendingTodoInTxn,
       acknowledgePendingTodo,
       revokeTodosForLeader,
+      revokeTodosForLeaderInTxn,
       listPendingTodos,
       claimDeliveryBatch,
+      getDeliveryBatch,
       markBatchState,
       reconcileUnknownDeliveryBatches,
       listDeliveryBatches,

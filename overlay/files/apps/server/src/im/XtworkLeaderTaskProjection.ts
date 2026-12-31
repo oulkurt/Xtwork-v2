@@ -52,8 +52,12 @@ import {
   classifyRuntimeBlockerKind,
   isProactiveBlockingRequestKind,
   makeFactTodoKey,
+  MAX_CAUSAL_ROOT_TOTAL_BUDGET,
+  MAX_SINGLE_THREAD_BUDGET,
   makeNativeRequestTodoKey,
+  sha256Hex,
   type ProactiveDeliveryBatchRecord,
+  type ProactiveDeliveryMember,
   type ProactiveNavigatorService,
   type ProactiveTodoFactKind,
 } from "./XtworkProactiveNavigator.ts";
@@ -100,6 +104,10 @@ export interface TaskReportRecord {
   readonly lastError: string | null;
   readonly deliveredAt: number | null;
   readonly supersededAt: number | null;
+  readonly causalRootId: string | null;
+  readonly originGeneration: number | null;
+  readonly originStopVersion: number | null;
+  readonly policyVersion: string | null;
 }
 
 export interface WorkCard {
@@ -143,6 +151,10 @@ type ReportRow = {
   readonly lastError: string | null;
   readonly deliveredAt: number | null;
   readonly supersededAt: number | null;
+  readonly causalRootId?: string | null;
+  readonly originGeneration?: number | null;
+  readonly originStopVersion?: number | null;
+  readonly policyVersion?: string | null;
 };
 
 type DueReportRow = ReportRow & {
@@ -379,6 +391,10 @@ function hydrateReportRow(row: ReportRow): TaskReportRecord {
     lastError: row.lastError ?? null,
     deliveredAt: row.deliveredAt === null || row.deliveredAt === undefined ? null : Number(row.deliveredAt),
     supersededAt: row.supersededAt === null || row.supersededAt === undefined ? null : Number(row.supersededAt),
+    causalRootId: row.causalRootId == null ? null : String(row.causalRootId),
+    originGeneration: row.originGeneration == null ? null : Number(row.originGeneration),
+    originStopVersion: row.originStopVersion == null ? null : Number(row.originStopVersion),
+    policyVersion: row.policyVersion == null ? null : String(row.policyVersion),
   };
 }
 
@@ -488,6 +504,42 @@ export function formatWorkThreadReportText(
             : `${d.title} (${d.path})`,
         )
         .join("、")}`,
+    );
+  }
+  return lines.join("\n");
+}
+
+export function formatProactiveSafeReportText(
+  items: readonly {
+    readonly taskId: string;
+    readonly runId: string;
+    readonly reportKind: ReportKind;
+    readonly payloadVersion: number;
+    readonly payload: TaskReportPayload;
+  }[],
+): string {
+  if (items.length === 0) return "";
+  const lines: string[] = [];
+  if (items.length === 1) {
+    const item = items[0]!;
+    lines.push(`[Work thread report · ${item.payload.workThreadId}]`);
+    lines.push(formatNotificationSummary(item.payload, item.reportKind));
+    lines.push(`任务标识：${item.taskId} · 版本：v${item.payloadVersion} · 状态：${item.reportKind}`);
+    lines.push(`执行领航员：${item.payload.assigneeName}`);
+    lines.push(`项目：${item.payload.projectTitle}`);
+    if (item.payload.deliverables.length > 0) {
+      lines.push(`交付物数量：${item.payload.deliverables.length}`);
+    }
+    return lines.join("\n");
+  }
+  lines.push(`[Work thread report batch · ${items.length} items]`);
+  for (const item of items) {
+    const deliverableNote =
+      item.payload.deliverables.length > 0
+        ? ` · 交付物：${item.payload.deliverables.length}`
+        : "";
+    lines.push(
+      `- ${item.taskId} (${item.payload.workThreadId}) · ${item.reportKind} · v${item.payloadVersion} · ${item.payload.assigneeName} · ${item.payload.projectTitle}${deliverableNote}`,
     );
   }
   return lines.join("\n");
@@ -956,7 +1008,7 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
   const sql = yield* SqlClient.SqlClient;
   const selectCols = sql.unsafe(TASK_ROW_COLUMNS_SQL);
   const selectReportCols = sql.unsafe(
-    'rowid, task_id AS "taskId", run_id AS "runId", report_kind AS "reportKind", payload_json AS "payloadJson", payload_version AS "payloadVersion", attempts, next_attempt_at AS "nextAttemptAt", created_at AS "createdAt", last_error AS "lastError", delivered_at AS "deliveredAt", superseded_at AS "supersededAt"',
+    'rowid, task_id AS "taskId", run_id AS "runId", report_kind AS "reportKind", payload_json AS "payloadJson", payload_version AS "payloadVersion", attempts, next_attempt_at AS "nextAttemptAt", created_at AS "createdAt", last_error AS "lastError", delivered_at AS "deliveredAt", superseded_at AS "supersededAt", causal_root_id AS "causalRootId", origin_generation AS "originGeneration", origin_stop_version AS "originStopVersion", policy_version AS "policyVersion"',
   );
 
   const reportBackoffBaseMs = deps.reportBackoffBaseMs ?? DEFAULT_REPORT_BACKOFF_MS;
@@ -1026,6 +1078,10 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
             last_error TEXT,
             delivered_at INTEGER,
             superseded_at INTEGER,
+            causal_root_id TEXT,
+            origin_generation INTEGER,
+            origin_stop_version INTEGER,
+            policy_version TEXT,
             PRIMARY KEY(task_id, run_id, report_kind)
           )
         `;
@@ -1036,6 +1092,30 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
           yield* sql`
             ALTER TABLE xtwork_leader_task_reports
             ADD COLUMN payload_version INTEGER NOT NULL DEFAULT 1
+          `;
+        }
+        if (!reportCols.some((c) => c.name === "causal_root_id")) {
+          yield* sql`
+            ALTER TABLE xtwork_leader_task_reports
+            ADD COLUMN causal_root_id TEXT
+          `;
+        }
+        if (!reportCols.some((c) => c.name === "origin_generation")) {
+          yield* sql`
+            ALTER TABLE xtwork_leader_task_reports
+            ADD COLUMN origin_generation INTEGER
+          `;
+        }
+        if (!reportCols.some((c) => c.name === "origin_stop_version")) {
+          yield* sql`
+            ALTER TABLE xtwork_leader_task_reports
+            ADD COLUMN origin_stop_version INTEGER
+          `;
+        }
+        if (!reportCols.some((c) => c.name === "policy_version")) {
+          yield* sql`
+            ALTER TABLE xtwork_leader_task_reports
+            ADD COLUMN policy_version TEXT
           `;
         }
         yield* sql`
@@ -1302,12 +1382,60 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
         : {}),
     });
     const payloadJson = stringifyJson(payload);
+    let causalRootId: string | null = null;
+    let originGeneration: number | null = null;
+    let originStopVersion: number | null = null;
+    const policyVersion = `${input.task.originLeaderId ?? ""}:${input.task.projectId ?? "scratch"}:${input.task.workspaceMode}`;
+    if (deps.proactiveNavigator && input.task.originThreadId) {
+      const chainRows = yield* sql<Record<string, unknown>>`
+        SELECT causal_root_id, current_generation, stop_version
+        FROM xtwork_proactive_causal_chains
+        WHERE environment_id = 'local'
+          AND source_thread_id = ${input.task.originThreadId}
+        LIMIT 1
+      `.pipe(Effect.mapError(imError));
+      if (chainRows[0]) {
+        causalRootId = String(chainRows[0].causal_root_id);
+        originGeneration = Number(chainRows[0].current_generation ?? 1);
+        originStopVersion = Number(chainRows[0].stop_version ?? 0);
+      } else {
+        const rootId = `cr-${sha256Hex(`local:${input.task.originThreadId}`).slice(0, 24)}`;
+        yield* sql`
+          INSERT OR IGNORE INTO xtwork_proactive_causal_chains (
+            causal_root_id,
+            environment_id,
+            source_thread_id,
+            current_generation,
+            stop_version,
+            total_used,
+            total_reserved,
+            single_thread_used,
+            single_thread_reserved,
+            last_human_input_id,
+            updated_at
+          )
+          VALUES (${rootId}, 'local', ${input.task.originThreadId}, 1, 0, 0, 0, 0, 0, NULL, ${now})
+        `.pipe(Effect.mapError(imError));
+        const ensured = yield* sql<Record<string, unknown>>`
+          SELECT causal_root_id, current_generation, stop_version
+          FROM xtwork_proactive_causal_chains
+          WHERE environment_id = 'local'
+            AND source_thread_id = ${input.task.originThreadId}
+          LIMIT 1
+        `.pipe(Effect.mapError(imError));
+        causalRootId = ensured[0] ? String(ensured[0].causal_root_id) : rootId;
+        originGeneration = ensured[0] ? Number(ensured[0].current_generation ?? 1) : 1;
+        originStopVersion = ensured[0] ? Number(ensured[0].stop_version ?? 0) : 0;
+      }
+    }
     const inserted = yield* sql<{ readonly taskId: string }>`
       INSERT INTO xtwork_leader_task_reports (
-        task_id, run_id, report_kind, payload_json, payload_version, next_attempt_at, created_at
+        task_id, run_id, report_kind, payload_json, payload_version, next_attempt_at, created_at,
+        causal_root_id, origin_generation, origin_stop_version, policy_version
       )
       VALUES (
-        ${input.task.id}, ${input.runId}, ${input.reportKind}, ${payloadJson}, 1, ${now}, ${now}
+        ${input.task.id}, ${input.runId}, ${input.reportKind}, ${payloadJson}, 1, ${now}, ${now},
+        ${causalRootId}, ${originGeneration}, ${originStopVersion}, ${policyVersion}
       )
       ON CONFLICT(task_id, run_id, report_kind) DO UPDATE SET
         payload_json = excluded.payload_json,
@@ -1315,7 +1443,11 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
         attempts = 0,
         next_attempt_at = excluded.next_attempt_at,
         last_error = NULL,
-        superseded_at = NULL
+        superseded_at = NULL,
+        causal_root_id = COALESCE(xtwork_leader_task_reports.causal_root_id, excluded.causal_root_id),
+        origin_generation = COALESCE(xtwork_leader_task_reports.origin_generation, excluded.origin_generation),
+        origin_stop_version = COALESCE(xtwork_leader_task_reports.origin_stop_version, excluded.origin_stop_version),
+        policy_version = COALESCE(excluded.policy_version, xtwork_leader_task_reports.policy_version)
       WHERE xtwork_leader_task_reports.delivered_at IS NULL
         AND (
           xtwork_leader_task_reports.superseded_at IS NOT NULL
@@ -1494,7 +1626,15 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
 
   const syncWorkThread = Effect.fnUntraced(function* (
     threadId: string,
-    options?: { readonly deletedHint?: boolean; readonly strict?: boolean },
+    options?: {
+      readonly deletedHint?: boolean;
+      readonly strict?: boolean;
+      readonly atomicFacts?: {
+        readonly facts: readonly PendingCursorFact[];
+        readonly committedPrefixSeq: number;
+        readonly onCommitted: () => void;
+      };
+    },
   ) {
     const initialTask = yield* deps.taskQueue
       .getTaskByThreadId(threadId)
@@ -2523,180 +2663,202 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
             `;
           }
 
+          const taskSnapshot = {
+            ...task,
+            projectId: projectedProjectId,
+            status: nextStatus,
+            outcomeKind: nextOutcomeKind,
+            waitingReason: nextWaitingReason,
+            resultSummary: nextResultSummary,
+            blockedReason: nextBlockedReason,
+            deliverables: nextDeliverables,
+            runId: nextRunId,
+            lastSyncedRunId: nextLastSyncedRunId,
+          };
+          const threadUserStopped =
+            isThreadDeleted || isThreadArchived || nextOutcomeKind === "stopped";
+
+          if (deps.proactiveNavigator) {
+            const proactiveNavigator = deps.proactiveNavigator;
+            const existingTodos = yield* proactiveNavigator.listPendingTodos({
+              sourceThreadId: threadId,
+              includeResolved: true,
+            });
+            const existingByKey = new Map(existingTodos.map((todo) => [todo.todoKey, todo]));
+            const resolvedTodoKeys = new Set<string>();
+            const observedRequestTodoKeys = new Set<string>();
+            const fallbackRunId =
+              displayRun?.id ??
+              taskSnapshot.runId ??
+              taskSnapshot.lastSyncedRunId ??
+              "unknown-run";
+
+            for (const request of projection.runtimeRequests) {
+              const reqRunId =
+                resolveRunIdForRuntimeRequest(projection, request, fallbackRunId) ?? fallbackRunId;
+              const todoKey = makeNativeRequestTodoKey({
+                sourceThreadId: threadId,
+                runId: reqRunId,
+                requestId: String(request.id),
+              });
+              observedRequestTodoKeys.add(todoKey);
+              const existing = existingByKey.get(todoKey);
+              const isRunStopped =
+                threadUserStopped || proactiveStoppedRunIds.has(reqRunId);
+              const isRunCompleted = proactiveCompletedRunIds.has(reqRunId);
+              if (
+                request.status === "pending" &&
+                !isRunStopped &&
+                !isRunCompleted &&
+                isBlockingRuntimeRequestKind(request.kind)
+              ) {
+                const factKind = mapBlockerCategoryToTodoFactKind(request.kind);
+                const detail = describeRuntimeRequestDetail(
+                  request.kind,
+                  taskSnapshot.blockedReason,
+                );
+                const nextStep =
+                  factKind === "user_input"
+                    ? "请前往工作线程回答问题。"
+                    : "请前往工作线程处理原生审批或交互请求。";
+                const needsUpsert =
+                  !existing ||
+                  (existing.status === "pending" &&
+                    (existing.requestKind !== String(request.kind) ||
+                      existing.title !== taskSnapshot.title ||
+                      existing.detail !== detail));
+                if (needsUpsert) {
+                  yield* proactiveNavigator.upsertPendingTodoInTxn({
+                    todoKey,
+                    sourceThreadId: threadId,
+                    targetLeaderId: taskSnapshot.originLeaderId,
+                    targetThreadId: taskSnapshot.originThreadId,
+                    taskId: taskSnapshot.id,
+                    runId: reqRunId,
+                    requestId: String(request.id),
+                    factKind,
+                    requestKind: String(request.kind),
+                    priority: "P0",
+                    status: "pending",
+                    title: taskSnapshot.title,
+                    detail,
+                    nextStep,
+                  });
+                }
+              } else if (existing && existing.status === "pending") {
+                const targetStatus = isRunStopped
+                  ? "cancelled"
+                  : request.status === "pending"
+                    ? "resolved"
+                    : mapRuntimeRequestTerminalStatus(request.status);
+                yield* proactiveNavigator.resolvePendingTodoInTxn({
+                  todoKey,
+                  status: targetStatus,
+                  expectedRequestId: String(request.id),
+                });
+                resolvedTodoKeys.add(todoKey);
+              }
+            }
+
+            for (const failure of proactiveFailureRuns) {
+              if (proactiveStoppedRunIds.has(failure.runId)) {
+                continue;
+              }
+              const factId = `${taskSnapshot.id}:${failure.runId}:${failure.factKind}`;
+              const todoKey = makeFactTodoKey({
+                factKind: failure.factKind,
+                sourceThreadId: threadId,
+                runId: failure.runId,
+                factId,
+              });
+              if (!existingByKey.has(todoKey)) {
+                yield* proactiveNavigator.upsertPendingTodoInTxn({
+                  todoKey,
+                  sourceThreadId: threadId,
+                  targetLeaderId: taskSnapshot.originLeaderId,
+                  targetThreadId: taskSnapshot.originThreadId,
+                  taskId: taskSnapshot.id,
+                  runId: failure.runId,
+                  factKind: failure.factKind,
+                  priority: "P0",
+                  status: "pending",
+                  title: taskSnapshot.title,
+                  detail: failure.detail,
+                  nextStep: "请查看工作线程失败原因并决定重试或处理。",
+                  factId,
+                });
+              }
+            }
+
+            const knownRunIds = new Set(projection.runs.map((run) => String(run.id)));
+            for (const todo of existingTodos) {
+              if (todo.status !== "pending" || resolvedTodoKeys.has(todo.todoKey)) continue;
+              if (
+                threadUserStopped ||
+                (todo.runId !== null && proactiveStoppedRunIds.has(todo.runId))
+              ) {
+                yield* proactiveNavigator.resolvePendingTodoInTxn({
+                  todoKey: todo.todoKey,
+                  status: "cancelled",
+                });
+              } else if (
+                todo.requestId !== null &&
+                todo.runId !== null &&
+                (proactiveCompletedRunIds.has(todo.runId) ||
+                  (!observedRequestTodoKeys.has(todo.todoKey) && knownRunIds.has(todo.runId)))
+              ) {
+                yield* proactiveNavigator.resolvePendingTodoInTxn({
+                  todoKey: todo.todoKey,
+                  status: "resolved",
+                  expectedRequestId: todo.requestId,
+                });
+              }
+            }
+          }
+
+          let committedFactsInTxn = false;
+          if (
+            deps.proactiveNavigator &&
+            options?.atomicFacts &&
+            options.atomicFacts.facts.length > 0
+          ) {
+            yield* deps.proactiveNavigator.commitConsumerFactsInTxn({
+              consumerId: LEADER_TASK_PROJECTION_CONSUMER_ID,
+              facts: options.atomicFacts.facts.map((pf) => ({
+                seq: pf.seq,
+                sourceKey: pf.sourceKey,
+                entityType: pf.entityType,
+                entityId: pf.entityId,
+                fact: pf.fact,
+              })),
+              committedPrefixSeq: options.atomicFacts.committedPrefixSeq,
+            });
+            committedFactsInTxn = true;
+          }
+
           return {
             skippedStale: false,
             changed: stateChanged || reportStateChanged,
             reportInserted,
+            committedFactsInTxn,
             todoSync:
               shouldTriggerTodoSync && task.todoItemId !== null
                 ? { todoItemId: task.todoItemId, summary: nextResultSummary }
                 : null,
             terminalRunIds,
             cancelledLaunchRunsToStop,
-            taskSnapshot: {
-              ...task,
-              projectId: projectedProjectId,
-              status: nextStatus,
-              outcomeKind: nextOutcomeKind,
-              waitingReason: nextWaitingReason,
-              resultSummary: nextResultSummary,
-              blockedReason: nextBlockedReason,
-              deliverables: nextDeliverables,
-              runId: nextRunId,
-              lastSyncedRunId: nextLastSyncedRunId,
-            },
+            taskSnapshot,
             proactiveStoppedRunIds,
             proactiveCompletedRunIds,
             proactiveFailureRuns,
-            threadUserStopped:
-              isThreadDeleted || isThreadArchived || nextOutcomeKind === "stopped",
+            threadUserStopped,
           };
         }),
       )
       .pipe(Effect.mapError(imError));
 
-    if (!txnOutcome.skippedStale && deps.proactiveNavigator) {
-      const proactiveNavigator = deps.proactiveNavigator;
-      const existingTodos = yield* proactiveNavigator
-        .listPendingTodos({ sourceThreadId: threadId, includeResolved: true })
-        .pipe(Effect.orElseSucceed(() => [] as const));
-      const existingByKey = new Map(existingTodos.map((todo) => [todo.todoKey, todo]));
-      const resolvedTodoKeys = new Set<string>();
-      const observedRequestTodoKeys = new Set<string>();
-      const fallbackRunId =
-        displayRun?.id ??
-        txnOutcome.taskSnapshot.runId ??
-        txnOutcome.taskSnapshot.lastSyncedRunId ??
-        "unknown-run";
-
-      for (const request of projection.runtimeRequests) {
-        const reqRunId =
-          resolveRunIdForRuntimeRequest(projection, request, fallbackRunId) ?? fallbackRunId;
-        const todoKey = makeNativeRequestTodoKey({
-          sourceThreadId: threadId,
-          runId: reqRunId,
-          requestId: String(request.id),
-        });
-        observedRequestTodoKeys.add(todoKey);
-        const existing = existingByKey.get(todoKey);
-        const isRunStopped =
-          txnOutcome.threadUserStopped || txnOutcome.proactiveStoppedRunIds.has(reqRunId);
-        const isRunCompleted = txnOutcome.proactiveCompletedRunIds.has(reqRunId);
-        if (
-          request.status === "pending" &&
-          !isRunStopped &&
-          !isRunCompleted &&
-          isBlockingRuntimeRequestKind(request.kind)
-        ) {
-          const factKind = mapBlockerCategoryToTodoFactKind(request.kind);
-          const detail = describeRuntimeRequestDetail(
-            request.kind,
-            txnOutcome.taskSnapshot.blockedReason,
-          );
-          const nextStep =
-            factKind === "user_input"
-              ? "请前往工作线程回答问题。"
-              : "请前往工作线程处理原生审批或交互请求。";
-          const needsUpsert =
-            !existing ||
-            (existing.status === "pending" &&
-              (existing.requestKind !== String(request.kind) ||
-                existing.title !== txnOutcome.taskSnapshot.title ||
-                existing.detail !== detail));
-          if (needsUpsert) {
-            yield* proactiveNavigator
-              .upsertPendingTodo({
-                todoKey,
-                sourceThreadId: threadId,
-                targetLeaderId: txnOutcome.taskSnapshot.originLeaderId,
-                targetThreadId: txnOutcome.taskSnapshot.originThreadId,
-                taskId: txnOutcome.taskSnapshot.id,
-                runId: reqRunId,
-                requestId: String(request.id),
-                factKind,
-                requestKind: String(request.kind),
-                priority: "P0",
-                status: "pending",
-                title: txnOutcome.taskSnapshot.title,
-                detail,
-                nextStep,
-              })
-              .pipe(Effect.ignore);
-          }
-        } else if (existing && existing.status === "pending") {
-          const targetStatus = isRunStopped
-            ? "cancelled"
-            : request.status === "pending"
-              ? "resolved"
-              : mapRuntimeRequestTerminalStatus(request.status);
-          yield* proactiveNavigator
-            .resolvePendingTodo({
-              todoKey,
-              status: targetStatus,
-              expectedRequestId: String(request.id),
-            })
-            .pipe(Effect.ignore);
-          resolvedTodoKeys.add(todoKey);
-        }
-      }
-
-      for (const failure of txnOutcome.proactiveFailureRuns) {
-        if (txnOutcome.proactiveStoppedRunIds.has(failure.runId)) {
-          continue;
-        }
-        const factId = `${txnOutcome.taskSnapshot.id}:${failure.runId}:${failure.factKind}`;
-        const todoKey = makeFactTodoKey({
-          factKind: failure.factKind,
-          sourceThreadId: threadId,
-          runId: failure.runId,
-          factId,
-        });
-        if (!existingByKey.has(todoKey)) {
-          yield* proactiveNavigator
-            .upsertPendingTodo({
-              todoKey,
-              sourceThreadId: threadId,
-              targetLeaderId: txnOutcome.taskSnapshot.originLeaderId,
-              targetThreadId: txnOutcome.taskSnapshot.originThreadId,
-              taskId: txnOutcome.taskSnapshot.id,
-              runId: failure.runId,
-              factKind: failure.factKind,
-              priority: "P0",
-              status: "pending",
-              title: txnOutcome.taskSnapshot.title,
-              detail: failure.detail,
-              nextStep: "请查看工作线程失败原因并决定重试或处理。",
-              factId,
-            })
-            .pipe(Effect.ignore);
-        }
-      }
-
-      const knownRunIds = new Set(projection.runs.map((run) => String(run.id)));
-      for (const todo of existingTodos) {
-        if (todo.status !== "pending" || resolvedTodoKeys.has(todo.todoKey)) continue;
-        if (
-          txnOutcome.threadUserStopped ||
-          (todo.runId !== null && txnOutcome.proactiveStoppedRunIds.has(todo.runId))
-        ) {
-          yield* proactiveNavigator
-            .resolvePendingTodo({ todoKey: todo.todoKey, status: "cancelled" })
-            .pipe(Effect.ignore);
-        } else if (
-          todo.requestId !== null &&
-          todo.runId !== null &&
-          (txnOutcome.proactiveCompletedRunIds.has(todo.runId) ||
-            (!observedRequestTodoKeys.has(todo.todoKey) && knownRunIds.has(todo.runId)))
-        ) {
-          yield* proactiveNavigator
-            .resolvePendingTodo({
-              todoKey: todo.todoKey,
-              status: "resolved",
-              expectedRequestId: todo.requestId,
-            })
-            .pipe(Effect.ignore);
-        }
-      }
+    if ("committedFactsInTxn" in txnOutcome && txnOutcome.committedFactsInTxn) {
+      options?.atomicFacts?.onCommitted();
     }
 
     if (txnOutcome.todoSync !== null && deps.onTodoSync) {
@@ -2747,7 +2909,15 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
 
   const syncThread = Effect.fnUntraced(function* (
     threadId: string,
-    options?: { readonly deletedHint?: boolean; readonly strict?: boolean },
+    options?: {
+      readonly deletedHint?: boolean;
+      readonly strict?: boolean;
+      readonly atomicFacts?: {
+        readonly facts: readonly PendingCursorFact[];
+        readonly committedPrefixSeq: number;
+        readonly onCommitted: () => void;
+      };
+    },
   ) {
     yield* lockForThread(threadId).withPermit(
       Effect.gen(function* () {
@@ -2808,27 +2978,72 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
           const deletedHint = entry.deletedHint;
           entry.deletedHint = false;
           const batchFacts = entry.pendingFacts.splice(0, entry.pendingFacts.length);
+          batchFacts.sort((a, b) => a.seq - b.seq);
+          const candidatePrefixSeq =
+            batchFacts.length > 0
+              ? cursorWindow.peekCommittedAfter(batchFacts.map((pf) => pf.seq))
+              : cursorWindow.getCommittedSeq();
+          let factsCommittedInSyncTxn = false;
           const syncRes = yield* syncThread(threadId, {
             deletedHint,
             ...(deps.proactiveNavigator ? { strict: true } : {}),
+            ...(deps.proactiveNavigator && batchFacts.length > 0
+              ? {
+                  atomicFacts: {
+                    facts: batchFacts,
+                    committedPrefixSeq: candidatePrefixSeq,
+                    onCommitted: () => {
+                      factsCommittedInSyncTxn = true;
+                    },
+                  },
+                }
+              : {}),
           }).pipe(Effect.result);
           if (batchFacts.length > 0) {
-            batchFacts.sort((a, b) => a.seq - b.seq);
             if (syncRes._tag === "Success") {
-              for (const pf of batchFacts) {
-                const committedPrefixSeq = cursorWindow.markCommitted(pf.seq);
-                if (deps.proactiveNavigator) {
-                  yield* deps.proactiveNavigator
-                    .commitConsumerFact({
-                      consumerId: LEADER_TASK_PROJECTION_CONSUMER_ID,
-                      seq: pf.seq,
-                      sourceKey: pf.sourceKey,
-                      entityType: pf.entityType,
-                      entityId: pf.entityId,
-                      fact: pf.fact,
-                      committedPrefixSeq,
-                    })
-                    .pipe(Effect.ignore);
+              if (deps.proactiveNavigator) {
+                const proactiveNavigator = deps.proactiveNavigator;
+                if (factsCommittedInSyncTxn) {
+                  for (const pf of batchFacts) {
+                    cursorWindow.markCommitted(pf.seq);
+                  }
+                } else {
+                  const commitRes = yield* sql
+                    .withTransaction(
+                      proactiveNavigator.commitConsumerFactsInTxn({
+                        consumerId: LEADER_TASK_PROJECTION_CONSUMER_ID,
+                        facts: batchFacts.map((pf) => ({
+                          seq: pf.seq,
+                          sourceKey: pf.sourceKey,
+                          entityType: pf.entityType,
+                          entityId: pf.entityId,
+                          fact: pf.fact,
+                        })),
+                        committedPrefixSeq: candidatePrefixSeq,
+                      }),
+                    )
+                    .pipe(Effect.result);
+                  if (commitRes._tag === "Success") {
+                    for (const pf of batchFacts) {
+                      cursorWindow.markCommitted(pf.seq);
+                    }
+                  } else {
+                    for (const pf of batchFacts) {
+                      cursorWindow.fail(pf.seq);
+                    }
+                    yield* proactiveNavigator
+                      .markConsumerDegraded({
+                        consumerId: LEADER_TASK_PROJECTION_CONSUMER_ID,
+                        reason: `fact_commit_failed:${errorMessageText(commitRes.failure)}`,
+                        gapFromSeq: batchFacts[0]?.seq ?? null,
+                        gapToSeq: batchFacts.at(-1)?.seq ?? null,
+                      })
+                      .pipe(Effect.ignore);
+                  }
+                }
+              } else {
+                for (const pf of batchFacts) {
+                  cursorWindow.markCommitted(pf.seq);
                 }
               }
             } else {
@@ -3008,38 +3223,86 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
       Effect.mapError(imError),
     );
 
-  const markReportDeliveredInTxn = Effect.fnUntraced(function* (
-    freshReport: TaskReportRecord,
+  const markReportsDeliveredInTxn = Effect.fnUntraced(function* (
+    reports: readonly TaskReportRecord[],
     finishedAt: number,
   ) {
     return yield* sql
       .withTransaction(
         Effect.gen(function* () {
-          const updated = yield* sql<{ readonly taskId: string }>`
-            UPDATE xtwork_leader_task_reports
-            SET delivered_at = ${finishedAt},
-                last_error = NULL
-            WHERE task_id = ${freshReport.taskId}
-              AND run_id = ${freshReport.runId}
-              AND report_kind = ${freshReport.reportKind}
-              AND delivered_at IS NULL
-              AND superseded_at IS NULL
-              AND payload_version = ${freshReport.payloadVersion}
-              AND payload_json = ${freshReport.payloadJson}
-            RETURNING task_id AS "taskId"
-          `;
-          if (updated.length > 0) {
-            yield* sql`
-              UPDATE xtwork_leader_tasks
-              SET revision = revision + 1
-              WHERE id = ${freshReport.taskId}
+          const deliveredTaskIds: string[] = [];
+          for (const freshReport of reports) {
+            const updated = yield* sql<{ readonly taskId: string }>`
+              UPDATE xtwork_leader_task_reports
+              SET delivered_at = ${finishedAt},
+                  last_error = NULL
+              WHERE task_id = ${freshReport.taskId}
+                AND run_id = ${freshReport.runId}
+                AND report_kind = ${freshReport.reportKind}
+                AND delivered_at IS NULL
+                AND superseded_at IS NULL
+                AND payload_version = ${freshReport.payloadVersion}
+                AND payload_json = ${freshReport.payloadJson}
+              RETURNING task_id AS "taskId"
             `;
-            return true;
+            if (updated.length > 0) {
+              yield* sql`
+                UPDATE xtwork_leader_tasks
+                SET revision = revision + 1
+                WHERE id = ${freshReport.taskId}
+              `;
+              deliveredTaskIds.push(freshReport.taskId);
+            }
           }
-          return false;
+          return deliveredTaskIds;
         }),
       )
       .pipe(Effect.mapError(imError));
+  });
+
+  const markReportDeliveredInTxn = Effect.fnUntraced(function* (
+    freshReport: TaskReportRecord,
+    finishedAt: number,
+  ) {
+    const delivered = yield* markReportsDeliveredInTxn([freshReport], finishedAt);
+    return delivered.length > 0;
+  });
+
+  const hasOriginBlockingRuntimeRequest = Effect.fnUntraced(function* (
+    originThreadId: string,
+    proactiveNavigator: ProactiveNavigatorService,
+  ) {
+    const snap = yield* loadSnapshot(originThreadId);
+    if (snap.status === "error") {
+      return { blocked: true, reason: "snapshot_read_failed" };
+    }
+    if (snap.status === "ok") {
+      const hasPendingRequest = snap.snapshot.projection.runtimeRequests.some(
+        (req) => req.status === "pending" && isBlockingRuntimeRequestKind(req.kind),
+      );
+      if (hasPendingRequest) {
+        return { blocked: true, reason: "pending_runtime_request" };
+      }
+    }
+    const todosRes = yield* proactiveNavigator
+      .listPendingTodos({ sourceThreadId: originThreadId })
+      .pipe(Effect.result);
+    if (todosRes._tag === "Failure") {
+      return { blocked: true, reason: "todo_read_failed" };
+    }
+    const hasInteractiveTodo = todosRes.success.some(
+      (todo) =>
+        todo.status === "pending" &&
+        (todo.factKind === "approval" ||
+          todo.factKind === "user_input" ||
+          todo.factKind === "auth_refresh" ||
+          todo.factKind === "dynamic_tool_call" ||
+          todo.factKind === "unknown_blocker"),
+    );
+    if (hasInteractiveTodo) {
+      return { blocked: true, reason: "pending_interactive_todo" };
+    }
+    return { blocked: false, reason: null };
   });
 
   const drainDueReports = Effect.fnUntraced(function* () {
@@ -3062,6 +3325,10 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
             last_error AS "lastError",
             delivered_at AS "deliveredAt",
             superseded_at AS "supersededAt",
+            causal_root_id AS "causalRootId",
+            origin_generation AS "originGeneration",
+            origin_stop_version AS "originStopVersion",
+            policy_version AS "policyVersion",
             origin_thread_id AS "originThreadId",
             origin_leader_id AS "originLeaderId",
             origin_leader_status AS "originLeaderStatus"
@@ -3079,6 +3346,10 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
               r.last_error,
               r.delivered_at,
               r.superseded_at,
+              r.causal_root_id,
+              r.origin_generation,
+              r.origin_stop_version,
+              r.policy_version,
               t.origin_thread_id,
               t.origin_leader_id,
               l.status AS origin_leader_status,
@@ -3107,36 +3378,561 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
           return { deliveredCount: 0, mutatedTaskIds: [] as string[], needsRedrain: false };
         }
 
-        const p1BucketDueAt = new Map<string, number>();
-        const clearedP1Buckets = new Set<string>();
-        if (deps.proactiveNavigator) {
-          for (const rawRow of dueRows) {
-            if (
-              rawRow.reportKind !== "completed" ||
-              !rawRow.originThreadId ||
-              !rawRow.originLeaderId ||
-              rawRow.originLeaderStatus === "archived"
-            ) {
-              continue;
-            }
-            const bucketKey = `p1:${rawRow.originThreadId}`;
-            const eventKey = `${rawRow.taskId}:${rawRow.runId}:${rawRow.reportKind}:v${Number(rawRow.payloadVersion ?? 1)}`;
-            const coalesceRes = yield* deps.proactiveNavigator
-              .recordP1CoalesceEvent({
-                bucketKey,
-                eventKey,
-                eventAt: Number(rawRow.createdAt),
-              })
-              .pipe(Effect.orElseSucceed(() => null));
-            if (coalesceRes) {
-              p1BucketDueAt.set(bucketKey, coalesceRes.window.dueAt);
-            }
-          }
-        }
-
         let deliveredCount = 0;
         let needsRedrain = false;
         const mutatedTaskIds = new Set<string>();
+
+        if (deps.proactiveNavigator) {
+          const proactiveNavigator = deps.proactiveNavigator;
+          interface PreparedProactiveItem {
+            readonly report: TaskReportRecord;
+            readonly task: LeaderTaskRecord;
+            readonly payload: TaskReportPayload;
+            readonly originLeaderId: string;
+            readonly originThreadId: string;
+            readonly policyVersion: string;
+            readonly causalRootId: string;
+            readonly generation: number;
+            readonly stopVersion: number;
+            readonly bucketKey: string | null;
+          }
+          const groups = new Map<string, PreparedProactiveItem[]>();
+          const groupOrder: string[] = [];
+
+          for (const rawRow of dueRows) {
+            const initialFresh = yield* reloadPendingReportRow(rawRow);
+            if (!initialFresh) continue;
+            const report = hydrateReportRow(initialFresh);
+            const taskRes = yield* deps.taskQueue.getTask(report.taskId).pipe(Effect.result);
+            if (taskRes._tag === "Failure") {
+              const failAt = yield* nowMs();
+              yield* scheduleReportTransientRetry(report, errorMessageText(taskRes.failure), failAt);
+              mutatedTaskIds.add(report.taskId);
+              continue;
+            }
+            const task = taskRes.success;
+            if (!task || !task.originThreadId || !task.originLeaderId) {
+              yield* markReportPermanentlyFailed(report, "任务缺少原始总主管来源信息。");
+              mutatedTaskIds.add(report.taskId);
+              continue;
+            }
+
+            const originLeaderRes = yield* deps.leaders
+              .getLeader(task.originLeaderId)
+              .pipe(Effect.result);
+            if (originLeaderRes._tag === "Failure") {
+              const failAt = yield* nowMs();
+              yield* scheduleReportTransientRetry(
+                report,
+                errorMessageText(originLeaderRes.failure),
+                failAt,
+              );
+              mutatedTaskIds.add(report.taskId);
+              continue;
+            }
+            const originLeader = originLeaderRes.success;
+            if (!originLeader || originLeader.status === "archived") {
+              yield* markReportPermanentlyFailed(
+                report,
+                "原始总主管已归档或不存在，未改投其他领航员。",
+              );
+              mutatedTaskIds.add(report.taskId);
+              continue;
+            }
+            if (originLeader.status === "paused" || originLeader.autonomyMode === "observe") {
+              continue;
+            }
+
+            const chainRes = yield* proactiveNavigator
+              .getCausalChain(task.originThreadId)
+              .pipe(Effect.result);
+            if (chainRes._tag === "Failure") {
+              continue;
+            }
+            const chain = chainRes.success;
+            const reportStopVersion = report.originStopVersion ?? 0;
+            const reportGeneration = report.originGeneration ?? chain.currentGeneration;
+            if (
+              chain.stopVersion !== reportStopVersion ||
+              chain.currentGeneration !== reportGeneration
+            ) {
+              continue;
+            }
+            if (
+              chain.totalUsed + chain.totalReserved >= MAX_CAUSAL_ROOT_TOTAL_BUDGET ||
+              chain.singleThreadUsed + chain.singleThreadReserved >= MAX_SINGLE_THREAD_BUDGET
+            ) {
+              continue;
+            }
+
+            const originThreadId = ThreadId.make(task.originThreadId);
+            if (orchestrator.getThreadShell) {
+              const shellRes = yield* orchestrator
+                .getThreadShell(originThreadId)
+                .pipe(Effect.result);
+              if (shellRes._tag === "Failure") {
+                if (isPermanentReportDispatchError(shellRes.failure)) {
+                  yield* markReportPermanentlyFailed(
+                    report,
+                    "原始总主管对话已归档或删除，未改投其他领航员。",
+                  );
+                } else {
+                  const failAt = yield* nowMs();
+                  yield* scheduleReportTransientRetry(
+                    report,
+                    errorMessageText(shellRes.failure),
+                    failAt,
+                  );
+                }
+                mutatedTaskIds.add(report.taskId);
+                continue;
+              }
+              const shell = shellRes.success;
+              if (shell === null || shell.deletedAt !== null || shell.archivedAt !== null) {
+                yield* markReportPermanentlyFailed(
+                  report,
+                  "原始总主管对话已归档或删除，未改投其他领航员。",
+                );
+                mutatedTaskIds.add(report.taskId);
+                continue;
+              }
+            }
+
+            const blockerCheck = yield* hasOriginBlockingRuntimeRequest(
+              task.originThreadId,
+              proactiveNavigator,
+            );
+            if (blockerCheck.blocked) {
+              continue;
+            }
+
+            const preDispatchFresh = yield* reloadPendingReportRow(report);
+            if (!preDispatchFresh) continue;
+            const freshReport = hydrateReportRow(preDispatchFresh);
+            const payload =
+              freshReport.payload ??
+              buildReportPayload({
+                task,
+                runId: freshReport.runId,
+                reportKind: freshReport.reportKind,
+                projectTitle: yield* resolveProjectTitle(task.projectId),
+              });
+            const policyVersion =
+              freshReport.policyVersion ??
+              `${task.originLeaderId}:${task.projectId ?? "scratch"}:${task.workspaceMode}`;
+            const causalRootId = freshReport.causalRootId ?? chain.causalRootId;
+            const isP1 = freshReport.reportKind === "completed";
+            const bucketKey = isP1
+              ? `p1:local:${task.originLeaderId}:${task.originThreadId}:desktop_owner:${policyVersion}:${causalRootId}:g${reportGeneration}:s${reportStopVersion}`
+              : null;
+            const groupKey =
+              bucketKey ??
+              `p0:${freshReport.taskId}:${freshReport.runId}:${freshReport.reportKind}:v${freshReport.payloadVersion}`;
+
+            const existingGroup = groups.get(groupKey);
+            const item: PreparedProactiveItem = {
+              report: freshReport,
+              task,
+              payload,
+              originLeaderId: task.originLeaderId,
+              originThreadId: task.originThreadId,
+              policyVersion,
+              causalRootId,
+              generation: reportGeneration,
+              stopVersion: reportStopVersion,
+              bucketKey,
+            };
+            if (existingGroup) {
+              existingGroup.push(item);
+            } else {
+              groups.set(groupKey, [item]);
+              groupOrder.push(groupKey);
+            }
+          }
+
+          for (const groupKey of groupOrder) {
+            const items = groups.get(groupKey);
+            if (!items || items.length === 0) continue;
+            const head = items[0]!;
+
+            if (head.bucketKey !== null) {
+              let bucketDueAt: number | null = null;
+              let coalesceFailed = false;
+              const sortedByCreated = [...items].sort(
+                (a, b) => a.report.createdAt - b.report.createdAt,
+              );
+              for (const item of sortedByCreated) {
+                const eventKey = `${item.report.taskId}:${item.report.runId}:${item.report.reportKind}:v${item.report.payloadVersion}`;
+                const coalesceRes = yield* proactiveNavigator
+                  .recordP1CoalesceEvent({
+                    bucketKey: head.bucketKey,
+                    eventKey,
+                    eventAt: item.report.createdAt,
+                  })
+                  .pipe(Effect.result);
+                if (coalesceRes._tag === "Failure") {
+                  coalesceFailed = true;
+                  break;
+                }
+                bucketDueAt = coalesceRes.success.window.dueAt;
+              }
+              if (coalesceFailed || bucketDueAt === null || now < bucketDueAt) {
+                continue;
+              }
+            }
+
+            const candidates: ProactiveDeliveryMember[] = items.map((item) => ({
+              factId: `${item.report.taskId}:${item.report.runId}:${item.report.reportKind}`,
+              factVersion: item.report.payloadVersion,
+              reportKind: item.report.reportKind,
+              taskId: item.report.taskId,
+              runId: item.report.runId,
+              payloadHash: hashArgs({ payloadJson: item.report.payloadJson }),
+              text: formatProactiveSafeReportText([
+                {
+                  taskId: item.report.taskId,
+                  runId: item.report.runId,
+                  reportKind: item.report.reportKind,
+                  payloadVersion: item.report.payloadVersion,
+                  payload: item.payload,
+                },
+              ]),
+            }));
+
+            const singleCommandIdOverride =
+              items.length === 1
+                ? deriveReportDispatchIds(
+                    head.report.taskId,
+                    head.report.runId,
+                    head.report.reportKind,
+                    head.report.payloadVersion,
+                  ).commandId
+                : undefined;
+
+            const claimRes = yield* proactiveNavigator
+              .claimDeliveryBatch({
+                targetLeaderId: head.originLeaderId,
+                targetThreadId: head.originThreadId,
+                audience: "desktop_owner",
+                policyVersion: head.policyVersion,
+                causalRootId: head.causalRootId,
+                generation: head.generation,
+                stopVersion: head.stopVersion,
+                ...(singleCommandIdOverride !== undefined
+                  ? { commandIdOverride: singleCommandIdOverride }
+                  : {}),
+                candidates,
+              })
+              .pipe(Effect.result);
+            if (claimRes._tag === "Failure") {
+              const claimErr = claimRes.failure;
+              for (const item of items) {
+                if (
+                  claimErr.code === "DELIVERY_PAYLOAD_COLLISION" ||
+                  claimErr.code === "COMMAND_PAYLOAD_COLLISION"
+                ) {
+                  yield* markReportPermanentlyFailed(item.report, errorMessageText(claimErr));
+                } else {
+                  const failAt = yield* nowMs();
+                  yield* scheduleReportTransientRetry(item.report, errorMessageText(claimErr), failAt);
+                }
+                mutatedTaskIds.add(item.report.taskId);
+              }
+              continue;
+            }
+
+            if (claimRes.success.batch === null) {
+              const existingBatches = yield* proactiveNavigator
+                .listDeliveryBatches({ targetThreadId: head.originThreadId })
+                .pipe(Effect.orElseSucceed(() => [] as const));
+              const acceptedMemberKeys = new Set<string>();
+              for (const batch of existingBatches) {
+                if (
+                  batch.deliveryState === "orchestrator_accepted" ||
+                  batch.deliveryState === "provider_verified"
+                ) {
+                  for (const member of batch.members) {
+                    acceptedMemberKeys.add(`${member.factId}@${member.factVersion}`);
+                  }
+                }
+              }
+              const toAck = items
+                .filter((item) =>
+                  acceptedMemberKeys.has(
+                    `${item.report.taskId}:${item.report.runId}:${item.report.reportKind}@${item.report.payloadVersion}`,
+                  ),
+                )
+                .map((item) => item.report);
+              if (toAck.length > 0) {
+                const syncFinishedAt = yield* nowMs();
+                const ackedTaskIds = yield* markReportsDeliveredInTxn(toAck, syncFinishedAt).pipe(
+                  Effect.orElseSucceed(() => [] as string[]),
+                );
+                deliveredCount += ackedTaskIds.length;
+                for (const tid of ackedTaskIds) mutatedTaskIds.add(tid);
+              }
+              continue;
+            }
+
+            const claimedBatch = claimRes.success.batch;
+            const claimedMemberSet = new Set(
+              claimedBatch.members.map((m) => `${m.factId}@${m.factVersion}`),
+            );
+            const includedItems = items.filter((item) =>
+              claimedMemberSet.has(
+                `${item.report.taskId}:${item.report.runId}:${item.report.reportKind}@${item.report.payloadVersion}`,
+              ),
+            );
+            if (includedItems.length === 0) {
+              yield* proactiveNavigator
+                .markBatchState({
+                  batchId: claimedBatch.batchId,
+                  expectedClaimGeneration: claimedBatch.claimGeneration,
+                  expectedPolicyVersion: claimedBatch.policyVersion,
+                  expectedGeneration: claimedBatch.generation,
+                  nextState: "invalidated",
+                })
+                .pipe(Effect.ignore);
+              continue;
+            }
+
+            const budgetRes = yield* proactiveNavigator
+              .reserveCausalBudget({
+                causalRootId: claimedBatch.causalRootId,
+                generation: claimedBatch.generation,
+                stopVersion: claimedBatch.stopVersion,
+                kind: "multi_thread",
+                units: 1,
+                commandId: claimedBatch.commandId,
+              })
+              .pipe(Effect.result);
+            if (
+              budgetRes._tag === "Failure" ||
+              !budgetRes.success.granted ||
+              !budgetRes.success.reservationId
+            ) {
+              yield* proactiveNavigator
+                .markBatchState({
+                  batchId: claimedBatch.batchId,
+                  expectedClaimGeneration: claimedBatch.claimGeneration,
+                  expectedPolicyVersion: claimedBatch.policyVersion,
+                  expectedGeneration: claimedBatch.generation,
+                  nextState: "invalidated",
+                })
+                .pipe(Effect.ignore);
+              continue;
+            }
+            const reservationId = budgetRes.success.reservationId;
+
+            const abortBeforeDispatch = Effect.fnUntraced(function* (stopped: boolean) {
+              yield* proactiveNavigator
+                .settleCausalBudget({
+                  reservationId,
+                  expectedGeneration: claimedBatch.generation,
+                  outcome: stopped ? "invalidated" : "released_unsent",
+                })
+                .pipe(Effect.ignore);
+              yield* proactiveNavigator
+                .markBatchState({
+                  batchId: claimedBatch.batchId,
+                  expectedClaimGeneration: claimedBatch.claimGeneration,
+                  expectedPolicyVersion: claimedBatch.policyVersion,
+                  expectedGeneration: claimedBatch.generation,
+                  nextState: "invalidated",
+                })
+                .pipe(Effect.ignore);
+            });
+
+            const recheckLeader = yield* deps.leaders
+              .getLeader(head.originLeaderId)
+              .pipe(Effect.result);
+            if (
+              recheckLeader._tag === "Failure" ||
+              !recheckLeader.success ||
+              recheckLeader.success.status !== "active" ||
+              recheckLeader.success.autonomyMode === "observe"
+            ) {
+              yield* abortBeforeDispatch(false);
+              continue;
+            }
+
+            const recheckChain = yield* proactiveNavigator
+              .getCausalChain(head.originThreadId)
+              .pipe(Effect.result);
+            if (
+              recheckChain._tag === "Failure" ||
+              recheckChain.success.stopVersion !== claimedBatch.stopVersion ||
+              recheckChain.success.currentGeneration !== claimedBatch.generation
+            ) {
+              yield* abortBeforeDispatch(true);
+              continue;
+            }
+
+            const recheckBatch = yield* proactiveNavigator
+              .getDeliveryBatch(claimedBatch.batchId)
+              .pipe(Effect.result);
+            if (
+              recheckBatch._tag === "Failure" ||
+              !recheckBatch.success ||
+              recheckBatch.success.deliveryState !== "claimed" ||
+              recheckBatch.success.claimGeneration !== claimedBatch.claimGeneration
+            ) {
+              yield* abortBeforeDispatch(true);
+              continue;
+            }
+
+            const recheckBlocker = yield* hasOriginBlockingRuntimeRequest(
+              head.originThreadId,
+              proactiveNavigator,
+            );
+            if (recheckBlocker.blocked) {
+              yield* abortBeforeDispatch(false);
+              continue;
+            }
+
+            const safeText = formatProactiveSafeReportText(
+              includedItems.map((item) => ({
+                taskId: item.report.taskId,
+                runId: item.report.runId,
+                reportKind: item.report.reportKind,
+                payloadVersion: item.report.payloadVersion,
+                payload: item.payload,
+              })),
+            );
+            const summaryLine =
+              includedItems.length === 1
+                ? formatNotificationSummary(includedItems[0]!.payload, includedItems[0]!.report.reportKind)
+                : `已完成 ${includedItems.length} 项工作线程汇报`;
+            const notification: OrchestrationV2Notification = {
+              source: { kind: "system" },
+              outcome: mapReportKindToNotificationOutcome(includedItems[0]!.report.reportKind),
+              summary: summaryLine,
+              detail: safeText,
+            };
+
+            const dispatched = yield* orchestrator
+              .dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(claimedBatch.commandId),
+                threadId: ThreadId.make(head.originThreadId),
+                messageId: MessageId.make(claimedBatch.messageId),
+                text: safeText,
+                attachments: [],
+                createdBy: "agent",
+                creationSource: "server",
+                dispatchMode: { type: "queue_after_active" },
+                notification,
+              })
+              .pipe(Effect.result);
+
+            const finishedAt = yield* nowMs();
+            if (dispatched._tag === "Success") {
+              const ackRes = yield* markReportsDeliveredInTxn(
+                includedItems.map((item) => item.report),
+                finishedAt,
+              ).pipe(Effect.result);
+              if (ackRes._tag === "Failure") {
+                yield* proactiveNavigator
+                  .markBatchState({
+                    batchId: claimedBatch.batchId,
+                    expectedClaimGeneration: claimedBatch.claimGeneration,
+                    expectedPolicyVersion: claimedBatch.policyVersion,
+                    expectedGeneration: claimedBatch.generation,
+                    nextState: "outcome_unknown",
+                  })
+                  .pipe(Effect.ignore);
+                yield* proactiveNavigator
+                  .settleCausalBudget({
+                    reservationId,
+                    expectedGeneration: claimedBatch.generation,
+                    outcome: "outcome_unknown",
+                  })
+                  .pipe(Effect.ignore);
+                return yield* ackRes.failure;
+              }
+              yield* proactiveNavigator
+                .markBatchState({
+                  batchId: claimedBatch.batchId,
+                  expectedClaimGeneration: claimedBatch.claimGeneration,
+                  expectedPolicyVersion: claimedBatch.policyVersion,
+                  expectedGeneration: claimedBatch.generation,
+                  nextState: "orchestrator_accepted",
+                })
+                .pipe(Effect.ignore);
+              yield* proactiveNavigator
+                .settleCausalBudget({
+                  reservationId,
+                  expectedGeneration: claimedBatch.generation,
+                  outcome: "settled_used",
+                })
+                .pipe(Effect.ignore);
+              if (head.bucketKey !== null) {
+                if (claimRes.success.overflowMembers.length === 0) {
+                  yield* proactiveNavigator
+                    .clearCoalesceWindow(head.bucketKey)
+                    .pipe(Effect.ignore);
+                } else {
+                  needsRedrain = true;
+                }
+              }
+              deliveredCount += ackRes.success.length;
+              for (const tid of ackRes.success) {
+                mutatedTaskIds.add(tid);
+              }
+              if (ackRes.success.length < includedItems.length) {
+                needsRedrain = true;
+              }
+              continue;
+            }
+
+            const errMsg = errorMessageText(dispatched.failure);
+            if (isPermanentReportDispatchError(dispatched.failure)) {
+              yield* proactiveNavigator
+                .markBatchState({
+                  batchId: claimedBatch.batchId,
+                  expectedClaimGeneration: claimedBatch.claimGeneration,
+                  expectedPolicyVersion: claimedBatch.policyVersion,
+                  expectedGeneration: claimedBatch.generation,
+                  nextState: "invalidated",
+                })
+                .pipe(Effect.ignore);
+              yield* proactiveNavigator
+                .settleCausalBudget({
+                  reservationId,
+                  expectedGeneration: claimedBatch.generation,
+                  outcome: "released_unsent",
+                })
+                .pipe(Effect.ignore);
+              for (const item of includedItems) {
+                yield* markReportPermanentlyFailed(item.report, errMsg);
+                mutatedTaskIds.add(item.report.taskId);
+              }
+            } else {
+              yield* proactiveNavigator
+                .markBatchState({
+                  batchId: claimedBatch.batchId,
+                  expectedClaimGeneration: claimedBatch.claimGeneration,
+                  expectedPolicyVersion: claimedBatch.policyVersion,
+                  expectedGeneration: claimedBatch.generation,
+                  nextState: "outcome_unknown",
+                })
+                .pipe(Effect.ignore);
+              yield* proactiveNavigator
+                .settleCausalBudget({
+                  reservationId,
+                  expectedGeneration: claimedBatch.generation,
+                  outcome: "outcome_unknown",
+                })
+                .pipe(Effect.ignore);
+              for (const item of includedItems) {
+                yield* scheduleReportTransientRetry(item.report, errMsg, finishedAt);
+                mutatedTaskIds.add(item.report.taskId);
+              }
+            }
+          }
+
+          return { deliveredCount, mutatedTaskIds: [...mutatedTaskIds], needsRedrain };
+        }
 
         for (const rawRow of dueRows) {
           const initialFresh = yield* reloadPendingReportRow(rawRow);
@@ -3180,16 +3976,8 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
             mutatedTaskIds.add(report.taskId);
             continue;
           }
-          if (originLeader.status === "paused") {
+          if (originLeader.status === "paused" || originLeader.autonomyMode === "observe") {
             continue;
-          }
-
-          const p1BucketKey = `p1:${task.originThreadId}`;
-          if (deps.proactiveNavigator && report.reportKind === "completed") {
-            const dueAt = p1BucketDueAt.get(p1BucketKey);
-            if (dueAt !== undefined && now < dueAt) {
-              continue;
-            }
           }
 
           const originThreadId = ThreadId.make(task.originThreadId);
@@ -3252,88 +4040,6 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
             detail: text,
           };
 
-          let claimedBatch: ProactiveDeliveryBatchRecord | null = null;
-          if (deps.proactiveNavigator) {
-            const proactiveNavigator = deps.proactiveNavigator;
-            const chain = yield* proactiveNavigator
-              .getCausalChain(task.originThreadId)
-              .pipe(Effect.orElseSucceed(() => null));
-            const factId = `${freshReport.taskId}:${freshReport.runId}:${freshReport.reportKind}`;
-            const claimRes = yield* proactiveNavigator
-              .claimDeliveryBatch({
-                targetLeaderId: task.originLeaderId,
-                targetThreadId: task.originThreadId,
-                audience: "desktop_owner",
-                policyVersion: "v1",
-                causalRootId: chain?.causalRootId ?? `thread:${task.originThreadId}`,
-                generation: chain?.currentGeneration ?? 1,
-                stopVersion: chain?.stopVersion ?? 0,
-                commandIdOverride: commandId,
-                candidates: [
-                  {
-                    factId,
-                    factVersion: freshReport.payloadVersion,
-                    reportKind: freshReport.reportKind,
-                    taskId: freshReport.taskId,
-                    runId: freshReport.runId,
-                    payloadHash: hashArgs({ payloadJson: freshReport.payloadJson }),
-                    text,
-                  },
-                ],
-              })
-              .pipe(Effect.result);
-            if (claimRes._tag === "Failure") {
-              const claimErr = claimRes.failure;
-              if (
-                claimErr.code === "DELIVERY_PAYLOAD_COLLISION" ||
-                claimErr.code === "COMMAND_PAYLOAD_COLLISION"
-              ) {
-                yield* markReportPermanentlyFailed(freshReport, errorMessageText(claimErr));
-              } else {
-                const failAt = yield* nowMs();
-                yield* scheduleReportTransientRetry(
-                  freshReport,
-                  errorMessageText(claimErr),
-                  failAt,
-                );
-              }
-              mutatedTaskIds.add(freshReport.taskId);
-              continue;
-            }
-            if (claimRes.success.batch === null) {
-              const existingBatches = yield* proactiveNavigator
-                .listDeliveryBatches({ targetThreadId: task.originThreadId })
-                .pipe(Effect.orElseSucceed(() => [] as const));
-              const matchedBatch = existingBatches.find((b) => b.commandId === commandId);
-              if (
-                matchedBatch &&
-                (matchedBatch.deliveryState === "orchestrator_accepted" ||
-                  matchedBatch.deliveryState === "provider_verified")
-              ) {
-                const syncFinishedAt = yield* nowMs();
-                const acked = yield* markReportDeliveredInTxn(
-                  freshReport,
-                  syncFinishedAt,
-                ).pipe(Effect.orElseSucceed(() => false));
-                if (acked) {
-                  deliveredCount += 1;
-                  mutatedTaskIds.add(freshReport.taskId);
-                }
-              }
-              continue;
-            }
-            claimedBatch = claimRes.success.batch;
-            if (
-              freshReport.reportKind === "completed" &&
-              !clearedP1Buckets.has(p1BucketKey)
-            ) {
-              yield* proactiveNavigator
-                .clearCoalesceWindow(p1BucketKey)
-                .pipe(Effect.ignore);
-              clearedP1Buckets.add(p1BucketKey);
-            }
-          }
-
           const dispatched = yield* orchestrator
             .dispatch({
               type: "message.dispatch",
@@ -3351,35 +4057,8 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
 
           const finishedAt = yield* nowMs();
           if (dispatched._tag === "Success") {
-            const ackRes = yield* markReportDeliveredInTxn(freshReport, finishedAt).pipe(
-              Effect.result,
-            );
-            if (ackRes._tag === "Failure") {
-              if (claimedBatch && deps.proactiveNavigator) {
-                yield* deps.proactiveNavigator
-                  .markBatchState({
-                    batchId: claimedBatch.batchId,
-                    expectedClaimGeneration: claimedBatch.claimGeneration,
-                    expectedPolicyVersion: claimedBatch.policyVersion,
-                    expectedGeneration: claimedBatch.generation,
-                    nextState: "outcome_unknown",
-                  })
-                  .pipe(Effect.ignore);
-              }
-              return yield* ackRes.failure;
-            }
-            if (claimedBatch && deps.proactiveNavigator) {
-              yield* deps.proactiveNavigator
-                .markBatchState({
-                  batchId: claimedBatch.batchId,
-                  expectedClaimGeneration: claimedBatch.claimGeneration,
-                  expectedPolicyVersion: claimedBatch.policyVersion,
-                  expectedGeneration: claimedBatch.generation,
-                  nextState: "orchestrator_accepted",
-                })
-                .pipe(Effect.ignore);
-            }
-            if (ackRes.success) {
+            const acked = yield* markReportDeliveredInTxn(freshReport, finishedAt);
+            if (acked) {
               deliveredCount += 1;
               mutatedTaskIds.add(freshReport.taskId);
             } else {
@@ -3393,31 +4072,9 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
 
           const errMsg = errorMessageText(dispatched.failure);
           if (isPermanentReportDispatchError(dispatched.failure)) {
-            if (claimedBatch && deps.proactiveNavigator) {
-              yield* deps.proactiveNavigator
-                .markBatchState({
-                  batchId: claimedBatch.batchId,
-                  expectedClaimGeneration: claimedBatch.claimGeneration,
-                  expectedPolicyVersion: claimedBatch.policyVersion,
-                  expectedGeneration: claimedBatch.generation,
-                  nextState: "invalidated",
-                })
-                .pipe(Effect.ignore);
-            }
             yield* markReportPermanentlyFailed(freshReport, errMsg);
             mutatedTaskIds.add(freshReport.taskId);
           } else {
-            if (claimedBatch && deps.proactiveNavigator) {
-              yield* deps.proactiveNavigator
-                .markBatchState({
-                  batchId: claimedBatch.batchId,
-                  expectedClaimGeneration: claimedBatch.claimGeneration,
-                  expectedPolicyVersion: claimedBatch.policyVersion,
-                  expectedGeneration: claimedBatch.generation,
-                  nextState: "outcome_unknown",
-                })
-                .pipe(Effect.ignore);
-            }
             yield* scheduleReportTransientRetry(freshReport, errMsg, finishedAt);
             mutatedTaskIds.add(freshReport.taskId);
           }

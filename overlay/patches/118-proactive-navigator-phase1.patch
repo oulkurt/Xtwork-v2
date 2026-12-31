@@ -213,3 +213,99 @@ index 5e6f7a8b..9c0d1e2f 100644
      if (!supportsExposure) return;
      // A disabled or replaced search builtin cannot discover deferred tools.
      const hasToolSearch = hasBuiltinToolSearch();
+diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
+index 11111111..22222222 100644
+--- a/apps/server/src/orchestration-v2/Orchestrator.ts
++++ b/apps/server/src/orchestration-v2/Orchestrator.ts
+@@ -1,5 +1,10 @@
+ import { ImDispatchAuthority, localForkThreadId } from "../im/XtworkImSecurity.ts";
+-import { hasPersistedXtworkRunPolicy, isProtectedXtworkThread } from "../im/XtworkImService.ts";
++import {
++  hasPersistedXtworkRunPolicy,
++  isProtectedXtworkThread,
++  notifyXtworkDirectMessageDispatched,
++  notifyXtworkThreadInterrupted,
++} from "../im/XtworkImService.ts";
+ import type {
+   OrchestrationV2ThreadLinkMetadata,
+   GuestShareId,
+@@ -15956,6 +15961,9 @@
+         }
+         return yield* replayCommandReceipt(command, receipt.value);
+       }
++      if (command.type === "run.interrupt" || command.type === "thread.stop") {
++        yield* notifyXtworkThreadInterrupted({ threadId: command.threadId });
++      }
+       return {
+         sequence: resultSequence,
+         storedEvents: [],
+@@ -16068,6 +16076,40 @@
+       yield* mapDispatchError(command)(offerDelegatedCompletionDeliveries(command.parentThreadId));
+     }
+
++    if (committed.committed) {
++      if (command.type === "message.dispatch") {
++        yield* notifyXtworkDirectMessageDispatched({
++          threadId: command.threadId,
++          candidate: {
++            inputId: command.messageId,
++            createdBy: command.createdBy,
++            creationSource: command.creationSource,
++            text: command.text,
++            attachmentsCount: command.attachments.length,
++            hasNotification: command.notification !== undefined,
++            scheduledTaskId: command.scheduledTaskId ?? null,
++            senderThreadId: command.senderThreadId ?? null,
++            hasLinkedSender: command.linkedSender !== undefined,
++            hasDelegatedCompletion: command.delegatedCompletion !== undefined,
++            isCompactionCommand:
++              command.idleCompaction !== undefined ||
++              isCompactionCommandMessage({
++                role: "user",
++                text: command.text,
++                attachments: command.attachments,
++                createdBy: command.createdBy,
++                creationSource: command.creationSource,
++                idleCompaction: command.idleCompaction,
++              }),
++            isNativeContinuation: String(command.commandId).startsWith("provider-continuation:"),
++            isReplay: false,
++          },
++        });
++      } else if (command.type === "run.interrupt" || command.type === "thread.stop") {
++        yield* notifyXtworkThreadInterrupted({ threadId: command.threadId });
++      }
++    }
++
+     return {
+       sequence: committed.receipt.resultSequence,
+       storedEvents: committed.storedEvents,
+diff --git a/apps/server/src/orchestration-v2/ProviderContinuationService.ts b/apps/server/src/orchestration-v2/ProviderContinuationService.ts
+index 33333333..44444444 100644
+--- a/apps/server/src/orchestration-v2/ProviderContinuationService.ts
++++ b/apps/server/src/orchestration-v2/ProviderContinuationService.ts
+@@ -15,6 +15,7 @@
+ import type * as Orchestrator from "./Orchestrator.ts";
+ import * as ThreadManagementService from "./ThreadManagementService.ts";
+ import { isUndeliveredMailboxSteer } from "./NotificationMailbox.ts";
++import { notifyXtworkNativeContinuationObserved } from "../im/XtworkImService.ts";
+
+ const CONTINUATION_MESSAGE_TEXT = "Background task completed.";
+
+@@ -264,7 +265,15 @@
+             // Only buffered wakes use creationSource "provider"; Claude would drain an empty buffer instead of prompting message_text.
+             creationSource: request.delivery === "message_text" ? "server" : "provider",
+           })
+-          .pipe(Effect.tap((dispatched) => releaseIfNeverStarted(request, messageId, dispatched)));
++          .pipe(
++            Effect.tap(() =>
++              notifyXtworkNativeContinuationObserved({
++                threadId: request.threadId,
++                ref: String(commandId),
++              }),
++            ),
++            Effect.tap((dispatched) => releaseIfNeverStarted(request, messageId, dispatched)),
++          );
+         // Catch after dispatchIfCurrent so adapters see raw failures first; clearIfCurrent is idempotent and covers others.
+         const logInstanceDisabled = (
+           error: ThreadManagementService.ThreadManagementProviderInstanceDisabledError,

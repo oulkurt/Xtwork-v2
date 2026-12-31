@@ -28,6 +28,7 @@ import {
 } from "./XtworkImSecurity.ts";
 import { XtworkIm, makeBridgeEventHandler, makeDeliverySync, route as xtworkImRoute } from "./XtworkImService.ts";
 import { buildScopedAwareness } from "./XtworkLeaderAwareness.ts";
+import { makeProactiveNavigator } from "./XtworkProactiveNavigator.ts";
 import { makeLeaderStore, sanitizeBindingPlatform, sanitizeLeaderAvatar } from "./XtworkLeaderStore.ts";
 
 function makeAwarenessThread(
@@ -783,9 +784,11 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
         yield* leaders.ensureDefaultLeader();
         const approvals = new ImApprovals();
         const pendingBindingSyncs = new Map<string, string>();
+        const proactiveNavigator = yield* makeProactiveNavigator();
         const serviceLayer = Layer.succeed(XtworkIm, {
           host: fakeHost as never,
           leaders,
+          proactiveNavigator,
           memory: fakeMemory as never,
           orchestrator: fakeOrchestrator as never,
           approvals,
@@ -1360,8 +1363,10 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
         expect(resetBlank?.status).toBe("paused");
         expect(resetBlank?.pauseVersion).toBe(1);
 
+        const proactiveNavigator = yield* makeProactiveNavigator();
         const serviceLayer = Layer.succeed(XtworkIm, {
           leaders,
+          proactiveNavigator,
           approvals: new ImApprovals(),
           pendingBindingSyncs: new Map<string, string>(),
           markReplySucceeded: () => undefined,
@@ -1542,9 +1547,11 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
           },
         };
 
+        const proactiveNavigator = yield* makeProactiveNavigator();
         const serviceLayer = Layer.succeed(XtworkIm, {
           host: fakeHost as never,
           leaders,
+          proactiveNavigator,
           approvals: new ImApprovals(),
           pendingBindingSyncs: new Map<string, string>(),
           markReplySucceeded: () => undefined,
@@ -2228,8 +2235,10 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
               threads: snapshotThreads,
             }),
         };
+        const proactiveNavigator = yield* makeProactiveNavigator();
         const serviceLayer = Layer.succeed(XtworkIm, {
           leaders,
+          proactiveNavigator,
           projection: fakeProjection as never,
           approvals,
           pendingBindingSyncs: new Map<string, string>(),
@@ -2367,8 +2376,10 @@ describe("ADR-013 Slice 2: Multi-Navigator archive, connection rebinding, and IM
               threads: snapshotThreads,
             }),
         };
+        const proactiveNavigator = yield* makeProactiveNavigator();
         const serviceLayer = Layer.succeed(XtworkIm, {
           leaders,
+          proactiveNavigator,
           taskQueue: fakeTaskQueue as never,
           projection: fakeProjection as never,
           approvals,

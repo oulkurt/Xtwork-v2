@@ -233,6 +233,7 @@ export interface ProactiveVerifiedPassEvidence {
   readonly exitCode: number;
   readonly workspaceRoot?: string | null;
   readonly snapshotVersion?: string | null;
+  readonly checkConfigVersion?: string | null;
   readonly evidenceRef: string;
   readonly checkedAt: number;
   readonly summary?: string;
@@ -268,8 +269,10 @@ export interface ProactiveJobItem {
   readonly stopVersion?: number;
   readonly projectId?: string | null;
   readonly workspaceRoot?: string | null;
+  readonly workspaceCanonicalRoot?: string | null;
+  readonly workspaceRootResolved?: boolean;
   readonly workspaceSnapshotVersion?: string | null;
-  readonly scope?: string;
+  readonly scope?: Record<string, unknown> | string | null;
   readonly producerId?: string;
   readonly title: string;
   readonly status: ProactiveJobStatus;
@@ -328,6 +331,8 @@ export interface ProactiveThreadSnapshotResponse {
   readonly threadId: string;
   readonly autonomyMode: NavigatorAutonomyMode;
   readonly jobs: readonly ProactiveJobItem[];
+  readonly totalJobsCount?: number;
+  readonly hasMoreJobs?: boolean;
   readonly pendingTodos: readonly ProactivePendingTodoItem[];
   readonly chain: ProactiveThreadChainSummary | null;
 }

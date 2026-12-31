@@ -26,6 +26,7 @@ import { bridgeRpcError } from "./XtworkImBridgeHost.ts";
 import { dispatchIdentity, inboundMessage, makeDispatcher, sameAudience } from "./XtworkImDispatch.ts";
 import { imToolAllowed, runImTool } from "./XtworkImMcp.ts";
 import { XtworkImMemory } from "./XtworkImMemory.ts";
+import { makeProactiveNavigator } from "./XtworkProactiveNavigator.ts";
 import {
   DEFAULT_LEADER_ID,
   ImApprovals,
@@ -1769,9 +1770,11 @@ describe("ADR-013 Slice 1: Leader security, persistence, awareness, and isolatio
         }
         expect(yield* leaders.listLeaders()).toEqual([]);
 
+        const proactiveNavigator = yield* makeProactiveNavigator();
         const imServiceLayer = Layer.succeed(XtworkIm, {
           approvals: new ImApprovals(),
           leaders,
+          proactiveNavigator,
           orchestrator: fakeOrchestrator as never,
           projects: fakeProjects as never,
           markReplySucceeded: () => {},

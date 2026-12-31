@@ -37,6 +37,7 @@ import * as Stream from "effect/Stream";
 import { Headers, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { randomUUID } from "node:crypto";
 import { EnvironmentAuth, parseBearerToken } from "../auth/EnvironmentAuth.ts";
+import { CommandReceiptStoreV2 } from "../orchestration-v2/CommandReceiptStore.ts";
 import { EffectOutboxV2 } from "../orchestration-v2/EffectOutbox.ts";
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
 import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
@@ -141,8 +142,10 @@ import {
 } from "./XtworkThreadPolicySnapshot.ts";
 import {
   deduplicateNeedsYouCount,
+  isProactiveBlockingRequestKind,
   makeProactiveNavigator,
   parseNavigatorAutonomyMode,
+  type DirectHumanInputCandidate,
   type JobEvidenceEntry,
   type JobFailedItem,
   type JobNextAction,
@@ -214,6 +217,23 @@ export interface XtworkPolicyHook {
 let activePolicyHook: XtworkPolicyHook | undefined;
 let activeCoordinatorRecovery: (() => Effect.Effect<void, ImError>) | undefined;
 let activeCoordinatorAsyncStart: (() => Effect.Effect<void, ImError>) | undefined;
+interface XtworkProactiveRuntimeHook {
+  readonly onDirectMessageDispatched: (input: {
+    readonly threadId: string;
+    readonly candidate: DirectHumanInputCandidate;
+    readonly environmentId?: string;
+  }) => Effect.Effect<void>;
+  readonly onThreadInterrupted: (input: {
+    readonly threadId: string;
+    readonly environmentId?: string;
+  }) => Effect.Effect<void>;
+  readonly onNativeContinuationObserved: (input: {
+    readonly threadId: string;
+    readonly ref: string;
+    readonly environmentId?: string;
+  }) => Effect.Effect<void>;
+}
+let activeProactiveRuntimeHook: XtworkProactiveRuntimeHook | undefined;
 
 export function setActiveXtworkPolicyHook(hook: XtworkPolicyHook | undefined): void {
   activePolicyHook = hook;
@@ -293,6 +313,47 @@ export function recoverRegisteredCoordinator(options?: {
 export function startRegisteredCoordinatorAsyncLoops(): Effect.Effect<void, ImError> {
   return Effect.suspend(() =>
     activeCoordinatorAsyncStart ? activeCoordinatorAsyncStart() : Effect.void,
+  );
+}
+
+export function setActiveXtworkProactiveRuntimeHook(
+  hook: XtworkProactiveRuntimeHook | undefined,
+): void {
+  activeProactiveRuntimeHook = hook;
+}
+
+export function notifyXtworkDirectMessageDispatched(input: {
+  readonly threadId: string;
+  readonly candidate: DirectHumanInputCandidate;
+  readonly environmentId?: string;
+}): Effect.Effect<void> {
+  return Effect.suspend(() =>
+    activeProactiveRuntimeHook
+      ? activeProactiveRuntimeHook.onDirectMessageDispatched(input).pipe(Effect.ignore)
+      : Effect.void,
+  );
+}
+
+export function notifyXtworkThreadInterrupted(input: {
+  readonly threadId: string;
+  readonly environmentId?: string;
+}): Effect.Effect<void> {
+  return Effect.suspend(() =>
+    activeProactiveRuntimeHook
+      ? activeProactiveRuntimeHook.onThreadInterrupted(input).pipe(Effect.ignore)
+      : Effect.void,
+  );
+}
+
+export function notifyXtworkNativeContinuationObserved(input: {
+  readonly threadId: string;
+  readonly ref: string;
+  readonly environmentId?: string;
+}): Effect.Effect<void> {
+  return Effect.suspend(() =>
+    activeProactiveRuntimeHook
+      ? activeProactiveRuntimeHook.onNativeContinuationObserved(input).pipe(Effect.ignore)
+      : Effect.void,
   );
 }
 
@@ -1008,6 +1069,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
   const repliedTurns = new Set<string>();
   const projection = Option.getOrUndefined(yield* Effect.serviceOption(ProjectionStoreV2));
   const orchestrator = Option.getOrUndefined(yield* Effect.serviceOption(OrchestratorV2));
+  const commandReceipts = Option.getOrUndefined(yield* Effect.serviceOption(CommandReceiptStoreV2));
   const effectOutbox = Option.getOrUndefined(yield* Effect.serviceOption(EffectOutboxV2));
   const threadLaunch = Option.getOrUndefined(yield* Effect.serviceOption(ThreadLaunchService));
   const threadManagement = yield* Effect.promise(() => import("../orchestration-v2/ThreadManagementService.ts")).pipe(
@@ -1116,9 +1178,261 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     : undefined;
   const taskQueue = taskQueueResult?._tag === "Success" ? taskQueueResult.success : undefined;
 
-  const proactiveNavigatorResult = yield* makeProactiveNavigator().pipe(Effect.result);
+  const activeNativeContinuationThreads = new Map<string, string>();
+  const proactiveNavigatorResult = yield* makeProactiveNavigator({
+    ...(commandReceipts
+      ? {
+          commandReceipts: {
+            getByCommandId: (cmdId) =>
+              commandReceipts.getByCommandId(CommandId.make(cmdId)).pipe(
+                Effect.map((opt) =>
+                  Option.isSome(opt)
+                    ? {
+                        status: opt.value.status,
+                        threadId: String(opt.value.threadId),
+                        resultSequence: Number(opt.value.resultSequence),
+                      }
+                    : null,
+                ),
+                Effect.mapError((cause) => imError(cause)),
+              ),
+          },
+        }
+      : {}),
+    ...(orchestrator
+      ? {
+          receiptWriter: {
+            writeJobReceipt: ({ job, text, commandId, messageId }) =>
+              orchestrator
+                .dispatch({
+                  type: "message.dispatch",
+                  commandId: CommandId.make(commandId),
+                  threadId: ThreadId.make(job.sourceThreadId),
+                  messageId: MessageId.make(messageId),
+                  text,
+                  attachments: [],
+                  createdBy: "agent",
+                  creationSource: "server",
+                  dispatchMode: { type: "queue_after_active" },
+                  notification: {
+                    source: { kind: "system" },
+                    outcome:
+                      job.resultStatus === "passed"
+                        ? "completed"
+                        : job.resultStatus === "failed"
+                          ? "failed"
+                          : "updated",
+                    summary: text,
+                  },
+                })
+                .pipe(
+                  Effect.map(() => ({ accepted: true, messageId })),
+                  Effect.mapError((cause) => imError(cause)),
+                ),
+          },
+        }
+      : {}),
+    hasActiveNativeContinuation: ({ sourceThreadId }) =>
+      Effect.gen(function* () {
+        if (activeNativeContinuationThreads.has(sourceThreadId)) {
+          return true;
+        }
+        if (!projection) return false;
+        const snap = yield* projection
+          .getThreadSnapshot(ThreadId.make(sourceThreadId))
+          .pipe(Effect.orElseSucceed(() => null));
+        if (!snap) return false;
+        const providerMessageIds = new Set(
+          snap.projection.messages
+            .filter(
+              (m) =>
+                m.creationSource === "provider" ||
+                String(m.id).startsWith("provider-continuation:"),
+            )
+            .map((m) => String(m.id)),
+        );
+        if (providerMessageIds.size === 0) return false;
+        return snap.projection.runs.some(
+          (run) =>
+            (run.status === "queued" ||
+              run.status === "preparing" ||
+              run.status === "starting" ||
+              run.status === "running" ||
+              run.status === "waiting") &&
+            run.userMessageId !== null &&
+            providerMessageIds.has(String(run.userMessageId)),
+        );
+      }),
+    verifyInterpretAuthorization: ({ job }) =>
+      Effect.gen(function* () {
+        if (job.revokedAt !== null || job.staleReason !== null) {
+          return {
+            sourceAuthorized: false,
+            targetAuthorized: false,
+            workspaceAuthorized: false,
+            audienceAuthorized: false,
+            pendingBlockers: [] as readonly string[],
+          };
+        }
+        const pinned = leaders?.getLeaderByPinnedThreadSync(job.sourceThreadId);
+        if (pinned && (pinned.status === "archived" || pinned.status === "paused")) {
+          return {
+            sourceAuthorized: false,
+            targetAuthorized: false,
+            workspaceAuthorized: false,
+            audienceAuthorized: false,
+            pendingBlockers: [] as readonly string[],
+          };
+        }
+        let targetAuthorized = job.sourceThreadId.trim().length > 0;
+        if (orchestrator?.getThreadShell) {
+          const shellRes = yield* orchestrator
+            .getThreadShell(ThreadId.make(job.sourceThreadId))
+            .pipe(Effect.result);
+          if (shellRes._tag === "Failure") {
+            targetAuthorized = false;
+          } else {
+            const shell = shellRes.success;
+            targetAuthorized = shell !== null && shell.deletedAt === null && shell.archivedAt === null;
+          }
+        }
+        const pendingBlockers: string[] = [];
+        if (projection) {
+          const snapRes = yield* projection
+            .getThreadSnapshot(ThreadId.make(job.sourceThreadId))
+            .pipe(Effect.result);
+          if (snapRes._tag === "Failure") {
+            pendingBlockers.push("unknown");
+          } else if (snapRes.success) {
+            for (const req of snapRes.success.projection.runtimeRequests) {
+              if (req.status === "pending" && isProactiveBlockingRequestKind(req.kind)) {
+                pendingBlockers.push(String(req.kind));
+              }
+            }
+          }
+        }
+        const workspaceAuthorized =
+          job.workspaceRoot === null || job.workspaceRootResolved !== false;
+        const canProveTightening =
+          leaders !== undefined && orchestrator !== undefined && activePolicyHook !== undefined;
+        return {
+          sourceAuthorized: true,
+          targetAuthorized,
+          workspaceAuthorized,
+          audienceAuthorized: true,
+          pendingBlockers,
+          ...(canProveTightening
+            ? {
+                provableTightening: {
+                  noTools: true,
+                  noWrites: true,
+                  noOutbound: true,
+                  policyDigest: PROACTIVE_INTERPRET_POLICY_DIGEST,
+                },
+              }
+            : {}),
+        };
+      }),
+    ...(orchestrator && leaders
+      ? {
+          interpretDispatcher: {
+            dispatchInterpretation: ({ job, prompt, commandId, messageId }) =>
+              Effect.gen(function* () {
+                const recordRes = yield* leaders
+                  .recordProactiveInterpretRunPolicy({
+                    commandId,
+                    threadId: job.sourceThreadId,
+                  })
+                  .pipe(Effect.result);
+                if (recordRes._tag === "Failure") {
+                  return {
+                    status: "unsent" as const,
+                    error: imError(recordRes.failure).message,
+                  };
+                }
+                const dispatchRes = yield* orchestrator
+                  .dispatch({
+                    type: "message.dispatch",
+                    commandId: CommandId.make(commandId),
+                    threadId: ThreadId.make(job.sourceThreadId),
+                    messageId: MessageId.make(messageId),
+                    text: prompt,
+                    attachments: [],
+                    createdBy: "agent",
+                    creationSource: "server",
+                    dispatchMode: { type: "queue_after_active" },
+                  })
+                  .pipe(Effect.result);
+                if (dispatchRes._tag === "Failure") {
+                  return {
+                    status: "outcome_unknown" as const,
+                    error: imError(dispatchRes.failure).message,
+                  };
+                }
+                const createdRunId = dispatchRes.success.storedEvents.flatMap(({ event }) =>
+                  event.type === "run.created" && String(event.payload.userMessageId) === messageId
+                    ? [String(event.payload.id)]
+                    : [],
+                )[0];
+                if (createdRunId) {
+                  yield* leaders
+                    .bindRunPolicy(commandId, job.sourceThreadId, createdRunId)
+                    .pipe(Effect.ignore);
+                }
+                return { status: "orchestrator_accepted" as const };
+              }),
+          },
+        }
+      : {}),
+  }).pipe(Effect.result);
   const proactiveNavigator =
     proactiveNavigatorResult._tag === "Success" ? proactiveNavigatorResult.success : undefined;
+
+  if (proactiveNavigator) {
+    const runtimeHook: XtworkProactiveRuntimeHook = {
+      onDirectMessageDispatched: ({ threadId, candidate, environmentId }) =>
+        proactiveNavigator
+          .recordDirectHumanInput({
+            sourceThreadId: threadId,
+            candidate,
+            ...(environmentId !== undefined ? { environmentId } : {}),
+          })
+          .pipe(Effect.asVoid, Effect.ignore),
+      onThreadInterrupted: ({ threadId, environmentId }) =>
+        proactiveNavigator
+          .recordCausalStop({
+            sourceThreadId: threadId,
+            ...(environmentId !== undefined ? { environmentId } : {}),
+          })
+          .pipe(Effect.asVoid, Effect.ignore),
+      onNativeContinuationObserved: ({ threadId, ref, environmentId }) =>
+        Effect.sync(() => {
+          activeNativeContinuationThreads.set(threadId, ref);
+        }).pipe(
+          Effect.andThen(
+            proactiveNavigator
+              .markThreadNativeContinuationOwned({
+                sourceThreadId: threadId,
+                ref,
+                ...(environmentId !== undefined ? { environmentId } : {}),
+              })
+              .pipe(Effect.asVoid, Effect.ignore),
+          ),
+        ),
+    };
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        setActiveXtworkProactiveRuntimeHook(runtimeHook);
+        return runtimeHook;
+      }),
+      (registered) =>
+        Effect.sync(() => {
+          if (activeProactiveRuntimeHook === registered) {
+            setActiveXtworkProactiveRuntimeHook(undefined);
+          }
+        }),
+    );
+  }
 
   const taskProjectionResult =
     leaders && taskQueue
@@ -1660,13 +1974,21 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
             };
           }
           const basePolicy = leaders.resolveProviderPolicySync(threadId, query.runId);
-          if (basePolicy.protected || basePolicy.failClosed) {
+          if (
+            basePolicy.protected ||
+            basePolicy.failClosed ||
+            basePolicy.policyDigest === PROACTIVE_INTERPRET_POLICY_DIGEST
+          ) {
+            const isInterpret = basePolicy.policyDigest === PROACTIVE_INTERPRET_POLICY_DIGEST;
             return {
               allowed: false,
               protected: basePolicy.protected,
               readOnly: true,
               failClosed: basePolicy.failClosed,
-              reason: "leader_policy_denied",
+              noTools: isInterpret || basePolicy.failClosed,
+              noOutbound: isInterpret || basePolicy.failClosed,
+              policyDigest: basePolicy.policyDigest,
+              reason: isInterpret ? "proactive_interpret_readonly" : "leader_policy_denied",
             };
           }
           const requestedTaskId =
@@ -1889,7 +2211,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
         }),
       resolveProviderPolicy: (threadId, runId, resumingNativeThreadId) => {
         const policy = leaders.resolveProviderPolicySync(threadId, runId, resumingNativeThreadId);
-        if (policy.protected) return policy;
+        if (policy.protected || policy.policyDigest === PROACTIVE_INTERPRET_POLICY_DIGEST) return policy;
         if (!taskQueue && isXtworkWorkThreadPrefix(threadId)) {
           return { ...policy, failClosed: true, policyDigest: READ_ONLY_WORK_THREAD_POLICY_DIGEST };
         }
@@ -2098,11 +2420,18 @@ const proactiveDegradedFailure = (
 ) => response({ error, code, degraded: true, reason: reason ?? "proactive_state_unavailable" }, 503);
 const isProactiveStateUnavailableCode = (code: string | undefined): boolean =>
   code === "PROACTIVE_STATE_UNAVAILABLE" ||
+  code === "PROACTIVE_SERVICE_UNAVAILABLE" ||
+  code === "proactive_service_unavailable" ||
+  code === "PROACTIVE_LEADER_STORE_READ_FAILED" ||
+  code === "PROACTIVE_LEADER_STORE_WRITE_FAILED" ||
   code === "PROACTIVE_SETTINGS_READ_FAILED" ||
+  code === "PROACTIVE_JOB_GET_FAILED" ||
   code === "PROACTIVE_JOB_LIST_FAILED" ||
   code === "PROACTIVE_TODO_LIST_FAILED" ||
+  code === "PROACTIVE_TODO_REVOKE_FAILED" ||
   code === "PROACTIVE_CHAIN_READ_FAILED" ||
   code === "PROACTIVE_CURSOR_READ_FAILED" ||
+  code === "PROACTIVE_CURSOR_COMMIT_FAILED" ||
   code === "PROACTIVE_JOB_REGISTER_FAILED" ||
   code === "PROACTIVE_JOB_COMPLETE_FAILED" ||
   code === "PROACTIVE_STOP_FAILED" ||
@@ -2428,18 +2757,49 @@ const ensureLeaderDesktopThread = Effect.fnUntraced(function* (
 });
 
 const fetchLeaderOverview = Effect.fnUntraced(function* (service: ImService, leaderId: string) {
-  if (!service.leaders) return yield* imError("Leader service is unavailable.");
-  const leader = yield* service.leaders.getLeader(leaderId);
+  if (!service.leaders) {
+    return yield* new ImError({
+      message: "领航员存储服务暂不可用。",
+      code: "PROACTIVE_LEADER_STORE_READ_FAILED",
+    });
+  }
+  if (!service.proactiveNavigator) {
+    return yield* new ImError({
+      message: "主动领航服务暂不可用。",
+      code: "PROACTIVE_STATE_UNAVAILABLE",
+    });
+  }
+  const leader = yield* service.leaders.getLeader(leaderId).pipe(
+    Effect.mapError((cause) =>
+      new ImError({
+        message: imError(cause).message,
+        code: "PROACTIVE_LEADER_STORE_READ_FAILED",
+      }),
+    ),
+  );
   if (!leader) return yield* new ImError({ message: "Leader not found.", code: "LEADER_NOT_FOUND" });
-  const bindings = yield* service.leaders.listBindings(leader.id);
+  const bindings = yield* service.leaders.listBindings(leader.id).pipe(
+    Effect.mapError((cause) =>
+      new ImError({
+        message: imError(cause).message,
+        code: "PROACTIVE_LEADER_STORE_READ_FAILED",
+      }),
+    ),
+  );
   const rawConnections = service.host?.available
     ? yield* call(service.host, "connections.list", {}).pipe(
         Effect.map((val) => (isRecord(val) && Array.isArray(val.connections) ? val.connections : [])),
         Effect.orElseSucceed(() => []),
       )
     : [];
-  // Ensure every active bridge connection has a Leader binding & synced pause state (S4/S6).
-  const allLeaders = yield* service.leaders.listLeaders();
+  const allLeaders = yield* service.leaders.listLeaders().pipe(
+    Effect.mapError((cause) =>
+      new ImError({
+        message: imError(cause).message,
+        code: "PROACTIVE_LEADER_STORE_READ_FAILED",
+      }),
+    ),
+  );
   const leaderById = new Map(allLeaders.map((l) => [l.id, l]));
   const leaderPauseGenerations = Object.fromEntries(allLeaders.map((l) => [l.id, l.pauseGeneration]));
   const leaderPausedById = Object.fromEntries(allLeaders.map((l) => [l.id, l.status === "paused"]));
@@ -2601,7 +2961,14 @@ const fetchLeaderOverview = Effect.fnUntraced(function* (service: ImService, lea
     excludeThreadIds,
   });
 
-  const boundPlatforms = yield* service.leaders.listBoundPlatforms(latestLeader.id);
+  const boundPlatforms = yield* service.leaders.listBoundPlatforms(latestLeader.id).pipe(
+    Effect.mapError((cause) =>
+      new ImError({
+        message: imError(cause).message,
+        code: "PROACTIVE_LEADER_STORE_READ_FAILED",
+      }),
+    ),
+  );
   const leaderTasks = allTasksForIsolation
     .filter((task) => task.leaderId === latestLeader.id)
     .slice(0, 100);
@@ -2617,12 +2984,12 @@ const fetchLeaderOverview = Effect.fnUntraced(function* (service: ImService, lea
         .inspectLeader(latestLeader, { isPrimary: isPrimaryLeader })
         .pipe(Effect.orElseSucceed(() => undefined))
     : undefined;
-  const proactiveTodos = service.proactiveNavigator
-    ? yield* service.proactiveNavigator.listPendingTodos({ targetLeaderId: latestLeader.id })
-    : [];
-  const proactiveCursor = service.proactiveNavigator
-    ? yield* service.proactiveNavigator.getConsumerCursor("leader-task-projection")
-    : null;
+  const proactiveTodos = yield* service.proactiveNavigator.listPendingTodos({
+    targetLeaderId: latestLeader.id,
+  });
+  const proactiveCursor = yield* service.proactiveNavigator.getConsumerCursor(
+    "leader-task-projection",
+  );
 
   return {
     leader: latestLeader,
@@ -3283,17 +3650,45 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
         }
         autonomyMode = autonomyRes.success;
       }
+      const url = new URL(request.url, "http://localhost");
+      const rawJobsLimit = Number(url.searchParams.get("jobsLimit"));
+      const rawJobsOffset = Number(url.searchParams.get("jobsOffset"));
+      const jobsLimit =
+        Number.isInteger(rawJobsLimit) && rawJobsLimit > 0 ? Math.min(200, rawJobsLimit) : 50;
+      const jobsOffset =
+        Number.isInteger(rawJobsOffset) && rawJobsOffset >= 0 ? rawJobsOffset : 0;
       const jobsRes = yield* service.proactiveNavigator
-        .listSingleThreadJobs(targetThreadId)
+        .listSingleThreadJobs(targetThreadId, undefined, { limit: jobsLimit, offset: jobsOffset })
         .pipe(Effect.result);
       if (jobsRes._tag === "Failure") {
         return proactiveDegradedFailure("无法读取后台检查回执状态，请稍后重试。", jobsRes.failure.code);
+      }
+      const totalJobsRes = yield* service.proactiveNavigator
+        .countSingleThreadJobs(targetThreadId)
+        .pipe(Effect.result);
+      if (totalJobsRes._tag === "Failure") {
+        return proactiveDegradedFailure("无法读取后台检查回执总数，请稍后重试。", totalJobsRes.failure.code);
       }
       const pendingTodosRes = yield* service.proactiveNavigator
         .listPendingTodos({ sourceThreadId: targetThreadId })
         .pipe(Effect.result);
       if (pendingTodosRes._tag === "Failure") {
         return proactiveDegradedFailure("无法读取待处理主动待办状态，请稍后重试。", pendingTodosRes.failure.code);
+      }
+      let authorizedTodos = pendingTodosRes.success;
+      if (service.leaders && authorizedTodos.some((todo) => todo.targetLeaderId !== null)) {
+        const leadersRes = yield* service.leaders.listLeaders().pipe(Effect.result);
+        if (leadersRes._tag === "Failure") {
+          return proactiveDegradedFailure("无法校验领航员授权状态，请稍后重试。", "PROACTIVE_LEADER_STORE_READ_FAILED");
+        }
+        const activeLeaderIds = new Set(
+          leadersRes.success
+            .filter((leader) => leader.status !== "archived")
+            .map((leader) => leader.id),
+        );
+        authorizedTodos = authorizedTodos.filter(
+          (todo) => todo.targetLeaderId === null || activeLeaderIds.has(todo.targetLeaderId),
+        );
       }
       const chainRes = yield* service.proactiveNavigator
         .getCausalChain(targetThreadId)
@@ -3305,7 +3700,9 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
         threadId: targetThreadId,
         autonomyMode,
         jobs: jobsRes.success,
-        pendingTodos: pendingTodosRes.success,
+        totalJobsCount: totalJobsRes.success,
+        hasMoreJobs: jobsOffset + jobsRes.success.length < totalJobsRes.success,
+        pendingTodos: authorizedTodos,
         chain: chainRes.success,
       });
     }
@@ -3386,7 +3783,8 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
         if (isProactiveStateUnavailableCode(regRes.failure.code)) {
           return proactiveDegradedFailure(regRes.failure.message, regRes.failure.code);
         }
-        return failure(regRes.failure.message, 400, regRes.failure.code);
+        const status = regRes.failure.code === "JOB_ID_CONFLICT" ? 409 : 400;
+        return failure(regRes.failure.message, status, regRes.failure.code);
       }
       return response({ job: regRes.success });
     }
@@ -3420,7 +3818,20 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
         rawStatus === "expired"
           ? rawStatus
           : "unknown";
-      const pinnedLeader = service.leaders?.getLeaderByPinnedThreadSync(targetThreadId);
+      const existingJobRes = yield* service.proactiveNavigator
+        .getSingleThreadJob(jobId)
+        .pipe(Effect.result);
+      if (existingJobRes._tag === "Failure") {
+        return proactiveDegradedFailure("无法读取后台作业登记状态，请稍后重试。", existingJobRes.failure.code);
+      }
+      if (!existingJobRes.success) {
+        return failure(`Job ${jobId} is not registered.`, 404, "UNREGISTERED_JOB");
+      }
+      if (existingJobRes.success.sourceThreadId !== targetThreadId) {
+        return failure("作业不属于当前对话。", 403, "JOB_THREAD_MISMATCH");
+      }
+      const trueSourceThreadId = existingJobRes.success.sourceThreadId;
+      const pinnedLeader = service.leaders?.getLeaderByPinnedThreadSync(trueSourceThreadId);
       let autonomyMode = pinnedLeader?.autonomyMode;
       if (!autonomyMode) {
         const autonomyRes = yield* service.proactiveNavigator
@@ -3434,6 +3845,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       const compRes = yield* service.proactiveNavigator
         .recordSingleThreadJobCompletion({
           jobId,
+          expectedSourceThreadId: targetThreadId,
           producerId,
           completionCredential,
           resultVersion,
@@ -3466,7 +3878,9 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
         const status =
           code === "UNREGISTERED_JOB"
             ? 404
-            : code === "INVALID_PRODUCER" || code === "INVALID_COMPLETION_CREDENTIAL"
+            : code === "INVALID_PRODUCER" ||
+                code === "INVALID_COMPLETION_CREDENTIAL" ||
+                code === "JOB_THREAD_MISMATCH"
               ? 403
               : code === "PAYLOAD_COLLISION"
                 ? 409
@@ -3736,7 +4150,14 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
     }
 
     if (!writing && segments.length === 1) {
-      const leaders = yield* service.leaders.listLeaders();
+      if (!service.proactiveNavigator) {
+        return proactiveDegradedFailure("主动领航服务暂不可用。", "proactive_service_unavailable");
+      }
+      const leadersRes = yield* service.leaders.listLeaders().pipe(Effect.result);
+      if (leadersRes._tag === "Failure") {
+        return proactiveDegradedFailure("无法读取领航员状态，请稍后重试。", "PROACTIVE_LEADER_STORE_READ_FAILED");
+      }
+      const leaders = leadersRes.success;
       const itemsRes = yield* Effect.forEach(leaders, (leader) =>
         fetchLeaderOverview(service, leader.id).pipe(
           Effect.map((overview) => {
@@ -3948,7 +4369,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           return Effect.succeed(
             isProactiveStateUnavailableCode(normalized.code)
               ? proactiveDegradedFailure(normalized.message, normalized.code)
-              : failure(normalized.message, 400, normalized.code),
+              : failure(normalized.message, normalized.code === "LEADER_NOT_FOUND" ? 404 : 400, normalized.code),
           );
         }),
       );
@@ -4128,9 +4549,21 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           }
 
           const archived = yield* leadersStore
-            .archiveLeader(leaderId)
+            .archiveLeader(leaderId, undefined, {
+              ...(service.proactiveNavigator
+                ? {
+                    onArchivedInTxn: (archivedId) =>
+                      service.proactiveNavigator!
+                        .revokeTodosForLeaderInTxn(archivedId)
+                        .pipe(Effect.asVoid),
+                  }
+                : {}),
+            })
             .pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
           if (archived._tag === "Failure") {
+            if (isProactiveStateUnavailableCode(archived.failure.code)) {
+              return proactiveDegradedFailure(archived.failure.message, archived.failure.code);
+            }
             const status =
               archived.failure.code === "LEADER_HAS_ACTIVE_BINDINGS" ||
               archived.failure.code === "PRIMARY_LEADER_ARCHIVE_FORBIDDEN" ||
@@ -4141,9 +4574,6 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           }
           if (!archived.success) {
             return failure("找不到对应的领航员。", 404);
-          }
-          if (service.proactiveNavigator) {
-            yield* service.proactiveNavigator.revokeTodosForLeader(leaderId).pipe(Effect.ignore);
           }
           return response({ leader: archived.success.leader, reboundBindings, syncPending: false });
         }),
@@ -4240,12 +4670,16 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
     }
 
     if (!writing && subAction === "proactive") {
-      const existing = yield* service.leaders.getLeader(leaderId);
-      if (!existing || existing.status === "archived") {
-        return failure("找不到对应的领航员。", 404);
-      }
       if (!service.proactiveNavigator) {
         return proactiveDegradedFailure("主动领航服务暂不可用。", "proactive_service_unavailable");
+      }
+      const existingRes = yield* service.leaders.getLeader(leaderId).pipe(Effect.result);
+      if (existingRes._tag === "Failure") {
+        return proactiveDegradedFailure("无法读取领航员状态，请稍后重试。", "PROACTIVE_LEADER_STORE_READ_FAILED");
+      }
+      const existing = existingRes.success;
+      if (!existing || existing.status === "archived") {
+        return failure("找不到对应的领航员。", 404);
       }
       const pendingTodosRes = yield* service.proactiveNavigator
         .listPendingTodos({ targetLeaderId: existing.id })
@@ -4272,6 +4706,9 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       if (!parsedMode) {
         return failure("不支持的自治模式，仅支持 observe 或 assist。", 400, "INVALID_AUTONOMY_MODE");
       }
+      if (!service.proactiveNavigator) {
+        return proactiveDegradedFailure("主动领航服务暂不可用。", "proactive_service_unavailable");
+      }
       return yield* withLeaderLock(
         service,
         leaderId,
@@ -4280,7 +4717,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             .updateLeader(leaderId, { autonomyMode: parsedMode })
             .pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
           if (updated._tag === "Failure") {
-            return failure(updated.failure.message, 400, updated.failure.code);
+            return proactiveDegradedFailure("无法更新领航员自主模式，请稍后重试。", "PROACTIVE_LEADER_STORE_WRITE_FAILED");
           }
           if (!updated.success) {
             return failure("找不到对应的领航员。", 404);

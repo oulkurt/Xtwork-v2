@@ -56,6 +56,75 @@ function hasCompletionResult(job: ProactiveJobItem): boolean {
   return job.resultStatus !== null && typeof job.resultVersion === "number";
 }
 
+function normalizeUiWorkspacePath(raw: string | null | undefined): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (trimmed.length <= 1) return trimmed;
+  return trimmed.replace(/[\\/]+$/u, "");
+}
+
+function extractCheckConfigVersion(scope: ProactiveJobItem["scope"]): string | null {
+  if (!scope || typeof scope !== "object" || Array.isArray(scope)) return null;
+  const value = (scope as Record<string, unknown>).checkConfigVersion;
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function isClientVerifiedPass(job: ProactiveJobItem): boolean {
+  if (job.resultStatus !== "passed") return false;
+  if (job.staleReason === "workspace_mutated") return false;
+  const evidence = job.verifiedPassEvidence;
+  if (!evidence || typeof evidence !== "object") return false;
+  if (evidence.verified !== true) return false;
+  if (
+    typeof evidence.exitCode !== "number" ||
+    !Number.isInteger(evidence.exitCode) ||
+    evidence.exitCode !== 0
+  ) {
+    return false;
+  }
+  if (typeof evidence.evidenceRef !== "string" || evidence.evidenceRef.trim().length === 0) {
+    return false;
+  }
+  const rawExpectedWorkspace = job.workspaceRoot?.trim() || null;
+  if (rawExpectedWorkspace !== null) {
+    if (job.workspaceRootResolved === false) return false;
+    const expectedWorkspace = normalizeUiWorkspacePath(
+      job.workspaceCanonicalRoot?.trim() || rawExpectedWorkspace,
+    );
+    const evidenceWorkspace = normalizeUiWorkspacePath(evidence.workspaceRoot);
+    if (!evidenceWorkspace || evidenceWorkspace !== expectedWorkspace) return false;
+  }
+  const expectedSnapshot = job.workspaceSnapshotVersion?.trim() || null;
+  if (expectedSnapshot !== null) {
+    const evidenceSnapshot =
+      typeof evidence.snapshotVersion === "string" ? evidence.snapshotVersion.trim() : "";
+    if (!evidenceSnapshot || evidenceSnapshot !== expectedSnapshot) return false;
+  }
+  const expectedCheckConfigVersion = extractCheckConfigVersion(job.scope);
+  if (expectedCheckConfigVersion !== null) {
+    const evidenceCheckConfigVersion =
+      typeof evidence.checkConfigVersion === "string" ? evidence.checkConfigVersion.trim() : "";
+    if (!evidenceCheckConfigVersion || evidenceCheckConfigVersion !== expectedCheckConfigVersion) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isHeartbeatSseFrame(frame: { readonly event: string; readonly data: string }): boolean {
+  if (frame.event.trim().toLowerCase() === "heartbeat") return true;
+  const trimmed = frame.data.trim();
+  if (!trimmed) return true;
+  try {
+    const parsed = JSON.parse(trimmed) as { readonly type?: unknown } | null;
+    return parsed !== null && typeof parsed === "object" && parsed.type === "heartbeat";
+  } catch {
+    return false;
+  }
+}
+
 export function ProactiveThreadPanel({ threadId, environmentId, onOpenThread }: ProactiveThreadPanelProps) {
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const isPrimaryDesktop = isPrimaryDesktopEnvironment(environmentId, primaryEnvironmentId);
@@ -69,6 +138,9 @@ export function ProactiveThreadPanel({ threadId, environmentId, onOpenThread }: 
   const [ackError, setAckError] = useState("");
   const [ackBusyKeys, setAckBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [revealedKeys, setRevealedKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [streamDisconnected, setStreamDisconnected] = useState(false);
+  const [streamReconnectSeq, setStreamReconnectSeq] = useState(0);
+  const [expandedEvidenceJobIds, setExpandedEvidenceJobIds] = useState<ReadonlySet<string>>(() => new Set());
   const reloadRef = useRef<(() => void) | null>(null);
   const seenResultsRef = useRef<Map<string, number>>(new Map());
   const initializedResultsRef = useRef(false);
@@ -157,6 +229,8 @@ export function ProactiveThreadPanel({ threadId, environmentId, onOpenThread }: 
     setLoadError("");
     setLoadDegraded(false);
     setAckError("");
+    setStreamDisconnected(false);
+    setExpandedEvidenceJobIds(new Set());
     seenResultsRef.current = new Map();
     initializedResultsRef.current = false;
     revealedKeysRef.current = new Set();
@@ -199,6 +273,20 @@ export function ProactiveThreadPanel({ threadId, environmentId, onOpenThread }: 
   useEffect(() => {
     if (!isPrimaryDesktop || !threadId) return;
     const controller = new AbortController();
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const scheduleReconnect = () => {
+      if (controller.signal.aborted) return;
+      setStreamDisconnected(true);
+      if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = undefined;
+        if (!controller.signal.aborted) {
+          setStreamReconnectSeq((seq) => seq + 1);
+        }
+      }, 600);
+    };
+
     void (async () => {
       try {
         const token = await readDesktopPrimaryBearerToken();
@@ -222,29 +310,42 @@ export function ProactiveThreadPanel({ threadId, environmentId, onOpenThread }: 
           void response.body?.cancel().catch(() => undefined);
           return;
         }
-        if (!response.ok || !response.body) return;
+        if (!response.ok || !response.body) {
+          scheduleReconnect();
+          return;
+        }
+        setStreamDisconnected(false);
+        if (streamReconnectSeq > 0) {
+          reloadRef.current?.();
+        }
         const reader = response.body.getReader();
         const decoder = new TextDecoder("utf-8");
         let buffer = "";
         while (!controller.signal.aborted) {
           const { done, value } = await reader.read();
-          if (done || controller.signal.aborted) break;
+          if (controller.signal.aborted) break;
+          if (done) {
+            scheduleReconnect();
+            break;
+          }
           buffer += decoder.decode(value, { stream: true });
           const parsed = parseWorkCardSseChunk(buffer);
           buffer = parsed.remainder;
-          if (parsed.frames.length > 0) {
+          const meaningful = parsed.frames.filter((frame) => !isHeartbeatSseFrame(frame));
+          if (meaningful.length > 0) {
             reloadRef.current?.();
           }
         }
         void reader.cancel().catch(() => undefined);
       } catch {
-        return;
+        scheduleReconnect();
       }
     })();
     return () => {
       controller.abort();
+      if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
     };
-  }, [isPrimaryDesktop, threadId]);
+  }, [isPrimaryDesktop, threadId, streamReconnectSeq]);
 
   const openTargetThread = useCallback(
     (targetThreadId: string) => {
@@ -296,8 +397,46 @@ export function ProactiveThreadPanel({ threadId, environmentId, onOpenThread }: 
     [ackBusyKeys, isEn, lang],
   );
 
+  const toggleEvidenceDrawer = useCallback((jobId: string) => {
+    setExpandedEvidenceJobIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(jobId)) {
+        next.delete(jobId);
+      } else {
+        next.add(jobId);
+      }
+      return next;
+    });
+  }, []);
+
   if (!isPrimaryDesktop || !threadId) return null;
-  if (jobs.length === 0 && pendingTodos.length === 0 && !loadError) return null;
+  if (jobs.length === 0 && pendingTodos.length === 0 && !loadError && !streamDisconnected) return null;
+
+  const streamBanner = streamDisconnected ? (
+    <div
+      data-testid="proactive-stream-disconnected"
+      role="alert"
+      className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/8 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200"
+    >
+      <span className="min-w-0 flex-1 break-words">
+        {isEn
+          ? "Live updates disconnected. Reconnecting or retry to refresh."
+          : "实时状态流已断开，正在重连或请点击重试。"}
+      </span>
+      <button
+        type="button"
+        data-testid="proactive-stream-retry"
+        onClick={() => {
+          reloadRef.current?.();
+          setStreamReconnectSeq((seq) => seq + 1);
+        }}
+        className="xtwork-press inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 font-medium hover:bg-amber-500/15"
+      >
+        <RotateCwIcon className="size-3" aria-hidden="true" />
+        {isEn ? "Retry" : "重试"}
+      </button>
+    </div>
+  ) : null;
 
   const errorBanner = loadError ? (
     <div
@@ -344,6 +483,7 @@ export function ProactiveThreadPanel({ threadId, environmentId, onOpenThread }: 
     >
       <div className="xtwork-floating-card min-w-0 space-y-1.5 rounded-2xl border border-border/75 bg-card/85 p-2 shadow-2xs backdrop-blur-xs">
         {errorBanner}
+        {streamBanner}
         {ackBanner}
 
         {pendingTodos.length > 0 ? (
@@ -370,14 +510,16 @@ export function ProactiveThreadPanel({ threadId, environmentId, onOpenThread }: 
                         className={`size-3.5 shrink-0 ${interactive ? "text-amber-600 dark:text-amber-300" : "text-rose-600 dark:text-rose-300"}`}
                         aria-hidden="true"
                       />
-                      {todo.requestId ? (
+                      {todo.requestId && !todo.title.includes(todo.requestId) ? (
                         <span className="shrink-0 rounded bg-muted px-1 py-0.5 font-mono text-[10px] font-semibold text-foreground">
                           {todo.requestId}
                         </span>
                       ) : null}
-                      <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
-                        {todo.priority}
-                      </span>
+                      {todo.priority !== "P0" ? (
+                        <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+                          {todo.priority}
+                        </span>
+                      ) : null}
                       <span className="min-w-0 truncate font-medium text-foreground">{todo.title}</span>
                     </div>
                     <div className="flex shrink-0 flex-wrap items-center gap-1">
@@ -444,24 +586,36 @@ export function ProactiveThreadPanel({ threadId, environmentId, onOpenThread }: 
               const revealKey = resultVersion !== null ? `${job.jobId}:${resultVersion}` : "";
               const shouldReveal = revealKey.length > 0 && revealedKeys.has(revealKey);
               const hasResult = job.resultStatus !== null;
-              const evidence = job.verifiedPassEvidence;
-              const expectedWorkspace = job.workspaceRoot?.trim() || null;
-              const evidenceWorkspace = evidence?.workspaceRoot?.trim() || null;
-              const expectedSnapshot = job.workspaceSnapshotVersion?.trim() || null;
-              const evidenceSnapshot = evidence?.snapshotVersion?.trim() || null;
-              const verifiedPass =
-                job.resultStatus === "passed" &&
-                evidence?.verified === true &&
-                evidence.exitCode === 0 &&
-                typeof evidence.evidenceRef === "string" &&
-                evidence.evidenceRef.trim().length > 0 &&
-                (expectedWorkspace === null || evidenceWorkspace !== null) &&
-                (expectedSnapshot === null || evidenceSnapshot === expectedSnapshot);
+              const verifiedPass = isClientVerifiedPass(job);
               const unverifiedPass = job.resultStatus === "passed" && !verifiedPass;
               const failed = job.resultStatus === "failed";
               const stale = job.staleReason !== null && job.staleReason !== undefined;
               const failedItems = Array.isArray(job.failedItems) ? job.failedItems : [];
-              const evidenceEntries = Array.isArray(job.evidenceEntries) ? job.evidenceEntries : [];
+              const rawEvidenceEntries = Array.isArray(job.evidenceEntries) ? job.evidenceEntries : [];
+              const shownRefs = new Set<string>();
+              if (verifiedPass && job.verifiedPassEvidence?.evidenceRef) {
+                shownRefs.add(job.verifiedPassEvidence.evidenceRef.trim());
+              }
+              if (failed) {
+                for (const item of failedItems) {
+                  if (item.evidenceRef?.trim()) {
+                    shownRefs.add(item.evidenceRef.trim());
+                  }
+                }
+              }
+              const evidenceEntries = rawEvidenceEntries.filter((entry) => {
+                const ref = entry.ref.trim();
+                if (!ref || shownRefs.has(ref)) return false;
+                shownRefs.add(ref);
+                return true;
+              });
+              const isOtherThread = Boolean(job.sourceThreadId && job.sourceThreadId !== threadId);
+              const hasSameThreadEvidence =
+                failedItems.length > 0 ||
+                rawEvidenceEntries.length > 0 ||
+                Boolean(job.nextAction?.detail?.trim()) ||
+                Boolean(job.summary?.trim());
+              const evidenceOpen = expandedEvidenceJobIds.has(job.jobId);
               const completedMs = job.completedAt ?? job.updatedAt;
               return (
                 <div
@@ -596,23 +750,77 @@ export function ProactiveThreadPanel({ threadId, environmentId, onOpenThread }: 
                     </div>
                   ) : null}
 
-                  {failed && job.nextAction ? (
-                    <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                      <button
-                        type="button"
-                        data-testid={`proactive-job-next-action-${job.jobId}`}
-                        onClick={() => {
-                          if (job.sourceThreadId && job.sourceThreadId !== threadId) {
-                            openTargetThread(job.sourceThreadId);
-                          }
-                        }}
-                        className="xtwork-press inline-flex max-w-full items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-500/15 dark:text-rose-200"
-                      >
-                        <span className="min-w-0 truncate">{job.nextAction.label}</span>
-                        {job.sourceThreadId && job.sourceThreadId !== threadId ? (
-                          <ArrowUpRightIcon className="size-3 shrink-0" aria-hidden="true" />
-                        ) : null}
-                      </button>
+                  {(failed || job.resultStatus === "unknown") && job.nextAction ? (
+                    <div className="mt-1.5 space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-1">
+                        {isOtherThread ? (
+                          <button
+                            type="button"
+                            data-testid={`proactive-job-next-action-${job.jobId}`}
+                            onClick={() => openTargetThread(job.sourceThreadId)}
+                            className="xtwork-press inline-flex max-w-full items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-500/15 dark:text-rose-200"
+                          >
+                            <span className="min-w-0 truncate">{job.nextAction.label}</span>
+                            <ArrowUpRightIcon className="size-3 shrink-0" aria-hidden="true" />
+                          </button>
+                        ) : hasSameThreadEvidence ? (
+                          <button
+                            type="button"
+                            data-testid={`proactive-job-next-action-${job.jobId}`}
+                            aria-expanded={evidenceOpen}
+                            onClick={() => toggleEvidenceDrawer(job.jobId)}
+                            className="xtwork-press inline-flex max-w-full items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-500/15 dark:text-rose-200"
+                          >
+                            <FileSearchIcon className="size-3 shrink-0" aria-hidden="true" />
+                            <span className="min-w-0 truncate">{job.nextAction.label}</span>
+                          </button>
+                        ) : (
+                          <span
+                            data-testid={`proactive-job-next-action-${job.jobId}`}
+                            className="inline-flex max-w-full items-center text-[11px] text-muted-foreground"
+                          >
+                            <span className="min-w-0 truncate">{job.nextAction.label}</span>
+                          </span>
+                        )}
+                      </div>
+                      {!isOtherThread && hasSameThreadEvidence && evidenceOpen ? (
+                        <div
+                          data-testid={`proactive-job-evidence-drawer-${job.jobId}`}
+                          className="space-y-1 rounded-lg border border-border/70 bg-muted/40 px-2.5 py-2 text-[11px]"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-foreground">
+                              {isEn ? "Failure Evidence" : "失败证据详情"}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => toggleEvidenceDrawer(job.jobId)}
+                              className="xtwork-press rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-muted"
+                            >
+                              {isEn ? "Close" : "收起"}
+                            </button>
+                          </div>
+                          {job.nextAction.detail ? (
+                            <p className="xtwork-cjk-prose break-words text-muted-foreground">
+                              {job.nextAction.detail}
+                            </p>
+                          ) : null}
+                          {job.summary ? (
+                            <p className="xtwork-cjk-prose break-words text-muted-foreground">
+                              {job.summary}
+                            </p>
+                          ) : null}
+                          {rawEvidenceEntries.length > 0 ? (
+                            <ul className="space-y-0.5 font-mono text-[10px] text-muted-foreground">
+                              {rawEvidenceEntries.map((entry, idx) => (
+                                <li key={`${entry.ref}-detail-${idx}`} className="break-all">
+                                  {entry.label}: {entry.ref}
+                                </li>
+                              ))}
+                            </ul>
+                          ) : null}
+                        </div>
+                      ) : null}
                     </div>
                   ) : null}
                 </div>

@@ -802,3 +802,233 @@ it("renders degraded 503 proactive read failures honestly in ProactiveThreadPane
   expect(page.getByTestId("proactive-thread-error").query()).toBeNull();
   expect(page.getByTestId("proactive-job-job-recovered-503").element().textContent).toContain("已通过");
 });
+
+it("Round 2 regressions: fails closed on legacy bad pass receipts at 320px, opens same-thread evidence drawer, renders non-actionable nextAction as plain text, ignores SSE heartbeats, alerts/recovers on SSE drop, and deduplicates evidence refs and todo requestId", async () => {
+  stubDesktopBridge();
+  const encoder = new TextEncoder();
+  let streamOpenCount = 0;
+  let stateGetCount = 0;
+  let firstController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let secondController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let includeRecoveredJob = false;
+
+  const badWorkspaceJob = makeJob({
+    jobId: "job-r2-bad-ws",
+    sourceThreadId: "thread-r2-ui",
+    title: "错误工作区回执",
+    resultStatus: "passed",
+    workspaceRoot: "/tmp/ws-a",
+    workspaceSnapshotVersion: "snap-1",
+    verifiedPassEvidence: {
+      verified: true,
+      exitCode: 0,
+      workspaceRoot: "/tmp/ws-b",
+      snapshotVersion: "snap-1",
+      evidenceRef: "ci:bad-ws",
+      checkedAt: 1700000010000,
+    },
+  });
+
+  const badConfigJob = makeJob({
+    jobId: "job-r2-bad-cfg",
+    sourceThreadId: "thread-r2-ui",
+    title: "配置版本不匹配回执",
+    resultStatus: "passed",
+    workspaceRoot: "/tmp/ws-a",
+    workspaceSnapshotVersion: "snap-1",
+    scope: { check: "unit", checkConfigVersion: "cfg-v2" },
+    verifiedPassEvidence: {
+      verified: true,
+      exitCode: 0,
+      workspaceRoot: "/tmp/ws-a",
+      snapshotVersion: "snap-1",
+      checkConfigVersion: "cfg-v1",
+      evidenceRef: "ci:bad-cfg",
+      checkedAt: 1700000010000,
+    },
+  });
+
+  const missingConfigJob = makeJob({
+    jobId: "job-r2-missing-cfg",
+    sourceThreadId: "thread-r2-ui",
+    title: "缺少配置版本回执",
+    resultStatus: "passed",
+    workspaceRoot: "/tmp/ws-a",
+    workspaceSnapshotVersion: "snap-1",
+    scope: { check: "unit", checkConfigVersion: "cfg-v2" },
+    verifiedPassEvidence: {
+      verified: true,
+      exitCode: 0,
+      workspaceRoot: "/tmp/ws-a",
+      snapshotVersion: "snap-1",
+      evidenceRef: "ci:missing-cfg",
+      checkedAt: 1700000010000,
+    },
+  });
+
+  const sameThreadFailedJob = makeJob({
+    jobId: "job-r2-same-fail",
+    sourceThreadId: "thread-r2-ui",
+    title: "同线程失败日志",
+    status: "failed",
+    resultStatus: "failed",
+    failedItems: [
+      {
+        id: "f-402",
+        label: "Auth guard spec",
+        detail: "status 500 instead of 401",
+        evidenceRef: "vitest:run-402",
+      },
+    ],
+    evidenceEntries: [
+      {
+        label: "Vitest",
+        ref: "vitest:run-402",
+      },
+    ],
+    nextAction: {
+      label: "查看失败日志",
+      actionKind: "open_evidence",
+      detail: "检查鉴权中间件回归",
+    },
+  });
+
+  const nonActionableJob = makeJob({
+    jobId: "job-r2-non-actionable",
+    sourceThreadId: "thread-r2-ui",
+    title: "无证据纯提示任务",
+    status: "failed",
+    resultStatus: "unknown",
+    summary: null,
+    failedItems: [],
+    evidenceEntries: [],
+    nextAction: {
+      label: "等待重试",
+      actionKind: "rerun_check",
+    },
+  });
+
+  const recoveredJob = makeJob({
+    jobId: "job-r2-recovered",
+    sourceThreadId: "thread-r2-ui",
+    title: "断线重连后新回执",
+    resultStatus: "passed",
+    workspaceRoot: "/tmp/ws-a",
+    workspaceSnapshotVersion: "snap-2",
+    verifiedPassEvidence: {
+      verified: true,
+      exitCode: 0,
+      workspaceRoot: "/tmp/ws-a",
+      snapshotVersion: "snap-2",
+      evidenceRef: "ci:recovered-2",
+      checkedAt: 1700000020000,
+    },
+  });
+
+  const dupReqTodo = makeTodo({
+    todoKey: "todo-r2-dup-req",
+    sourceThreadId: "thread-r2-ui",
+    factKind: "approval",
+    requestKind: "permission",
+    requestId: "REQ-77",
+    title: "需要批准命令 (REQ-77)",
+    priority: "P0",
+  });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/threads/thread-r2-ui/proactive/events")) {
+        streamOpenCount += 1;
+        const currentStreamIdx = streamOpenCount;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            if (currentStreamIdx === 1) firstController = controller;
+            else secondController = controller;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      if (url.includes("/threads/thread-r2-ui/proactive")) {
+        stateGetCount += 1;
+        return jsonResponse({
+          threadId: "thread-r2-ui",
+          autonomyMode: "assist",
+          jobs: includeRecoveredJob
+            ? [recoveredJob, badWorkspaceJob, badConfigJob, missingConfigJob, sameThreadFailedJob, nonActionableJob]
+            : [badWorkspaceJob, badConfigJob, missingConfigJob, sameThreadFailedJob, nonActionableJob],
+          pendingTodos: [dupReqTodo],
+          chain: null,
+        });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  await page.viewport(320, 840);
+  await using _screen = await render(
+    <ProactiveThreadPanel
+      threadId="thread-r2-ui"
+      environmentId={EnvironmentId.make("local")}
+    />,
+    { router: "/local/thread-r2-ui" },
+  );
+
+  await expect.element(page.getByTestId("proactive-job-job-r2-bad-ws")).toBeVisible();
+  for (const badId of ["job-r2-bad-ws", "job-r2-bad-cfg", "job-r2-missing-cfg"]) {
+    const el = page.getByTestId(`proactive-job-${badId}`).element();
+    expect(el.textContent).toContain("未核验");
+    expect(el.textContent).not.toContain("已通过");
+    expect(page.getByTestId(`proactive-job-verified-evidence-${badId}`).query()).toBeNull();
+  }
+
+  const sameFailEl = page.getByTestId("proactive-job-job-r2-same-fail").element();
+  const refMatches = (sameFailEl.textContent ?? "").match(/vitest:run-402/g) ?? [];
+  expect(refMatches).toHaveLength(1);
+
+  const todoEl = page.getByTestId("proactive-todo-todo-r2-dup-req").element();
+  const reqMatches = (todoEl.textContent ?? "").match(/REQ-77/g) ?? [];
+  expect(reqMatches).toHaveLength(1);
+  expect(todoEl.textContent).not.toContain("P0");
+
+  expect(page.getByTestId("proactive-job-evidence-drawer-job-r2-same-fail").query()).toBeNull();
+  await page.getByTestId("proactive-job-next-action-job-r2-same-fail").click();
+  await expect.element(page.getByTestId("proactive-job-evidence-drawer-job-r2-same-fail")).toBeVisible();
+  expect(
+    page.getByTestId("proactive-job-evidence-drawer-job-r2-same-fail").element().textContent,
+  ).toContain("检查鉴权中间件回归");
+  await page.getByTestId("proactive-job-next-action-job-r2-same-fail").click();
+  expect(page.getByTestId("proactive-job-evidence-drawer-job-r2-same-fail").query()).toBeNull();
+
+  const nonActionableEl = page.getByTestId("proactive-job-next-action-job-r2-non-actionable").element();
+  expect(nonActionableEl.tagName.toLowerCase()).not.toBe("button");
+  expect(nonActionableEl.textContent).toContain("等待重试");
+
+  await vi.waitFor(() => {
+    expect(firstController).not.toBeNull();
+  });
+  const countBeforeHeartbeat = stateGetCount;
+  firstController!.enqueue(encoder.encode("event: heartbeat\ndata: {\"ts\":1}\n\n"));
+  firstController!.enqueue(encoder.encode(": keep-alive\n\n"));
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  expect(stateGetCount).toBe(countBeforeHeartbeat);
+
+  includeRecoveredJob = true;
+  firstController!.close();
+  await expect.element(page.getByTestId("proactive-stream-disconnected")).toBeVisible();
+  expect(page.getByTestId("proactive-stream-disconnected").element().getAttribute("role")).toBe("alert");
+
+  await vi.waitFor(
+    () => {
+      expect(streamOpenCount).toBeGreaterThanOrEqual(2);
+      expect(secondController).not.toBeNull();
+      expect(page.getByTestId("proactive-job-job-r2-recovered").query()).not.toBeNull();
+    },
+    { timeout: 4000 },
+  );
+  expect(page.getByTestId("proactive-stream-disconnected").query()).toBeNull();
+});
