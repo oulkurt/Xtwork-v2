@@ -724,3 +724,81 @@ it("toggles LeaderAutonomyControl via click and ArrowRight/ArrowLeft, excludes a
       .getAttribute("aria-checked"),
   ).toBe("true");
 });
+
+it("renders degraded 503 proactive read failures honestly in ProactiveThreadPanel without pretending state is empty and recovers on retry", async () => {
+  stubDesktopBridge();
+  let returnDegraded = true;
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/threads/thread-degraded-503/proactive/events")) {
+        return new Response(new ReadableStream<Uint8Array>({ start() {} }), {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      if (url.includes("/threads/thread-degraded-503/proactive")) {
+        if (returnDegraded) {
+          return jsonResponse(
+            {
+              error: "无法读取后台检查回执状态，请稍后重试。",
+              code: "PROACTIVE_STATE_UNAVAILABLE",
+              degraded: true,
+              reason: "PROACTIVE_JOB_LIST_FAILED",
+            },
+            503,
+          );
+        }
+        return jsonResponse({
+          threadId: "thread-degraded-503",
+          autonomyMode: "assist",
+          jobs: [
+            makeJob({
+              jobId: "job-recovered-503",
+              sourceThreadId: "thread-degraded-503",
+              title: "恢复后的检查回执",
+              resultStatus: "passed",
+              resultVersion: 1,
+              workspaceRoot: "/tmp/ws-503",
+              workspaceSnapshotVersion: "snap-503",
+              verifiedPassEvidence: {
+                verified: true,
+                exitCode: 0,
+                workspaceRoot: "/tmp/ws-503",
+                snapshotVersion: "snap-503",
+                evidenceRef: "artifact:recovered-503",
+                checkedAt: 1700000009000,
+              },
+            }),
+          ],
+          pendingTodos: [],
+          chain: null,
+        });
+      }
+      return jsonResponse({});
+    }),
+  );
+
+  await page.viewport(1280, 900);
+  await using _screen = await render(
+    <ProactiveThreadPanel
+      threadId="thread-degraded-503"
+      environmentId={EnvironmentId.make("local")}
+    />,
+    { router: "/local/thread-degraded-503" },
+  );
+
+  const errorBanner = page.getByTestId("proactive-thread-error");
+  await expect.element(errorBanner).toBeVisible();
+  expect(errorBanner.element().getAttribute("role")).toBe("alert");
+  expect(errorBanner.element().getAttribute("data-degraded")).toBe("true");
+  expect(errorBanner.element().textContent).toContain("无法读取后台检查回执状态");
+
+  returnDegraded = false;
+  await page.getByTestId("proactive-thread-retry").click();
+  await expect.element(page.getByTestId("proactive-job-job-recovered-503")).toBeVisible();
+  expect(page.getByTestId("proactive-thread-error").query()).toBeNull();
+  expect(page.getByTestId("proactive-job-job-recovered-503").element().textContent).toContain("已通过");
+});

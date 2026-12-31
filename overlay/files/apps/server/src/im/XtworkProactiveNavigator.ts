@@ -93,9 +93,27 @@ export interface VerifiedPassEvidence {
   readonly exitCode: number;
   readonly workspaceRoot?: string | null;
   readonly snapshotVersion?: string | null;
+  readonly checkConfigVersion?: string | null;
   readonly evidenceRef: string;
   readonly checkedAt: number;
   readonly summary?: string;
+}
+
+export type PassEvidenceRejectionReason =
+  | "missing_evidence"
+  | "not_verified"
+  | "nonzero_exit_code"
+  | "missing_evidence_ref"
+  | "missing_workspace_root"
+  | "workspace_root_mismatch"
+  | "missing_snapshot_version"
+  | "snapshot_version_mismatch"
+  | "missing_check_config_version"
+  | "check_config_version_mismatch";
+
+export interface PassEvidenceValidationResult {
+  readonly valid: boolean;
+  readonly reason: PassEvidenceRejectionReason | null;
 }
 
 export interface JobFailedItem {
@@ -502,6 +520,69 @@ function normalizeWorkspacePath(raw: string | null | undefined): string | null {
   }
 }
 
+function normalizeOptionalToken(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function validateVerifiedPassEvidence(
+  job: Pick<ProactiveJobRecord, "workspaceRoot" | "workspaceSnapshotVersion" | "scope">,
+  evidence: VerifiedPassEvidence | null | undefined,
+): PassEvidenceValidationResult {
+  if (!evidence || typeof evidence !== "object") {
+    return { valid: false, reason: "missing_evidence" };
+  }
+  if (evidence.verified !== true) {
+    return { valid: false, reason: "not_verified" };
+  }
+  if (typeof evidence.exitCode !== "number" || !Number.isInteger(evidence.exitCode) || evidence.exitCode !== 0) {
+    return { valid: false, reason: "nonzero_exit_code" };
+  }
+  if (typeof evidence.evidenceRef !== "string" || evidence.evidenceRef.trim().length === 0) {
+    return { valid: false, reason: "missing_evidence_ref" };
+  }
+  const expectedWorkspace = normalizeWorkspacePath(job.workspaceRoot);
+  if (expectedWorkspace !== null) {
+    const actualWorkspace = normalizeWorkspacePath(
+      typeof evidence.workspaceRoot === "string" ? evidence.workspaceRoot : null,
+    );
+    if (actualWorkspace === null) {
+      return { valid: false, reason: "missing_workspace_root" };
+    }
+    if (actualWorkspace !== expectedWorkspace) {
+      return { valid: false, reason: "workspace_root_mismatch" };
+    }
+  }
+  const expectedSnapshot = normalizeOptionalToken(job.workspaceSnapshotVersion);
+  if (expectedSnapshot !== null) {
+    const actualSnapshot = normalizeOptionalToken(
+      typeof evidence.snapshotVersion === "string" ? evidence.snapshotVersion : null,
+    );
+    if (actualSnapshot === null) {
+      return { valid: false, reason: "missing_snapshot_version" };
+    }
+    if (actualSnapshot !== expectedSnapshot) {
+      return { valid: false, reason: "snapshot_version_mismatch" };
+    }
+  }
+  const expectedCheckConfigVersion = normalizeOptionalToken(
+    typeof job.scope?.checkConfigVersion === "string" ? job.scope.checkConfigVersion : null,
+  );
+  if (expectedCheckConfigVersion !== null) {
+    const actualCheckConfigVersion = normalizeOptionalToken(
+      typeof evidence.checkConfigVersion === "string" ? evidence.checkConfigVersion : null,
+    );
+    if (actualCheckConfigVersion === null) {
+      return { valid: false, reason: "missing_check_config_version" };
+    }
+    if (actualCheckConfigVersion !== expectedCheckConfigVersion) {
+      return { valid: false, reason: "check_config_version_mismatch" };
+    }
+  }
+  return { valid: true, reason: null };
+}
+
 export function sanitizeUntrustedReportText(raw: string | null | undefined, maxChars = 600): string {
   if (!raw) return "";
   const stripped = raw
@@ -521,7 +602,9 @@ export function buildUntrustedInterpretPrompt(input: {
     title: sanitizeUntrustedReportText(input.job.title, 160),
     resultVersion: input.job.resultVersion,
     resultStatus: input.job.resultStatus,
-    verifiedPass: input.job.verifiedPassEvidence?.verified === true,
+    verifiedPass:
+      input.job.resultStatus === "passed" &&
+      validateVerifiedPassEvidence(input.job, input.job.verifiedPassEvidence).valid,
     summary: sanitizeUntrustedReportText(input.job.summary, 400),
     failedItems: input.job.failedItems.slice(0, 8).map((item) => ({
       label: sanitizeUntrustedReportText(item.label, 140),
@@ -551,7 +634,11 @@ export function buildUntrustedInterpretPrompt(input: {
 
 export function formatDeterministicJobReceiptText(job: ProactiveJobRecord): string {
   const prefix = job.staleReason ? `[历史结果 v${job.resultVersion}] ` : "";
-  if (job.resultStatus === "passed" && job.verifiedPassEvidence?.verified === true) {
+  if (
+    job.resultStatus === "passed" &&
+    job.verifiedPassEvidence &&
+    validateVerifiedPassEvidence(job, job.verifiedPassEvidence).valid
+  ) {
     const ref = job.verifiedPassEvidence.evidenceRef;
     return `${prefix}「${job.title}」检查已通过（回执：${ref}）。`;
   }
@@ -1771,6 +1858,7 @@ export const makeProactiveNavigator = (
         }
         const env = input.environmentId?.trim() || DEFAULT_PROACTIVE_ENVIRONMENT_ID;
         const normalizedWorkspace = normalizeWorkspacePath(input.workspaceRoot);
+        const normalizedSnapshotVersion = normalizeOptionalToken(input.workspaceSnapshotVersion);
         const credentialHash = sha256Hex(input.completionCredential);
         const ts = now();
         const jobId =
@@ -1842,7 +1930,7 @@ export const makeProactiveNavigator = (
                   ${chain.stopVersion},
                   ${input.projectId ?? null},
                   ${normalizedWorkspace},
-                  ${input.workspaceSnapshotVersion ?? null},
+                  ${normalizedSnapshotVersion},
                   ${JSON.stringify(input.scope ?? {})},
                   ${producerId},
                   ${credentialHash},
@@ -2062,19 +2150,11 @@ export const makeProactiveNavigator = (
                 );
               }
 
-              const normalizedEvidenceWorkspace = normalizeWorkspacePath(
-                input.verifiedPassEvidence?.workspaceRoot,
-              );
-              const hasVerifiedPass =
-                input.resultStatus === "passed" &&
-                input.verifiedPassEvidence !== null &&
-                input.verifiedPassEvidence !== undefined &&
-                input.verifiedPassEvidence.verified === true &&
-                input.verifiedPassEvidence.exitCode === 0 &&
-                input.verifiedPassEvidence.evidenceRef.trim().length > 0 &&
-                (currentJob.workspaceRoot === null ||
-                  normalizedEvidenceWorkspace === null ||
-                  normalizedEvidenceWorkspace === currentJob.workspaceRoot);
+              const passValidation =
+                input.resultStatus === "passed"
+                  ? validateVerifiedPassEvidence(currentJob, input.verifiedPassEvidence)
+                  : ({ valid: false, reason: null } as const);
+              const hasVerifiedPass = input.resultStatus === "passed" && passValidation.valid;
 
               const effectiveResultStatus: ProactiveJobResultStatus =
                 input.resultStatus === "passed" && !hasVerifiedPass
@@ -2086,7 +2166,9 @@ export const makeProactiveNavigator = (
               const nextAction = input.nextAction ?? null;
               const summary =
                 effectiveResultStatus === "unknown" && input.resultStatus === "passed"
-                  ? "未录得可核验的通过回执，无法确认检查已通过。"
+                  ? passValidation.reason
+                    ? `未录得可核验的通过回执，无法确认检查已通过（${passValidation.reason}）。`
+                    : "未录得可核验的通过回执，无法确认检查已通过。"
                   : (input.summary ?? null);
 
               const canonicalPayload = {

@@ -18,6 +18,7 @@ import { formatXtworkError } from "../xtwork/xtworkErrorMessages";
 import "../xtwork/xtworkMotion.css";
 import { isPrimaryDesktopEnvironment } from "./leaderDirectoryStore";
 import {
+  isLeaderApiError,
   leaderRequest,
   useNavigatorLang,
   type ProactiveJobItem,
@@ -64,6 +65,7 @@ export function ProactiveThreadPanel({ threadId, environmentId, onOpenThread }: 
   const [jobs, setJobs] = useState<readonly ProactiveJobItem[]>([]);
   const [pendingTodos, setPendingTodos] = useState<readonly ProactivePendingTodoItem[]>([]);
   const [loadError, setLoadError] = useState("");
+  const [loadDegraded, setLoadDegraded] = useState(false);
   const [ackError, setAckError] = useState("");
   const [ackBusyKeys, setAckBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [revealedKeys, setRevealedKeys] = useState<ReadonlySet<string>>(() => new Set());
@@ -119,12 +121,23 @@ export function ProactiveThreadPanel({ threadId, environmentId, onOpenThread }: 
         setJobs(nextJobs);
         setPendingTodos(nextTodos);
         setLoadError("");
+        setLoadDegraded(false);
       } catch (cause) {
         if (signal.aborted) return;
+        const degraded =
+          isLeaderApiError(cause) &&
+          (cause.degraded === true || cause.status === 503 || cause.code === "PROACTIVE_STATE_UNAVAILABLE");
+        setLoadDegraded(degraded);
         setLoadError(
           formatXtworkError(cause, {
             lang,
-            fallback: isEn ? "Failed to load proactive navigator state." : "加载主动领航状态失败。",
+            fallback: degraded
+              ? isEn
+                ? "Proactive state is temporarily unavailable."
+                : "主动领航状态暂不可用，请重试。"
+              : isEn
+                ? "Failed to load proactive navigator state."
+                : "加载主动领航状态失败。",
           }),
         );
       } finally {
@@ -142,6 +155,7 @@ export function ProactiveThreadPanel({ threadId, environmentId, onOpenThread }: 
     setJobs([]);
     setPendingTodos([]);
     setLoadError("");
+    setLoadDegraded(false);
     setAckError("");
     seenResultsRef.current = new Map();
     initializedResultsRef.current = false;
@@ -288,6 +302,7 @@ export function ProactiveThreadPanel({ threadId, environmentId, onOpenThread }: 
   const errorBanner = loadError ? (
     <div
       data-testid="proactive-thread-error"
+      data-degraded={loadDegraded ? "true" : undefined}
       role="alert"
       className="flex items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-2.5 py-1.5 text-[11px] text-destructive"
     >
@@ -429,8 +444,19 @@ export function ProactiveThreadPanel({ threadId, environmentId, onOpenThread }: 
               const revealKey = resultVersion !== null ? `${job.jobId}:${resultVersion}` : "";
               const shouldReveal = revealKey.length > 0 && revealedKeys.has(revealKey);
               const hasResult = job.resultStatus !== null;
+              const evidence = job.verifiedPassEvidence;
+              const expectedWorkspace = job.workspaceRoot?.trim() || null;
+              const evidenceWorkspace = evidence?.workspaceRoot?.trim() || null;
+              const expectedSnapshot = job.workspaceSnapshotVersion?.trim() || null;
+              const evidenceSnapshot = evidence?.snapshotVersion?.trim() || null;
               const verifiedPass =
-                job.resultStatus === "passed" && job.verifiedPassEvidence?.verified === true;
+                job.resultStatus === "passed" &&
+                evidence?.verified === true &&
+                evidence.exitCode === 0 &&
+                typeof evidence.evidenceRef === "string" &&
+                evidence.evidenceRef.trim().length > 0 &&
+                (expectedWorkspace === null || evidenceWorkspace !== null) &&
+                (expectedSnapshot === null || evidenceSnapshot === expectedSnapshot);
               const unverifiedPass = job.resultStatus === "passed" && !verifiedPass;
               const failed = job.resultStatus === "failed";
               const stale = job.staleReason !== null && job.staleReason !== undefined;

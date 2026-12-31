@@ -2091,6 +2091,22 @@ const response = (value: unknown, status = 200) =>
   HttpServerResponse.jsonUnsafe(value ?? {}, { status, headers: { "cache-control": "no-store" } });
 const failure = (error: string, status: number, code?: string) =>
   response({ error, ...(code ? { code } : {}) }, status);
+const proactiveDegradedFailure = (
+  error: string,
+  reason: string | undefined,
+  code = "PROACTIVE_STATE_UNAVAILABLE",
+) => response({ error, code, degraded: true, reason: reason ?? "proactive_state_unavailable" }, 503);
+const isProactiveStateUnavailableCode = (code: string | undefined): boolean =>
+  code === "PROACTIVE_STATE_UNAVAILABLE" ||
+  code === "PROACTIVE_SETTINGS_READ_FAILED" ||
+  code === "PROACTIVE_JOB_LIST_FAILED" ||
+  code === "PROACTIVE_TODO_LIST_FAILED" ||
+  code === "PROACTIVE_CHAIN_READ_FAILED" ||
+  code === "PROACTIVE_CURSOR_READ_FAILED" ||
+  code === "PROACTIVE_JOB_REGISTER_FAILED" ||
+  code === "PROACTIVE_JOB_COMPLETE_FAILED" ||
+  code === "PROACTIVE_STOP_FAILED" ||
+  code === "PROACTIVE_TODO_ACK_FAILED";
 
 const DEFAULT_NAVIGATOR_CARDS_HEARTBEAT_MS = 25_000;
 
@@ -2602,14 +2618,10 @@ const fetchLeaderOverview = Effect.fnUntraced(function* (service: ImService, lea
         .pipe(Effect.orElseSucceed(() => undefined))
     : undefined;
   const proactiveTodos = service.proactiveNavigator
-    ? yield* service.proactiveNavigator
-        .listPendingTodos({ targetLeaderId: latestLeader.id })
-        .pipe(Effect.orElseSucceed(() => []))
+    ? yield* service.proactiveNavigator.listPendingTodos({ targetLeaderId: latestLeader.id })
     : [];
   const proactiveCursor = service.proactiveNavigator
-    ? yield* service.proactiveNavigator
-        .getConsumerCursor("leader-task-projection")
-        .pipe(Effect.orElseSucceed(() => null))
+    ? yield* service.proactiveNavigator.getConsumerCursor("leader-task-projection")
     : null;
 
   return {
@@ -2860,7 +2872,9 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
   }
 
   if (isProactivePath) {
-    if (!service.proactiveNavigator) return failure("主动领航服务暂不可用。", 503);
+    if (!service.proactiveNavigator) {
+      return proactiveDegradedFailure("主动领航服务暂不可用。", "proactive_service_unavailable");
+    }
     const segments = rawPath.split("/").filter(Boolean);
     if (
       writing &&
@@ -2888,6 +2902,9 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
         .pipe(Effect.result);
       if (ackRes._tag === "Failure") {
         const code = ackRes.failure.code;
+        if (isProactiveStateUnavailableCode(code)) {
+          return proactiveDegradedFailure(ackRes.failure.message, code);
+        }
         const status =
           code === "TODO_NOT_FOUND"
             ? 404
@@ -3252,26 +3269,52 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
     if (!writing && segments.length === 3 && segments[2] === "proactive") {
       const targetThreadId = decodeURIComponent(segments[1] ?? "").trim();
       if (!targetThreadId) return failure("缺少对话标识。", 400);
-      if (!service.proactiveNavigator) return failure("主动领航服务暂不可用。", 503);
+      if (!service.proactiveNavigator) {
+        return proactiveDegradedFailure("主动领航服务暂不可用。", "proactive_service_unavailable");
+      }
       const pinnedLeader = service.leaders?.getLeaderByPinnedThreadSync(targetThreadId);
-      const autonomyMode =
-        pinnedLeader?.autonomyMode ??
-        (yield* service.proactiveNavigator.getDefaultAutonomyMode().pipe(Effect.orElseSucceed(() => "assist" as const)));
-      const jobs = yield* service.proactiveNavigator
+      let autonomyMode = pinnedLeader?.autonomyMode;
+      if (!autonomyMode) {
+        const autonomyRes = yield* service.proactiveNavigator
+          .getDefaultAutonomyMode()
+          .pipe(Effect.result);
+        if (autonomyRes._tag === "Failure") {
+          return proactiveDegradedFailure("主动领航状态读取失败，请稍后重试。", autonomyRes.failure.code);
+        }
+        autonomyMode = autonomyRes.success;
+      }
+      const jobsRes = yield* service.proactiveNavigator
         .listSingleThreadJobs(targetThreadId)
-        .pipe(Effect.orElseSucceed(() => []));
-      const pendingTodos = yield* service.proactiveNavigator
+        .pipe(Effect.result);
+      if (jobsRes._tag === "Failure") {
+        return proactiveDegradedFailure("无法读取后台检查回执状态，请稍后重试。", jobsRes.failure.code);
+      }
+      const pendingTodosRes = yield* service.proactiveNavigator
         .listPendingTodos({ sourceThreadId: targetThreadId })
-        .pipe(Effect.orElseSucceed(() => []));
-      const chain = yield* service.proactiveNavigator
+        .pipe(Effect.result);
+      if (pendingTodosRes._tag === "Failure") {
+        return proactiveDegradedFailure("无法读取待处理主动待办状态，请稍后重试。", pendingTodosRes.failure.code);
+      }
+      const chainRes = yield* service.proactiveNavigator
         .getCausalChain(targetThreadId)
-        .pipe(Effect.orElseSucceed(() => null));
-      return response({ threadId: targetThreadId, autonomyMode, jobs, pendingTodos, chain });
+        .pipe(Effect.result);
+      if (chainRes._tag === "Failure") {
+        return proactiveDegradedFailure("无法读取主动领航因果链状态，请稍后重试。", chainRes.failure.code);
+      }
+      return response({
+        threadId: targetThreadId,
+        autonomyMode,
+        jobs: jobsRes.success,
+        pendingTodos: pendingTodosRes.success,
+        chain: chainRes.success,
+      });
     }
     if (!writing && segments.length === 4 && segments[2] === "proactive" && segments[3] === "events") {
       const targetThreadId = decodeURIComponent(segments[1] ?? "").trim();
       if (!targetThreadId) return failure("缺少对话标识。", 400);
-      if (!service.proactiveNavigator) return failure("主动领航服务暂不可用。", 503);
+      if (!service.proactiveNavigator) {
+        return proactiveDegradedFailure("主动领航服务暂不可用。", "proactive_service_unavailable");
+      }
       const proactiveNav = service.proactiveNavigator;
       const heartbeatMs = Math.max(100, service.navigatorCardsHeartbeatMs ?? 15_000);
       const eventStream = Stream.unwrap(
@@ -3309,7 +3352,9 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
     if (writing && request.method === "POST" && segments.length === 4 && segments[2] === "proactive" && segments[3] === "jobs") {
       const targetThreadId = decodeURIComponent(segments[1] ?? "").trim();
       if (!targetThreadId) return failure("缺少对话标识。", 400);
-      if (!service.proactiveNavigator) return failure("主动领航服务暂不可用。", 503);
+      if (!service.proactiveNavigator) {
+        return proactiveDegradedFailure("主动领航服务暂不可用。", "proactive_service_unavailable");
+      }
       const body = yield* request.json.pipe(
         Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.kibibytes(32)),
         Effect.option,
@@ -3338,6 +3383,9 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
         })
         .pipe(Effect.result);
       if (regRes._tag === "Failure") {
+        if (isProactiveStateUnavailableCode(regRes.failure.code)) {
+          return proactiveDegradedFailure(regRes.failure.message, regRes.failure.code);
+        }
         return failure(regRes.failure.message, 400, regRes.failure.code);
       }
       return response({ job: regRes.success });
@@ -3353,7 +3401,9 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       const targetThreadId = decodeURIComponent(segments[1] ?? "").trim();
       const jobId = decodeURIComponent(segments[4] ?? "").trim();
       if (!targetThreadId || !jobId) return failure("缺少对话或作业标识。", 400);
-      if (!service.proactiveNavigator) return failure("主动领航服务暂不可用。", 503);
+      if (!service.proactiveNavigator) {
+        return proactiveDegradedFailure("主动领航服务暂不可用。", "proactive_service_unavailable");
+      }
       const body = yield* request.json.pipe(
         Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.kibibytes(64)),
         Effect.option,
@@ -3371,9 +3421,16 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           ? rawStatus
           : "unknown";
       const pinnedLeader = service.leaders?.getLeaderByPinnedThreadSync(targetThreadId);
-      const autonomyMode =
-        pinnedLeader?.autonomyMode ??
-        (yield* service.proactiveNavigator.getDefaultAutonomyMode().pipe(Effect.orElseSucceed(() => "assist" as const)));
+      let autonomyMode = pinnedLeader?.autonomyMode;
+      if (!autonomyMode) {
+        const autonomyRes = yield* service.proactiveNavigator
+          .getDefaultAutonomyMode()
+          .pipe(Effect.result);
+        if (autonomyRes._tag === "Failure") {
+          return proactiveDegradedFailure("主动领航状态读取失败，请稍后重试。", autonomyRes.failure.code);
+        }
+        autonomyMode = autonomyRes.success;
+      }
       const compRes = yield* service.proactiveNavigator
         .recordSingleThreadJobCompletion({
           jobId,
@@ -3403,6 +3460,9 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
         .pipe(Effect.result);
       if (compRes._tag === "Failure") {
         const code = compRes.failure.code;
+        if (isProactiveStateUnavailableCode(code)) {
+          return proactiveDegradedFailure(compRes.failure.message, code);
+        }
         const status =
           code === "UNREGISTERED_JOB"
             ? 404
@@ -3418,11 +3478,16 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
     if (writing && request.method === "POST" && segments.length === 4 && segments[2] === "proactive" && segments[3] === "stop") {
       const targetThreadId = decodeURIComponent(segments[1] ?? "").trim();
       if (!targetThreadId) return failure("缺少对话标识。", 400);
-      if (!service.proactiveNavigator) return failure("主动领航服务暂不可用。", 503);
+      if (!service.proactiveNavigator) {
+        return proactiveDegradedFailure("主动领航服务暂不可用。", "proactive_service_unavailable");
+      }
       const stopped = yield* service.proactiveNavigator
         .recordCausalStop({ sourceThreadId: targetThreadId })
         .pipe(Effect.result);
       if (stopped._tag === "Failure") {
+        if (isProactiveStateUnavailableCode(stopped.failure.code)) {
+          return proactiveDegradedFailure(stopped.failure.message, stopped.failure.code);
+        }
         return failure(stopped.failure.message, 500, stopped.failure.code);
       }
       return response({ stopped: true, ...stopped.success });
@@ -3672,7 +3737,7 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
 
     if (!writing && segments.length === 1) {
       const leaders = yield* service.leaders.listLeaders();
-      const items = yield* Effect.forEach(leaders, (leader) =>
+      const itemsRes = yield* Effect.forEach(leaders, (leader) =>
         fetchLeaderOverview(service, leader.id).pipe(
           Effect.map((overview) => {
             const nonApprovalNeedsYouThreadIds = new Set(
@@ -3716,8 +3781,14 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
             };
           }),
         ),
-      );
-      return response({ leaders: items });
+      ).pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
+      if (itemsRes._tag === "Failure") {
+        if (isProactiveStateUnavailableCode(itemsRes.failure.code)) {
+          return proactiveDegradedFailure(itemsRes.failure.message, itemsRes.failure.code);
+        }
+        return failure(itemsRes.failure.message, 400, itemsRes.failure.code);
+      }
+      return response({ leaders: itemsRes.success });
     }
 
     if (writing && segments.length === 1) {
@@ -3830,7 +3901,10 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
         Effect.mapError((cause) => imError(cause)),
         Effect.match({
           onSuccess: (val) => response(val),
-          onFailure: (err) => failure(err.message, err.code === "LEADER_NOT_FOUND" ? 404 : 400, err.code),
+          onFailure: (err) =>
+            isProactiveStateUnavailableCode(err.code)
+              ? proactiveDegradedFailure(err.message, err.code)
+              : failure(err.message, err.code === "LEADER_NOT_FOUND" ? 404 : 400, err.code),
         }),
       );
     }
@@ -3869,7 +3943,14 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           };
           return response({ text: redactDiagnosticText(JSON.stringify(payload, null, 2)) });
         }),
-        Effect.catch((err) => Effect.succeed(failure(err.message, 400))),
+        Effect.catch((err) => {
+          const normalized = imError(err);
+          return Effect.succeed(
+            isProactiveStateUnavailableCode(normalized.code)
+              ? proactiveDegradedFailure(normalized.message, normalized.code)
+              : failure(normalized.message, 400, normalized.code),
+          );
+        }),
       );
     }
 
@@ -4163,21 +4244,26 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       if (!existing || existing.status === "archived") {
         return failure("找不到对应的领航员。", 404);
       }
-      const pendingTodos = service.proactiveNavigator
-        ? yield* service.proactiveNavigator
-            .listPendingTodos({ targetLeaderId: existing.id })
-            .pipe(Effect.orElseSucceed(() => []))
-        : [];
-      const cursor = service.proactiveNavigator
-        ? yield* service.proactiveNavigator
-            .getConsumerCursor("leader-task-projection")
-            .pipe(Effect.orElseSucceed(() => null))
-        : null;
+      if (!service.proactiveNavigator) {
+        return proactiveDegradedFailure("主动领航服务暂不可用。", "proactive_service_unavailable");
+      }
+      const pendingTodosRes = yield* service.proactiveNavigator
+        .listPendingTodos({ targetLeaderId: existing.id })
+        .pipe(Effect.result);
+      if (pendingTodosRes._tag === "Failure") {
+        return proactiveDegradedFailure("无法读取待处理主动待办状态，请稍后重试。", pendingTodosRes.failure.code);
+      }
+      const cursorRes = yield* service.proactiveNavigator
+        .getConsumerCursor("leader-task-projection")
+        .pipe(Effect.result);
+      if (cursorRes._tag === "Failure") {
+        return proactiveDegradedFailure("无法读取主动领航消费进度状态，请稍后重试。", cursorRes.failure.code);
+      }
       return response({
         leaderId: existing.id,
         autonomyMode: existing.autonomyMode,
-        pendingTodos,
-        consumerStatus: cursor?.status ?? "healthy",
+        pendingTodos: pendingTodosRes.success,
+        consumerStatus: cursorRes.success?.status ?? "healthy",
       });
     }
 

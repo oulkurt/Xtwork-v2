@@ -5,6 +5,8 @@ import { join } from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   MessageId,
   NodeId,
   ProjectId,
@@ -23,6 +25,9 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Etag from "effect/http/Etag";
+import * as HttpPlatform from "effect/http/HttpPlatform";
+import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -42,7 +47,9 @@ import {
   runNavigatorTaskTool,
   type NavigatorMcpCallerRole,
 } from "./XtworkImMcp.ts";
-import { ImError, imError } from "./XtworkImSecurity.ts";
+import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
+import { ImApprovals, ImError, imError } from "./XtworkImSecurity.ts";
+import { XtworkIm, route as xtworkImRoute } from "./XtworkImService.ts";
 import { makeLeaderMemoryStore } from "./XtworkLeaderMemoryStore.ts";
 import { makeLeaderStore } from "./XtworkLeaderStore.ts";
 import { makeLeaderTaskProjection } from "./XtworkLeaderTaskProjection.ts";
@@ -59,10 +66,12 @@ import {
   classifyRuntimeBlockerKind,
   deduplicateNeedsYouCount,
   evaluateProactiveActionCapability,
+  formatDeterministicJobReceiptText,
   hashStructuredPayload,
   isProactiveBlockingRequestKind,
   isQualifiedDirectHumanInput,
   makeProactiveNavigator,
+  validateVerifiedPassEvidence,
   type ProactiveDeliveryMember,
 } from "./XtworkProactiveNavigator.ts";
 import {
@@ -2114,6 +2123,7 @@ describe("Xtwork Proactive Navigator Phase 1 Group-A Properties (A01-A16)", () =
               verified: true,
               exitCode: 0,
               workspaceRoot: wsDir,
+              snapshotVersion: "snap-1",
               evidenceRef: `ci://stale/${scenario.jobId}`,
               checkedAt: clock,
             },
@@ -3153,6 +3163,365 @@ describe("Xtwork Proactive Navigator Phase 1 Group-A Properties (A01-A16)", () =
 
         const memories = yield* leaderMemories.listMemories(chief.leader.id, "private");
         expect(memories.entries).toHaveLength(0);
+      }).pipe(Effect.provide(memorySqliteLayer)),
+    );
+  });
+
+  it("A11 fail-closed pass evidence: downgrades missing/mismatched workspaceRoot, snapshotVersion, checkConfigVersion, and non-zero exitCode to unknown while accepting canonical matches", async () => {
+    const dir = makeTempDir("xtwork-a11-failclosed-");
+    const wsReal = join(dir, "workspace-real");
+    const wsOther = join(dir, "workspace-other");
+    const wsAlias = join(dir, "workspace-alias");
+    mkdirSync(wsReal, { recursive: true });
+    mkdirSync(wsOther, { recursive: true });
+    symlinkSync(wsReal, wsAlias);
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const nav = yield* makeProactiveNavigator({ now: () => 200_000 });
+
+        const registerScopedJob = (jobId: string, opts?: { readonly checkConfigVersion?: string }) =>
+          nav.registerSingleThreadJob({
+            jobId,
+            sourceThreadId: `thr-${jobId}`,
+            initiatingMessageId: `msg-${jobId}`,
+            workspaceRoot: wsReal,
+            workspaceSnapshotVersion: "snap-42",
+            scope: {
+              check: "unit",
+              ...(opts?.checkConfigVersion ? { checkConfigVersion: opts.checkConfigVersion } : {}),
+            },
+            producerId: "ci-runner",
+            completionCredential: "cred-fc",
+            title: `校验 ${jobId}`,
+            deadlineAt: 260_000,
+          });
+
+        const omitWsJob = yield* registerScopedJob("job-fc-omit-ws");
+        const omitWsRes = yield* nav.recordSingleThreadJobCompletion({
+          jobId: omitWsJob.jobId,
+          producerId: "ci-runner",
+          completionCredential: "cred-fc",
+          resultVersion: 1,
+          resultStatus: "passed",
+          verifiedPassEvidence: {
+            verified: true,
+            exitCode: 0,
+            snapshotVersion: "snap-42",
+            evidenceRef: "ci://omit-ws",
+            checkedAt: 201_000,
+          },
+        });
+        expect(omitWsRes.job.resultStatus).toBe("unknown");
+        expect(omitWsRes.job.status).toBe("failed");
+        expect(omitWsRes.job.verifiedPassEvidence).toBeNull();
+        expect(omitWsRes.job.summary).toContain("missing_workspace_root");
+        expect(omitWsRes.receiptText).not.toContain("检查已通过");
+        expect(omitWsRes.receiptText).toContain("状态未知");
+
+        const mismatchWsJob = yield* registerScopedJob("job-fc-mismatch-ws");
+        const mismatchWsRes = yield* nav.recordSingleThreadJobCompletion({
+          jobId: mismatchWsJob.jobId,
+          producerId: "ci-runner",
+          completionCredential: "cred-fc",
+          resultVersion: 1,
+          resultStatus: "passed",
+          verifiedPassEvidence: {
+            verified: true,
+            exitCode: 0,
+            workspaceRoot: wsOther,
+            snapshotVersion: "snap-42",
+            evidenceRef: "ci://mismatch-ws",
+            checkedAt: 201_000,
+          },
+        });
+        expect(mismatchWsRes.job.resultStatus).toBe("unknown");
+        expect(mismatchWsRes.job.status).toBe("failed");
+        expect(mismatchWsRes.job.verifiedPassEvidence).toBeNull();
+        expect(mismatchWsRes.job.summary).toContain("workspace_root_mismatch");
+        expect(mismatchWsRes.receiptText).not.toContain("检查已通过");
+
+        const omitSnapJob = yield* registerScopedJob("job-fc-omit-snap");
+        const omitSnapRes = yield* nav.recordSingleThreadJobCompletion({
+          jobId: omitSnapJob.jobId,
+          producerId: "ci-runner",
+          completionCredential: "cred-fc",
+          resultVersion: 1,
+          resultStatus: "passed",
+          verifiedPassEvidence: {
+            verified: true,
+            exitCode: 0,
+            workspaceRoot: wsReal,
+            evidenceRef: "ci://omit-snap",
+            checkedAt: 201_000,
+          },
+        });
+        expect(omitSnapRes.job.resultStatus).toBe("unknown");
+        expect(omitSnapRes.job.status).toBe("failed");
+        expect(omitSnapRes.job.verifiedPassEvidence).toBeNull();
+        expect(omitSnapRes.job.summary).toContain("missing_snapshot_version");
+        expect(omitSnapRes.receiptText).not.toContain("检查已通过");
+
+        const mismatchSnapJob = yield* registerScopedJob("job-fc-mismatch-snap");
+        const mismatchSnapRes = yield* nav.recordSingleThreadJobCompletion({
+          jobId: mismatchSnapJob.jobId,
+          producerId: "ci-runner",
+          completionCredential: "cred-fc",
+          resultVersion: 1,
+          resultStatus: "passed",
+          verifiedPassEvidence: {
+            verified: true,
+            exitCode: 0,
+            workspaceRoot: wsReal,
+            snapshotVersion: "snap-stale-41",
+            evidenceRef: "ci://mismatch-snap",
+            checkedAt: 201_000,
+          },
+        });
+        expect(mismatchSnapRes.job.resultStatus).toBe("unknown");
+        expect(mismatchSnapRes.job.status).toBe("failed");
+        expect(mismatchSnapRes.job.verifiedPassEvidence).toBeNull();
+        expect(mismatchSnapRes.job.summary).toContain("snapshot_version_mismatch");
+        expect(mismatchSnapRes.receiptText).not.toContain("检查已通过");
+
+        const nonZeroJob = yield* registerScopedJob("job-fc-nonzero");
+        const nonZeroRes = yield* nav.recordSingleThreadJobCompletion({
+          jobId: nonZeroJob.jobId,
+          producerId: "ci-runner",
+          completionCredential: "cred-fc",
+          resultVersion: 1,
+          resultStatus: "passed",
+          verifiedPassEvidence: {
+            verified: true,
+            exitCode: 1,
+            workspaceRoot: wsReal,
+            snapshotVersion: "snap-42",
+            evidenceRef: "ci://nonzero",
+            checkedAt: 201_000,
+          },
+        });
+        expect(nonZeroRes.job.resultStatus).toBe("unknown");
+        expect(nonZeroRes.job.verifiedPassEvidence).toBeNull();
+        expect(nonZeroRes.job.summary).toContain("nonzero_exit_code");
+
+        const cfgMismatchJob = yield* registerScopedJob("job-fc-cfg", { checkConfigVersion: "cfg-v2" });
+        const cfgMismatchRes = yield* nav.recordSingleThreadJobCompletion({
+          jobId: cfgMismatchJob.jobId,
+          producerId: "ci-runner",
+          completionCredential: "cred-fc",
+          resultVersion: 1,
+          resultStatus: "passed",
+          verifiedPassEvidence: {
+            verified: true,
+            exitCode: 0,
+            workspaceRoot: wsReal,
+            snapshotVersion: "snap-42",
+            checkConfigVersion: "cfg-v1",
+            evidenceRef: "ci://cfg-stale",
+            checkedAt: 201_000,
+          },
+        });
+        expect(cfgMismatchRes.job.resultStatus).toBe("unknown");
+        expect(cfgMismatchRes.job.verifiedPassEvidence).toBeNull();
+        expect(cfgMismatchRes.job.summary).toContain("check_config_version_mismatch");
+
+        const positiveJob = yield* registerScopedJob("job-fc-positive", { checkConfigVersion: "cfg-v2" });
+        const positiveRes = yield* nav.recordSingleThreadJobCompletion({
+          jobId: positiveJob.jobId,
+          producerId: "ci-runner",
+          completionCredential: "cred-fc",
+          resultVersion: 1,
+          resultStatus: "passed",
+          verifiedPassEvidence: {
+            verified: true,
+            exitCode: 0,
+            workspaceRoot: wsAlias,
+            snapshotVersion: "snap-42",
+            checkConfigVersion: "cfg-v2",
+            evidenceRef: "ci://canonical-pass",
+            checkedAt: 201_000,
+          },
+        });
+        expect(positiveRes.job.resultStatus).toBe("passed");
+        expect(positiveRes.job.status).toBe("succeeded");
+        expect(positiveRes.job.verifiedPassEvidence?.evidenceRef).toBe("ci://canonical-pass");
+        expect(positiveRes.receiptText).toContain("检查已通过");
+
+        const persistedPositive = yield* nav.getSingleThreadJob(positiveJob.jobId);
+        expect(persistedPositive?.resultStatus).toBe("passed");
+        const persistedOmitWs = yield* nav.getSingleThreadJob(omitWsJob.jobId);
+        expect(persistedOmitWs?.resultStatus).toBe("unknown");
+        expect(persistedOmitWs?.verifiedPassEvidence).toBeNull();
+
+        expect(
+          validateVerifiedPassEvidence(positiveJob, {
+            verified: true,
+            exitCode: 0,
+            workspaceRoot: wsReal,
+            snapshotVersion: "snap-stale",
+            checkConfigVersion: "cfg-v2",
+            evidenceRef: "ci://stale",
+            checkedAt: 201_000,
+          }),
+        ).toEqual({ valid: false, reason: "snapshot_version_mismatch" });
+
+        const malformedPassedText = formatDeterministicJobReceiptText({
+          ...positiveRes.job,
+          resultStatus: "passed",
+          verifiedPassEvidence: {
+            verified: true,
+            exitCode: 0,
+            workspaceRoot: wsReal,
+            snapshotVersion: "snap-stale",
+            checkConfigVersion: "cfg-v2",
+            evidenceRef: "ci://stale",
+            checkedAt: 201_000,
+          },
+        });
+        expect(malformedPassedText).not.toContain("检查已通过");
+        expect(malformedPassedText).toContain("状态未知");
+      }).pipe(Effect.provide(memorySqliteLayer)),
+    );
+  });
+
+  it("A01/A02 degraded 503 HTTP reads: surfaces 503 degraded errors instead of empty 200 on listSingleThreadJobs, listPendingTodos, getCausalChain, getDefaultAutonomyMode, and DB failures", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const leaders = yield* makeLeaderStore();
+        const chief = yield* leaders.createPrimaryLeader({
+          clientRequestId: "chief-p02-http",
+          name: "小瞳总主管",
+        });
+        const baseNav = yield* makeProactiveNavigator({ now: () => 300_000 });
+
+        let failMode:
+          | "none"
+          | "jobs"
+          | "todos"
+          | "chain"
+          | "autonomy"
+          | "cursor" = "none";
+
+        const wrappedNav: typeof baseNav = {
+          ...baseNav,
+          getDefaultAutonomyMode: () =>
+            failMode === "autonomy"
+              ? Effect.fail(new ImError({ code: "PROACTIVE_SETTINGS_READ_FAILED", message: "settings read failed" }))
+              : baseNav.getDefaultAutonomyMode(),
+          listSingleThreadJobs: (sourceThreadId, environmentId) =>
+            failMode === "jobs"
+              ? Effect.fail(new ImError({ code: "PROACTIVE_JOB_LIST_FAILED", message: "jobs read failed" }))
+              : baseNav.listSingleThreadJobs(sourceThreadId, environmentId),
+          listPendingTodos: (filter) =>
+            failMode === "todos"
+              ? Effect.fail(new ImError({ code: "PROACTIVE_TODO_LIST_FAILED", message: "todos read failed" }))
+              : baseNav.listPendingTodos(filter),
+          getCausalChain: (sourceThreadId, environmentId) =>
+            failMode === "chain"
+              ? Effect.fail(new ImError({ code: "PROACTIVE_CHAIN_READ_FAILED", message: "chain read failed" }))
+              : baseNav.getCausalChain(sourceThreadId, environmentId),
+          getConsumerCursor: (consumerId) =>
+            failMode === "cursor"
+              ? Effect.fail(new ImError({ code: "PROACTIVE_CURSOR_READ_FAILED", message: "cursor read failed" }))
+              : baseNav.getConsumerCursor(consumerId),
+        };
+
+        const imServiceLayer = Layer.succeed(XtworkIm, {
+          approvals: new ImApprovals(),
+          leaders,
+          proactiveNavigator: wrappedNav,
+          markReplySucceeded: () => {},
+          hasReplySucceeded: () => false,
+          eventsSince: () => [],
+        });
+
+        const authLayer = Layer.succeed(EnvironmentAuth, {
+          authenticateHttpRequest: () =>
+            Effect.succeed({
+              sessionId: "s-p02",
+              subject: "desktop-bootstrap",
+              method: "bearer-access-token",
+              scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+            }),
+        } as never);
+
+        const appLayer = Layer.mergeAll(
+          xtworkImRoute.pipe(Layer.provide(imServiceLayer)),
+          authLayer,
+        ).pipe(
+          Layer.provide(HttpPlatform.layer),
+          Layer.provide(Etag.layerWeak),
+          Layer.provide(NodeServices.layer),
+        );
+
+        const { handler, dispose } = HttpRouter.toWebHandler(appLayer, { disableLogger: true });
+        try {
+          const getJson = (path: string) =>
+            Effect.promise(async () => {
+              const res = await handler(
+                new Request(`http://localhost/api/xtwork/im/${path}`, {
+                  method: "GET",
+                  headers: { authorization: "Bearer desktop-token" },
+                }),
+              );
+              return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+            });
+
+          const okThreadRes = yield* getJson("threads/thr-p02/proactive");
+          expect(okThreadRes.status).toBe(200);
+          expect(okThreadRes.json.jobs).toEqual([]);
+          expect(okThreadRes.json.pendingTodos).toEqual([]);
+          expect(okThreadRes.json.chain).not.toBeNull();
+
+          for (const [mode, expectedReason] of [
+            ["jobs", "PROACTIVE_JOB_LIST_FAILED"],
+            ["todos", "PROACTIVE_TODO_LIST_FAILED"],
+            ["chain", "PROACTIVE_CHAIN_READ_FAILED"],
+            ["autonomy", "PROACTIVE_SETTINGS_READ_FAILED"],
+          ] as const) {
+            failMode = mode;
+            const errRes = yield* getJson("threads/thr-p02/proactive");
+            expect(errRes.status).toBe(503);
+            expect(errRes.json.degraded).toBe(true);
+            expect(errRes.json.code).toBe("PROACTIVE_STATE_UNAVAILABLE");
+            expect(errRes.json.reason).toBe(expectedReason);
+          }
+
+          failMode = "todos";
+          const leaderProactiveTodoErr = yield* getJson(`leaders/${chief.leader.id}/proactive`);
+          expect(leaderProactiveTodoErr.status).toBe(503);
+          expect(leaderProactiveTodoErr.json.degraded).toBe(true);
+          expect(leaderProactiveTodoErr.json.code).toBe("PROACTIVE_STATE_UNAVAILABLE");
+          expect(leaderProactiveTodoErr.json.reason).toBe("PROACTIVE_TODO_LIST_FAILED");
+
+          const leaderOverviewTodoErr = yield* getJson(`leaders/${chief.leader.id}/overview`);
+          expect(leaderOverviewTodoErr.status).toBe(503);
+          expect(leaderOverviewTodoErr.json.degraded).toBe(true);
+          expect(leaderOverviewTodoErr.json.code).toBe("PROACTIVE_STATE_UNAVAILABLE");
+
+          failMode = "cursor";
+          const leaderProactiveCursorErr = yield* getJson(`leaders/${chief.leader.id}/proactive`);
+          expect(leaderProactiveCursorErr.status).toBe(503);
+          expect(leaderProactiveCursorErr.json.degraded).toBe(true);
+          expect(leaderProactiveCursorErr.json.code).toBe("PROACTIVE_STATE_UNAVAILABLE");
+          expect(leaderProactiveCursorErr.json.reason).toBe("PROACTIVE_CURSOR_READ_FAILED");
+
+          const leaderOverviewCursorErr = yield* getJson(`leaders/${chief.leader.id}/overview`);
+          expect(leaderOverviewCursorErr.status).toBe(503);
+          expect(leaderOverviewCursorErr.json.degraded).toBe(true);
+          expect(leaderOverviewCursorErr.json.code).toBe("PROACTIVE_STATE_UNAVAILABLE");
+
+          failMode = "none";
+          yield* sql`DROP TABLE xtwork_proactive_jobs`;
+          const realDbErr = yield* getJson("threads/thr-p02/proactive");
+          expect(realDbErr.status).toBe(503);
+          expect(realDbErr.json.degraded).toBe(true);
+          expect(realDbErr.json.code).toBe("PROACTIVE_STATE_UNAVAILABLE");
+          expect(realDbErr.json.reason).toBe("PROACTIVE_JOB_LIST_FAILED");
+        } finally {
+          yield* Effect.promise(() => dispose());
+        }
       }).pipe(Effect.provide(memorySqliteLayer)),
     );
   });

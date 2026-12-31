@@ -645,17 +645,26 @@ export {
 export type LeaderApiError = Error & {
   readonly status: number;
   readonly code?: string;
+  readonly degraded?: boolean;
+  readonly reason?: string;
 };
 
 export function createLeaderApiError(
   message: string,
   status: number,
   code?: string,
+  details?: { readonly degraded?: boolean; readonly reason?: string },
 ): LeaderApiError {
   const error = new Error(message) as LeaderApiError;
   Object.defineProperty(error, "status", { value: status, enumerable: true });
   if (code !== undefined) {
     Object.defineProperty(error, "code", { value: code, enumerable: true });
+  }
+  if (details?.degraded === true) {
+    Object.defineProperty(error, "degraded", { value: true, enumerable: true });
+  }
+  if (details?.reason !== undefined) {
+    Object.defineProperty(error, "reason", { value: details.reason, enumerable: true });
   }
   return error;
 }
@@ -706,7 +715,17 @@ export async function leaderApiRequest<T>(
       value && typeof value.code === "string" && value.code.trim().length > 0
         ? value.code
         : undefined;
-    throw createLeaderApiError(message, res.status, code);
+    const degraded = value?.degraded === true;
+    const reason =
+      value && typeof value.reason === "string" && value.reason.trim().length > 0
+        ? value.reason
+        : undefined;
+    throw createLeaderApiError(
+      message,
+      res.status,
+      code,
+      degraded || reason !== undefined ? { degraded, ...(reason !== undefined ? { reason } : {}) } : undefined,
+    );
   }
   if (res.status === 204 || res.status === 205) {
     return undefined as T;
