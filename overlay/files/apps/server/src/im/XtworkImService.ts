@@ -1700,6 +1700,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
               reason: "assignee_unavailable",
             };
           }
+          let originLeader: typeof assignee | undefined;
           if (task.originThreadId !== null) {
             if (!task.originLeaderId) {
               return {
@@ -1723,8 +1724,8 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
                 reason: "origin_leader_lookup_failed",
               };
             }
-            const originLeader = originResult.success;
-            if (!originLeader || originLeader.status === "archived") {
+            const resolvedOrigin = originResult.success;
+            if (!resolvedOrigin || resolvedOrigin.status === "archived") {
               return {
                 allowed: false,
                 protected: false,
@@ -1733,78 +1734,92 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
                 reason: "origin_leader_archived",
               };
             }
-            if (task.projectId === null) {
-              if (query.projectId !== undefined && query.projectId !== null) {
-                if (!projects) {
-                  return {
-                    allowed: false,
-                    protected: false,
-                    readOnly: true,
-                    failClosed: true,
-                    reason: "scratch_verifier_unavailable",
-                  };
-                }
-                const scratchResult = yield* projects
-                  .isScratchProject(ProjectId.make(query.projectId))
-                  .pipe(Effect.result);
-                if (scratchResult._tag === "Failure" || scratchResult.success !== true) {
-                  return {
-                    allowed: false,
-                    protected: false,
-                    readOnly: true,
-                    failClosed: scratchResult._tag === "Failure",
-                    reason: "scratch_project_mismatch",
-                  };
-                }
-              }
-              if (
-                !scopeAllowsNoProject(assignee.awarenessScope) ||
-                !scopeAllowsNoProject(originLeader.awarenessScope)
-              ) {
+            originLeader = resolvedOrigin;
+          }
+          let resolvedProjectId: string | null = task.projectId;
+          if (task.projectId === null) {
+            if (query.projectId !== undefined && query.projectId !== null) {
+              const requestedProjectId = query.projectId.trim();
+              if (requestedProjectId === "") {
                 return {
                   allowed: false,
                   protected: false,
                   readOnly: true,
                   failClosed: false,
-                  reason: "no_project_scope_denied",
+                  reason: "scratch_project_mismatch",
                 };
               }
-            } else {
-              if (query.projectId !== undefined && query.projectId !== task.projectId) {
+              if (!projects) {
                 return {
                   allowed: false,
                   protected: false,
                   readOnly: true,
-                  failClosed: false,
-                  reason: "project_mismatch",
+                  failClosed: true,
+                  reason: "scratch_verifier_unavailable",
                 };
               }
-              if (projects && query.projectId !== undefined && query.projectId !== null) {
-                const scratchResult = yield* projects
-                  .isScratchProject(ProjectId.make(query.projectId))
-                  .pipe(Effect.result);
-                if (scratchResult._tag === "Failure" || scratchResult.success === true) {
-                  return {
-                    allowed: false,
-                    protected: false,
-                    readOnly: true,
-                    failClosed: scratchResult._tag === "Failure",
-                    reason: "project_scratch_mismatch",
-                  };
-                }
-              }
-              if (
-                !scopeAllowsProject(assignee.awarenessScope, task.projectId) ||
-                !scopeAllowsProject(originLeader.awarenessScope, task.projectId)
-              ) {
+              const scratchResult = yield* projects
+                .isScratchProject(ProjectId.make(requestedProjectId))
+                .pipe(Effect.result);
+              if (scratchResult._tag === "Failure" || scratchResult.success !== true) {
                 return {
                   allowed: false,
                   protected: false,
                   readOnly: true,
-                  failClosed: false,
-                  reason: "project_scope_denied",
+                  failClosed: scratchResult._tag === "Failure",
+                  reason: "scratch_project_mismatch",
                 };
               }
+              resolvedProjectId = requestedProjectId;
+            }
+            if (
+              !scopeAllowsNoProject(assignee.awarenessScope) ||
+              (originLeader !== undefined && !scopeAllowsNoProject(originLeader.awarenessScope))
+            ) {
+              return {
+                allowed: false,
+                protected: false,
+                readOnly: true,
+                failClosed: false,
+                reason: "no_project_scope_denied",
+              };
+            }
+          } else {
+            if (query.projectId !== undefined && query.projectId !== task.projectId) {
+              return {
+                allowed: false,
+                protected: false,
+                readOnly: true,
+                failClosed: false,
+                reason: "project_mismatch",
+              };
+            }
+            if (projects && query.projectId !== undefined && query.projectId !== null) {
+              const scratchResult = yield* projects
+                .isScratchProject(ProjectId.make(query.projectId))
+                .pipe(Effect.result);
+              if (scratchResult._tag === "Failure" || scratchResult.success === true) {
+                return {
+                  allowed: false,
+                  protected: false,
+                  readOnly: true,
+                  failClosed: scratchResult._tag === "Failure",
+                  reason: "project_scratch_mismatch",
+                };
+              }
+            }
+            if (
+              !scopeAllowsProject(assignee.awarenessScope, task.projectId) ||
+              (originLeader !== undefined &&
+                !scopeAllowsProject(originLeader.awarenessScope, task.projectId))
+            ) {
+              return {
+                allowed: false,
+                protected: false,
+                readOnly: true,
+                failClosed: false,
+                reason: "project_scope_denied",
+              };
             }
           }
           return {
@@ -1812,7 +1827,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
             protected: false,
             readOnly: false,
             failClosed: false,
-            projectId: task.projectId,
+            projectId: resolvedProjectId,
           };
         }),
       resolveProviderPolicy: (threadId, runId, resumingNativeThreadId) => {

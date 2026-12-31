@@ -1761,6 +1761,14 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
       const identity = extractArtifactIdentity(shaped);
       if (identity !== null) {
         const existing = yield* lookupArtifact(identity.artifactId);
+        const stillAllowed = yield* verifyRunWriteAllowed(caller);
+        if (!stillAllowed) {
+          return yield* new ArtifactsServiceError({
+            status: 403,
+            message: "当前会话为只读模式，无法写入 Open Artifacts 作品。",
+            code: "ARTIFACTS_READ_ONLY",
+          });
+        }
         const nowMs = Date.now();
         const typeFromArgs = isOpenArtifactType(args.type) ? args.type : undefined;
         const typeUrl = normalizeNonEmpty(result.type_url) ?? normalizeNonEmpty(args.type_url) ?? "";
@@ -2068,7 +2076,33 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
         code: "ARTIFACTS_INVALID_TYPE",
       });
     }
+    const runId = normalizeNonEmpty(record.runId);
+    const workspace = normalizeNonEmpty(record.workspaceRoot);
+    const authQuery: ArtifactWriteAuthorizationQuery = {
+      threadId: record.threadId,
+      ...(runId !== undefined ? { runId } : {}),
+      ...(workspace !== undefined ? { workspace } : {}),
+      ...(record.projectId !== null ? { projectId: record.projectId } : {}),
+      ...(record.leaderTaskId !== null && record.leaderTaskId !== undefined
+        ? { taskId: record.leaderTaskId }
+        : {}),
+    };
+    const writeAllowed = yield* verifyRunWriteAllowed(authQuery);
+    if (!writeAllowed) {
+      return yield* new ArtifactsServiceError({
+        status: 403,
+        message: "当前会话为只读模式或运行已过期，无法写入 Open Artifacts 产物记录。",
+        code: "ARTIFACTS_READ_ONLY",
+      });
+    }
     const existing = yield* lookupArtifact(record.artifactId);
+    if (!isRunWriteAllowed(authQuery)) {
+      return yield* new ArtifactsServiceError({
+        status: 403,
+        message: "当前会话为只读模式或运行已过期，无法写入 Open Artifacts 产物记录。",
+        code: "ARTIFACTS_READ_ONLY",
+      });
+    }
     yield* persistUpsert(record);
     if (hasOwnershipChanged(existing, record)) {
       yield* notifyArtifactInvalidated(record.artifactId, "ownership_changed");

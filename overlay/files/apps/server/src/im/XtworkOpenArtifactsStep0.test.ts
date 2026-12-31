@@ -3,6 +3,36 @@ import { writeFileSync } from "node:fs";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
+
+const readdirSyncObservers = vi.hoisted(() => new Set<(dirPath: string) => void>());
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  const wrappedReaddirSync = ((...args: Parameters<typeof actual.readdirSync>) => {
+    const firstArg = args[0];
+    const dirText =
+      typeof firstArg === "string"
+        ? firstArg
+        : firstArg instanceof URL
+          ? firstArg.pathname
+          : Buffer.isBuffer(firstArg)
+            ? firstArg.toString("utf8")
+            : String(firstArg);
+    for (const observer of readdirSyncObservers) {
+      observer(dirText);
+    }
+    return actual.readdirSync(...args);
+  }) as typeof actual.readdirSync;
+  return {
+    ...actual,
+    default: {
+      ...actual,
+      readdirSync: wrappedReaddirSync,
+    },
+    readdirSync: wrappedReaddirSync,
+  };
+});
 import {
   CheckpointScopeId,
   EnvironmentId,
@@ -73,7 +103,10 @@ import {
   XtworkIm,
 } from "./XtworkImService.ts";
 import { resolveTaskDoneDeliverables } from "./XtworkLeaderTaskProjection.ts";
-import { inspectXtworkThreadWritePolicy } from "./XtworkThreadPolicySnapshot.ts";
+import {
+  inspectXtworkThreadWritePolicy,
+  verifyXtworkLiveWritePolicy,
+} from "./XtworkThreadPolicySnapshot.ts";
 
 const PI_DRIVER = ProviderDriverKind.make("pi");
 
@@ -242,16 +275,23 @@ it.layer(NodeServices.layer)("Proactive Step 0 (P0-6 & A14)", (it) => {
         const wsBeta = `${dir}/ws-beta`;
         const wsPrimary = `${dir}/ws-primary`;
         const wsTeamUnmounted = `${dir}/ws-team-unmounted`;
+        const wsRaceA = `${dir}/ws-race-a`;
+        const wsRaceB = `${dir}/ws-race-b`;
+        const wsScratch = `${dir}/ws-scratch`;
         yield* fs.makeDirectory(wsReadOnly, { recursive: true });
         yield* fs.makeDirectory(wsProtected, { recursive: true });
         yield* fs.makeDirectory(wsWrite, { recursive: true });
         yield* fs.makeDirectory(wsBeta, { recursive: true });
         yield* fs.makeDirectory(wsPrimary, { recursive: true });
         yield* fs.makeDirectory(wsTeamUnmounted, { recursive: true });
+        yield* fs.makeDirectory(wsRaceA, { recursive: true });
+        yield* fs.makeDirectory(wsRaceB, { recursive: true });
+        yield* fs.makeDirectory(wsScratch, { recursive: true });
         writeFileSync(`${wsReadOnly}/stray-report.html`, "<html><body>stray</body></html>");
         writeFileSync(`${wsProtected}/stray-im.html`, "<html><body>im stray</body></html>");
         writeFileSync(`${wsWrite}/stray-write.html`, "<html><body>write stray</body></html>");
         writeFileSync(`${wsTeamUnmounted}/stray-team.html`, "<html><body>team stray</body></html>");
+        writeFileSync(`${wsRaceB}/stray-race-b.html`, "<html><body>race b stray</body></html>");
 
         let failTaskSql = false;
         let failScratchLookup = false;
@@ -282,12 +322,17 @@ it.layer(NodeServices.layer)("Proactive Step 0 (P0-6 & A14)", (it) => {
                 if (name === "Artifact" && args.action === "publish") {
                   publishedCounter += 1;
                   const id = `art_a14_${publishedCounter}`;
+                  const root =
+                    typeof args.folder === "string" && args.folder.trim() !== ""
+                      ? args.folder.trim()
+                      : `${wsPrimary}/art-${id}`;
                   return {
                     content: [{ type: "text", text: "published" }],
+                    root,
                     structuredContent: {
                       id,
                       url: `open-artifacts://artifact/${id}`,
-                      root: `${wsPrimary}/art-${id}`,
+                      root,
                     },
                   };
                 }
@@ -348,8 +393,22 @@ it.layer(NodeServices.layer)("Proactive Step 0 (P0-6 & A14)", (it) => {
         );
 
         const finalizationBarriers = new Map<string, Deferred.Deferred<void>>();
+        let listArtifactsHook:
+          | ((
+              filter?: Parameters<ArtifactsService["listArtifacts"]>[0],
+            ) => Effect.Effect<void> | undefined)
+          | undefined;
         const openArtifacts: ArtifactsService = {
           ...rawOpenArtifacts,
+          listArtifacts: (filter) =>
+            Effect.gen(function* () {
+              const rows = yield* rawOpenArtifacts.listArtifacts(filter);
+              const pause = listArtifactsHook?.(filter);
+              if (pause !== undefined) {
+                yield* pause;
+              }
+              return rows;
+            }),
           markSessionIdle: (input) =>
             rawOpenArtifacts.markSessionIdle(input).pipe(
               Effect.ensuring(
@@ -563,8 +622,8 @@ it.layer(NodeServices.layer)("Proactive Step 0 (P0-6 & A14)", (it) => {
 
         const fakeManagedProjectsLayer = Layer.succeed(ManagedProjectFolders.ManagedProjectFolders, {
           namedProjectsRoot: `${dir}/projects`,
-          scratchRoot: Effect.succeedSome(wsWrite),
-          allScratchRoots: Effect.succeed([wsWrite]),
+          scratchRoot: Effect.succeedSome(wsScratch),
+          allScratchRoots: Effect.succeed([wsScratch, wsWrite]),
           isScratchProject: (projectId: ProjectId) =>
             failScratchLookup
               ? Effect.fail(new Error("scratch lookup failed"))
@@ -658,6 +717,11 @@ it.layer(NodeServices.layer)("Proactive Step 0 (P0-6 & A14)", (it) => {
         const rwMoveThreadId = "xtwork-work-rw-move-01";
         const rwSqlFailThreadId = "xtwork-work-rw-sqlfail-01";
         const rwCrossThreadId = "xtwork-work-rw-cross-01";
+        const rwRaceAThreadId = "xtwork-work-rw-race-a-01";
+        const rwRaceBThreadId = "xtwork-work-rw-race-b-01";
+        const rwScratchThreadId = "xtwork-work-rw-scratch-01";
+        const rwNoProjectDeniedThreadId = "xtwork-work-rw-noproj-denied-01";
+        const rwAlphaBoundThreadId = "xtwork-work-rw-alpha-bound-01";
 
         yield* insertTask({
           id: "task-ro-1",
@@ -713,6 +777,51 @@ it.layer(NodeServices.layer)("Proactive Step 0 (P0-6 & A14)", (it) => {
           projectId: "proj-alpha",
           workspaceMode: "write",
         });
+        yield* insertTask({
+          id: "task-rw-race-a",
+          leaderId: specialist.id,
+          originLeaderId: chief.id,
+          originThreadId: chiefThreadId,
+          threadId: rwRaceAThreadId,
+          projectId: "proj-alpha",
+          workspaceMode: "write",
+        });
+        yield* insertTask({
+          id: "task-rw-race-b",
+          leaderId: specialist.id,
+          originLeaderId: chief.id,
+          originThreadId: chiefThreadId,
+          threadId: rwRaceBThreadId,
+          projectId: "proj-alpha",
+          workspaceMode: "write",
+        });
+        yield* insertTask({
+          id: "task-rw-scratch",
+          leaderId: specialist.id,
+          originLeaderId: chief.id,
+          originThreadId: chiefThreadId,
+          threadId: rwScratchThreadId,
+          projectId: null,
+          workspaceMode: "write",
+        });
+        yield* insertTask({
+          id: "task-rw-noproj-denied",
+          leaderId: specialist.id,
+          originLeaderId: chief.id,
+          originThreadId: chiefThreadId,
+          threadId: rwNoProjectDeniedThreadId,
+          projectId: null,
+          workspaceMode: "write",
+        });
+        yield* insertTask({
+          id: "task-rw-alpha-bound",
+          leaderId: specialist.id,
+          originLeaderId: chief.id,
+          originThreadId: chiefThreadId,
+          threadId: rwAlphaBoundThreadId,
+          projectId: "proj-alpha",
+          workspaceMode: "write",
+        });
 
         const sentPrompts = yield* Ref.make<Array<{ readonly threadId: string; readonly runId: string; readonly text: string }>>([]);
 
@@ -748,7 +857,12 @@ it.layer(NodeServices.layer)("Proactive Step 0 (P0-6 & A14)", (it) => {
                     Effect.succeedSome({
                       id: projectId,
                       title: String(projectId),
-                      workspaceRoot: String(projectId) === "proj-beta" ? wsBeta : wsWrite,
+                      workspaceRoot:
+                        String(projectId) === "proj-beta"
+                          ? wsBeta
+                          : String(projectId) === "proj-scratch-1"
+                            ? wsScratch
+                            : wsWrite,
                     } as unknown as Project),
                 }),
                 fakeManagedProjectsLayer,
@@ -1325,6 +1439,179 @@ it.layer(NodeServices.layer)("Proactive Step 0 (P0-6 & A14)", (it) => {
         expect(unmountedTeamResult.summaries).toHaveLength(0);
         expect(countMutatingDaemonCalls(fake.calls)).toBe(0);
 
+        const raceAStart2 = yield* startTurnThroughProduction({
+          threadId: rwRaceAThreadId,
+          projectId: "proj-alpha",
+          runId: "run-race-2",
+          attemptId: "att-race-2",
+          cwd: wsRaceA,
+          title: "异步切回合覆盖复测-run2",
+        });
+        expect(raceAStart2.started).toBe(true);
+        const raceASeedRecord = {
+          artifactId: "art_race_shared",
+          artifactUrl: "open-artifacts://artifact/art_race_shared",
+          artifactType: "slides" as const,
+          title: "old",
+          rootPath: `${wsRaceA}/art-race-shared`,
+          workspaceRoot: wsRaceA,
+          projectId: "proj-alpha",
+          threadId: rwRaceAThreadId,
+          runId: "run-race-2",
+          messageId: null,
+          teamChannelId: null,
+          teamMessageId: null,
+          leaderTaskId: null,
+          discussionGroupId: null,
+          sourceMode: "native_tool" as const,
+          validationStatus: "pending" as const,
+          validationSummary: null,
+          viewUrl: null,
+          thumbnailUrl: null,
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        };
+        yield* openArtifacts.recordArtifact(raceASeedRecord);
+
+        const run2ListArrived = yield* Deferred.make<void>();
+        const releaseRun2List = yield* Deferred.make<void>();
+        let run2PausedOnce = false;
+        listArtifactsHook = (filter) => {
+          if (
+            !run2PausedOnce &&
+            filter?.threadId === rwRaceAThreadId &&
+            filter?.runId === "run-race-2"
+          ) {
+            run2PausedOnce = true;
+            return Effect.gen(function* () {
+              yield* Deferred.succeed(run2ListArrived, undefined);
+              yield* Deferred.await(releaseRun2List);
+            });
+          }
+          return undefined;
+        };
+        const run2FinalizeDone = yield* Deferred.make<void>();
+        finalizationBarriers.set(`${rwRaceAThreadId}\0run-race-2`, run2FinalizeDone);
+        yield* finalizer.finalize({
+          threadId: ThreadId.make(rwRaceAThreadId),
+          runId: RunId.make("run-race-2"),
+          scopeId: CheckpointScopeId.make("scope-1"),
+        });
+        yield* Deferred.await(run2ListArrived);
+
+        const raceAStart3 = yield* startTurnThroughProduction({
+          threadId: rwRaceAThreadId,
+          projectId: "proj-alpha",
+          runId: "run-race-3",
+          attemptId: "att-race-3",
+          cwd: wsRaceA,
+          title: "异步切回合覆盖复测-run3",
+        });
+        expect(raceAStart3.started).toBe(true);
+        yield* openArtifacts.recordArtifact({
+          ...raceASeedRecord,
+          runId: "run-race-3",
+          title: "new",
+          validationStatus: "passed",
+          validationSummary: JSON.stringify({
+            status: "passed",
+            summary: "ok",
+            checkedAt: nowMs + 100,
+            repairAttempt: 0,
+          }),
+          updatedAt: nowMs + 100,
+        });
+
+        yield* Deferred.succeed(releaseRun2List, undefined);
+        yield* Deferred.await(run2FinalizeDone);
+        listArtifactsHook = undefined;
+
+        const raceASqlRows = yield* sql<{
+          readonly run_id: string | null;
+          readonly title: string;
+          readonly validation_status: string;
+        }>`
+          SELECT run_id, title, validation_status
+          FROM xtwork_artifacts
+          WHERE artifact_id = ${"art_race_shared"} AND deleted_at IS NULL
+        `;
+        expect(raceASqlRows).toEqual([
+          {
+            run_id: "run-race-3",
+            title: "new",
+            validation_status: "passed",
+          },
+        ]);
+        const raceARecordAfter = yield* openArtifacts.getArtifact("art_race_shared");
+        expect(raceARecordAfter?.runId).toBe("run-race-3");
+        expect(raceARecordAfter?.title).toBe("new");
+        expect(raceARecordAfter?.validationStatus).toBe("passed");
+        expect(countMutatingDaemonCalls(fake.calls)).toBe(0);
+
+        const raceBStart4 = yield* startTurnThroughProduction({
+          threadId: rwRaceBThreadId,
+          projectId: "proj-alpha",
+          runId: "run-race-4",
+          attemptId: "att-race-4",
+          cwd: wsRaceB,
+          title: "二次列表切回合扫盘复测-run4",
+          assistantText: LONG_STRUCTURED_OUTPUT,
+        });
+        expect(raceBStart4.started).toBe(true);
+
+        const run4SecondListArrived = yield* Deferred.make<void>();
+        const releaseRun4SecondList = yield* Deferred.make<void>();
+        let run4PausedOnce = false;
+        listArtifactsHook = (filter) => {
+          if (
+            !run4PausedOnce &&
+            filter?.threadId === rwRaceBThreadId &&
+            filter?.runId === undefined
+          ) {
+            run4PausedOnce = true;
+            return Effect.gen(function* () {
+              yield* Deferred.succeed(run4SecondListArrived, undefined);
+              yield* Deferred.await(releaseRun4SecondList);
+            });
+          }
+          return undefined;
+        };
+        let raceBReaddirCount = 0;
+        const raceBReaddirObserver = (dirPath: string) => {
+          if (dirPath === wsRaceB || dirPath.startsWith(`${wsRaceB}/`)) {
+            raceBReaddirCount += 1;
+          }
+        };
+        readdirSyncObservers.add(raceBReaddirObserver);
+
+        const run4FinalizeDone = yield* Deferred.make<void>();
+        finalizationBarriers.set(`${rwRaceBThreadId}\0run-race-4`, run4FinalizeDone);
+        yield* finalizer.finalize({
+          threadId: ThreadId.make(rwRaceBThreadId),
+          runId: RunId.make("run-race-4"),
+          scopeId: CheckpointScopeId.make("scope-1"),
+        });
+        yield* Deferred.await(run4SecondListArrived);
+
+        const raceBStart5 = yield* startTurnThroughProduction({
+          threadId: rwRaceBThreadId,
+          projectId: "proj-alpha",
+          runId: "run-race-5",
+          attemptId: "att-race-5",
+          cwd: wsRaceB,
+          title: "二次列表切回合扫盘复测-run5",
+        });
+        expect(raceBStart5.started).toBe(true);
+
+        yield* Deferred.succeed(releaseRun4SecondList, undefined);
+        yield* Deferred.await(run4FinalizeDone);
+        listArtifactsHook = undefined;
+        readdirSyncObservers.delete(raceBReaddirObserver);
+
+        expect(raceBReaddirCount).toBe(0);
+        expect(countMutatingDaemonCalls(fake.calls)).toBe(0);
+        expect(yield* openArtifacts.listArtifacts({ threadId: rwRaceBThreadId })).toHaveLength(0);
+
         const primaryStart = yield* startTurnThroughProduction({
           threadId: chiefThreadId,
           projectId: "proj-alpha",
@@ -1346,6 +1633,204 @@ it.layer(NodeServices.layer)("Proactive Step 0 (P0-6 & A14)", (it) => {
           runId: "run-primary-1",
         });
         expect(primaryArtifacts.length).toBeGreaterThanOrEqual(1);
+
+        const scratchStart = yield* startTurnThroughProduction({
+          threadId: rwScratchThreadId,
+          projectId: "proj-scratch-1",
+          runId: "run-rw-scratch-1",
+          attemptId: "att-rw-scratch-1",
+          cwd: wsScratch,
+          title: "合法无项目临时工作线程",
+        });
+        expect(scratchStart.started).toBe(true);
+        expect(scratchStart.prompt).toContain("<open_artifacts_policy>");
+        const attachedScratch = [...fake.sessions.values()].find(
+          (entry) => entry.session === rwScratchThreadId,
+        );
+        expect(attachedScratch?.may).toBeUndefined();
+
+        const scratchLiveVerdict = yield* verifyXtworkLiveWritePolicy({
+          threadId: rwScratchThreadId,
+          runId: "run-rw-scratch-1",
+          workspace: wsScratch,
+          projectId: "proj-scratch-1",
+        });
+        expect(scratchLiveVerdict.allowed).toBe(true);
+        expect(scratchLiveVerdict.readOnly).toBe(false);
+        expect(scratchLiveVerdict.projectId).toBe("proj-scratch-1");
+
+        const directScratchFolder = `${wsScratch}/art-scratch-direct`;
+        const directScratchPublish = yield* openArtifacts.callTool(
+          "Artifact",
+          {
+            action: "publish",
+            type_url: "open-artifacts://type/docs",
+            title: "临时项目直接发布",
+            folder: directScratchFolder,
+          },
+          {
+            threadId: rwScratchThreadId,
+            workspace: wsScratch,
+            runId: "run-rw-scratch-1",
+            projectId: "proj-scratch-1",
+          },
+        );
+        expect(directScratchPublish.isError).toBe(false);
+
+        const scratchArtifactsAfterDirect = yield* openArtifacts.listArtifacts({
+          threadId: rwScratchThreadId,
+        });
+        expect(scratchArtifactsAfterDirect).toHaveLength(1);
+        const directScratchRoot = scratchArtifactsAfterDirect[0]!.rootPath;
+        expect(directScratchRoot).toBe(directScratchFolder);
+        expect(scratchArtifactsAfterDirect[0]!.projectId).toBe("proj-scratch-1");
+
+        yield* openArtifacts.reportWrites([`${directScratchRoot}/doc.md`], {
+          threadId: rwScratchThreadId,
+          workspace: wsScratch,
+          runId: "run-rw-scratch-1",
+          projectId: "proj-scratch-1",
+        });
+
+        const scratchInvocation = makeInvocation({
+          threadId: rwScratchThreadId,
+          runId: "run-rw-scratch-1",
+          attemptId: "att-rw-scratch-1",
+          providerSessionId: "ps-rw-scratch-1",
+        });
+        const mcpScratchFolder = `${wsScratch}/art-scratch-mcp`;
+        const mcpScratchPublish = yield* mcpServer
+          .callTool({
+            name: "Artifact",
+            arguments: {
+              action: "publish",
+              type_url: "open-artifacts://type/docs",
+              title: "临时项目 MCP 发布",
+              folder: mcpScratchFolder,
+            },
+          })
+          .pipe(
+            Effect.provideService(McpSchema.McpServerClient, mcpClient),
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scratchInvocation),
+          );
+        expect(mcpScratchPublish.isError).toBe(false);
+
+        const scratchArtifactsAfterMcp = yield* openArtifacts.listArtifacts({
+          threadId: rwScratchThreadId,
+        });
+        expect(scratchArtifactsAfterMcp).toHaveLength(2);
+        const mcpScratchRoot = scratchArtifactsAfterMcp.find(
+          (entry) => entry.title === "临时项目 MCP 发布",
+        )!.rootPath;
+        expect(mcpScratchRoot).toBe(mcpScratchFolder);
+
+        const mcpScratchReport = yield* mcpServer
+          .callTool({
+            name: "artifact__report_writes",
+            arguments: { paths: [`${mcpScratchRoot}/doc.md`] },
+          })
+          .pipe(
+            Effect.provideService(McpSchema.McpServerClient, mcpClient),
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scratchInvocation),
+          );
+        expect(mcpScratchReport.isError).toBe(false);
+        expect((mcpScratchReport.structuredContent as { ok: boolean; paths: string[] }).ok).toBe(
+          true,
+        );
+        expect(
+          (mcpScratchReport.structuredContent as { ok: boolean; paths: string[] }).paths,
+        ).toContain(`${mcpScratchRoot}/doc.md`);
+
+        const noProjNonScratchVerdict = yield* verifyXtworkLiveWritePolicy({
+          threadId: rwNoProjectDeniedThreadId,
+          projectId: "proj-alpha",
+        });
+        expect(noProjNonScratchVerdict.allowed).toBe(false);
+        expect(noProjNonScratchVerdict.reason).toBe("scratch_project_mismatch");
+
+        const noProjNonScratchPublish = yield* openArtifacts
+          .callTool(
+            "Artifact",
+            { action: "publish", type_url: "open-artifacts://type/docs", title: "无项目写实项目越权" },
+            {
+              threadId: rwNoProjectDeniedThreadId,
+              workspace: wsWrite,
+              runId: "run-noproj-denied-1",
+              projectId: "proj-alpha",
+            },
+          )
+          .pipe(Effect.flip);
+        expect(noProjNonScratchPublish.status).toBe(403);
+        expect(noProjNonScratchPublish.code).toBe("ARTIFACTS_READ_ONLY");
+
+        const noProjNonScratchReport = yield* openArtifacts
+          .reportWrites([`${wsWrite}/denied.md`], {
+            threadId: rwNoProjectDeniedThreadId,
+            workspace: wsWrite,
+            runId: "run-noproj-denied-1",
+            projectId: "proj-alpha",
+          })
+          .pipe(Effect.flip);
+        expect(noProjNonScratchReport.status).toBe(403);
+        expect(noProjNonScratchReport.code).toBe("ARTIFACTS_READ_ONLY");
+
+        const scratchToRealPublish = yield* openArtifacts
+          .callTool(
+            "Artifact",
+            { action: "publish", type_url: "open-artifacts://type/docs", title: "Scratch 跨项目越权" },
+            {
+              threadId: rwScratchThreadId,
+              workspace: wsWrite,
+              runId: "run-rw-scratch-1",
+              projectId: "proj-alpha",
+            },
+          )
+          .pipe(Effect.flip);
+        expect(scratchToRealPublish.status).toBe(403);
+        expect(scratchToRealPublish.code).toBe("ARTIFACTS_READ_ONLY");
+
+        const alphaBoundStart = yield* startTurnThroughProduction({
+          threadId: rwAlphaBoundThreadId,
+          projectId: "proj-alpha",
+          runId: "run-alpha-bound-1",
+          attemptId: "att-alpha-bound-1",
+          cwd: wsWrite,
+          title: "Alpha 绑定跨项目对照组",
+        });
+        expect(alphaBoundStart.started).toBe(true);
+
+        const alphaToBetaVerdict = yield* verifyXtworkLiveWritePolicy({
+          threadId: rwAlphaBoundThreadId,
+          projectId: "proj-beta",
+        });
+        expect(alphaToBetaVerdict.allowed).toBe(false);
+        expect(alphaToBetaVerdict.reason).toBe("project_mismatch");
+
+        const alphaToBetaPublish = yield* openArtifacts
+          .callTool(
+            "Artifact",
+            { action: "publish", type_url: "open-artifacts://type/docs", title: "Alpha 写 Beta 越权" },
+            {
+              threadId: rwAlphaBoundThreadId,
+              workspace: wsBeta,
+              runId: "run-alpha-bound-1",
+              projectId: "proj-beta",
+            },
+          )
+          .pipe(Effect.flip);
+        expect(alphaToBetaPublish.status).toBe(403);
+        expect(alphaToBetaPublish.code).toBe("ARTIFACTS_READ_ONLY");
+
+        const alphaToBetaReport = yield* openArtifacts
+          .reportWrites([`${wsBeta}/cross.md`], {
+            threadId: rwAlphaBoundThreadId,
+            workspace: wsBeta,
+            runId: "run-alpha-bound-1",
+            projectId: "proj-beta",
+          })
+          .pipe(Effect.flip);
+        expect(alphaToBetaReport.status).toBe(403);
+        expect(alphaToBetaReport.code).toBe("ARTIFACTS_READ_ONLY");
       }).pipe(Effect.provide(SqlitePersistence.layerMemory), Effect.scoped),
     20_000,
   );
