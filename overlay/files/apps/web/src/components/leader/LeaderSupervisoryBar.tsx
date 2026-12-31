@@ -3,11 +3,13 @@ import { useNavigate } from "@tanstack/react-router";
 import {
   AlertCircleIcon,
   ArchiveIcon,
+  ArrowUpRightIcon,
   CheckCircle2Icon,
   ChevronDownIcon,
   ChevronUpIcon,
   ClipboardCopyIcon,
   DicesIcon,
+  FileSearchIcon,
   Link2Icon,
   Loader2Icon,
   PauseIcon,
@@ -41,7 +43,10 @@ import {
   type ImProgressReportMode,
   type LeaderListItem,
   type LeaderOverview,
+  type NavigatorAutonomyMode,
   type NavigatorRoleTemplate,
+  type ProactivePendingTodoItem,
+  type ProactiveTodoFactKind,
 } from "./leaderTypes";
 import {
   fetchLeaderDirectory,
@@ -60,6 +65,7 @@ import {
 } from "./navigatorAvatarModel";
 import { NavigatorBotAvatar, useNavigatorAvatarPresentation } from "./NavigatorBotAvatar";
 import { NavigatorAvatarEditor } from "./NavigatorAvatarEditor";
+import { LeaderAutonomyControl } from "./LeaderAutonomyControl";
 import { LeaderMemoryPanel } from "./LeaderMemoryPanel";
 import { LeaderTaskQueuePanel } from "./LeaderTaskQueuePanel";
 import {
@@ -185,6 +191,14 @@ function PausedMessageBody({
 }
 
 const pendingNavigatorNoticeByLeaderId = new Map<string, string>();
+
+const PROACTIVE_INTERACTIVE_FACT_KINDS: ReadonlySet<ProactiveTodoFactKind> = new Set([
+  "approval",
+  "user_input",
+  "auth_refresh",
+  "dynamic_tool_call",
+  "unknown_blocker",
+]);
 
 function NavigatorHeaderAvatar({
   overview,
@@ -594,23 +608,61 @@ export function LeaderSupervisoryBar({
     };
   }, [expanded, configOpen, pausedNotice, error, confirmingArchive, diagnosticsFallback, pendingConfigExit]);
 
+  const proactiveTodos = overview?.proactiveTodos ?? [];
+  const seenProactiveKeys = new Set<string>();
+  const uniqueProactiveTodos = proactiveTodos.filter((todo) => {
+    if (seenProactiveKeys.has(todo.todoKey)) return false;
+    seenProactiveKeys.add(todo.todoKey);
+    return true;
+  });
+  const approvalIds = new Set((overview?.approvals ?? []).map((a) => a.id));
+  const approvalThreadIds = new Set(
+    (overview?.approvals ?? [])
+      .map((a) => a.threadId)
+      .filter((id): id is string => typeof id === "string" && id.length > 0),
+  );
+  const pausedIds = new Set((overview?.pausedPending ?? []).map((p) => p.id));
+  const nonOverlappingProactiveTodos = uniqueProactiveTodos.filter((todo) => {
+    if (todo.requestId && (approvalIds.has(todo.requestId) || pausedIds.has(todo.requestId))) {
+      return false;
+    }
+    if (approvalIds.has(todo.todoKey) || pausedIds.has(todo.todoKey)) {
+      return false;
+    }
+    if (!todo.requestId && todo.factKind === "approval" && approvalThreadIds.has(todo.sourceThreadId)) {
+      return false;
+    }
+    return true;
+  });
+  const proactiveThreadIds = new Set<string>();
+  const proactiveTaskIds = new Set<string>();
+  for (const todo of nonOverlappingProactiveTodos) {
+    if (todo.sourceThreadId) proactiveThreadIds.add(todo.sourceThreadId);
+    if (todo.targetThreadId) proactiveThreadIds.add(todo.targetThreadId);
+    if (todo.taskId) proactiveTaskIds.add(todo.taskId);
+  }
   const nonApprovalNeedsYouThreads =
     overview?.needsYou.threads.filter(
       (t) =>
         t.pendingApprovalCount === 0 &&
+        !proactiveThreadIds.has(t.threadId) &&
         (t.phase === "waiting_for_approval" || t.phase === "waiting_for_input" || t.phase === "failed"),
     ) ?? [];
   const needsYouThreadIds = new Set(nonApprovalNeedsYouThreads.map((t) => t.threadId));
   const nonOverlappingBlockedTasks = overview?.tasks
     ? overview.tasks.filter(
-        (task) => task.status === "blocked" && (!task.threadId || !needsYouThreadIds.has(task.threadId)),
+        (task) =>
+          task.status === "blocked" &&
+          !proactiveTaskIds.has(task.id) &&
+          (!task.threadId || (!needsYouThreadIds.has(task.threadId) && !proactiveThreadIds.has(task.threadId))),
       ).length
-    : (overview?.taskCounts?.blockedCount ?? 0);
+    : Math.max(0, (overview?.taskCounts?.blockedCount ?? 0) - proactiveTaskIds.size);
   const totalAttention =
     (overview?.approvals.length ?? 0) +
     (overview?.pausedPending.length ?? 0) +
     nonApprovalNeedsYouThreads.length +
-    nonOverlappingBlockedTasks;
+    nonOverlappingBlockedTasks +
+    nonOverlappingProactiveTodos.length;
 
   if (
     !isPrimaryDesktop ||
@@ -651,6 +703,7 @@ export function LeaderSupervisoryBar({
   const leader = overview.leader;
   const isPaused = leader.status === "paused";
   const isDefaultNavigator = leader.id === "leader-default";
+  const autonomyMode: NavigatorAutonomyMode = leader.autonomyMode === "observe" ? "observe" : "assist";
   const defaultLeaderName =
     allLeaders.find((item) => item.leader.id === "leader-default")?.leader.name ?? (isEn ? "Default Navigator" : "小瞳");
   const matchedShell = threadShells.find(
@@ -1017,6 +1070,40 @@ export function LeaderSupervisoryBar({
     );
   }
 
+  async function handleSelectAutonomy(nextMode: NavigatorAutonomyMode) {
+    if (busyActionKey === "set-autonomy" || busyActionKey === "archive") return;
+    await runAction(
+      "set-autonomy",
+      async () => {
+        const res = await leaderRequest<{
+          readonly leader?: LeaderOverview["leader"];
+          readonly autonomyMode?: NavigatorAutonomyMode;
+        }>(`leaders/${leader.id}/autonomy`, { autonomyMode: nextMode });
+        const resolvedMode: NavigatorAutonomyMode =
+          res.autonomyMode === "observe" || res.leader?.autonomyMode === "observe" ? "observe" : "assist";
+        setOverview((prev) =>
+          prev
+            ? {
+                ...prev,
+                leader: {
+                  ...prev.leader,
+                  ...(res.leader ?? {}),
+                  autonomyMode: resolvedMode,
+                },
+              }
+            : prev,
+        );
+      },
+      nextMode === "observe"
+        ? isEn
+          ? "Switched to Observe mode."
+          : "已切换为静默观察。"
+        : isEn
+          ? "Switched to Assist mode."
+          : "已切换为主动协助。",
+    );
+  }
+
   async function handleResetSession() {
     const resetNotice = isEn
       ? "Started a fresh model context. History, memory, todos, and IM bindings remain intact."
@@ -1138,6 +1225,19 @@ export function LeaderSupervisoryBar({
       </div>
 
       <div className="flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]">
+        <div
+          data-testid="leader-header-autonomy"
+          className="hidden shrink-0 items-center @[520px]:flex"
+        >
+          <LeaderAutonomyControl
+            value={autonomyMode}
+            busy={busyActionKey === "set-autonomy"}
+            disabled={busyActionKey === "archive"}
+            compact
+            lang={lang}
+            onSelect={(mode) => void handleSelectAutonomy(mode)}
+          />
+        </div>
         <Button
           ref={needsYouTriggerRef}
           size="sm"
@@ -1271,6 +1371,139 @@ export function LeaderSupervisoryBar({
       className="xtwork-panel-enter-top max-h-[min(70vh,calc(100vh-220px))] overflow-y-auto space-y-3 rounded-2xl border border-border/80 bg-popover/95 p-4 shadow-lg backdrop-blur-md"
     >
       {inlineErrorBanner}
+      {overview.proactiveConsumerStatus === "degraded" ? (
+        <div className="flex items-center">
+          <span
+            data-testid="leader-proactive-degraded-pill"
+            role="status"
+            className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-200"
+          >
+            <AlertCircleIcon className="size-3 shrink-0" aria-hidden="true" />
+            {isEn ? "Sync degraded" : "同步降级"}
+          </span>
+        </div>
+      ) : null}
+      {uniqueProactiveTodos.length > 0 ? (
+        <div data-testid="leader-proactive-todos" className="space-y-2">
+          <h3 className="text-xs font-semibold text-foreground">
+            {isEn ? (
+              <>
+                Proactive attention (<span className="xtwork-tabular">{uniqueProactiveTodos.length}</span>)
+              </>
+            ) : (
+              <>
+                主动待办（<span className="xtwork-tabular">{uniqueProactiveTodos.length}</span>）
+              </>
+            )}
+          </h3>
+          {uniqueProactiveTodos.map((todo: ProactivePendingTodoItem) => {
+            const interactive = PROACTIVE_INTERACTIVE_FACT_KINDS.has(todo.factKind);
+            const Icon = interactive ? ShieldAlertIcon : AlertCircleIcon;
+            const todoActionKey = `proactive-ack:${todo.todoKey}`;
+            const todoBusy = busyActionKey === todoActionKey || busyActionKey === "archive";
+            const badgeId = todo.requestId;
+            return (
+              <div
+                key={todo.todoKey}
+                data-testid={`leader-proactive-todo-${todo.todoKey}`}
+                data-fact-kind={todo.factKind}
+                data-request-id={todo.requestId ?? undefined}
+                className={`min-w-0 space-y-1.5 rounded-xl border p-3 text-xs ${
+                  interactive
+                    ? "border-amber-500/35 bg-amber-500/6"
+                    : "border-rose-500/30 bg-rose-500/5"
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                    <Icon
+                      className={`size-3.5 shrink-0 ${
+                        interactive ? "text-amber-600 dark:text-amber-300" : "text-rose-600 dark:text-rose-300"
+                      }`}
+                      aria-hidden="true"
+                    />
+                    {badgeId ? (
+                      <span className="shrink-0 rounded bg-muted px-1 py-0.5 font-mono text-[10px] font-semibold text-foreground">
+                        {badgeId}
+                      </span>
+                    ) : null}
+                    <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+                      {todo.priority}
+                    </span>
+                    <span className="min-w-0 break-words font-medium text-foreground">{todo.title}</span>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    {interactive ? (
+                      <Button
+                        size="sm"
+                        data-testid={`leader-proactive-todo-review-${todo.todoKey}`}
+                        onClick={() => jumpToThread(todo.sourceThreadId)}
+                      >
+                        {isEn ? "Review" : "前往审批"}
+                        <ArrowUpRightIcon className="ml-1 size-3.5" aria-hidden="true" />
+                      </Button>
+                    ) : (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          data-testid={`leader-proactive-todo-ack-${todo.todoKey}`}
+                          disabled={todoBusy}
+                          aria-busy={todoBusy || undefined}
+                          onClick={() =>
+                            void runAction(
+                              todoActionKey,
+                              async () => {
+                                await leaderRequest<{ todo?: ProactivePendingTodoItem }>(
+                                  `proactive/todos/${encodeURIComponent(todo.todoKey)}/acknowledge`,
+                                  { expectedStateVersion: todo.stateVersion },
+                                );
+                              },
+                              isEn ? "Acknowledged." : "已确认已知。",
+                            )
+                          }
+                        >
+                          {todoBusy ? (
+                            <Loader2Icon className="mr-1 size-3.5 motion-safe:animate-spin" aria-hidden="true" />
+                          ) : null}
+                          {isEn ? "Acknowledge" : "确认已知"}
+                        </Button>
+                        {todo.sourceThreadId && todo.sourceThreadId !== threadId ? (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            data-testid={`leader-proactive-todo-open-${todo.todoKey}`}
+                            onClick={() => jumpToThread(todo.sourceThreadId)}
+                          >
+                            {isEn ? "Open" : "查看"}
+                            <ArrowUpRightIcon className="ml-1 size-3.5" aria-hidden="true" />
+                          </Button>
+                        ) : null}
+                      </>
+                    )}
+                  </div>
+                </div>
+                {todo.detail ? (
+                  <p className="xtwork-cjk-prose break-words text-[11px] leading-relaxed text-muted-foreground">
+                    {todo.detail}
+                  </p>
+                ) : null}
+                {todo.evidenceRef ? (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span
+                      data-testid={`leader-proactive-todo-evidence-${todo.todoKey}`}
+                      className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+                    >
+                      <FileSearchIcon className="size-2.5 shrink-0" aria-hidden="true" />
+                      <span className="min-w-0 truncate">{todo.evidenceRef}</span>
+                    </span>
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
       {overview.approvals.length > 0 ? (
         <div className="space-y-2">
           <h3 className="text-xs font-semibold text-foreground">
@@ -1684,6 +1917,22 @@ export function LeaderSupervisoryBar({
       ) : null}
 
       {inlineErrorBanner}
+
+      <div
+        data-testid="leader-config-autonomy"
+        className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-border/70 bg-muted/25 px-3.5 py-2.5 text-xs"
+      >
+        <span className="font-medium text-foreground">
+          {isEn ? "Autonomy" : "自主程度"}
+        </span>
+        <LeaderAutonomyControl
+          value={autonomyMode}
+          busy={busyActionKey === "set-autonomy"}
+          disabled={busyActionKey === "archive"}
+          lang={lang}
+          onSelect={(mode) => void handleSelectAutonomy(mode)}
+        />
+      </div>
 
       <LeaderMemoryPanel
         leaderId={leader.id}

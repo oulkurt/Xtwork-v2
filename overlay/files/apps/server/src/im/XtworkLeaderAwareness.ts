@@ -12,6 +12,10 @@ import {
   type TurnExecutionContext,
 } from "./XtworkImSecurity.ts";
 import type { LeaderRecord, LeaderStore } from "./XtworkLeaderStore.ts";
+import {
+  deduplicateNeedsYouCount,
+  type ProactivePendingTodoRecord,
+} from "./XtworkProactiveNavigator.ts";
 
 export interface ScopedThreadSummary {
   readonly threadId: string;
@@ -44,6 +48,7 @@ export interface ScopedAwarenessView {
 export interface OwnerNeedsYouView {
   readonly awareness: ScopedAwarenessView;
   readonly approvals: readonly ApprovalRequest[];
+  readonly proactiveTodos: readonly ProactivePendingTodoRecord[];
 }
 
 const NEEDS_YOU_PHASES = new Set<AgentAwarenessPhase>(["waiting_for_input", "waiting_for_approval", "failed"]);
@@ -244,6 +249,7 @@ export function buildOwnerNeedsYou(input: {
   readonly approvals: Pick<ImApprovals, "list" | "listStatusSummary">;
   readonly environmentId?: EnvironmentId;
   readonly excludeThreadIds?: ReadonlySet<string>;
+  readonly proactiveTodos?: readonly ProactivePendingTodoRecord[];
 }): OwnerNeedsYouView {
   const awareness = buildScopedAwareness({
     ...input,
@@ -257,7 +263,41 @@ export function buildOwnerNeedsYou(input: {
   const approvals = isVerifiedDesktopOwner
     ? input.approvals.list().filter((item) => item.leaderId === input.leader.id)
     : [];
-  return { awareness, approvals };
+  const proactiveTodos = isVerifiedDesktopOwner
+    ? (input.proactiveTodos ?? []).filter(
+        (todo) =>
+          todo.status === "pending" &&
+          (todo.targetLeaderId === null || todo.targetLeaderId === input.leader.id),
+      )
+    : [];
+  return { awareness, approvals, proactiveTodos };
+}
+
+export function computeDeduplicatedLeaderNeedsYouCount(input: {
+  readonly awareness: Pick<ScopedAwarenessView, "threads">;
+  readonly approvals: readonly Pick<ApprovalRequest, "id">[];
+  readonly pausedPendingCount?: number;
+  readonly blockedTaskIds?: Iterable<string>;
+  readonly proactiveTodos?: readonly ProactivePendingTodoRecord[];
+}): {
+  readonly total: number;
+  readonly extraProactiveTodoCount: number;
+} {
+  const existingNonApprovalNeedsYouThreadIds = new Set(
+    input.awareness.threads
+      .filter((thread) => thread.pendingApprovalCount === 0 && NEEDS_YOU_PHASES.has(thread.phase))
+      .map((thread) => thread.threadId),
+  );
+  const existingApprovalRequestIds = new Set(input.approvals.map((item) => item.id));
+  const existingBlockedTaskIds = new Set(input.blockedTaskIds ?? []);
+  return deduplicateNeedsYouCount({
+    pendingTodos: input.proactiveTodos ?? [],
+    existingApprovalsCount: input.approvals.length,
+    existingApprovalRequestIds,
+    existingPausedPendingCount: input.pausedPendingCount ?? 0,
+    existingNonApprovalNeedsYouThreadIds,
+    existingBlockedTaskIds,
+  });
 }
 
 /**

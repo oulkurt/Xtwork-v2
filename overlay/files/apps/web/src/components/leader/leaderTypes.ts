@@ -201,6 +201,137 @@ export interface DispatchedWorkThreadSummary {
   readonly revision: number;
 }
 
+export type NavigatorAutonomyMode = "observe" | "assist";
+
+export type ProactiveJobStatus =
+  | "registered"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "cancelled"
+  | "expired"
+  | "stale";
+
+export type ProactiveJobResultStatus = "passed" | "failed" | "cancelled" | "expired" | "unknown";
+
+export type ProactiveTodoFactKind =
+  | "approval"
+  | "user_input"
+  | "auth_refresh"
+  | "dynamic_tool_call"
+  | "unknown_blocker"
+  | "explicit_question"
+  | "failed"
+  | "timeout"
+  | "conflict"
+  | "job_failed";
+
+export type ProactiveTodoPriority = "P0" | "P1";
+
+export interface ProactiveVerifiedPassEvidence {
+  readonly verified: boolean;
+  readonly exitCode: number;
+  readonly workspaceRoot?: string | null;
+  readonly snapshotVersion?: string | null;
+  readonly evidenceRef: string;
+  readonly checkedAt: number;
+  readonly summary?: string;
+}
+
+export interface ProactiveJobFailedItem {
+  readonly id?: string;
+  readonly label: string;
+  readonly detail?: string;
+  readonly evidenceRef?: string;
+}
+
+export interface ProactiveJobEvidenceEntry {
+  readonly label: string;
+  readonly ref: string;
+  readonly kind?: string;
+}
+
+export interface ProactiveJobNextAction {
+  readonly label: string;
+  readonly actionKind: "open_evidence" | "rerun_check" | "review_diff" | "inspect_error";
+  readonly detail?: string;
+}
+
+export interface ProactiveJobItem {
+  readonly jobId: string;
+  readonly environmentId: string;
+  readonly sourceThreadId: string;
+  readonly initiatingMessageId?: string | null;
+  readonly initiatingTurnId?: string | null;
+  readonly causalRootId?: string;
+  readonly generation?: number;
+  readonly stopVersion?: number;
+  readonly projectId?: string | null;
+  readonly workspaceRoot?: string | null;
+  readonly workspaceSnapshotVersion?: string | null;
+  readonly scope?: string;
+  readonly producerId?: string;
+  readonly title: string;
+  readonly status: ProactiveJobStatus;
+  readonly deadlineAt?: number | null;
+  readonly resultVersion?: number | null;
+  readonly resultStatus: ProactiveJobResultStatus | null;
+  readonly verifiedPassEvidence?: ProactiveVerifiedPassEvidence | null;
+  readonly failedItems?: readonly ProactiveJobFailedItem[];
+  readonly evidenceEntries?: readonly ProactiveJobEvidenceEntry[];
+  readonly nextAction?: ProactiveJobNextAction | null;
+  readonly summary?: string | null;
+  readonly receiptMessageId?: string | null;
+  readonly receiptDeliveredVersion?: number | null;
+  readonly staleReason?: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly completedAt?: number | null;
+}
+
+export interface ProactivePendingTodoItem {
+  readonly todoKey: string;
+  readonly environmentId: string;
+  readonly sourceThreadId: string;
+  readonly targetLeaderId?: string | null;
+  readonly targetThreadId?: string | null;
+  readonly taskId?: string | null;
+  readonly runId?: string | null;
+  readonly requestId?: string | null;
+  readonly stateVersion: number;
+  readonly factKind: ProactiveTodoFactKind;
+  readonly requestKind?: string | null;
+  readonly priority: ProactiveTodoPriority;
+  readonly status: string;
+  readonly title: string;
+  readonly detail?: string | null;
+  readonly evidenceRef?: string | null;
+  readonly nextStep?: string | null;
+  readonly payloadHash?: string | null;
+  readonly audience?: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly resolvedAt?: number | null;
+}
+
+export interface ProactiveThreadChainSummary {
+  readonly causalRootId: string;
+  readonly currentGeneration: number;
+  readonly stopVersion: number;
+  readonly totalUsed: number;
+  readonly totalReserved: number;
+  readonly singleThreadUsed: number;
+  readonly singleThreadReserved: number;
+}
+
+export interface ProactiveThreadSnapshotResponse {
+  readonly threadId: string;
+  readonly autonomyMode: NavigatorAutonomyMode;
+  readonly jobs: readonly ProactiveJobItem[];
+  readonly pendingTodos: readonly ProactivePendingTodoItem[];
+  readonly chain: ProactiveThreadChainSummary | null;
+}
+
 export interface NavigatorThreadCardsResponse {
   readonly mentions: readonly LeaderMentionItem[];
   readonly memoryReceipts: readonly LeaderMemoryReceiptItem[];
@@ -278,6 +409,7 @@ export interface LeaderProfile {
   readonly awarenessScope: LeaderAwarenessScope;
   readonly ownerDmDesktopGrants: readonly string[];
   readonly imPolicy?: ImDelegationPolicy;
+  readonly autonomyMode?: NavigatorAutonomyMode;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -480,6 +612,8 @@ export interface LeaderOverview {
     readonly threads: readonly LeaderScopedThread[];
   };
   readonly approvals: readonly LeaderApprovalItem[];
+  readonly proactiveTodos?: readonly ProactivePendingTodoItem[];
+  readonly proactiveConsumerStatus?: "healthy" | "degraded" | "reconciling";
   readonly tasks?: readonly LeaderTaskItem[];
   readonly taskCounts?: LeaderTaskSummaryCounts;
   readonly instructionUpdate?: LeaderInstructionUpdateInfo;

@@ -53,6 +53,7 @@ import {
   layer as xtworkImLayer,
   recoverRegisteredCoordinator,
   resolveXtworkNavigatorTurnContext,
+  startRegisteredCoordinatorAsyncLoops,
 } from "./XtworkImService.ts";
 import type { NavigatorTurn } from "./XtworkNavigatorContext.ts";
 import { makeLeaderStore } from "./XtworkLeaderStore.ts";
@@ -1364,6 +1365,13 @@ describe("Chief Navigator V1 Slice 4: Event Projection, Two-Phase Anchoring & Tr
             expect((yield* im.taskQueue!.getTask("wt-done-reconcile"))?.originMessageId).toBe(
               "msg-chief-final",
             );
+            expect(dispatchedReports.length).toBe(0);
+
+            yield* startRegisteredCoordinatorAsyncLoops();
+            yield* im.taskProjection!.drainDueReports();
+            yield* sql`UPDATE xtwork_proactive_coalesce_windows SET due_at = 0`;
+            yield* im.taskProjection!.drainDueReports();
+
             const reports = yield* im.taskProjection!.listReportsForTask("wt-done-reconcile");
             expect(reports.length).toBe(1);
             expect(reports[0]!.reportKind).toBe("completed");

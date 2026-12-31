@@ -1,0 +1,215 @@
+diff --git a/apps/server/src/mcp/McpHttpServer.ts b/apps/server/src/mcp/McpHttpServer.ts
+index 99980ff3..2a4b6c1d 100644
+--- a/apps/server/src/mcp/McpHttpServer.ts
++++ b/apps/server/src/mcp/McpHttpServer.ts
+@@ -1425,6 +1425,9 @@ export const layerXtworkTools = Layer.mergeAll(
+         const threadId = invocation?.thread?.threadId;
+         const isProtected = isProtectedXtworkThread(threadId);
+         const callerRole = resolveXtworkNavigatorCallerRole(invocation);
++        if (callerRole === "proactive_interpret" && method.startsWith("tools/")) {
++          return false;
++        }
+         const isNavigatorThread =
+           callerRole === "primary_navigator" ||
+           callerRole === "work_thread" ||
+diff --git a/apps/server/src/server.ts b/apps/server/src/server.ts
+index 1a2b3c4d..5e6f7a8b 100644
+--- a/apps/server/src/server.ts
++++ b/apps/server/src/server.ts
+@@ -1425,6 +1425,9 @@
+       beforeEffectWorker: Deferred.await(routesReady).pipe(
+         Effect.andThen(() => XtworkIm.recoverRegisteredCoordinator({ required: true })),
+       ),
++      afterEffectWorker: Deferred.await(routesReady).pipe(
++        Effect.andThen(() => XtworkIm.startRegisteredCoordinatorAsyncLoops()),
++      ),
+       awaitAuxiliaryParked: Effect.all(
+         [
+           Deferred.await(runtimeStateParked),
+diff --git a/apps/server/src/serverRuntimeStartup.ts b/apps/server/src/serverRuntimeStartup.ts
+index 3c4d5e6f..7a8b9c0d 100644
+--- a/apps/server/src/serverRuntimeStartup.ts
++++ b/apps/server/src/serverRuntimeStartup.ts
+@@ -481,6 +481,7 @@ interface StartupOptions {
+   readonly activate?: Effect.Effect<void>;
+   readonly awaitAuxiliaryParked?: Effect.Effect<void>;
+   readonly beforeEffectWorker?: Effect.Effect<void, Error>;
++  readonly afterEffectWorker?: Effect.Effect<void, Error>;
+   readonly abort?: (error: ServerRuntimeStartupError) => Effect.Effect<void>;
+ }
+
+@@ -518,12 +519,14 @@ const runOrderedV2StartupPhases = Effect.fn("serverRuntimeStartup.runOrderedV2St
+     DelegationError,
+     BeforeWorkerError,
+     WorkerError,
++    AfterWorkerError,
+     BootstrapError,
+     ImportContext,
+     RecoveryContext,
+     DelegationContext,
+     BeforeWorkerContext,
+     WorkerContext,
++    AfterWorkerContext,
+     BootstrapContext,
+   >(input: {
+     readonly importLegacyShells: Effect.Effect<Import, ImportError, ImportContext>;
+@@ -531,6 +534,7 @@ const runOrderedV2StartupPhases = Effect.fn("serverRuntimeStartup.runOrderedV2St
+     readonly recoverDelegatedTasks: Effect.Effect<void, DelegationError, DelegationContext>;
+     readonly beforeEffectWorker: Effect.Effect<void, BeforeWorkerError, BeforeWorkerContext>;
+     readonly startEffectWorker: Effect.Effect<void, WorkerError, WorkerContext>;
++    readonly afterEffectWorker?: Effect.Effect<void, AfterWorkerError, AfterWorkerContext>;
+     readonly autoBootstrap: Effect.Effect<Bootstrap, BootstrapError, BootstrapContext>;
+   }) {
+     yield* input.importLegacyShells;
+@@ -538,6 +542,9 @@ const runOrderedV2StartupPhases = Effect.fn("serverRuntimeStartup.runOrderedV2St
+     yield* input.recoverDelegatedTasks;
+     yield* input.beforeEffectWorker;
+     yield* input.startEffectWorker;
++    if (input.afterEffectWorker !== undefined) {
++      yield* input.afterEffectWorker;
++    }
+     const bootstrap = yield* input.autoBootstrap;
+     return { recovery, bootstrap } as const;
+   },
+@@ -661,6 +668,10 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
+           workerFiberRef: effectWorkerFiber,
+         }),
+       ),
++      afterEffectWorker: runStartupPhase(
++        "orchestration-v2.xtwork-coordinator.async-loops",
++        options?.afterEffectWorker ?? Effect.void,
++      ),
+       autoBootstrap: (serverConfig.autoBootstrapProjectFromCwd
+         ? runStartupPhase(
+             "welcome.autobootstrap",
+diff --git a/packages/provider-pi/src/server/adapter.ts b/packages/provider-pi/src/server/adapter.ts
+index 4d5e6f7a..8b9c0d1e 100644
+--- a/packages/provider-pi/src/server/adapter.ts
++++ b/packages/provider-pi/src/server/adapter.ts
+@@ -478,6 +478,7 @@ interface PiWake {
+ }
+
+ const XTWORK_READONLY_WORK_THREAD_POLICY_DIGEST = "xtwork:work-thread:read";
++const XTWORK_PROACTIVE_INTERPRET_POLICY_DIGEST = "xtwork:proactive:interpret:readonly";
+ const XTWORK_READONLY_PI_TOOLS =
+   "read,grep,find,ls,mcp__t3-code__navigator__task_status,mcp__t3-code__navigator__task_update";
+
+@@ -642,6 +643,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+       const imSession = protectedPolicy?.protected === true || input.threadId.startsWith("xtwork-im-");
+       const readOnlyWorkThread =
+         !imSession && protectedPolicy?.policyDigest === XTWORK_READONLY_WORK_THREAD_POLICY_DIGEST;
++      const proactiveInterpret =
++        !imSession && protectedPolicy?.policyDigest === XTWORK_PROACTIVE_INTERPRET_POLICY_DIGEST;
+       const teamSession = input.threadId.startsWith("xtwork-team-");
+       if (imSession && (protectedPolicy?.failClosed === true || !protectedPolicy?.policyDigest)) {
+         return yield* protocolError("Protected session is missing a verified execution policy.");
+@@ -718,16 +721,23 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+             : {};
+           const sanitizedOptionsEnv = { ...options.environment };
+           delete sanitizedOptionsEnv.XTWORK_READONLY_WORK_THREAD;
++          delete sanitizedOptionsEnv.XTWORK_PROACTIVE_INTERPRET;
+           const launchArgs = imSession
+             ? [...resolvedLaunchArgs.args, "--no-context-files"]
+-            : readOnlyWorkThread
++            : proactiveInterpret
+               ? [
+                   ...stripReadOnlyConflictingPiArgs(resolvedLaunchArgs.args),
+                   "--no-extensions",
+-                  "--tools",
+-                  XTWORK_READONLY_PI_TOOLS,
++                  "--no-tools",
+                 ]
+-              : resolvedLaunchArgs.args;
++              : readOnlyWorkThread
++                ? [
++                    ...stripReadOnlyConflictingPiArgs(resolvedLaunchArgs.args),
++                    "--no-extensions",
++                    "--tools",
++                    XTWORK_READONLY_PI_TOOLS,
++                  ]
++                : resolvedLaunchArgs.args;
+           const launch = buildPiRpcLaunch({
+             launchArgs,
+             environment: {
+@@ -741,6 +751,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
+                   }
+                 : {}),
+               ...(readOnlyWorkThread ? { XTWORK_READONLY_WORK_THREAD: "1" } : {}),
++              ...(proactiveInterpret ? { XTWORK_PROACTIVE_INTERPRET: "1" } : {}),
+             },
+             mcpSession,
+             extensionPath,
+diff --git a/packages/provider-pi/src/server/mcpExtensionSource.ts b/packages/provider-pi/src/server/mcpExtensionSource.ts
+index 5e6f7a8b..9c0d1e2f 100644
+--- a/packages/provider-pi/src/server/mcpExtensionSource.ts
++++ b/packages/provider-pi/src/server/mcpExtensionSource.ts
+@@ -1031,6 +1031,7 @@
+     process.env.T3CODE_THREAD_ID?.startsWith("xtwork-im-") === true;
+   const teamSession = process.env.T3CODE_THREAD_ID?.startsWith("xtwork-team-") === true;
+   const readOnlyWorkThread = !imSession && !teamSession && process.env.XTWORK_READONLY_WORK_THREAD === "1";
++  const proactiveInterpret = !imSession && !teamSession && process.env.XTWORK_PROACTIVE_INTERPRET === "1";
+   const READ_ONLY_WORK_THREAD_BRIDGE_TOOLS = new Set(["navigator__task_update", "navigator__task_status"]);
+
+   const isWindowsPeFileSync = (filePath: string): boolean => {
+@@ -1371,7 +1372,7 @@
+   };
+
+   const reconcileWindowsShellTool = (cwd?: string, projectTrusted?: boolean) => {
+-    if (process.platform !== "win32" || readOnlyWorkThread || teamSession) return;
++    if (process.platform !== "win32" || readOnlyWorkThread || proactiveInterpret || teamSession) return;
+     if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
+     const cliConfig = parseWindowsCliToolConfig(Array.isArray(process.argv) ? process.argv : []);
+     if (cliConfig.hasNoTools) return;
+@@ -1439,7 +1440,7 @@
+       !cliConfig.hasNoTools && typeof pi.getActiveTools === "function" ? pi.getActiveTools() : [];
+     const toolOrder = readOnlyWorkThread ? READ_ONLY_FILE_TOOL_ORDER : NATIVE_FILE_TOOL_ORDER;
+     const nativeFileTools =
+-      teamSession || cliConfig.hasNoTools
++      teamSession || proactiveInterpret || cliConfig.hasNoTools
+         ? []
+         : activeTools.length > 0
+           ? toolOrder.filter((tool) => activeTools.includes(tool))
+@@ -1448,7 +1449,7 @@
+             : [];
+     let shellKind: "powershell" | "bash" | "none" = "none";
+     let shellExecutable: string | undefined;
+-    if (!readOnlyWorkThread && !teamSession && !cliConfig.hasNoTools) {
++    if (!readOnlyWorkThread && !proactiveInterpret && !teamSession && !cliConfig.hasNoTools) {
+       if (platform === "win32") {
+         if (activeTools.includes("powershell")) {
+           shellKind = "powershell";
+@@ -1488,7 +1489,7 @@
+       bundledNodePath,
+       bundledNodeVersion,
+       nativeFileTools,
+-      readOnly: readOnlyWorkThread,
++      readOnly: readOnlyWorkThread || proactiveInterpret,
+       teamSession,
+     };
+     return {
+@@ -1666,6 +1667,9 @@
+   }
+
+   pi.on("tool_call", async (event, ctx) => {
++    if (proactiveInterpret) {
++      return { block: true, reason: "Proactive interpretation turns cannot invoke tools." };
++    }
+     if (teamSession) {
+       if (event.toolName === "tool_search" && hasBuiltinToolSearch()) return;
+       return { block: true, reason: "Team channel sessions cannot run host tools." };
+@@ -1859,6 +1863,7 @@
+     mcpToolLabels.clear();
+     for (const tool of catalog) {
+       const name = tool.name;
++      if (proactiveInterpret) continue;
+       if (readOnlyWorkThread && !READ_ONLY_WORK_THREAD_BRIDGE_TOOLS.has(name)) continue;
+       const label = tool.title ?? tool.annotations?.title ?? name.replace(/[_-]+/gu, " ").trim();
+       for (const prefix of prefixes) {
+@@ -1917,6 +1922,7 @@
+   await ensureStarted().catch(() => undefined);
+
+   const reconcileDiscovery = (ctx: Pick<ExtensionContext, "model">) => {
++    if (proactiveInterpret) return;
+     if (!supportsExposure) return;
+     // A disabled or replaced search builtin cannot discover deferred tools.
+     const hasToolSearch = hasBuiltinToolSearch();

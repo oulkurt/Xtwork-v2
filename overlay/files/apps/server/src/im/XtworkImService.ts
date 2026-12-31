@@ -132,14 +132,31 @@ import {
 
 import {
   isXtworkWorkThreadPrefix,
+  PROACTIVE_INTERPRET_POLICY_DIGEST,
   READ_ONLY_WORK_THREAD_POLICY_DIGEST,
   setXtworkLiveWritePolicyVerifier,
   setXtworkThreadPolicyProbe,
   type XtworkLiveWritePolicyQuery,
   type XtworkLiveWritePolicyVerdict,
 } from "./XtworkThreadPolicySnapshot.ts";
+import {
+  deduplicateNeedsYouCount,
+  makeProactiveNavigator,
+  parseNavigatorAutonomyMode,
+  type JobEvidenceEntry,
+  type JobFailedItem,
+  type JobNextAction,
+  type ProactiveJobResultStatus,
+  type ProactiveNavigatorService,
+  type ProactiveThreadEvent,
+  type VerifiedPassEvidence,
+} from "./XtworkProactiveNavigator.ts";
 
-export { isXtworkWorkThreadPrefix, READ_ONLY_WORK_THREAD_POLICY_DIGEST };
+export {
+  isXtworkWorkThreadPrefix,
+  PROACTIVE_INTERPRET_POLICY_DIGEST,
+  READ_ONLY_WORK_THREAD_POLICY_DIGEST,
+};
 
 export interface XtworkWorkThreadStartCheck {
   readonly allowed: boolean;
@@ -196,6 +213,7 @@ export interface XtworkPolicyHook {
 
 let activePolicyHook: XtworkPolicyHook | undefined;
 let activeCoordinatorRecovery: (() => Effect.Effect<void, ImError>) | undefined;
+let activeCoordinatorAsyncStart: (() => Effect.Effect<void, ImError>) | undefined;
 
 export function setActiveXtworkPolicyHook(hook: XtworkPolicyHook | undefined): void {
   activePolicyHook = hook;
@@ -208,11 +226,16 @@ export function setActiveXtworkPolicyHook(hook: XtworkPolicyHook | undefined): v
     const isProtected = hook.isProtectedThread(threadId) || isImThread(threadId);
     const providerPolicy = hook.resolveProviderPolicy(threadId, runId);
     const failClosed = providerPolicy.failClosed === true;
-    const isReadOnlyDigest = providerPolicy.policyDigest === READ_ONLY_WORK_THREAD_POLICY_DIGEST;
+    const isReadOnlyDigest =
+      providerPolicy.policyDigest === READ_ONLY_WORK_THREAD_POLICY_DIGEST ||
+      providerPolicy.policyDigest === PROACTIVE_INTERPRET_POLICY_DIGEST;
+    const isInterpretDigest = providerPolicy.policyDigest === PROACTIVE_INTERPRET_POLICY_DIGEST;
     return {
       protected: isProtected || providerPolicy.protected,
       readOnly: isProtected || providerPolicy.protected || failClosed || isReadOnlyDigest,
       failClosed,
+      noTools: isInterpretDigest || failClosed,
+      noOutbound: isInterpretDigest || failClosed,
       policyDigest: providerPolicy.policyDigest,
     };
   });
@@ -223,7 +246,9 @@ export function setActiveXtworkPolicyHook(hook: XtworkPolicyHook | undefined): v
     const isProtected = hook.isProtectedThread(query.threadId) || isImThread(query.threadId);
     const providerPolicy = hook.resolveProviderPolicy(query.threadId, query.runId);
     const failClosed = providerPolicy.failClosed === true;
-    const isReadOnlyDigest = providerPolicy.policyDigest === READ_ONLY_WORK_THREAD_POLICY_DIGEST;
+    const isReadOnlyDigest =
+      providerPolicy.policyDigest === READ_ONLY_WORK_THREAD_POLICY_DIGEST ||
+      providerPolicy.policyDigest === PROACTIVE_INTERPRET_POLICY_DIGEST;
     const readOnly = isProtected || providerPolicy.protected || failClosed || isReadOnlyDigest;
     return Effect.succeed({
       allowed: !readOnly,
@@ -238,6 +263,12 @@ export function setRegisteredCoordinatorRecovery(
   recovery: (() => Effect.Effect<void, ImError>) | undefined,
 ): void {
   activeCoordinatorRecovery = recovery;
+}
+
+export function setRegisteredCoordinatorAsyncStart(
+  starter: (() => Effect.Effect<void, ImError>) | undefined,
+): void {
+  activeCoordinatorAsyncStart = starter;
 }
 
 export function recoverRegisteredCoordinator(options?: {
@@ -257,6 +288,12 @@ export function recoverRegisteredCoordinator(options?: {
     }
     return Effect.void;
   });
+}
+
+export function startRegisteredCoordinatorAsyncLoops(): Effect.Effect<void, ImError> {
+  return Effect.suspend(() =>
+    activeCoordinatorAsyncStart ? activeCoordinatorAsyncStart() : Effect.void,
+  );
 }
 
 export function verifyXtworkWorkThreadTurnStart(input: {
@@ -392,6 +429,7 @@ interface ImService {
   readonly checkoutScheduler?: CheckoutScheduler;
   readonly scheduledTaskGuard?: ScheduledTaskGuardStore;
   readonly leaderInstructions?: LeaderInstructionService;
+  readonly proactiveNavigator?: ProactiveNavigatorService;
   readonly dispatch?: ImDispatcher;
   readonly leaders?: LeaderStore;
   readonly projection?: ProjectionStoreV2["Service"];
@@ -1078,6 +1116,10 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     : undefined;
   const taskQueue = taskQueueResult?._tag === "Success" ? taskQueueResult.success : undefined;
 
+  const proactiveNavigatorResult = yield* makeProactiveNavigator().pipe(Effect.result);
+  const proactiveNavigator =
+    proactiveNavigatorResult._tag === "Success" ? proactiveNavigatorResult.success : undefined;
+
   const taskProjectionResult =
     leaders && taskQueue
       ? yield* makeLeaderTaskProjection({
@@ -1088,6 +1130,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           ...(projects ? { managedProjects: projects } : {}),
           ...(projectService ? { projectService } : {}),
           ...(openArtifacts ? { artifacts: openArtifacts } : {}),
+          ...(proactiveNavigator ? { proactiveNavigator } : {}),
           onTodoSync: syncTodoCompletion,
           onRunTerminalObserved: ({ threadId, runId }) =>
             activeCheckoutScheduler
@@ -1223,12 +1266,14 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
         yield* checkoutScheduler.recoverActiveUserLeases({ strict: true });
         yield* taskProjection.startEventSubscription({ deferDrain: true });
         yield* taskProjection.reconcileAllBoundThreads({ strict: true });
+        if (proactiveNavigator) {
+          yield* proactiveNavigator.reconcileUnknownDeliveryBatches().pipe(Effect.asVoid);
+        }
         yield* checkoutScheduler.recoverOnStartup({
           strict: true,
           releaseRecoveryFence: true,
         });
         yield* taskProjection.enableEventDrain();
-        yield* taskProjection.startReportConsumer({ strict: true });
       }).pipe(
         Effect.onError(() =>
           Effect.gen(function* () {
@@ -1237,15 +1282,23 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
           }),
         ),
       );
+    const asyncStartFn = () =>
+      taskProjection.startReportConsumer({ strict: false, deferInitialDrain: true }).pipe(
+        Effect.andThen(() => taskProjection.wakeReportConsumer()),
+      );
     yield* Effect.acquireRelease(
       Effect.sync(() => {
         setRegisteredCoordinatorRecovery(recoveryFn);
-        return recoveryFn;
+        setRegisteredCoordinatorAsyncStart(asyncStartFn);
+        return { recoveryFn, asyncStartFn };
       }),
       (registered) =>
         Effect.gen(function* () {
-          if (activeCoordinatorRecovery === registered) {
+          if (activeCoordinatorRecovery === registered.recoveryFn) {
             setRegisteredCoordinatorRecovery(undefined);
+          }
+          if (activeCoordinatorAsyncStart === registered.asyncStartFn) {
+            setRegisteredCoordinatorAsyncStart(undefined);
           }
           yield* taskProjection.shutdown();
           yield* checkoutScheduler.shutdown();
@@ -1329,6 +1382,10 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
         if (!threadId || !providerSessionId) return "external";
         if (invocation.imExecution !== undefined || leaders.isProtectedThreadSync(threadId) || isImThread(threadId)) {
           return "protected";
+        }
+        const activePolicy = leaders.resolveProviderPolicySync(threadId, invocation.thread?.runId);
+        if (activePolicy.policyDigest === PROACTIVE_INTERPRET_POLICY_DIGEST) {
+          return "proactive_interpret";
         }
         const boundTask = taskQueue?.getTaskBindingByThreadSync(threadId);
         if (boundTask) {
@@ -1890,6 +1947,7 @@ export const layer = Layer.effect(XtworkIm, Effect.gen(function* () {
     ...(checkoutScheduler ? { checkoutScheduler } : {}),
     ...(scheduledTaskGuard ? { scheduledTaskGuard } : {}),
     ...(leaderInstructions ? { leaderInstructions } : {}),
+    ...(proactiveNavigator ? { proactiveNavigator } : {}),
   };
   if (options === undefined || leaders === undefined || memory === undefined) return defaultService;
   const migratedRole = yield* tryWork(() => memory.read("role", undefined, DEFAULT_LEADER_ID)).pipe(
@@ -2543,6 +2601,16 @@ const fetchLeaderOverview = Effect.fnUntraced(function* (service: ImService, lea
         .inspectLeader(latestLeader, { isPrimary: isPrimaryLeader })
         .pipe(Effect.orElseSucceed(() => undefined))
     : undefined;
+  const proactiveTodos = service.proactiveNavigator
+    ? yield* service.proactiveNavigator
+        .listPendingTodos({ targetLeaderId: latestLeader.id })
+        .pipe(Effect.orElseSucceed(() => []))
+    : [];
+  const proactiveCursor = service.proactiveNavigator
+    ? yield* service.proactiveNavigator
+        .getConsumerCursor("leader-task-projection")
+        .pipe(Effect.orElseSucceed(() => null))
+    : null;
 
   return {
     leader: latestLeader,
@@ -2552,6 +2620,8 @@ const fetchLeaderOverview = Effect.fnUntraced(function* (service: ImService, lea
     pausedPending,
     needsYou: ownerNeedsYou.awareness,
     approvals: ownerNeedsYou.approvals,
+    proactiveTodos,
+    proactiveConsumerStatus: proactiveCursor?.status ?? "healthy",
     tasks: leaderTasks,
     taskCounts,
     ...(instructionUpdate ? { instructionUpdate } : {}),
@@ -2783,9 +2853,52 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
   const isThreadNavigatorPath = rawPath.startsWith("threads/");
   const isTasksRootPath = rawPath === "tasks";
   const isScheduledTasksGuardPath = rawPath.startsWith("scheduled-tasks/");
-  if ((isLeaderPath || isThreadNavigatorPath || isTasksRootPath || isScheduledTasksGuardPath || ["approvals", "onboarding.events", "companion.role", "contacts", "people", "access", "paused", "connections.rebind"].includes(action)) &&
+  const isProactivePath = rawPath === "proactive" || rawPath.startsWith("proactive/");
+  if ((isLeaderPath || isThreadNavigatorPath || isTasksRootPath || isScheduledTasksGuardPath || isProactivePath || ["approvals", "onboarding.events", "companion.role", "contacts", "people", "access", "paused", "connections.rebind"].includes(action)) &&
       session.value.subject !== "desktop-bootstrap") {
     return failure("请从本机桌面查看此数据。", 403);
+  }
+
+  if (isProactivePath) {
+    if (!service.proactiveNavigator) return failure("主动领航服务暂不可用。", 503);
+    const segments = rawPath.split("/").filter(Boolean);
+    if (
+      writing &&
+      request.method === "POST" &&
+      segments.length === 4 &&
+      segments[1] === "todos" &&
+      segments[3] === "acknowledge"
+    ) {
+      const todoKey = decodeURIComponent(segments[2] ?? "").trim();
+      if (!todoKey) return failure("缺少待办标识。", 400);
+      const body = yield* request.json.pipe(
+        Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.kibibytes(16)),
+        Effect.option,
+      );
+      const params = Option.isSome(body) && isRecord(body.value) ? body.value : {};
+      const expectedStateVersion =
+        typeof params.expectedStateVersion === "number" && Number.isInteger(params.expectedStateVersion)
+          ? params.expectedStateVersion
+          : undefined;
+      const ackRes = yield* service.proactiveNavigator
+        .acknowledgePendingTodo({
+          todoKey,
+          ...(expectedStateVersion !== undefined ? { expectedStateVersion } : {}),
+        })
+        .pipe(Effect.result);
+      if (ackRes._tag === "Failure") {
+        const code = ackRes.failure.code;
+        const status =
+          code === "TODO_NOT_FOUND"
+            ? 404
+            : code === "APPROVAL_CANNOT_BE_ACKNOWLEDGED" || code === "TODO_STALE_VERSION"
+              ? 409
+              : 400;
+        return failure(ackRes.failure.message, status, code);
+      }
+      return response({ todo: ackRes.success });
+    }
+    return failure("找不到对应的主动领航操作。", 404);
   }
 
   if (isScheduledTasksGuardPath) {
@@ -3136,6 +3249,184 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
         },
       });
     }
+    if (!writing && segments.length === 3 && segments[2] === "proactive") {
+      const targetThreadId = decodeURIComponent(segments[1] ?? "").trim();
+      if (!targetThreadId) return failure("缺少对话标识。", 400);
+      if (!service.proactiveNavigator) return failure("主动领航服务暂不可用。", 503);
+      const pinnedLeader = service.leaders?.getLeaderByPinnedThreadSync(targetThreadId);
+      const autonomyMode =
+        pinnedLeader?.autonomyMode ??
+        (yield* service.proactiveNavigator.getDefaultAutonomyMode().pipe(Effect.orElseSucceed(() => "assist" as const)));
+      const jobs = yield* service.proactiveNavigator
+        .listSingleThreadJobs(targetThreadId)
+        .pipe(Effect.orElseSucceed(() => []));
+      const pendingTodos = yield* service.proactiveNavigator
+        .listPendingTodos({ sourceThreadId: targetThreadId })
+        .pipe(Effect.orElseSucceed(() => []));
+      const chain = yield* service.proactiveNavigator
+        .getCausalChain(targetThreadId)
+        .pipe(Effect.orElseSucceed(() => null));
+      return response({ threadId: targetThreadId, autonomyMode, jobs, pendingTodos, chain });
+    }
+    if (!writing && segments.length === 4 && segments[2] === "proactive" && segments[3] === "events") {
+      const targetThreadId = decodeURIComponent(segments[1] ?? "").trim();
+      if (!targetThreadId) return failure("缺少对话标识。", 400);
+      if (!service.proactiveNavigator) return failure("主动领航服务暂不可用。", 503);
+      const proactiveNav = service.proactiveNavigator;
+      const heartbeatMs = Math.max(100, service.navigatorCardsHeartbeatMs ?? 15_000);
+      const eventStream = Stream.unwrap(
+        Effect.gen(function* () {
+          const eventQueue = yield* Queue.unbounded<ProactiveThreadEvent>();
+          yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              proactiveNav.subscribeThreadEvents(targetThreadId, (evt) => {
+                Queue.offerUnsafe(eventQueue, evt);
+              }),
+            ),
+            (unsubscribe) =>
+              Effect.sync(() => {
+                unsubscribe();
+              }),
+          );
+          const liveStream = Stream.fromQueue(eventQueue).pipe(
+            Stream.map((evt) => `data: ${JSON.stringify(evt)}\n\n`),
+          );
+          const heartbeatStream = Stream.tick(Duration.millis(heartbeatMs)).pipe(
+            Stream.drop(1),
+            Stream.map(() => `data: ${JSON.stringify({ type: "heartbeat" })}\n\n`),
+          );
+          return liveStream.pipe(Stream.merge(heartbeatStream, { haltStrategy: "left" }));
+        }),
+      ).pipe(Stream.scoped);
+      return HttpServerResponse.stream(eventStream.pipe(Stream.encodeText), {
+        contentType: "text/event-stream",
+        headers: {
+          "cache-control": "no-store, no-transform",
+          "x-accel-buffering": "no",
+        },
+      });
+    }
+    if (writing && request.method === "POST" && segments.length === 4 && segments[2] === "proactive" && segments[3] === "jobs") {
+      const targetThreadId = decodeURIComponent(segments[1] ?? "").trim();
+      if (!targetThreadId) return failure("缺少对话标识。", 400);
+      if (!service.proactiveNavigator) return failure("主动领航服务暂不可用。", 503);
+      const body = yield* request.json.pipe(
+        Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.kibibytes(32)),
+        Effect.option,
+      );
+      const params = Option.isSome(body) && isRecord(body.value) ? body.value : {};
+      const initiatingMessageId = typeof params.initiatingMessageId === "string" ? params.initiatingMessageId.trim() : "";
+      const producerId = typeof params.producerId === "string" ? params.producerId.trim() : "";
+      const completionCredential = typeof params.completionCredential === "string" ? params.completionCredential : "";
+      const title = typeof params.title === "string" ? params.title.trim() : "";
+      const deadlineAt = typeof params.deadlineAt === "number" && Number.isFinite(params.deadlineAt) ? params.deadlineAt : Date.now() + 30 * 60 * 1000;
+      const scope = isRecord(params.scope) ? params.scope : {};
+      const regRes = yield* service.proactiveNavigator
+        .registerSingleThreadJob({
+          ...(typeof params.jobId === "string" && params.jobId.trim() ? { jobId: params.jobId.trim() } : {}),
+          sourceThreadId: targetThreadId,
+          initiatingMessageId,
+          ...(typeof params.initiatingTurnId === "string" ? { initiatingTurnId: params.initiatingTurnId } : {}),
+          ...(typeof params.projectId === "string" ? { projectId: params.projectId } : {}),
+          ...(typeof params.workspaceRoot === "string" ? { workspaceRoot: params.workspaceRoot } : {}),
+          ...(typeof params.workspaceSnapshotVersion === "string" ? { workspaceSnapshotVersion: params.workspaceSnapshotVersion } : {}),
+          scope,
+          producerId,
+          completionCredential,
+          title,
+          deadlineAt,
+        })
+        .pipe(Effect.result);
+      if (regRes._tag === "Failure") {
+        return failure(regRes.failure.message, 400, regRes.failure.code);
+      }
+      return response({ job: regRes.success });
+    }
+    if (
+      writing &&
+      request.method === "POST" &&
+      segments.length === 6 &&
+      segments[2] === "proactive" &&
+      segments[3] === "jobs" &&
+      segments[5] === "complete"
+    ) {
+      const targetThreadId = decodeURIComponent(segments[1] ?? "").trim();
+      const jobId = decodeURIComponent(segments[4] ?? "").trim();
+      if (!targetThreadId || !jobId) return failure("缺少对话或作业标识。", 400);
+      if (!service.proactiveNavigator) return failure("主动领航服务暂不可用。", 503);
+      const body = yield* request.json.pipe(
+        Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.kibibytes(64)),
+        Effect.option,
+      );
+      const params = Option.isSome(body) && isRecord(body.value) ? body.value : {};
+      const producerId = typeof params.producerId === "string" ? params.producerId.trim() : "";
+      const completionCredential = typeof params.completionCredential === "string" ? params.completionCredential : "";
+      const resultVersion = typeof params.resultVersion === "number" ? params.resultVersion : 0;
+      const rawStatus = typeof params.resultStatus === "string" ? params.resultStatus : "unknown";
+      const resultStatus: ProactiveJobResultStatus =
+        rawStatus === "passed" ||
+        rawStatus === "failed" ||
+        rawStatus === "cancelled" ||
+        rawStatus === "expired"
+          ? rawStatus
+          : "unknown";
+      const pinnedLeader = service.leaders?.getLeaderByPinnedThreadSync(targetThreadId);
+      const autonomyMode =
+        pinnedLeader?.autonomyMode ??
+        (yield* service.proactiveNavigator.getDefaultAutonomyMode().pipe(Effect.orElseSucceed(() => "assist" as const)));
+      const compRes = yield* service.proactiveNavigator
+        .recordSingleThreadJobCompletion({
+          jobId,
+          producerId,
+          completionCredential,
+          resultVersion,
+          resultStatus,
+          ...(isRecord(params.verifiedPassEvidence)
+            ? { verifiedPassEvidence: params.verifiedPassEvidence as unknown as VerifiedPassEvidence }
+            : {}),
+          ...(Array.isArray(params.failedItems)
+            ? { failedItems: params.failedItems as unknown as readonly JobFailedItem[] }
+            : {}),
+          ...(Array.isArray(params.evidenceEntries)
+            ? { evidenceEntries: params.evidenceEntries as unknown as readonly JobEvidenceEntry[] }
+            : {}),
+          ...(isRecord(params.nextAction)
+            ? { nextAction: params.nextAction as unknown as JobNextAction }
+            : {}),
+          ...(typeof params.summary === "string" ? { summary: params.summary } : {}),
+          ...(typeof params.currentWorkspaceSnapshotVersion === "string"
+            ? { currentWorkspaceSnapshotVersion: params.currentWorkspaceSnapshotVersion }
+            : {}),
+          needsInterpretation: params.needsInterpretation === true,
+          autonomyMode,
+        })
+        .pipe(Effect.result);
+      if (compRes._tag === "Failure") {
+        const code = compRes.failure.code;
+        const status =
+          code === "UNREGISTERED_JOB"
+            ? 404
+            : code === "INVALID_PRODUCER" || code === "INVALID_COMPLETION_CREDENTIAL"
+              ? 403
+              : code === "PAYLOAD_COLLISION"
+                ? 409
+                : 400;
+        return failure(compRes.failure.message, status, code);
+      }
+      return response(compRes.success);
+    }
+    if (writing && request.method === "POST" && segments.length === 4 && segments[2] === "proactive" && segments[3] === "stop") {
+      const targetThreadId = decodeURIComponent(segments[1] ?? "").trim();
+      if (!targetThreadId) return failure("缺少对话标识。", 400);
+      if (!service.proactiveNavigator) return failure("主动领航服务暂不可用。", 503);
+      const stopped = yield* service.proactiveNavigator
+        .recordCausalStop({ sourceThreadId: targetThreadId })
+        .pipe(Effect.result);
+      if (stopped._tag === "Failure") {
+        return failure(stopped.failure.message, 500, stopped.failure.code);
+      }
+      return response({ stopped: true, ...stopped.success });
+    }
     if (!writing && segments.length === 3 && segments[2] === "navigator-cards") {
       const targetThreadId = decodeURIComponent(segments[1] ?? "");
       if (!targetThreadId) return failure("缺少对话标识。", 400);
@@ -3384,21 +3675,33 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
       const items = yield* Effect.forEach(leaders, (leader) =>
         fetchLeaderOverview(service, leader.id).pipe(
           Effect.map((overview) => {
-            const nonApprovalNeedsYou = overview.needsYou.threads.filter(
-              (t) =>
-                t.pendingApprovalCount === 0 &&
-                (t.phase === "waiting_for_approval" || t.phase === "waiting_for_input" || t.phase === "failed"),
-            ).length;
+            const nonApprovalNeedsYouThreadIds = new Set(
+              overview.needsYou.threads
+                .filter(
+                  (t) =>
+                    t.pendingApprovalCount === 0 &&
+                    (t.phase === "waiting_for_approval" || t.phase === "waiting_for_input" || t.phase === "failed"),
+                )
+                .map((t) => t.threadId),
+            );
+            const blockedTaskIds = new Set(
+              overview.tasks.filter((task) => task.status === "blocked").map((task) => task.id),
+            );
+            const approvalRequestIds = new Set(overview.approvals.map((item) => item.id));
+            const dedupCount = deduplicateNeedsYouCount({
+              pendingTodos: overview.proactiveTodos,
+              existingApprovalsCount: overview.approvals.length,
+              existingApprovalRequestIds: approvalRequestIds,
+              existingPausedPendingCount: overview.pausedPending.length,
+              existingNonApprovalNeedsYouThreadIds: nonApprovalNeedsYouThreadIds,
+              existingBlockedTaskIds: blockedTaskIds,
+            });
             return {
               leader: overview.leader,
               bindings: overview.bindings,
               boundPlatforms: overview.boundPlatforms,
               connections: overview.connections,
-              needsYouCount:
-                overview.approvals.length +
-                overview.pausedPending.length +
-                nonApprovalNeedsYou +
-                overview.taskCounts.blockedCount,
+              needsYouCount: dedupCount.total,
               startingCount: overview.needsYou.startingCount,
               runningCount: overview.needsYou.runningCount + overview.taskCounts.inProgressCount,
               waitingCount: overview.needsYou.waitingCount + overview.taskCounts.blockedCount,
@@ -3758,6 +4061,9 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
           if (!archived.success) {
             return failure("找不到对应的领航员。", 404);
           }
+          if (service.proactiveNavigator) {
+            yield* service.proactiveNavigator.revokeTodosForLeader(leaderId).pipe(Effect.ignore);
+          }
           return response({ leader: archived.success.leader, reboundBindings, syncPending: false });
         }),
       );
@@ -3848,6 +4154,52 @@ const serve = Effect.fnUntraced(function* (service: ImService) {
               .pipe(Effect.ignore);
           }
           return response({ leader: updated });
+        }),
+      );
+    }
+
+    if (!writing && subAction === "proactive") {
+      const existing = yield* service.leaders.getLeader(leaderId);
+      if (!existing || existing.status === "archived") {
+        return failure("找不到对应的领航员。", 404);
+      }
+      const pendingTodos = service.proactiveNavigator
+        ? yield* service.proactiveNavigator
+            .listPendingTodos({ targetLeaderId: existing.id })
+            .pipe(Effect.orElseSucceed(() => []))
+        : [];
+      const cursor = service.proactiveNavigator
+        ? yield* service.proactiveNavigator
+            .getConsumerCursor("leader-task-projection")
+            .pipe(Effect.orElseSucceed(() => null))
+        : null;
+      return response({
+        leaderId: existing.id,
+        autonomyMode: existing.autonomyMode,
+        pendingTodos,
+        consumerStatus: cursor?.status ?? "healthy",
+      });
+    }
+
+    if (writing && request.method === "POST" && subAction === "autonomy") {
+      const parsedMode = parseNavigatorAutonomyMode(params.autonomyMode);
+      if (!parsedMode) {
+        return failure("不支持的自治模式，仅支持 observe 或 assist。", 400, "INVALID_AUTONOMY_MODE");
+      }
+      return yield* withLeaderLock(
+        service,
+        leaderId,
+        Effect.gen(function* () {
+          const updated = yield* service.leaders!
+            .updateLeader(leaderId, { autonomyMode: parsedMode })
+            .pipe(Effect.mapError((cause) => imError(cause)), Effect.result);
+          if (updated._tag === "Failure") {
+            return failure(updated.failure.message, 400, updated.failure.code);
+          }
+          if (!updated.success) {
+            return failure("找不到对应的领航员。", 404);
+          }
+          return response({ leader: updated.success, autonomyMode: updated.success.autonomyMode });
         }),
       );
     }
