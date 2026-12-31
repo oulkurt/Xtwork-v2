@@ -1,4 +1,4 @@
-// @effect-diagnostics globalDateInEffect:off runEffectInsideEffect:off
+// @effect-diagnostics globalDate:off globalDateInEffect:off runEffectInsideEffect:off
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as NodePath from "@effect/platform-node/NodePath";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -60,12 +60,41 @@ import {
   type SampleRunnerFn,
 } from "./artifactsHostBridge.ts";
 import {
+  inspectXtworkThreadWritePolicy,
+  verifyXtworkLiveWritePolicy,
+} from "../im/XtworkThreadPolicySnapshot.ts";
+import {
+  hasNonOwnerWakeHeader,
+  makeDurableOwnerWakeReceiver,
+  normalizeExplicitOwnerWakeRequests,
+  type DurableOwnerWakeReceiver,
+  type MakeDurableOwnerWakeReceiverOptions,
+  type OwnerWakeDispatchResult,
+  type OwnerWakeInput,
+  type OwnerWakeOwnershipCheckInput,
+  type OwnerWakeOwnershipVerdict,
+  type OwnerWakeRequestItem,
+  type OwnerWakeRequestRecord,
+} from "./artifactsOwnerWake.ts";
+import {
   resolveArtifactStorageRoot,
   validateArtifactStorageRootPath,
   type RealpathSyncFn,
   type WindowsDriveProber,
 } from "./artifactsStorage.ts";
 import { XtworkModelChannels } from "./modelChannelsRoutes.ts";
+
+export {
+  makeDurableOwnerWakeReceiver,
+  type DurableOwnerWakeReceiver,
+  type MakeDurableOwnerWakeReceiverOptions,
+  type OwnerWakeDispatchResult,
+  type OwnerWakeInput,
+  type OwnerWakeOwnershipCheckInput,
+  type OwnerWakeOwnershipVerdict,
+  type OwnerWakeRequestItem,
+  type OwnerWakeRequestRecord,
+};
 
 const defaultNodePlatformLayer = Layer.merge(NodeFileSystem.layer, NodePath.layer);
 
@@ -81,18 +110,6 @@ export class ArtifactsServiceError extends Schema.TaggedError<
   },
 ) {}
 
-export interface OwnerWakeInput {
-  readonly threadId: string | null;
-  readonly workspace: string | null;
-  readonly artifactId: string;
-  readonly artifactUrl: string;
-  readonly text: string;
-  readonly userText?: string;
-  readonly selectionSnapshot?: unknown;
-  readonly attachments?: ReadonlyArray<unknown>;
-  readonly requests?: ReadonlyArray<unknown>;
-}
-
 export interface UntrustedWakeInput {
   readonly threadId: string | null;
   readonly workspace: string | null;
@@ -103,22 +120,79 @@ export interface UntrustedWakeInput {
   readonly fromKind: string;
 }
 
+export type UntrustedWakeResult =
+  | void
+  | boolean
+  | "delivered"
+  | "queued"
+  | "failed"
+  | {
+      readonly status?: "delivered" | "queued" | "failed";
+    };
+
+export interface LiveWriteAuthorizationInput {
+  readonly threadId: string;
+  readonly runId?: string | null | undefined;
+  readonly attemptId?: string | null | undefined;
+  readonly workspace?: string | null | undefined;
+  readonly projectId?: string | null | undefined;
+  readonly taskId?: string | null | undefined;
+}
+
+export interface LiveWriteAuthorizationVerdict {
+  readonly allowed: boolean;
+  readonly reason?: string;
+}
+
+export interface ArtifactRunConstraint {
+  readonly threadId: string;
+  readonly runId: string;
+  readonly attemptId?: string | null;
+  readonly workspace: string;
+  readonly projectId: string | null;
+  readonly readOnly: boolean;
+  readonly protected: boolean;
+  readonly policyVersion: string;
+  readonly verified: boolean;
+  readonly recordedAt: number;
+}
+
+export interface ArtifactWriteAuthorizationQuery {
+  readonly threadId: string;
+  readonly runId?: string | null | undefined;
+  readonly attemptId?: string | null | undefined;
+  readonly workspace?: string | null | undefined;
+  readonly projectId?: string | null | undefined;
+  readonly taskId?: string | null | undefined;
+  readonly readOnly?: boolean | undefined;
+  readonly requireVerifiedRunConstraint?: boolean | undefined;
+  readonly requireAttachedSession?: boolean | undefined;
+}
+
 export interface AttachSessionInput {
   readonly threadId: string;
   readonly workspace: string;
   readonly title?: string;
   readonly readOnly?: boolean;
+  readonly protected?: boolean;
   readonly projectId?: string | null;
   readonly scratchCwd?: string | null;
+  readonly runId?: string | null;
+  readonly attemptId?: string | null;
+  readonly policyVersion?: string | null;
 }
 
 export interface ArtifactToolCaller {
   readonly threadId: string;
   readonly workspace: string;
   readonly runId?: string;
+  readonly attemptId?: string;
   readonly messageId?: string;
   readonly projectId?: string | null;
+  readonly taskId?: string | null;
   readonly readOnly?: boolean;
+  readonly requireVerifiedRunConstraint?: boolean;
+  readonly requireAttachedSession?: boolean;
 }
 
 export interface ArtifactToolResult {
@@ -153,9 +227,22 @@ export type { ArtifactRecord };
 
 export interface ArtifactsService {
   readonly attachSession: (input: AttachSessionInput) => Effect.Effect<void, ArtifactsServiceError>;
+  readonly recordRunConstraint: (
+    input: Omit<ArtifactRunConstraint, "recordedAt">,
+  ) => ArtifactRunConstraint;
+  readonly getRunConstraint: (
+    threadId: string,
+    runId: string,
+  ) => ArtifactRunConstraint | undefined;
+  readonly getActiveRunId: (threadId: string) => string | undefined;
+  readonly isRunWriteAllowed: (query: ArtifactWriteAuthorizationQuery) => boolean;
+  readonly verifyRunWriteAllowed: (
+    query: ArtifactWriteAuthorizationQuery,
+  ) => Effect.Effect<boolean>;
   readonly markSessionIdle: (input: {
     readonly threadId: string;
     readonly workspace: string;
+    readonly runId?: string;
   }) => Effect.Effect<void, ArtifactsServiceError>;
   readonly detachSession: (input: {
     readonly threadId: string;
@@ -170,6 +257,8 @@ export interface ArtifactsService {
     readonly projectId?: string | null;
     readonly scratchCwd?: string | null;
     readonly isDiscussionSummary?: boolean;
+    readonly readOnly?: boolean;
+    readonly runId?: string;
   }) => Effect.Effect<string>;
   readonly callTool: (
     name: string,
@@ -178,7 +267,17 @@ export interface ArtifactsService {
   ) => Effect.Effect<ArtifactToolResult, ArtifactsServiceError>;
   readonly reportWrites: (
     paths: readonly string[],
-    caller: { readonly threadId: string; readonly workspace: string },
+    caller: {
+      readonly threadId: string;
+      readonly workspace: string;
+      readonly runId?: string;
+      readonly attemptId?: string;
+      readonly projectId?: string | null;
+      readonly taskId?: string | null;
+      readonly readOnly?: boolean;
+      readonly requireVerifiedRunConstraint?: boolean;
+      readonly requireAttachedSession?: boolean;
+    },
   ) => Effect.Effect<void, ArtifactsServiceError>;
   readonly listArtifacts: (filter?: {
     readonly threadId?: string;
@@ -277,8 +376,22 @@ export interface MakeArtifactsServiceOptions {
   readonly realpathSync?: RealpathSyncFn;
   readonly sql?: SqlClient.SqlClient;
   readonly harnessFactory?: (options: Record<string, unknown>) => Promise<Harness>;
-  readonly dispatchOwnerWake?: (input: OwnerWakeInput) => void | Promise<void>;
-  readonly notifyUntrustedWake?: (input: UntrustedWakeInput) => void | Promise<void>;
+  readonly dispatchOwnerWake?: (
+    input: OwnerWakeInput,
+  ) => OwnerWakeDispatchResult | Promise<OwnerWakeDispatchResult>;
+  readonly verifyOwnerWakeOwnership?: (
+    input: OwnerWakeOwnershipCheckInput,
+  ) => OwnerWakeOwnershipVerdict | Promise<OwnerWakeOwnershipVerdict>;
+  readonly verifyLiveWriteAuthorization?: (
+    input: LiveWriteAuthorizationInput,
+  ) => Effect.Effect<LiveWriteAuthorizationVerdict> | Promise<LiveWriteAuthorizationVerdict> | LiveWriteAuthorizationVerdict;
+  readonly onArtifactInvalidated?: (
+    artifactId: string,
+    reason: string,
+  ) => void | Promise<void>;
+  readonly notifyUntrustedWake?: (
+    input: UntrustedWakeInput,
+  ) => UntrustedWakeResult | Promise<UntrustedWakeResult>;
   readonly autoStart?: boolean;
   readonly sample?: SampleOptions;
   readonly sampleRunner?: SampleRunnerFn;
@@ -634,15 +747,303 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     return records;
   });
 
+  const MAX_TRACKED_RUN_CONSTRAINTS = 2048;
+
+  const normalizeWorkspaceCompareKey = (value: string | null | undefined): string => {
+    if (typeof value !== "string") return "";
+    const trimmed = value.trim().replace(/\\/gu, "/").replace(/\/+$/u, "");
+    return platform === "win32" ? trimmed.toLowerCase() : trimmed;
+  };
+
   const sessions = new Map<
     string,
     {
       readonly workspace: string;
       readonly readOnly: boolean;
+      readonly protected: boolean;
+      readonly verified: boolean;
       readonly projectId: string | null;
+      readonly hasExplicitProjectId: boolean;
       readonly title?: string | undefined;
+      readonly runId?: string | undefined;
+      readonly attemptId?: string | undefined;
+      readonly policyVersion?: string | undefined;
     }
   >();
+
+  const runConstraints = new Map<string, ArtifactRunConstraint>();
+  const activeRunByThread = new Map<
+    string,
+    { readonly runId: string; readonly attemptId: string | null }
+  >();
+
+  const runConstraintKey = (threadId: string, runId: string): string => `${threadId}\0${runId}`;
+
+  const invalidateThreadRunConstraints = (threadId: string, preserveRunId?: string): void => {
+    for (const [key, entry] of runConstraints.entries()) {
+      if (entry.threadId !== threadId) continue;
+      if (preserveRunId !== undefined && entry.runId === preserveRunId) continue;
+      runConstraints.set(key, {
+        ...entry,
+        readOnly: true,
+        verified: false,
+      });
+    }
+  };
+
+  const recordRunConstraint = (
+    input: Omit<ArtifactRunConstraint, "recordedAt">,
+  ): ArtifactRunConstraint => {
+    const threadId = input.threadId.trim();
+    const runId = input.runId.trim();
+    const key = runConstraintKey(threadId, runId);
+    const live = inspectXtworkThreadWritePolicy(threadId, runId);
+    const nextProtected = input.protected === true || live.protected;
+    const nextReadOnly = input.readOnly === true || nextProtected || live.readOnly || live.failClosed;
+    const nextVerified = input.verified === true && !live.failClosed;
+    const priorActive = activeRunByThread.get(threadId);
+    if (priorActive !== undefined && priorActive.runId !== runId) {
+      invalidateThreadRunConstraints(threadId, runId);
+    }
+    const existing = runConstraints.get(key);
+    const nextAttemptId = normalizeNonEmpty(input.attemptId) ?? existing?.attemptId ?? null;
+    const merged: ArtifactRunConstraint =
+      existing === undefined
+        ? {
+            threadId,
+            runId,
+            attemptId: nextAttemptId,
+            workspace: input.workspace,
+            projectId: input.projectId ?? null,
+            readOnly: nextReadOnly,
+            protected: nextProtected,
+            policyVersion: input.policyVersion,
+            verified: nextVerified,
+            recordedAt: Date.now(),
+          }
+        : {
+            threadId,
+            runId,
+            attemptId: nextAttemptId,
+            workspace: input.workspace || existing.workspace,
+            projectId: input.projectId ?? existing.projectId,
+            readOnly: existing.readOnly || nextReadOnly,
+            protected: existing.protected || nextProtected,
+            policyVersion: input.policyVersion || existing.policyVersion,
+            verified: existing.verified && nextVerified,
+            recordedAt: Date.now(),
+          };
+    if (runConstraints.has(key)) {
+      runConstraints.delete(key);
+    } else if (runConstraints.size >= MAX_TRACKED_RUN_CONSTRAINTS) {
+      const oldestKey = runConstraints.keys().next().value;
+      if (oldestKey !== undefined) runConstraints.delete(oldestKey);
+    }
+    runConstraints.set(key, merged);
+    activeRunByThread.set(threadId, { runId, attemptId: nextAttemptId });
+    return merged;
+  };
+
+  const getRunConstraint = (threadId: string, runId: string): ArtifactRunConstraint | undefined => {
+    const normalizedThread = normalizeNonEmpty(threadId);
+    const normalizedRun = normalizeNonEmpty(runId);
+    if (normalizedThread === undefined || normalizedRun === undefined) return undefined;
+    return runConstraints.get(runConstraintKey(normalizedThread, normalizedRun));
+  };
+
+  const getActiveRunId = (threadId: string): string | undefined => {
+    const normalizedThread = normalizeNonEmpty(threadId);
+    if (normalizedThread === undefined) return undefined;
+    return activeRunByThread.get(normalizedThread)?.runId ?? sessions.get(normalizedThread)?.runId;
+  };
+
+  const isRunWriteAllowed = (query: ArtifactWriteAuthorizationQuery): boolean => {
+    const threadId = normalizeNonEmpty(query.threadId);
+    if (threadId === undefined) return false;
+    if (query.readOnly === true) return false;
+    const runId = normalizeNonEmpty(query.runId);
+    const attemptId = normalizeNonEmpty(query.attemptId);
+    const live = inspectXtworkThreadWritePolicy(threadId, runId);
+    if (live.protected || live.readOnly || live.failClosed) return false;
+
+    const activeRun = activeRunByThread.get(threadId);
+    if (activeRun !== undefined) {
+      if (runId !== undefined && activeRun.runId !== runId) {
+        return false;
+      }
+      if (
+        attemptId !== undefined &&
+        activeRun.attemptId !== null &&
+        activeRun.attemptId !== attemptId
+      ) {
+        return false;
+      }
+    }
+
+    const queryWorkspace = normalizeWorkspaceCompareKey(query.workspace);
+    const sessionEntry = sessions.get(threadId);
+    if (query.requireAttachedSession === true && sessionEntry === undefined) {
+      return false;
+    }
+    if (sessionEntry !== undefined) {
+      if (sessionEntry.readOnly || sessionEntry.protected || !sessionEntry.verified) {
+        return false;
+      }
+      if (runId !== undefined && sessionEntry.runId !== undefined && sessionEntry.runId !== runId) {
+        return false;
+      }
+      if (
+        attemptId !== undefined &&
+        sessionEntry.attemptId !== undefined &&
+        sessionEntry.attemptId !== attemptId
+      ) {
+        return false;
+      }
+      const sessionWorkspace = normalizeWorkspaceCompareKey(sessionEntry.workspace);
+      if (queryWorkspace !== "" && sessionWorkspace !== "" && queryWorkspace !== sessionWorkspace) {
+        return false;
+      }
+      if (
+        query.requireAttachedSession === true &&
+        (queryWorkspace === "" || sessionWorkspace === "" || queryWorkspace !== sessionWorkspace)
+      ) {
+        return false;
+      }
+      if (
+        query.projectId !== undefined &&
+        sessionEntry.hasExplicitProjectId &&
+        query.projectId !== sessionEntry.projectId
+      ) {
+        return false;
+      }
+    }
+
+    const constraint = runId !== undefined ? runConstraints.get(runConstraintKey(threadId, runId)) : undefined;
+    if (query.requireVerifiedRunConstraint === true && constraint === undefined) {
+      return false;
+    }
+    if (constraint !== undefined) {
+      if (constraint.readOnly || constraint.protected || !constraint.verified) {
+        return false;
+      }
+      if (
+        attemptId !== undefined &&
+        constraint.attemptId !== null &&
+        constraint.attemptId !== undefined &&
+        constraint.attemptId !== attemptId
+      ) {
+        return false;
+      }
+      const constraintWorkspace = normalizeWorkspaceCompareKey(constraint.workspace);
+      if (queryWorkspace !== "" && constraintWorkspace !== "" && queryWorkspace !== constraintWorkspace) {
+        return false;
+      }
+      if (
+        query.projectId !== undefined &&
+        constraint.projectId !== null &&
+        query.projectId !== constraint.projectId
+      ) {
+        return false;
+      }
+      if (sessionEntry !== undefined) {
+        if (sessionEntry.runId !== undefined && sessionEntry.runId !== constraint.runId) {
+          return false;
+        }
+        const sessionWorkspace = normalizeWorkspaceCompareKey(sessionEntry.workspace);
+        if (sessionWorkspace !== "" && constraintWorkspace !== "" && sessionWorkspace !== constraintWorkspace) {
+          return false;
+        }
+        if (
+          sessionEntry.hasExplicitProjectId &&
+          constraint.projectId !== null &&
+          constraint.projectId !== sessionEntry.projectId
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  const verifyRunWriteAllowed = Effect.fnUntraced(function* (
+    query: ArtifactWriteAuthorizationQuery,
+  ) {
+    if (!isRunWriteAllowed(query)) return false;
+    const threadId = normalizeNonEmpty(query.threadId);
+    if (threadId === undefined) return false;
+    const runId = normalizeNonEmpty(query.runId);
+    const attemptId = normalizeNonEmpty(query.attemptId);
+    const constraint = runId !== undefined ? runConstraints.get(runConstraintKey(threadId, runId)) : undefined;
+    const sessionEntry = sessions.get(threadId);
+    const effectiveWorkspace =
+      normalizeNonEmpty(query.workspace) ??
+      normalizeNonEmpty(constraint?.workspace) ??
+      normalizeNonEmpty(sessionEntry?.workspace) ??
+      null;
+    const effectiveProjectId =
+      query.projectId !== undefined
+        ? query.projectId
+        : constraint !== undefined
+          ? constraint.projectId
+          : sessionEntry !== undefined && sessionEntry.hasExplicitProjectId
+            ? sessionEntry.projectId
+            : undefined;
+
+    const liveVerdict = yield* verifyXtworkLiveWritePolicy({
+      threadId,
+      ...(runId !== undefined ? { runId } : {}),
+      ...(attemptId !== undefined ? { attemptId } : {}),
+      ...(effectiveWorkspace !== null ? { workspace: effectiveWorkspace } : {}),
+      ...(effectiveProjectId !== undefined ? { projectId: effectiveProjectId } : {}),
+      ...(query.taskId !== undefined ? { taskId: query.taskId } : {}),
+    });
+    if (
+      !liveVerdict.allowed ||
+      liveVerdict.protected ||
+      liveVerdict.readOnly ||
+      liveVerdict.failClosed
+    ) {
+      return false;
+    }
+    if (
+      liveVerdict.projectId !== undefined &&
+      effectiveProjectId !== undefined &&
+      effectiveProjectId !== null &&
+      liveVerdict.projectId !== effectiveProjectId
+    ) {
+      return false;
+    }
+
+    if (options?.verifyLiveWriteAuthorization !== undefined) {
+      const authInput: LiveWriteAuthorizationInput = {
+        threadId,
+        ...(runId !== undefined ? { runId } : {}),
+        ...(attemptId !== undefined ? { attemptId } : {}),
+        ...(effectiveWorkspace !== null ? { workspace: effectiveWorkspace } : {}),
+        ...(effectiveProjectId !== undefined ? { projectId: effectiveProjectId } : {}),
+        ...(query.taskId !== undefined ? { taskId: query.taskId } : {}),
+      };
+      const hostVerdict = yield* Effect.suspend(() => {
+        const raw = options.verifyLiveWriteAuthorization!(authInput);
+        if (Effect.isEffect(raw)) {
+          return raw;
+        }
+        return Effect.tryPromise({
+          try: () => Promise.resolve(raw),
+          catch: () => ({ allowed: false as const, reason: "live_auth_failed" }),
+        });
+      }).pipe(
+        Effect.catchCause(() =>
+          Effect.succeed({ allowed: false as const, reason: "live_auth_failed" }),
+        ),
+      );
+      if (!hostVerdict || hostVerdict.allowed !== true) {
+        return false;
+      }
+    }
+
+    return isRunWriteAllowed(query);
+  });
 
   const resolveRootSync = (input: {
     readonly projectId?: string | null | undefined;
@@ -661,6 +1062,23 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
       realpathSync: options?.realpathSync,
     });
 
+  const notifyArtifactInvalidated = Effect.fnUntraced(function* (artifactId: string, reason: string) {
+    if (options?.onArtifactInvalidated === undefined) return;
+    yield* Effect.tryPromise({
+      try: () => Promise.resolve(options.onArtifactInvalidated!(artifactId, reason)),
+      catch: () => undefined,
+    }).pipe(Effect.ignore);
+  });
+
+  const hasOwnershipChanged = (existing: ArtifactRecord | undefined, next: ArtifactRecord): boolean => {
+    if (existing === undefined) return false;
+    if (existing.threadId !== next.threadId) return true;
+    if ((existing.projectId ?? null) !== (next.projectId ?? null)) return true;
+    const prevWs = normalizeWorkspaceCompareKey(existing.workspaceRoot);
+    const nextWs = normalizeWorkspaceCompareKey(next.workspaceRoot);
+    return prevWs !== "" && nextWs !== "" && prevWs !== nextWs;
+  };
+
   const persistUpsert = Effect.fnUntraced(function* (record: ArtifactRecord) {
     memoryStore.set(record.artifactId, record);
     yield* upsertRow(record);
@@ -674,6 +1092,7 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
         Effect.orElseSucceed(() => undefined),
       );
     }
+    yield* notifyArtifactInvalidated(artifactId, "artifact_removed");
   });
 
   const lookupArtifact = Effect.fnUntraced(function* (artifactId: string) {
@@ -688,54 +1107,206 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     return rowToRecord(row);
   });
 
-  const dispatchOwnerWake = options?.dispatchOwnerWake ?? (() => undefined);
-  const notifyUntrustedWake = options?.notifyUntrustedWake ?? (() => undefined);
+  const lookupArtifactStrict = Effect.fnUntraced(function* (artifactId: string) {
+    if (sqlAvailable && sql !== undefined) {
+      const rows = yield* sql<ArtifactRow>`SELECT * FROM xtwork_artifacts WHERE artifact_id = ${artifactId} AND deleted_at IS NULL LIMIT 1`;
+      const row = rows[0];
+      if (row !== undefined) return rowToRecord(row);
+      memoryStore.delete(artifactId);
+      return undefined;
+    }
+    return memoryStore.get(artifactId);
+  });
+
+  const ownerWakeHandler = options?.dispatchOwnerWake;
+  const verifyOwnerWakeOwnership = options?.verifyOwnerWakeOwnership;
+  const notifyUntrustedWake = options?.notifyUntrustedWake;
 
   const handleWake = async (params: WakeDeliverParams) => {
     const source = params.source;
-    const fromKind = typeof source?.from?.kind === "string" ? source.from.kind : "";
-    const artifactUrl = typeof params.artifact === "string" ? params.artifact : "";
     const sourceRecord = isRecord(source) ? source : {};
+    const rawFromKind = typeof source?.from?.kind === "string" ? source.from.kind : "";
+    const sourceKind = typeof source?.kind === "string" ? source.kind : "";
+    const rawText = typeof params.text === "string" ? params.text : "";
+    const artifactUrl = typeof params.artifact === "string" ? params.artifact.trim() : "";
     const artifactId =
       normalizeNonEmpty(sourceRecord.artifactId) ??
       (artifactUrl !== "" ? artifactIdFromUrl(artifactUrl) : undefined) ??
       "";
+    const incomingThreadId = normalizeNonEmpty(params.session) ?? null;
+    const incomingWorkspace = normalizeNonEmpty(params.workspace) ?? null;
     const base = {
-      threadId: typeof params.session === "string" ? params.session : null,
-      workspace: typeof params.workspace === "string" ? params.workspace : null,
+      threadId: incomingThreadId,
+      workspace: incomingWorkspace,
       artifactId,
       artifactUrl,
-      text: params.text,
+      text: rawText,
     };
-    if (fromKind === "owner") {
-      const firstRequest = Array.isArray(source?.requests) ? source.requests[0] : undefined;
-      try {
-        await dispatchOwnerWake({
-          ...base,
-          ...(typeof firstRequest?.userText === "string" ? { userText: firstRequest.userText } : {}),
-          ...(firstRequest?.selectionSnapshot !== undefined
-            ? { selectionSnapshot: firstRequest.selectionSnapshot }
-            : {}),
-          ...(Array.isArray(firstRequest?.attachments)
-            ? { attachments: firstRequest.attachments }
-            : {}),
-          ...(Array.isArray(source?.requests) ? { requests: source.requests } : {}),
-        });
-      } catch {
-        void 0;
+
+    const nonOwnerHeader = hasNonOwnerWakeHeader(rawText);
+    const isVerifiedOwner =
+      rawFromKind === "owner" && sourceKind === "open-artifacts.event" && !nonOwnerHeader;
+
+    if (!isVerifiedOwner) {
+      if (notifyUntrustedWake === undefined) {
+        return "failed" as const;
       }
-      return "resumed" as const;
+      const untrustedFromKind = nonOwnerHeader && rawFromKind === "owner" ? "collaborator" : rawFromKind;
+      try {
+        const notifyOutcome = await notifyUntrustedWake({
+          ...base,
+          sourceKind,
+          fromKind: untrustedFromKind,
+        });
+        if (notifyOutcome === false || notifyOutcome === "failed") {
+          return "failed" as const;
+        }
+        if (notifyOutcome === "delivered" || notifyOutcome === true) {
+          return "delivered" as const;
+        }
+        if (notifyOutcome === "queued") {
+          return "queued" as const;
+        }
+        if (isRecord(notifyOutcome)) {
+          if (notifyOutcome.status === "delivered") {
+            return "delivered" as const;
+          }
+          if (notifyOutcome.status === "queued") {
+            return "queued" as const;
+          }
+          return "failed" as const;
+        }
+        return "queued" as const;
+      } catch {
+        return "failed" as const;
+      }
     }
+
+    if (ownerWakeHandler === undefined) {
+      return "failed" as const;
+    }
+    if (artifactId === "") {
+      return "failed" as const;
+    }
+    if (artifactUrl !== "" && (!isValidArtifactUrl(artifactUrl) || artifactIdFromUrl(artifactUrl) !== artifactId)) {
+      return "failed" as const;
+    }
+
+    let artifactRecord: ArtifactRecord | undefined;
     try {
-      await notifyUntrustedWake({
-        ...base,
-        sourceKind: typeof source?.kind === "string" ? source.kind : "",
-        fromKind,
-      });
+      artifactRecord = await Effect.runPromise(lookupArtifactStrict(artifactId));
     } catch {
-      void 0;
+      return "failed" as const;
     }
-    return "delivered" as const;
+    if (artifactRecord === undefined) {
+      return "failed" as const;
+    }
+    if (artifactUrl !== "" && artifactRecord.artifactUrl !== artifactUrl) {
+      return "failed" as const;
+    }
+
+    const ownedThreadId = normalizeNonEmpty(artifactRecord.threadId);
+    if (ownedThreadId === undefined) {
+      return "failed" as const;
+    }
+    if (incomingThreadId !== null && incomingThreadId !== ownedThreadId) {
+      return "failed" as const;
+    }
+
+    const ownedWorkspace = normalizeNonEmpty(artifactRecord.workspaceRoot) ?? null;
+    if (
+      incomingWorkspace !== null &&
+      ownedWorkspace !== null &&
+      normalizeWorkspaceCompareKey(incomingWorkspace) !== normalizeWorkspaceCompareKey(ownedWorkspace)
+    ) {
+      return "failed" as const;
+    }
+
+    const livePolicy = inspectXtworkThreadWritePolicy(ownedThreadId);
+    if (livePolicy.protected || livePolicy.readOnly || livePolicy.failClosed) {
+      return "failed" as const;
+    }
+
+    const trackedSession = sessions.get(ownedThreadId);
+    if (trackedSession !== undefined) {
+      if (trackedSession.readOnly || trackedSession.protected) {
+        return "failed" as const;
+      }
+      if (
+        artifactRecord.projectId !== null &&
+        artifactRecord.projectId !== undefined &&
+        trackedSession.projectId !== null &&
+        trackedSession.projectId !== artifactRecord.projectId
+      ) {
+        return "failed" as const;
+      }
+      if (
+        ownedWorkspace !== null &&
+        normalizeWorkspaceCompareKey(trackedSession.workspace) !== normalizeWorkspaceCompareKey(ownedWorkspace)
+      ) {
+        return "failed" as const;
+      }
+    }
+
+    const normalizedRequests = normalizeExplicitOwnerWakeRequests({
+      artifactId,
+      threadId: ownedThreadId,
+      text: rawText,
+      source,
+    });
+    if (normalizedRequests.length === 0) {
+      return "failed" as const;
+    }
+
+    if (verifyOwnerWakeOwnership !== undefined) {
+      try {
+        const verdict = await verifyOwnerWakeOwnership({
+          artifact: artifactRecord,
+          threadId: ownedThreadId,
+          workspace: incomingWorkspace ?? ownedWorkspace,
+          projectId: artifactRecord.projectId ?? null,
+        });
+        if (!verdict || verdict.valid !== true) {
+          return "failed" as const;
+        }
+      } catch {
+        return "failed" as const;
+      }
+    }
+
+    const firstRequest = normalizedRequests[0];
+    try {
+      const outcome = await ownerWakeHandler({
+        threadId: ownedThreadId,
+        workspace: incomingWorkspace ?? ownedWorkspace,
+        artifactId,
+        artifactUrl: artifactRecord.artifactUrl,
+        projectId: artifactRecord.projectId ?? null,
+        text: rawText,
+        ...(firstRequest !== undefined ? { userText: firstRequest.userText } : {}),
+        ...(firstRequest?.selectionSnapshot !== undefined
+          ? { selectionSnapshot: firstRequest.selectionSnapshot }
+          : {}),
+        ...(firstRequest?.attachments !== undefined ? { attachments: firstRequest.attachments } : {}),
+        ...(Array.isArray(source?.requests) ? { requests: source.requests } : {}),
+        normalizedRequests,
+      });
+      if (!isRecord(outcome) || outcome.accepted !== true) {
+        return "failed" as const;
+      }
+      if (outcome.status === "delivered") {
+        return "delivered" as const;
+      }
+      if (outcome.status === "resumed") {
+        return "resumed" as const;
+      }
+      if (outcome.status === "queued") {
+        return "queued" as const;
+      }
+      return "failed" as const;
+    } catch {
+      return "failed" as const;
+    }
   };
 
   const handleOpen = (request: {
@@ -934,6 +1505,9 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
             createdAt: existing?.createdAt ?? nowMs,
             updatedAt: nowMs,
           };
+          if (hasOwnershipChanged(existing, record)) {
+            yield* notifyArtifactInvalidated(artifactId, "ownership_changed");
+          }
           yield* persistUpsert(record).pipe(Effect.ignore);
           emitEvent({ type: "artifact_upserted", artifact: record });
         }),
@@ -946,6 +1520,27 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     if (threadId === undefined) {
       return yield* new ArtifactsServiceError({ status: 400, message: "缺少会话 ID。" });
     }
+    const runId = normalizeNonEmpty(input.runId);
+    const attemptId = normalizeNonEmpty(input.attemptId);
+    const live = inspectXtworkThreadWritePolicy(threadId, runId);
+    let isProtected = input.protected === true || live.protected;
+    let readOnly = input.readOnly === true || isProtected || live.readOnly || live.failClosed;
+    const policyVersion = normalizeNonEmpty(input.policyVersion) ?? live.policyDigest ?? "default";
+    if (runId !== undefined) {
+      const bound = recordRunConstraint({
+        threadId,
+        runId,
+        attemptId: attemptId ?? null,
+        workspace: input.workspace,
+        projectId: input.projectId ?? null,
+        readOnly,
+        protected: isProtected,
+        policyVersion,
+        verified: !live.failClosed,
+      });
+      readOnly = bound.readOnly;
+      isProtected = bound.protected;
+    }
     const previous = sessions.get(threadId);
     if (previous !== undefined && previous.workspace !== input.workspace) {
       yield* Effect.tryPromise({
@@ -954,7 +1549,6 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
       }).pipe(Effect.ignore);
       sessions.delete(threadId);
     }
-    const readOnly = input.readOnly === true;
     yield* Effect.tryPromise({
       try: () =>
         harness.attach({
@@ -985,15 +1579,35 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     sessions.set(threadId, {
       workspace: input.workspace,
       readOnly,
+      protected: isProtected,
+      verified: !live.failClosed,
       projectId: input.projectId ?? null,
+      hasExplicitProjectId: input.projectId !== undefined,
       title: input.title,
+      ...(runId !== undefined ? { runId } : {}),
+      ...(attemptId !== undefined ? { attemptId } : {}),
+      policyVersion,
     });
   });
 
   const markSessionIdle = Effect.fnUntraced(function* (input: {
     readonly threadId: string;
     readonly workspace: string;
+    readonly runId?: string;
   }) {
+    if (input.runId !== undefined) {
+      const activeRun = activeRunByThread.get(input.threadId);
+      if (activeRun !== undefined && activeRun.runId !== input.runId) {
+        return;
+      }
+      const tracked = sessions.get(input.threadId);
+      if (tracked === undefined) {
+        return;
+      }
+      if (tracked.runId !== undefined && tracked.runId !== input.runId) {
+        return;
+      }
+    }
     yield* Effect.tryPromise({
       try: () => harness.status({ session: input.threadId, workspace: input.workspace }, "idle"),
       catch: () =>
@@ -1015,6 +1629,8 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     const workspace = normalizeNonEmpty(input.workspace) ?? tracked?.workspace;
     if (workspace === undefined) {
       sessions.delete(threadId);
+      activeRunByThread.delete(threadId);
+      invalidateThreadRunConstraints(threadId);
       return;
     }
     yield* Effect.tryPromise({
@@ -1029,6 +1645,8 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
       Effect.ensuring(
         Effect.sync(() => {
           sessions.delete(threadId);
+          activeRunByThread.delete(threadId);
+          invalidateThreadRunConstraints(threadId);
         }),
       ),
     );
@@ -1048,7 +1666,20 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
     readonly projectId?: string | null;
     readonly scratchCwd?: string | null;
     readonly isDiscussionSummary?: boolean;
+    readonly readOnly?: boolean;
+    readonly runId?: string;
   }) {
+    if (
+      input.readOnly === true ||
+      !isRunWriteAllowed({
+        threadId: input.threadId,
+        runId: input.runId,
+        workspace: input.workspace || input.scratchCwd,
+        projectId: input.projectId,
+      })
+    ) {
+      return "";
+    }
     const resolution = resolveRootSync({
       projectId: input.projectId,
       workspaceRoot: input.workspace,
@@ -1096,11 +1727,12 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
         code: "ARTIFACTS_UNKNOWN_TOOL",
       });
     }
-    const sessionEntry = sessions.get(caller.threadId);
-    if (caller.readOnly === true || sessionEntry?.readOnly === true) {
-      const action = typeof args.action === "string" ? args.action.trim().toLowerCase() : "";
-      const allowedActions = READ_ONLY_TOOL_ACTIONS[name];
-      if (allowedActions === undefined || action === "" || !allowedActions.has(action)) {
+    const action = typeof args.action === "string" ? args.action.trim().toLowerCase() : "";
+    const allowedActions = READ_ONLY_TOOL_ACTIONS[name];
+    const isReadOnlyAction = allowedActions !== undefined && action !== "" && allowedActions.has(action);
+    if (!isReadOnlyAction) {
+      const writeAllowed = yield* verifyRunWriteAllowed(caller);
+      if (!writeAllowed) {
         return yield* new ArtifactsServiceError({
           status: 403,
           message: "当前会话为只读模式，无法写入 Open Artifacts 作品。",
@@ -1129,6 +1761,14 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
       const identity = extractArtifactIdentity(shaped);
       if (identity !== null) {
         const existing = yield* lookupArtifact(identity.artifactId);
+        const stillAllowed = yield* verifyRunWriteAllowed(caller);
+        if (!stillAllowed) {
+          return yield* new ArtifactsServiceError({
+            status: 403,
+            message: "当前会话为只读模式，无法写入 Open Artifacts 作品。",
+            code: "ARTIFACTS_READ_ONLY",
+          });
+        }
         const nowMs = Date.now();
         const typeFromArgs = isOpenArtifactType(args.type) ? args.type : undefined;
         const typeUrl = normalizeNonEmpty(result.type_url) ?? normalizeNonEmpty(args.type_url) ?? "";
@@ -1173,8 +1813,26 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
 
   const reportWrites = Effect.fnUntraced(function* (
     paths: readonly string[],
-    caller: { readonly threadId: string; readonly workspace: string },
+    caller: {
+      readonly threadId: string;
+      readonly workspace: string;
+      readonly runId?: string;
+      readonly attemptId?: string;
+      readonly projectId?: string | null;
+      readonly taskId?: string | null;
+      readonly readOnly?: boolean;
+      readonly requireVerifiedRunConstraint?: boolean;
+      readonly requireAttachedSession?: boolean;
+    },
   ) {
+    const writeAllowed = yield* verifyRunWriteAllowed(caller);
+    if (!writeAllowed) {
+      return yield* new ArtifactsServiceError({
+        status: 403,
+        message: "当前会话为只读模式，无法上报 Open Artifacts 写入。",
+        code: "ARTIFACTS_READ_ONLY",
+      });
+    }
     const workspace = normalizeNonEmpty(caller.workspace) ?? sessions.get(caller.threadId)?.workspace ?? "";
     yield* Effect.tryPromise({
       try: () => harness.wrote([...paths], { session: caller.threadId, workspace }),
@@ -1418,7 +2076,37 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
         code: "ARTIFACTS_INVALID_TYPE",
       });
     }
+    const runId = normalizeNonEmpty(record.runId);
+    const workspace = normalizeNonEmpty(record.workspaceRoot);
+    const authQuery: ArtifactWriteAuthorizationQuery = {
+      threadId: record.threadId,
+      ...(runId !== undefined ? { runId } : {}),
+      ...(workspace !== undefined ? { workspace } : {}),
+      ...(record.projectId !== null ? { projectId: record.projectId } : {}),
+      ...(record.leaderTaskId !== null && record.leaderTaskId !== undefined
+        ? { taskId: record.leaderTaskId }
+        : {}),
+    };
+    const writeAllowed = yield* verifyRunWriteAllowed(authQuery);
+    if (!writeAllowed) {
+      return yield* new ArtifactsServiceError({
+        status: 403,
+        message: "当前会话为只读模式或运行已过期，无法写入 Open Artifacts 产物记录。",
+        code: "ARTIFACTS_READ_ONLY",
+      });
+    }
+    const existing = yield* lookupArtifact(record.artifactId);
+    if (!isRunWriteAllowed(authQuery)) {
+      return yield* new ArtifactsServiceError({
+        status: 403,
+        message: "当前会话为只读模式或运行已过期，无法写入 Open Artifacts 产物记录。",
+        code: "ARTIFACTS_READ_ONLY",
+      });
+    }
     yield* persistUpsert(record);
+    if (hasOwnershipChanged(existing, record)) {
+      yield* notifyArtifactInvalidated(record.artifactId, "ownership_changed");
+    }
     emitEvent({ type: "artifact_upserted", artifact: record });
   });
 
@@ -1568,6 +2256,9 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
       updatedById.set(nextRecord.artifactId, nextRecord);
     }
 
+    invalidateThreadRunConstraints(threadId);
+    activeRunByThread.delete(threadId);
+
     const tracked = sessions.get(threadId);
     if (tracked !== undefined) {
       const targetWorkspace = nextWorkspaceRoot ?? tracked.workspace;
@@ -1601,8 +2292,12 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
           sessions.set(threadId, {
             workspace: targetWorkspace,
             readOnly: tracked.readOnly,
+            protected: tracked.protected,
+            verified: tracked.verified,
             projectId: input.toProjectId,
+            hasExplicitProjectId: true,
             title: tracked.title,
+            ...(tracked.policyVersion !== undefined ? { policyVersion: tracked.policyVersion } : {}),
           });
         } else {
           yield* Effect.tryPromise({
@@ -1614,13 +2309,18 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
         sessions.set(threadId, {
           workspace: targetWorkspace,
           readOnly: tracked.readOnly,
+          protected: tracked.protected,
+          verified: tracked.verified,
           projectId: input.toProjectId,
+          hasExplicitProjectId: true,
           title: tracked.title,
+          ...(tracked.policyVersion !== undefined ? { policyVersion: tracked.policyVersion } : {}),
         });
       }
     }
 
     for (const updated of updatedById.values()) {
+      yield* notifyArtifactInvalidated(updated.artifactId, "ownership_changed");
       emitEvent({ type: "artifact_upserted", artifact: updated });
     }
     return { updatedCount: updatedById.size };
@@ -1915,6 +2615,11 @@ const makeServiceWithPlatform = Effect.fnUntraced(function* (
 
   return {
     attachSession,
+    recordRunConstraint,
+    getRunConstraint,
+    getActiveRunId,
+    isRunWriteAllowed,
+    verifyRunWriteAllowed,
     markSessionIdle,
     detachSession,
     isSessionAttached,

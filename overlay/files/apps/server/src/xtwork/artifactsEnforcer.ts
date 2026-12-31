@@ -29,9 +29,11 @@ import {
 import * as Effect from "effect/Effect";
 
 // @effect-diagnostics globalDateInEffect:off nodeBuiltinImport:off globalJsonInEffect:off
+import { verifyXtworkLiveWritePolicy } from "../im/XtworkThreadPolicySnapshot.ts";
 import {
   ArtifactsServiceError,
   extractArtifactIdentity,
+  type ArtifactRunConstraint,
   type ArtifactToolCaller,
   type ArtifactToolResult,
   type ArtifactsService,
@@ -732,6 +734,10 @@ export interface EnforcerTurnInput {
   readonly scanStrayFiles?: boolean;
   readonly turnStartedAtMs?: number;
   readonly repairAttempt?: number;
+  readonly readOnly?: boolean;
+  readonly runConstraint?: ArtifactRunConstraint | null;
+  readonly requireRunAuthorization?: boolean;
+  readonly requireAttachedSession?: boolean;
   readonly requestRepair?: ((validation: {
     readonly artifactId: string;
     readonly artifactUrl: string;
@@ -775,16 +781,152 @@ function toolResultSignalsFailure(result: ArtifactToolResult): boolean {
   return /(^|[^a-z])(fail|failed|error|错误|失败)([^a-z]|$)/u.test(haystack) && !/(^|[^a-z])(pass|passed|ok|通过)([^a-z]|$)/u.test(haystack);
 }
 
+interface EnforcerWriteAuthInput {
+  readonly threadId: string;
+  readonly runId: string;
+  readonly workspace: string;
+  readonly projectId?: string | null;
+  readonly taskId?: string | null;
+  readonly readOnly?: boolean;
+  readonly runConstraint?: ArtifactRunConstraint | null;
+  readonly requireRunAuthorization?: boolean;
+  readonly requireAttachedSession?: boolean;
+}
+
+function isEnforcerWriteDisallowed(
+  service: ArtifactsService,
+  input: EnforcerWriteAuthInput,
+): boolean {
+  if (input.readOnly === true) return true;
+  if (input.requireAttachedSession === true) {
+    if (typeof service.isSessionAttached !== "function" || !service.isSessionAttached(input.threadId)) {
+      return true;
+    }
+    const attachedWs =
+      typeof service.getAttachedWorkspace === "function"
+        ? normalizeMatchKey(service.getAttachedWorkspace(input.threadId) ?? "")
+        : "";
+    const inputWs = normalizeMatchKey(input.workspace);
+    if (attachedWs === "" || inputWs === "" || attachedWs !== inputWs) {
+      return true;
+    }
+  }
+  const activeRunId =
+    typeof service.getActiveRunId === "function" ? service.getActiveRunId(input.threadId) : undefined;
+  if (activeRunId !== undefined && activeRunId !== input.runId) {
+    return true;
+  }
+  const liveConstraint =
+    typeof service.getRunConstraint === "function"
+      ? service.getRunConstraint(input.threadId, input.runId)
+      : undefined;
+  const constraint = liveConstraint ?? input.runConstraint ?? undefined;
+  if (input.requireRunAuthorization === true && constraint === undefined) {
+    return true;
+  }
+  if (constraint !== undefined) {
+    if (constraint.readOnly || constraint.protected || !constraint.verified) {
+      return true;
+    }
+    const constraintWs = normalizeMatchKey(constraint.workspace);
+    const inputWs = normalizeMatchKey(input.workspace);
+    if (constraintWs !== "" && inputWs !== "" && constraintWs !== inputWs) {
+      return true;
+    }
+    if (
+      input.projectId !== undefined &&
+      constraint.projectId !== null &&
+      input.projectId !== constraint.projectId
+    ) {
+      return true;
+    }
+  }
+  if (typeof service.isRunWriteAllowed === "function") {
+    const allowed = service.isRunWriteAllowed({
+      threadId: input.threadId,
+      runId: input.runId,
+      workspace: input.workspace,
+      ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+      ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+      ...(input.readOnly !== undefined ? { readOnly: input.readOnly } : {}),
+      ...(input.requireRunAuthorization === true ? { requireVerifiedRunConstraint: true } : {}),
+      ...(input.requireAttachedSession === true ? { requireAttachedSession: true } : {}),
+    });
+    if (!allowed) return true;
+  }
+  return false;
+}
+
+const isEnforcerWriteDisallowedAsync = Effect.fnUntraced(function* (
+  service: ArtifactsService,
+  input: EnforcerWriteAuthInput,
+) {
+  if (isEnforcerWriteDisallowed(service, input)) return true;
+  if (typeof service.verifyRunWriteAllowed === "function") {
+    const allowed = yield* service.verifyRunWriteAllowed({
+      threadId: input.threadId,
+      runId: input.runId,
+      workspace: input.workspace,
+      ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+      ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+      ...(input.readOnly !== undefined ? { readOnly: input.readOnly } : {}),
+      ...(input.requireRunAuthorization === true ? { requireVerifiedRunConstraint: true } : {}),
+      ...(input.requireAttachedSession === true ? { requireAttachedSession: true } : {}),
+    });
+    if (!allowed) return true;
+  } else {
+    const verdict = yield* verifyXtworkLiveWritePolicy({
+      threadId: input.threadId,
+      runId: input.runId,
+      workspace: input.workspace,
+      ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+      ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+    });
+    if (!verdict.allowed || verdict.protected || verdict.readOnly || verdict.failClosed) {
+      return true;
+    }
+  }
+  return isEnforcerWriteDisallowed(service, input);
+});
+
+function unauthorizedEnforcerResult(): EnforcerTurnResult {
+  return {
+    artifactsCreated: [],
+    validations: [],
+    repairRequested: false,
+    autoWrapped: false,
+    classification: {
+      requiresArtifact: false,
+      reason: "read_only_or_unauthorized",
+      suggestedType: null,
+    },
+  };
+}
+
+function isWriteAuthorizationError(error: unknown): boolean {
+  if (typeof error === "object" && error !== null) {
+    const candidate = error as { readonly code?: unknown; readonly status?: unknown };
+    return candidate.code === "ARTIFACTS_READ_ONLY" || candidate.status === 403;
+  }
+  return false;
+}
+
 export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
   service: ArtifactsService,
   input: EnforcerTurnInput,
 ) {
+  if (yield* isEnforcerWriteDisallowedAsync(service, input)) {
+    return unauthorizedEnforcerResult();
+  }
+
   const callerBase = {
     threadId: input.threadId,
     workspace: input.workspace,
     runId: input.runId,
     ...(input.messageId !== undefined && input.messageId !== null ? { messageId: input.messageId } : {}),
     ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+    ...(input.requireRunAuthorization === true ? { requireVerifiedRunConstraint: true } : {}),
+    ...(input.requireAttachedSession === true ? { requireAttachedSession: true } : {}),
   } as const;
 
   const created: ArtifactRecord[] = [];
@@ -795,19 +937,33 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
     .listArtifacts({ threadId: input.threadId, runId: input.runId })
     .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArtifactRecord>));
 
+  if (yield* isEnforcerWriteDisallowedAsync(service, input)) {
+    return unauthorizedEnforcerResult();
+  }
+
   if (existingArtifacts.length > 0) {
     const mutableArtifacts = [...existingArtifacts];
     for (const artifact of existingArtifacts) {
       if (ARTIFACT_TYPE_META[artifact.artifactType].supportsCheck !== true) continue;
+      if (yield* isEnforcerWriteDisallowedAsync(service, input)) {
+        return unauthorizedEnforcerResult();
+      }
       const nowMs = (input.now ?? new Date()).getTime();
       const baseAttempt = effectiveRepairAttempt(artifact, input.repairAttempt);
-      const checkResult = yield* service
+      const checkOutcome = yield* service
         .callTool(
           "Artifact",
           { action: "call", url: artifact.artifactUrl, name: "check" },
           callerBase,
         )
-        .pipe(Effect.orElseSucceed(() => null));
+        .pipe(Effect.result);
+      if (checkOutcome._tag === "Failure" && isWriteAuthorizationError(checkOutcome.failure)) {
+        return unauthorizedEnforcerResult();
+      }
+      if (yield* isEnforcerWriteDisallowedAsync(service, input)) {
+        return unauthorizedEnforcerResult();
+      }
+      const checkResult = checkOutcome._tag === "Success" ? checkOutcome.success : null;
       if (checkResult === null) {
         const failedReport = buildValidationReport({
           status: "warning",
@@ -815,14 +971,17 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
           checkedAt: nowMs,
           repairAttempt: baseAttempt,
         });
-        validations.push({ artifactId: artifact.artifactId, status: "warning", summary: "check_call_failed" });
         const failedRecord: ArtifactRecord = {
           ...artifact,
           validationStatus: "warning",
           validationSummary: JSON.stringify(failedReport),
           updatedAt: nowMs,
         };
-        yield* service.recordArtifact(failedRecord).pipe(Effect.ignore);
+        const recordOutcome = yield* service.recordArtifact(failedRecord).pipe(Effect.result);
+        if (recordOutcome._tag === "Failure" && isWriteAuthorizationError(recordOutcome.failure)) {
+          return unauthorizedEnforcerResult();
+        }
+        validations.push({ artifactId: artifact.artifactId, status: "warning", summary: "check_call_failed" });
         const failedIndex = mutableArtifacts.findIndex((entry) => entry.artifactId === artifact.artifactId);
         if (failedIndex >= 0) mutableArtifacts[failedIndex] = failedRecord;
         continue;
@@ -833,7 +992,6 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
         failed === false &&
         /(^|[^a-z])(warn|warning|警告)([^a-z]|$)/u.test(summary.toLowerCase());
       const status: ArtifactValidationStatus = failed ? "failed" : warning ? "warning" : "passed";
-      validations.push({ artifactId: artifact.artifactId, status, summary });
       const report = buildValidationReport({
         status,
         summary,
@@ -846,7 +1004,11 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
         validationSummary: JSON.stringify(report),
         updatedAt: nowMs,
       };
-      yield* service.recordArtifact(updatedRecord).pipe(Effect.ignore);
+      const recordOutcome = yield* service.recordArtifact(updatedRecord).pipe(Effect.result);
+      if (recordOutcome._tag === "Failure" && isWriteAuthorizationError(recordOutcome.failure)) {
+        return unauthorizedEnforcerResult();
+      }
+      validations.push({ artifactId: artifact.artifactId, status, summary });
       const index = mutableArtifacts.findIndex((entry) => entry.artifactId === artifact.artifactId);
       if (index >= 0) mutableArtifacts[index] = updatedRecord;
 
@@ -857,11 +1019,17 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
         !repairRequested &&
         !repairInFlight.has(artifact.artifactId)
       ) {
+        if (yield* isEnforcerWriteDisallowedAsync(service, input)) {
+          return unauthorizedEnforcerResult();
+        }
         repairRequested = true;
         repairInFlight.add(artifact.artifactId);
         const triggeredAttempt = baseAttempt + 1;
         noteRepairAttempt(artifact.artifactId, triggeredAttempt);
-        yield* Effect.gen(function* () {
+        const repairAborted = yield* Effect.gen(function* () {
+          if (yield* isEnforcerWriteDisallowedAsync(service, input)) {
+            return true;
+          }
           const repairedReport = buildValidationReport({
             status,
             summary,
@@ -873,8 +1041,17 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
             validationSummary: JSON.stringify(repairedReport),
             updatedAt: (input.now ?? new Date()).getTime(),
           };
-          yield* service.recordArtifact(updatedRecord).pipe(Effect.ignore);
+          const repairRecordOutcome = yield* service.recordArtifact(updatedRecord).pipe(Effect.result);
+          if (
+            repairRecordOutcome._tag === "Failure" &&
+            isWriteAuthorizationError(repairRecordOutcome.failure)
+          ) {
+            return true;
+          }
           if (index >= 0) mutableArtifacts[index] = updatedRecord;
+          if (yield* isEnforcerWriteDisallowedAsync(service, input)) {
+            return true;
+          }
           const requestRepair = input.requestRepair!;
           yield* Effect.promise(() =>
             Promise.resolve(
@@ -885,6 +1062,7 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
               }),
             ).catch(() => undefined),
           );
+          return false;
         }).pipe(
           Effect.ensuring(
             Effect.sync(() => {
@@ -892,6 +1070,9 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
             }),
           ),
         );
+        if (repairAborted) {
+          return unauthorizedEnforcerResult();
+        }
       }
     }
     const finalArtifacts = yield* service
@@ -923,6 +1104,9 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
     const threadRecords = yield* service
       .listArtifacts({ threadId: input.threadId })
       .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArtifactRecord>));
+    if (yield* isEnforcerWriteDisallowedAsync(service, input)) {
+      return unauthorizedEnforcerResult();
+    }
     const roots = threadRecords
       .map((entry) => entry.rootPath)
       .filter((root) => typeof root === "string" && root.trim() !== "");
@@ -973,6 +1157,9 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
       workspaceRoot: input.workspace,
     })
     .pipe(Effect.orElseSucceed(() => null));
+  if (yield* isEnforcerWriteDisallowedAsync(service, input)) {
+    return unauthorizedEnforcerResult();
+  }
   const effectiveRoot = statusResult?.effectiveRoot ?? input.workspace;
 
   const isGitSourceOnly = input.isGitSourceOnly === true;
@@ -981,24 +1168,35 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
     .slice(0, MAX_STRAY_ADOPTIONS_PER_TURN);
 
   const recordCreated = Effect.fnUntraced(function* (inputRecord: ArtifactRecord) {
-    yield* service.recordArtifact(inputRecord).pipe(
-      Effect.mapError(
-        () =>
-          new ArtifactsServiceError({
-            status: 500,
-            message: "自动封装产物登记失败。",
-            code: "ARTIFACTS_AUTOWRAP_RECORD_FAILED",
-          }),
-      ),
-    );
+    if (yield* isEnforcerWriteDisallowedAsync(service, input)) {
+      return false;
+    }
+    const outcome = yield* service.recordArtifact(inputRecord).pipe(Effect.result);
+    if (outcome._tag === "Failure") {
+      if (isWriteAuthorizationError(outcome.failure)) {
+        return false;
+      }
+      return yield* new ArtifactsServiceError({
+        status: 500,
+        message: "自动封装产物登记失败。",
+        code: "ARTIFACTS_AUTOWRAP_RECORD_FAILED",
+      });
+    }
     created.push(inputRecord);
+    return true;
   });
 
   if (deliverableFiles.length > 0) {
     for (const filePath of deliverableFiles) {
+      if (yield* isEnforcerWriteDisallowedAsync(service, input)) {
+        return unauthorizedEnforcerResult();
+      }
       const fileType = deliverableTypeForPath(filePath, isGitSourceOnly) ?? artifactType;
       const fileTitle = deriveAdoptionTitle(filePath, input.text, fileType);
       const adoption = yield* adoptOrImportDeliverable(service, callerBase, filePath, fileType, fileTitle);
+      if (yield* isEnforcerWriteDisallowedAsync(service, input)) {
+        return unauthorizedEnforcerResult();
+      }
       if (adoption === null) continue;
       const rootPath = buildArtifactFolderPath(effectiveRoot, {
         title: fileTitle,
@@ -1006,7 +1204,7 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
         now,
         platform: statusResult?.platform,
       });
-      yield* recordCreated({
+      const recorded = yield* recordCreated({
         artifactId: adoption.artifactId,
         artifactUrl: adoption.artifactUrl,
         artifactType: fileType,
@@ -1029,23 +1227,41 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
         createdAt: nowMs,
         updatedAt: nowMs,
       });
+      if (!recorded) {
+        return unauthorizedEnforcerResult();
+      }
     }
   }
 
   if (created.length === 0 && (deliverableFiles.length === 0 || input.text.trim() !== "")) {
+    if (yield* isEnforcerWriteDisallowedAsync(service, input)) {
+      return unauthorizedEnforcerResult();
+    }
     const title = deriveTitle(input.text, artifactType);
     const folder = buildArtifactFolderPath(effectiveRoot, { title, now, platform: statusResult?.platform });
-    const publishResult = yield* service.callTool(
-      "Artifact",
-      {
-        action: "publish",
-        type_url: `open-artifacts://type/${artifactType}`,
-        title,
-        folder,
-        open: "never",
-      },
-      callerBase,
-    );
+    const publishOutcome = yield* service
+      .callTool(
+        "Artifact",
+        {
+          action: "publish",
+          type_url: `open-artifacts://type/${artifactType}`,
+          title,
+          folder,
+          open: "never",
+        },
+        callerBase,
+      )
+      .pipe(Effect.result);
+    if (publishOutcome._tag === "Failure") {
+      if (isWriteAuthorizationError(publishOutcome.failure)) {
+        return unauthorizedEnforcerResult();
+      }
+      return yield* publishOutcome.failure;
+    }
+    if (yield* isEnforcerWriteDisallowedAsync(service, input)) {
+      return unauthorizedEnforcerResult();
+    }
+    const publishResult = publishOutcome.success;
     const identity = extractArtifactIdentity(publishResult);
     if (identity !== null) {
       if (input.text.trim() !== "") {
@@ -1055,12 +1271,23 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
               name: "import",
               args: { format: artifactType === "sheets" ? "csv" : "markdown", content: input.text },
             };
-        const written = yield* service.callTool(
-          "Artifact",
-          { action: "call", url: identity.artifactUrl, ...write },
-          callerBase,
-        );
-        if (written.isError) {
+        const writeOutcome = yield* service
+          .callTool(
+            "Artifact",
+            { action: "call", url: identity.artifactUrl, ...write },
+            callerBase,
+          )
+          .pipe(Effect.result);
+        if (writeOutcome._tag === "Failure") {
+          if (isWriteAuthorizationError(writeOutcome.failure)) {
+            return unauthorizedEnforcerResult();
+          }
+          return yield* writeOutcome.failure;
+        }
+        if (yield* isEnforcerWriteDisallowedAsync(service, input)) {
+          return unauthorizedEnforcerResult();
+        }
+        if (writeOutcome.success.isError) {
           return yield* new ArtifactsServiceError({
             status: 502,
             message: "写入产物内容失败。",
@@ -1069,7 +1296,10 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
         }
       }
       const published = yield* service.getArtifact(identity.artifactId);
-      yield* recordCreated({
+      if (yield* isEnforcerWriteDisallowedAsync(service, input)) {
+        return unauthorizedEnforcerResult();
+      }
+      const recorded = yield* recordCreated({
         ...identity,
         artifactType,
         title,
@@ -1091,6 +1321,9 @@ export const finalizeTurnWithEnforcer = Effect.fnUntraced(function* (
         createdAt: published?.createdAt ?? nowMs,
         updatedAt: published?.updatedAt ?? nowMs,
       });
+      if (!recorded) {
+        return unauthorizedEnforcerResult();
+      }
     }
   }
 
@@ -1146,15 +1379,19 @@ export const adoptOrImportDeliverable = Effect.fnUntraced(function* (
   const containedPath = resolveContainedWorkspaceFile(caller.workspace, filePath);
   if (containedPath === null) return null;
 
-  const adoptResult = yield* service
+  const adoptOutcome = yield* service
     .callTool("Artifact", { action: "adopt", folder: containedPath }, caller)
-    .pipe(Effect.orElseSucceed(() => null));
+    .pipe(Effect.result);
+  if (adoptOutcome._tag === "Failure" && isWriteAuthorizationError(adoptOutcome.failure)) {
+    return null;
+  }
+  const adoptResult = adoptOutcome._tag === "Success" ? adoptOutcome.success : null;
   const adoptIdentity = extractArtifactIdentity(adoptResult);
   if (adoptIdentity !== null) {
     return { ...adoptIdentity, adopted: true } as const;
   }
 
-  const publishResult = yield* service
+  const publishOutcome = yield* service
     .callTool(
       "Artifact",
       {
@@ -1165,7 +1402,11 @@ export const adoptOrImportDeliverable = Effect.fnUntraced(function* (
       },
       caller,
     )
-    .pipe(Effect.orElseSucceed(() => null));
+    .pipe(Effect.result);
+  if (publishOutcome._tag === "Failure" && isWriteAuthorizationError(publishOutcome.failure)) {
+    return null;
+  }
+  const publishResult = publishOutcome._tag === "Success" ? publishOutcome.success : null;
   const publishIdentity = extractArtifactIdentity(publishResult);
   if (publishIdentity === null) return null;
 
@@ -1226,9 +1467,13 @@ const runSupportsCheckValidation = Effect.fnUntraced(function* (
   nowMs: number,
 ) {
   if (ARTIFACT_TYPE_META[artifact.artifactType].supportsCheck !== true) return artifact;
-  const checkResult = yield* service
+  const checkOutcome = yield* service
     .callTool("Artifact", { action: "call", url: artifact.artifactUrl, name: "check" }, caller)
-    .pipe(Effect.orElseSucceed(() => null));
+    .pipe(Effect.result);
+  if (checkOutcome._tag === "Failure" && isWriteAuthorizationError(checkOutcome.failure)) {
+    return null;
+  }
+  const checkResult = checkOutcome._tag === "Success" ? checkOutcome.success : null;
   const attempt = effectiveRepairAttempt(artifact);
   if (checkResult === null) {
     const report = buildValidationReport({
@@ -1262,29 +1507,51 @@ export const enforceTeamTurnOutput = Effect.fnUntraced(function* (
   service: ArtifactsService,
   input: EnforceTeamTurnInput,
 ) {
+  const teamAuthInput: EnforcerWriteAuthInput = {
+    threadId: input.threadId,
+    runId: input.runId,
+    workspace: input.workspace,
+    requireAttachedSession: true,
+  };
+  if (yield* isEnforcerWriteDisallowedAsync(service, teamAuthInput)) {
+    return { artifacts: [], summaries: [], autoWrapped: false } satisfies EnforceTeamTurnResult;
+  }
   const caller: ArtifactToolCaller = {
     threadId: input.threadId,
     workspace: input.workspace,
     runId: input.runId,
     messageId: input.messageId,
+    requireAttachedSession: true,
   };
   const nowMs = (input.now ?? new Date()).getTime();
 
   const existing = yield* service
     .listArtifacts({ threadId: input.threadId, runId: input.runId })
     .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArtifactRecord>));
+  if (yield* isEnforcerWriteDisallowedAsync(service, teamAuthInput)) {
+    return { artifacts: [], summaries: [], autoWrapped: false } satisfies EnforceTeamTurnResult;
+  }
 
   if (existing.length > 0) {
     const stamped: ArtifactRecord[] = [];
     for (const artifact of existing) {
+      if (yield* isEnforcerWriteDisallowedAsync(service, teamAuthInput)) {
+        return { artifacts: [], summaries: [], autoWrapped: false } satisfies EnforceTeamTurnResult;
+      }
       const validated = yield* runSupportsCheckValidation(service, caller, artifact, nowMs);
+      if (validated === null || (yield* isEnforcerWriteDisallowedAsync(service, teamAuthInput))) {
+        return { artifacts: [], summaries: [], autoWrapped: false } satisfies EnforceTeamTurnResult;
+      }
       const next: ArtifactRecord = {
         ...validated,
         teamChannelId: input.channelId,
         teamMessageId: input.messageId,
         updatedAt: nowMs,
       };
-      yield* service.recordArtifact(next).pipe(Effect.ignore);
+      const recordOutcome = yield* service.recordArtifact(next).pipe(Effect.result);
+      if (recordOutcome._tag === "Failure" && isWriteAuthorizationError(recordOutcome.failure)) {
+        return { artifacts: [], summaries: [], autoWrapped: false } satisfies EnforceTeamTurnResult;
+      }
       stamped.push(next);
     }
     return {
@@ -1309,6 +1576,7 @@ export const enforceTeamTurnOutput = Effect.fnUntraced(function* (
     text: input.text,
     isDiscussionSummary: true,
     scanStrayFiles: true,
+    requireAttachedSession: true,
     ...(input.writtenFiles !== undefined ? { writtenFiles: input.writtenFiles } : {}),
     ...(input.now !== undefined ? { now: input.now } : {}),
   }).pipe(
@@ -1321,14 +1589,23 @@ export const enforceTeamTurnOutput = Effect.fnUntraced(function* (
 
   const stamped: ArtifactRecord[] = [];
   for (const artifact of finalized.artifactsCreated) {
+    if (yield* isEnforcerWriteDisallowedAsync(service, teamAuthInput)) {
+      return { artifacts: [], summaries: [], autoWrapped: false } satisfies EnforceTeamTurnResult;
+    }
     const validated = yield* runSupportsCheckValidation(service, caller, artifact, nowMs);
+    if (validated === null || (yield* isEnforcerWriteDisallowedAsync(service, teamAuthInput))) {
+      return { artifacts: [], summaries: [], autoWrapped: false } satisfies EnforceTeamTurnResult;
+    }
     const next: ArtifactRecord = {
       ...validated,
       teamChannelId: input.channelId,
       teamMessageId: input.messageId,
       updatedAt: nowMs,
     };
-    yield* service.recordArtifact(next).pipe(Effect.ignore);
+    const recordOutcome = yield* service.recordArtifact(next).pipe(Effect.result);
+    if (recordOutcome._tag === "Failure" && isWriteAuthorizationError(recordOutcome.failure)) {
+      return { artifacts: [], summaries: [], autoWrapped: false } satisfies EnforceTeamTurnResult;
+    }
     stamped.push(next);
   }
   return {
@@ -1365,12 +1642,28 @@ export interface EnsureTaskDeliverablesResult {
 
 export const ensureTaskDeliverablesRegistered = Effect.fnUntraced(function* (
   service: ArtifactsService,
-  input: EnsureTaskDeliverablesInput,
+  input: EnsureTaskDeliverablesInput & { readonly readOnly?: boolean },
 ) {
+  const taskAuthInput: EnforcerWriteAuthInput = {
+    threadId: input.threadId,
+    runId: input.runId,
+    workspace: input.workspace,
+    taskId: input.taskId,
+    ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+    ...(input.readOnly !== undefined ? { readOnly: input.readOnly } : {}),
+  };
+  if (yield* isEnforcerWriteDisallowedAsync(service, taskAuthInput)) {
+    return {
+      deliverables: input.deliverables,
+      artifacts: [],
+      autoWrappedCount: 0,
+    } satisfies EnsureTaskDeliverablesResult;
+  }
   const caller: ArtifactToolCaller = {
     threadId: input.threadId,
     workspace: input.workspace,
     runId: input.runId,
+    taskId: input.taskId,
     ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
   };
   const now = input.now ?? new Date();
@@ -1387,6 +1680,13 @@ export const ensureTaskDeliverablesRegistered = Effect.fnUntraced(function* (
   const threadArtifacts = yield* service
     .listArtifacts({ threadId: input.threadId })
     .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ArtifactRecord>));
+  if (yield* isEnforcerWriteDisallowedAsync(service, taskAuthInput)) {
+    return {
+      deliverables: input.deliverables,
+      artifacts: [],
+      autoWrappedCount: 0,
+    } satisfies EnsureTaskDeliverablesResult;
+  }
   const runArtifacts = threadArtifacts.filter((artifact) => artifact.runId === input.runId);
 
   const outArtifacts: ArtifactRecord[] = [];
@@ -1402,18 +1702,30 @@ export const ensureTaskDeliverablesRegistered = Effect.fnUntraced(function* (
   };
 
   const stampLeaderTask = Effect.fnUntraced(function* (artifact: ArtifactRecord) {
+    if (yield* isEnforcerWriteDisallowedAsync(service, taskAuthInput)) {
+      return artifact;
+    }
     const validated = yield* runSupportsCheckValidation(service, caller, artifact, nowMs);
+    if (validated === null || (yield* isEnforcerWriteDisallowedAsync(service, taskAuthInput))) {
+      return artifact;
+    }
     const next: ArtifactRecord = {
       ...validated,
       leaderTaskId: input.taskId,
       updatedAt: nowMs,
     };
-    yield* service.recordArtifact(next).pipe(Effect.ignore);
+    const recordOutcome = yield* service.recordArtifact(next).pipe(Effect.result);
+    if (recordOutcome._tag === "Failure" && isWriteAuthorizationError(recordOutcome.failure)) {
+      return artifact;
+    }
     pushArtifact(next);
     return next;
   });
 
   const wrapTextArtifact = Effect.fnUntraced(function* (title: string, text: string) {
+    if (yield* isEnforcerWriteDisallowedAsync(service, taskAuthInput)) {
+      return null;
+    }
     const publishResult = yield* service
       .callTool(
         "Artifact",
@@ -1426,10 +1738,13 @@ export const ensureTaskDeliverablesRegistered = Effect.fnUntraced(function* (
         caller,
       )
       .pipe(Effect.orElseSucceed(() => null));
+    if (yield* isEnforcerWriteDisallowedAsync(service, taskAuthInput)) {
+      return null;
+    }
     const identity = extractArtifactIdentity(publishResult);
     if (identity === null) return null;
     if (text.trim() !== "") {
-      yield* service
+      const importOutcome = yield* service
         .callTool(
           "Artifact",
           {
@@ -1440,7 +1755,13 @@ export const ensureTaskDeliverablesRegistered = Effect.fnUntraced(function* (
           },
           caller,
         )
-        .pipe(Effect.ignore);
+        .pipe(Effect.result);
+      if (importOutcome._tag === "Failure" && isWriteAuthorizationError(importOutcome.failure)) {
+        return null;
+      }
+      if (yield* isEnforcerWriteDisallowedAsync(service, taskAuthInput)) {
+        return null;
+      }
     }
     const rootPath = buildArtifactFolderPath(effectiveRoot, {
       title,
@@ -1471,16 +1792,20 @@ export const ensureTaskDeliverablesRegistered = Effect.fnUntraced(function* (
       createdAt: nowMs,
       updatedAt: nowMs,
     };
-    yield* service.recordArtifact(record).pipe(
-      Effect.mapError(
-        () =>
-          new ArtifactsServiceError({
-            status: 500,
-            message: "任务交付物登记失败。",
-            code: "ARTIFACTS_AUTOWRAP_RECORD_FAILED",
-          }),
-      ),
-    );
+    if (yield* isEnforcerWriteDisallowedAsync(service, taskAuthInput)) {
+      return null;
+    }
+    const recordOutcome = yield* service.recordArtifact(record).pipe(Effect.result);
+    if (recordOutcome._tag === "Failure") {
+      if (isWriteAuthorizationError(recordOutcome.failure)) {
+        return null;
+      }
+      return yield* new ArtifactsServiceError({
+        status: 500,
+        message: "任务交付物登记失败。",
+        code: "ARTIFACTS_AUTOWRAP_RECORD_FAILED",
+      });
+    }
     pushArtifact(record);
     return record;
   });
@@ -1556,6 +1881,9 @@ export const ensureTaskDeliverablesRegistered = Effect.fnUntraced(function* (
         : deriveAdoptionTitle(typeSourcePath, "", fileType);
 
     if (existingContainedPath !== null) {
+      if (yield* isEnforcerWriteDisallowedAsync(service, taskAuthInput)) {
+        return { deliverables: outDeliverables, artifacts: outArtifacts, autoWrappedCount } satisfies EnsureTaskDeliverablesResult;
+      }
       const adoption = yield* adoptOrImportDeliverable(
         service,
         caller,
@@ -1563,6 +1891,9 @@ export const ensureTaskDeliverablesRegistered = Effect.fnUntraced(function* (
         fileType,
         fileTitle,
       );
+      if (yield* isEnforcerWriteDisallowedAsync(service, taskAuthInput)) {
+        return { deliverables: outDeliverables, artifacts: outArtifacts, autoWrappedCount } satisfies EnsureTaskDeliverablesResult;
+      }
       if (adoption !== null) {
         autoWrappedCount += 1;
         const rootPath = buildArtifactFolderPath(effectiveRoot, {
@@ -1594,10 +1925,19 @@ export const ensureTaskDeliverablesRegistered = Effect.fnUntraced(function* (
           createdAt: nowMs,
           updatedAt: nowMs,
         };
-        yield* service.recordArtifact(record).pipe(Effect.ignore);
+        const initialRecordOutcome = yield* service.recordArtifact(record).pipe(Effect.result);
+        if (initialRecordOutcome._tag === "Failure" && isWriteAuthorizationError(initialRecordOutcome.failure)) {
+          return { deliverables: outDeliverables, artifacts: outArtifacts, autoWrappedCount } satisfies EnsureTaskDeliverablesResult;
+        }
         const stamped = yield* runSupportsCheckValidation(service, caller, record, nowMs);
+        if (stamped === null || (yield* isEnforcerWriteDisallowedAsync(service, taskAuthInput))) {
+          return { deliverables: outDeliverables, artifacts: outArtifacts, autoWrappedCount } satisfies EnsureTaskDeliverablesResult;
+        }
         const finalRecord = { ...stamped, leaderTaskId: input.taskId, updatedAt: nowMs };
-        yield* service.recordArtifact(finalRecord).pipe(Effect.ignore);
+        const finalRecordOutcome = yield* service.recordArtifact(finalRecord).pipe(Effect.result);
+        if (finalRecordOutcome._tag === "Failure" && isWriteAuthorizationError(finalRecordOutcome.failure)) {
+          return { deliverables: outDeliverables, artifacts: outArtifacts, autoWrappedCount } satisfies EnsureTaskDeliverablesResult;
+        }
         pushArtifact(finalRecord);
         outDeliverables.push({
           ...deliverable,
@@ -1613,6 +1953,9 @@ export const ensureTaskDeliverablesRegistered = Effect.fnUntraced(function* (
     if (record !== null) {
       autoWrappedCount += 1;
       const validated = yield* runSupportsCheckValidation(service, caller, record, nowMs);
+      if (validated === null || (yield* isEnforcerWriteDisallowedAsync(service, taskAuthInput))) {
+        return { deliverables: outDeliverables, artifacts: outArtifacts, autoWrappedCount } satisfies EnsureTaskDeliverablesResult;
+      }
       const finalRecord = { ...validated, leaderTaskId: input.taskId, updatedAt: nowMs };
       yield* service.recordArtifact(finalRecord).pipe(Effect.ignore);
       outArtifactIds.delete(record.artifactId);

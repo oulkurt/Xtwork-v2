@@ -1510,6 +1510,8 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
     >();
     if (
       deps.artifacts !== undefined &&
+      !isThreadArchived &&
+      !isThreadDeleted &&
       initialTask.workspaceMode !== "read" &&
       terminalRuns.some(
         (run) =>
@@ -1519,6 +1521,49 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
       yield* Effect.gen(function* () {
         const artifactsService = deps.artifacts;
         if (artifactsService === undefined) return;
+        const liveTaskResult = yield* sql<TaskRow>`
+          SELECT ${selectCols}
+          FROM xtwork_leader_tasks
+          WHERE id = ${initialTask.id}
+          LIMIT 1
+        `.pipe(Effect.result);
+        if (liveTaskResult._tag === "Failure") return;
+        const liveTaskRow = liveTaskResult.success[0];
+        if (!liveTaskRow) return;
+        const liveTask = deps.taskQueue.hydrateRow(liveTaskRow);
+        if (liveTask.workspaceMode === "read") return;
+        const assigneeResult = yield* sql<{ readonly id: string; readonly status: string }>`
+          SELECT id, status
+          FROM xtwork_leaders
+          WHERE id = ${liveTask.leaderId}
+          LIMIT 1
+        `.pipe(Effect.result);
+        if (assigneeResult._tag === "Failure") return;
+        const assigneeRow = assigneeResult.success[0];
+        if (!assigneeRow || assigneeRow.status === "archived" || assigneeRow.status === "paused") {
+          return;
+        }
+        if (liveTask.originThreadId !== null) {
+          if (!liveTask.originLeaderId) return;
+          const originResult = yield* sql<{ readonly id: string; readonly status: string }>`
+            SELECT id, status
+            FROM xtwork_leaders
+            WHERE id = ${liveTask.originLeaderId}
+            LIMIT 1
+          `.pipe(Effect.result);
+          if (originResult._tag === "Failure") return;
+          const originRow = originResult.success[0];
+          if (!originRow || originRow.status === "archived") return;
+        }
+        if (projection.thread.projectId !== null && deps.managedProjects) {
+          const liveScratchResult = yield* deps.managedProjects
+            .isScratchProject(projection.thread.projectId)
+            .pipe(Effect.result);
+          if (liveScratchResult._tag === "Failure") return;
+          if (liveTask.projectId === null && liveScratchResult.success !== true) return;
+          if (liveTask.projectId !== null && liveScratchResult.success === true) return;
+        }
+        if (liveTask.projectId !== null && projectedProjectId !== liveTask.projectId) return;
         const preReportRows = yield* sql<{ readonly runId: string; readonly reportKind: string }>`
           SELECT run_id AS "runId", report_kind AS "reportKind"
           FROM xtwork_leader_task_reports
@@ -1608,6 +1653,16 @@ export const makeLeaderTaskProjection = Effect.fnUntraced(function* (
             inFlightEnrichments.size >= MAX_CONCURRENT_ARTIFACT_ENRICHMENTS
           ) {
             continue;
+          }
+          if (typeof artifactsService.verifyRunWriteAllowed === "function") {
+            const writeAllowed = yield* artifactsService.verifyRunWriteAllowed({
+              threadId,
+              runId: run.id,
+              workspace,
+              projectId: projectedProjectId,
+              taskId: initialTask.id,
+            });
+            if (!writeAllowed) continue;
           }
           inFlightEnrichments.add(enrichmentKey);
           const resolved = yield* resolveTaskDoneDeliverables(artifactsService, {

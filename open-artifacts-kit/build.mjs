@@ -134,7 +134,7 @@ writeFileSync(
     "  text: string;",
     "  source?: WakeSource;",
     "}",
-    "export type WakeDeliverStatus = \"resumed\" | \"delivered\" | \"drafted\" | \"held\" | \"failed\";",
+    "export type WakeDeliverStatus = \"delivered\" | \"resumed\" | \"queued\" | \"drafted\" | \"held\" | \"failed\";",
     "export interface WakeDeliverResult {",
     "  status: WakeDeliverStatus;",
     "  session?: string;",
